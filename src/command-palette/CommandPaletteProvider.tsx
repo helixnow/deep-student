@@ -40,7 +40,7 @@ import { shortcutManager } from './registry/shortcutManager';
 import { normalizeShortcut, buildShortcutString, isPaletteShortcutBlocked, isTextEditingShortcut } from './registry/shortcutUtils';
 import { CrepeCommandPaletteContext } from '@/components/crepe/commandPaletteContext';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { APP_EVENTS, dispatchAppEvent, dispatchTypedEvent } from '@/events';
 
 export const WORKBENCH_OPEN_APPS_PANEL_EVENT = 'workbench:open-apps-panel';
 export const WORKBENCH_TOGGLE_APPS_PANEL_EVENT = 'workbench:toggle-apps-panel';
@@ -103,7 +103,7 @@ function requestCommandPalette(): boolean {
   if (typeof window === 'undefined' || shortcutManager.isRecording() ||
       shortcutManager.hasCustomShortcut('global.command-palette') ||
       document.activeElement?.closest('[inert], [aria-modal="true"], dialog[open]')) return false;
-  window.dispatchEvent(new CustomEvent(MENU_COMMAND_PALETTE_EVENT));
+  dispatchTypedEvent(MENU_COMMAND_PALETTE_EVENT);
   return true;
 }
 
@@ -132,32 +132,22 @@ export function CommandPaletteProvider({
   // OS 模式（workbench）：独立命令面板退役，所有「打开命令面板」的入口
   // （⌘K、顶栏搜索钮、命令内 openCommandPalette）统一改道到全部应用面板
   // （Spotlight：应用 / 命令 / 学习资源 / 聊天）。legacy 壳行为不变。
-  const open = useCallback(() => {
+  const showPalette = useCallback((sessionsOnly: boolean) => {
     if (workbenchActive) {
       if (getWorkbenchHostBridge()) {
         openWorkbenchAppsPanel();
       } else {
-        window.dispatchEvent(new CustomEvent(WORKBENCH_OPEN_APPS_PANEL_EVENT));
+        dispatchTypedEvent(WORKBENCH_OPEN_APPS_PANEL_EVENT);
       }
       return;
     }
-    setSessionSearchOnly(false);
+    setSessionSearchOnly(sessionsOnly);
     setIsOpen(true);
   }, [workbenchActive]);
+  const open = useCallback(() => showPalette(false), [showPalette]);
+  const openSessionSearch = useCallback(() => showPalette(true), [showPalette]);
   useEventRegistry([{ target: 'window', type: MENU_COMMAND_PALETTE_EVENT, listener: open }], [open]);
 
-  const openSessionSearch = useCallback(() => {
-    if (workbenchActive) {
-      if (getWorkbenchHostBridge()) {
-        openWorkbenchAppsPanel();
-      } else {
-        window.dispatchEvent(new CustomEvent(WORKBENCH_OPEN_APPS_PANEL_EVENT));
-      }
-      return;
-    }
-    setSessionSearchOnly(true);
-    setIsOpen(true);
-  }, [workbenchActive]);
   const close = useCallback(() => setIsOpen(false), []);
   // 两套壳共享同一个 Provider，切到工作台时让出焦点，返回时不复活旧搜索。
   useLayoutEffect(() => {
@@ -169,7 +159,7 @@ export function CommandPaletteProvider({
       if (getWorkbenchHostBridge()) {
         toggleWorkbenchAppsPanel();
       } else {
-        window.dispatchEvent(new CustomEvent(WORKBENCH_TOGGLE_APPS_PANEL_EVENT));
+        dispatchTypedEvent(WORKBENCH_TOGGLE_APPS_PANEL_EVENT);
       }
       return;
     }
@@ -187,9 +177,7 @@ export function CommandPaletteProvider({
   useEffect(() => {
     if (!workbenchActive) return undefined;
     const dispatchWindowCmd = (action: 'tileLeft' | 'tileRight' | 'restoreFloating' | 'expose') => {
-      window.dispatchEvent(
-        new CustomEvent('workbench:window-command', { detail: { action } }),
-      );
+      dispatchTypedEvent('workbench:window-command', { action });
     };
     const unregister = commandRegistry.registerAll([
       {
