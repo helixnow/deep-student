@@ -261,6 +261,101 @@ describe('dstu-kernel plugins', () => {
     expect(mgr.currentState('ilinkbot')).toBe('stopped');
   });
 
+  it('drops a pending bootstrap before migration and permits a fresh bootstrap', async () => {
+    const { mgr, settings, plugin, events } = manager();
+    plugin.bound = true;
+    let release!: (bound: boolean) => void;
+    const entered = new Promise<void>((ready) => {
+      vi.spyOn(plugin, 'isBound').mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        release = resolve;
+        ready();
+      }));
+    });
+    const pending = mgr.bootstrapEnabled();
+    await entered;
+    await mgr.shutdownAll();
+    release(true);
+    await pending;
+    expect(plugin.runs).toBe(0);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBeNull();
+    expect(events).toEqual([]);
+
+    await mgr.bootstrapEnabled();
+    expect(plugin.runs).toBe(1);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('true');
+    await mgr.shutdownAll();
+    plugin.releases[0]!();
+  });
+
+  it('does not enter a late channel run or advance to the next channel after shutdown', async () => {
+    const { mgr, settings, plugin } = manager();
+    const next = new ControlledPlugin('second');
+    plugin.bound = next.bound = true;
+    mgr.register(next);
+    settings.save('plugin.ilinkbot.enabled', 'true');
+    let release!: (value: JsonValue) => void;
+    const reading = new Promise<void>((ready) => {
+      vi.spyOn(plugin, 'getPublicConfig')
+        .mockResolvedValueOnce({ bound: true })
+        .mockImplementationOnce(() => new Promise<JsonValue>((resolve) => {
+          release = resolve;
+          ready();
+        }));
+    });
+    const pending = mgr.bootstrapEnabled();
+    await reading;
+    const stopping = mgr.shutdownAll();
+    release({ bound: true });
+    await Promise.all([pending, stopping]);
+    expect([plugin.runs, next.runs]).toEqual([0, 0]);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('true');
+  });
+
+  it('keeps public config fallback, rejects unsupported toggles and isolates a failed extension', async () => {
+    const { mgr, settings, plugin } = manager();
+    const extra = new ControlledPlugin('extra');
+    mgr.register(extra);
+    vi.spyOn(extra, 'getPublicConfig').mockRejectedValueOnce(new Error('public config unavailable'));
+    expect(await mgr.list()).toContainEqual(expect.objectContaining({ id: 'extra', configured: false }));
+    await expect(mgr.setEnabled(extra.id, true)).rejects.toMatchObject({ error_type: 'Validation', message: 'unsupported plugin' });
+    plugin.bound = true;
+    vi.spyOn(extra, 'isBound').mockRejectedValueOnce(new Error('extension offline'));
+    await expect(mgr.bootstrapEnabled()).resolves.toBeUndefined();
+    expect(plugin.runs).toBe(0);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBeNull();
+    await mgr.bootstrapEnabled();
+    expect(plugin.runs).toBe(1);
+    await mgr.shutdownAll();
+    plugin.releases[0]!();
+  });
+
+  it('preserves the public start override and continues after an extension rejects', async () => {
+    const { mgr, plugin, settings } = manager();
+    const second = new ControlledPlugin('second');
+    plugin.bound = second.bound = true;
+    mgr.register(second);
+    const start = vi.spyOn(mgr, 'start').mockRejectedValueOnce(new Error('extension failed'));
+    await mgr.bootstrapEnabled();
+    expect(start.mock.calls).toEqual([['ilinkbot'], ['second']]);
+    expect([plugin.runs, second.runs]).toEqual([0, 1]);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('true');
+    await mgr.shutdownAll();
+    second.releases[0]!();
+  });
+
+  it('invalidates a queued start but leaves later explicit starts usable', async () => {
+    const { mgr, plugin, events } = manager();
+    const queued = mgr.start(plugin.id);
+    await mgr.shutdownAll();
+    await queued;
+    expect(plugin.runs).toBe(0);
+    expect(events).toEqual([]);
+    await expect(mgr.start(plugin.id)).resolves.toBe('starting');
+    expect(plugin.runs).toBe(1);
+    await mgr.shutdownAll();
+    plugin.releases[0]!();
+  });
+
   it('bootstrap_enabled respects an explicit pause and migrates the missing setting', async () => {
     const { mgr, settings, plugin } = manager();
     plugin.bound = true;
