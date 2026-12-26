@@ -35,13 +35,15 @@ export interface EventHandler {
    * @param messageId 消息 ID
    * @param payload 附加数据（包含 blockType）
    * @param backendBlockId 可选，后端传递的 blockId（多工具并发时使用）
+   * @param variantId 事件所属变体，工具占位块只在此变体内复用
    * @returns 如果 backendBlockId 存在则返回它，否则返回前端创建的 blockId
    */
   onStart?: (
     store: ChatStore,
     messageId: string,
     payload: EventStartPayload,
-    backendBlockId?: string
+    backendBlockId?: string,
+    variantId?: string
   ) => string;
 
   /**
