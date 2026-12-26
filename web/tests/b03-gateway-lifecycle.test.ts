@@ -2,7 +2,7 @@ import { mkdtempSync, type WriteStream } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MainToRenderer } from '../../electron/shell/bridge-messages.ts';
@@ -39,7 +39,13 @@ class ResponseSink extends Writable {
   headersSent = false;
   statusCode = 0;
   body = '';
-  writeHead(status: number) { this.statusCode = status; this.headersSent = true; return this; }
+  disposition?: string;
+  writeHead(status: number, headers: Record<string, string> = {}) {
+    this.statusCode = status;
+    this.headersSent = true;
+    this.disposition = headers['Content-Disposition'];
+    return this;
+  }
   override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
     this.body += chunk.toString();
     callback();
@@ -93,6 +99,47 @@ describe('gateway temporary IO lifecycle', () => {
     await gateway.ready;
     return gateway;
   }
+
+  it.each([
+    ['course\\Aux.notes.pdf', '_Aux.notes.pdf'],
+    ['COM¹.csv', '_COM¹.csv'],
+    ['course/COM10.csv', 'COM10.csv'],
+    ['笔记'.repeat(40) + '.pdf', '笔记'.repeat(32) + '笔.pdf'],
+    ['a'.repeat(199) + ' notes', 'a'.repeat(199)],
+  ])('uses the same portable name for staged and exported files (case %#)', async (name, expected) => {
+    const gw = await start();
+    const prepared = new ResponseSink();
+    await gw.handlePrepareSave(JSON.stringify({ defaultPath: name }), prepared.response());
+    expect(prepared.statusCode).toBe(200);
+    const target = JSON.parse(prepared.body) as { path: string; fileName: string };
+    expect(target.fileName).toBe(expected);
+    expect(basename(target.path)).toBe(expected);
+
+    const staged = new ResponseSink();
+    const request = Readable.from(['notes']) as unknown as IncomingMessage;
+    await gw.handleStageUpload(name, request, staged.response());
+    expect(staged.statusCode).toBe(200);
+    const upload = JSON.parse(staged.body) as { path: string; name: string };
+    expect(upload.name).toBe(expected);
+    expect(basename(upload.path)).toBe(expected);
+    expect(await readFile(upload.path, 'utf8')).toBe('notes');
+  });
+
+  it('keeps a portable ASCII download fallback when a translated title leaves a device name', async () => {
+    const gw = await start();
+    const name = '课程AUX.pdf';
+    const prepared = new ResponseSink();
+    await gw.handlePrepareSave(JSON.stringify({ defaultPath: name }), prepared.response());
+    const target = JSON.parse(prepared.body) as { path: string; exportId: string };
+    await writeFile(target.path, 'course');
+    const download = new ResponseSink();
+    await gw.handleDownloadExport(target.exportId, download.response());
+    expect(download.statusCode).toBe(200);
+    expect(download.disposition).toBe(
+      `attachment; filename="deep-student-export.pdf"; filename*=UTF-8''${encodeURIComponent(name)}`,
+    );
+    expect(download.body).toBe('course');
+  });
 
   it('does not retain one error listener per backpressured upload chunk', async () => {
     const gw = await start();
