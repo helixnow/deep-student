@@ -16,6 +16,8 @@ import { useTranslation } from 'react-i18next';
 import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import { searchLocations } from '@/dstu/searchLocations';
 import { FinderSearchExcerpts } from './FinderSearchExcerpts';
+import { isEssaySession } from '../../essayQuickLook';
+import { EssaySessionDetails } from './EssaySessionDetails';
 import { ArrowSquareOut, X } from '@phosphor-icons/react';
 import {
   loadQuickLookVisual,
@@ -225,8 +227,11 @@ export function FinderQuickLook({
     });
   }, [hasHits, indexOnly, showVisual, item.type, item.name, item.id, contentPreview]);
 
+  const essaySession = isEssaySession(item);
+  const summaryBytes = item.metadata?.essaySummaryBytes;
+  const updated = item.updatedAt ? new Date(item.updatedAt).toLocaleString(i18n.language || undefined) : '';
   const metaRows: Array<{ label: string; value: string }> = [
-    {
+    ...(essaySession ? [] : [{
       label: t('learningHub:finder.quickLook.sizeLabel'),
       value: item.type === 'folder'
         ? t('learningHub:finder.childCount', { count: item.childCount ?? 0 })
@@ -234,8 +239,8 @@ export function FinderQuickLook({
     },
     {
       label: t('learningHub:finder.quickLook.updatedLabel'),
-      value: item.updatedAt ? new Date(item.updatedAt).toLocaleString(i18n.language || undefined) : '--',
-    },
+      value: updated || '--',
+    }]),
     {
       label: t('learningHub:finder.quickLook.pathLabel'),
       value: item.path || `/${item.id}`,
@@ -351,6 +356,13 @@ export function FinderQuickLook({
           )}
 
           <dl className="w-full space-y-1 text-xs">
+            {essaySession && (
+              <EssaySessionDetails
+                item={item}
+                summarySize={typeof summaryBytes === 'number' ? formatSize(summaryBytes) : undefined}
+                updated={updated}
+              />
+            )}
             {metaRows.filter(row => row.value !== '--').map((row) => (
               <div key={row.label} className="flex items-baseline gap-2">
                 <dt className="w-16 shrink-0 text-muted-foreground">{row.label}</dt>
