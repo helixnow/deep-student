@@ -1,7 +1,9 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { ActivityTimeline } from '../ActivityTimeline/ActivityTimeline';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { ActivityTimeline, ActivityTimelineWithStore } from '../ActivityTimeline/ActivityTimeline';
+import * as blocksDigest from '../agent-task/blocksDigest';
+import { createChatStore } from '../../core/store/createChatStore';
 import type { Block } from '../../core/types/block';
 
 const mockTakeOver = vi.fn().mockResolvedValue(undefined);
@@ -52,7 +54,10 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function makeToolBlock(overrides: Partial<Block> & { id: string; toolName: string }): Block {
   return {
@@ -67,6 +72,61 @@ function makeToolBlock(overrides: Partial<Block> & { id: string; toolName: strin
 }
 
 describe('ActivityTimeline browser integration (GAP-1 & GAP-2)', () => {
+  it('keeps an expanded group idle during thinking chunks and refreshes a changed middle step', () => {
+    const store = createChatStore('timeline-stream');
+    const steps = ['first', 'middle', 'last'].map((id) => makeToolBlock({
+      id,
+      toolName: 'builtin-browser_batch',
+      toolInput: { actions: [{ kind: 'click', element: id }] },
+    }));
+    const thinking: Block = {
+      id: 'thinking', type: 'thinking', messageId: 'msg-1', status: 'running', content: 'start',
+    };
+    const blocks = [...steps, thinking];
+    store.setState({
+      blocks: new Map(blocks.map((block) => [block.id, block])),
+      activeBlockIds: new Set([thinking.id]),
+    });
+    const summarize = vi.spyOn(blocksDigest, 'summarizeBrowserToolBlock');
+    render(<ActivityTimelineWithStore store={store} blockIds={blocks.map((block) => block.id)} />);
+    const toggle = screen.getByTestId('browser-micro-card-expand-trigger');
+    fireEvent.click(toggle);
+    expect(screen.getByText(/click: middle/)).toBeInTheDocument();
+    expect(summarize).toHaveBeenCalled();
+    summarize.mockClear();
+
+    for (const chunk of [' one', ' two', ' three']) {
+      act(() => store.getState().updateBlockContent(thinking.id, chunk));
+    }
+    expect(screen.getByText('start one two three')).toBeInTheDocument();
+    expect(summarize).not.toHaveBeenCalled();
+
+    act(() => store.getState().setBlockResult('middle', { executed_steps: 4 }));
+    expect(toggle).toHaveTextContent('blocks.mcpTool.browserMicroCard.stepsCount:6');
+    act(() => store.getState().setBlockError('middle', 'Step failed'));
+    expect(screen.getByTestId('timeline-grouped-tool-error')).toHaveTextContent('Step failed');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('opens a failed browser group and respects manual disclosure after recovery', () => {
+    const first = makeToolBlock({ id: 'open', toolName: 'builtin-browser_open' });
+    const last = makeToolBlock({ id: 'batch', toolName: 'builtin-browser_batch' });
+    const failed: Block = { ...last, status: 'error', error: 'Step failed' };
+    const { rerender } = render(<ActivityTimeline blocks={[first, last]} isStreaming />);
+    const toggle = screen.getByTestId('browser-micro-card-expand-trigger');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    rerender(<ActivityTimeline blocks={[first, failed]} isStreaming />);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    rerender(<ActivityTimeline blocks={[first, last]} isStreaming />);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(toggle);
+    rerender(<ActivityTimeline blocks={[first, failed]} isStreaming />);
+    rerender(<ActivityTimeline blocks={[first, last]} />);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  });
+
   it('extracts semantic header summary for single browser_* nodes (domain, batch steps & actions, element)', () => {
     const block = makeToolBlock({
       id: 'b-batch-1',

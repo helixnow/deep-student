@@ -175,6 +175,25 @@ describe('ActivityTimeline shell command nodes', () => {
 });
 
 describe('ActivityTimeline tool groups', () => {
+  it('updates an ordinary group when only stream activity or the order of inner steps changes', () => {
+    const first = createResourceBlock();
+    const left = createResourceBlock({ id: 'left', toolName: 'builtin-folder_list' });
+    const right = createResourceBlock({ id: 'right', toolName: 'builtin-resource_search' });
+    const last = createResourceBlock({ id: 'last', status: 'running', endedAt: undefined });
+    const blocks = [first, left, right, last];
+    const { rerender } = render(<ActivityTimeline blocks={blocks} isStreaming={false} />);
+    const group = screen.getByRole('button', { name: /timeline\.tool\.groupSummary/i });
+    expect(group).toHaveAttribute('aria-expanded', 'false');
+
+    rerender(<ActivityTimeline blocks={blocks} isStreaming />);
+    expect(group).toHaveTextContent('timeline.tool.running');
+    expect(group).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('region')).toHaveTextContent(/tools\.folder_list.*tools\.resource_search/);
+
+    rerender(<ActivityTimeline blocks={[first, right, left, last]} isStreaming />);
+    expect(screen.getByRole('region')).toHaveTextContent(/tools\.resource_search.*tools\.folder_list/);
+  });
+
   it('combines adjacent ordinary tool calls into one expandable row', () => {
     render(<ActivityTimeline blocks={[
       createResourceBlock(),
