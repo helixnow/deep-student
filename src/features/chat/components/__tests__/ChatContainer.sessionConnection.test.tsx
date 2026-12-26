@@ -30,7 +30,11 @@ vi.mock('../../core/store/groupCache', () => ({ groupCache: new Map() }));
 vi.mock('../../superSession/SuperInboxPausedBanner', () => ({ SuperInboxPausedBanner: () => null }));
 vi.mock('../AgentTaskPanel', () => ({ AgentTaskPanel: () => null }));
 vi.mock('../MessageList', () => ({
-  MessageList: ({ store }: { store: TestStore }) => <button>history-{store.getState().sessionId}</button>,
+  MessageList: ({ store, searchTarget }: { store: TestStore; searchTarget?: { messageId: string } }) => (
+    <button data-message={store.getState().messageOrder[0]} data-target={searchTarget?.messageId}>
+      history-{store.getState().sessionId}
+    </button>
+  ),
 }));
 vi.mock('../input-bar', () => ({
   InputBarV2: ({ store }: { store: TestStore }) => <textarea aria-label={store.getState().sessionId} />,
@@ -94,4 +98,50 @@ it('keeps the old history and editor inert while an uncached session is loading'
   await act(async () => { finish(); });
   expect(screen.getByRole('textbox', { name: 'next' }).closest('[inert]')).toBeNull();
   expect(screen.getByText('history-next').closest('[inert]')).toBeNull();
+});
+
+it('keeps a retired history inert when returning to a newly created store for the same session', async () => {
+  let first = createSession('first');
+  const next = createSession('next');
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  connection.getOrCreate.mockImplementation(id => id === 'first' ? first : next);
+  connection.setup.mockResolvedValueOnce(undefined).mockReturnValue(pending);
+  const view = render(<ChatContainer sessionId="first" />);
+  await screen.findByText('history-first');
+  view.rerender(<ChatContainer sessionId="next" />);
+
+  try {
+    // The last visible store can leave the cache while the next session is loading.
+    const entry = adapterManager.get('first')!;
+    expect(entry.store).toBe(first);
+    expect(entry.refCount).toBe(0);
+    await act(async () => { await adapterManager.destroy('first', entry.generation); });
+    expect(adapterManager.get('first')).toBeUndefined();
+    first = createSession('first');
+    first.setState({ messageOrder: ['latest'] });
+    view.rerender(<ChatContainer sessionId="first" searchTarget={{ messageId: 'latest', query: 'proof' }} />);
+
+    const replacement = adapterManager.get('first')!;
+    expect(replacement.store).toBe(first);
+    expect(replacement.generation).not.toBe(entry.generation);
+    expect(replacement.isReady).toBe(false);
+    const history = screen.getByText('history-first');
+    expect(history.dataset.message).toBe('one');
+    expect({ inert: !!history.closest('[inert]'), target: history.dataset.target })
+      .toEqual({ inert: true, target: undefined });
+    expect(screen.getByRole('textbox', { name: 'first' }).closest('[inert]')).toBeTruthy();
+  } finally {
+    await act(async () => { finish(); });
+  }
+
+  expect(adapterManager.get('first')?.store).toBe(first);
+  expect(adapterManager.get('first')?.isReady).toBe(true);
+  expect(adapterManager.get('first')?.refCount).toBe(1);
+  expect(adapterManager.get('next')?.refCount).toBe(0);
+  const reopened = screen.getByText('history-first');
+  expect(reopened.dataset.message).toBe('latest');
+  expect(reopened.dataset.target).toBe('latest');
+  expect(reopened.closest('[inert]')).toBeNull();
+  expect(screen.getByRole('textbox', { name: 'first' }).closest('[inert]')).toBeNull();
 });
