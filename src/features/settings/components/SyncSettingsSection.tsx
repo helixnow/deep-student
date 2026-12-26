@@ -26,6 +26,7 @@ import {
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { addTypedEventListener } from '@/events';
+import { DATA_GOVERNANCE_EVENTS } from '@/events/dataGovernance';
 import { AppSelect } from '@/components/ui/app-menu';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Card, CardContent } from '@/components/ui/shad/Card';
@@ -129,7 +130,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
 
   useEffect(() => {
     void refreshCloudConfigured();
-    return addTypedEventListener('data-governance:cloud-config-changed', () => {
+    return addTypedEventListener(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED, () => {
       void refreshCloudConfigured();
     });
   }, [refreshCloudConfigured]);

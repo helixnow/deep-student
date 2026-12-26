@@ -21,6 +21,8 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { dispatchTypedEvent } from '@/events/registry';
+import { DATA_GOVERNANCE_EVENTS } from '@/events/dataGovernance';
 import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -286,12 +288,12 @@ export function DevicePairingSection({
     [
       {
         target: 'window',
-        type: 'data-governance:cloud-config-changed',
+        type: DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED,
         listener: () => { void refreshStoredCloudConfig(true); },
       },
       {
         target: 'window',
-        type: 'data-governance:local-change',
+        type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE,
         listener: () => { setError(''); },
       },
       {
@@ -732,7 +734,7 @@ export function DevicePairingSection({
       await load();
       const refreshedCloudConfigured = await refreshStoredCloudConfig(true);
       const hasEffectiveCloud = Boolean(cloudConfigured || refreshedCloudConfigured);
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed'));
+      dispatchTypedEvent(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED);
       onApplied?.();
       setIncoming('');
       setApplyPin('');
