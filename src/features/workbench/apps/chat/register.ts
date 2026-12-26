@@ -42,6 +42,11 @@ async function getSessionManager(): Promise<SessionManagerLike> {
   return mod.sessionManager;
 }
 
+/** 供工作台布局读取当前会话，不向调用方暴露会话管理器或创建会话。 */
+export async function getCurrentChatSessionId(): Promise<string | null> {
+  return (await getSessionManager()).getCurrentSessionId();
+}
+
 type ChatActionTarget = { sessionId: string; windowId?: string };
 
 /** 窗口关闭再打开时会话 ID 不变，冷启动重试必须仍属于原来的窗口。 */

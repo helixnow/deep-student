@@ -1,7 +1,7 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import i18next from 'i18next';
-import { APP_EVENTS, addAppEventListener } from '@/events';
+import { APP_EVENTS, addAppEventListener, addTypedEventListener } from '@/events';
 import zhLearningHub from '@/locales/zh-CN/learningHub.json';
 import enLearningHub from '@/locales/en-US/learningHub.json';
 import {
@@ -28,6 +28,7 @@ vi.mock('../apps/files/desktopDragBridge', () => ({
   registerDesktopResourceDropHandler: vi.fn(() => vi.fn()),
 }));
 
+import { consumePreferMindmap } from '../apps/notes/workspaceRegistry';
 import { DesktopShortcutsLayer, openDesktopShortcut } from './DesktopShortcuts';
 
 function appShortcut(appType: 'exam' | 'mindmap'): DesktopShortcut {
@@ -57,7 +58,18 @@ describe('openDesktopShortcut learning apps', () => {
   });
 
   it('launches mind maps through the shared notes workspace', () => {
+    const prefer = vi.fn();
+    onTestFinished(addTypedEventListener('workbench:prefer-mindmap-tab', prefer));
+    mocks.launch.mockImplementationOnce(() => {
+      expect(consumePreferMindmap()).toBe(true);
+    });
     openDesktopShortcut(appShortcut('mindmap'), (key) => key);
+
+    expect(prefer).toHaveBeenCalledOnce();
+    expect(prefer).toHaveBeenCalledWith(
+      { forceFocusMindmap: true, preferredView: 'mindmap' }, expect.any(CustomEvent),
+    );
+    expect(mocks.launch).toHaveBeenCalledBefore(prefer);
 
     expect(mocks.launch).toHaveBeenCalledWith({
       typeId: 'notes',

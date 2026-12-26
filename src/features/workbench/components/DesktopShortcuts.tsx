@@ -16,6 +16,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
+import { dispatchTypedEvent } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useLongPress, type LongPressPoint } from '@/hooks/mobile/useLongPress';
@@ -128,22 +129,17 @@ export function openDesktopShortcut(
       if (!appType) return;
       if (appType === 'textbook') {
         openFilesWithActivation('openQuickAccess', { type: APP_TYPE_TO_QUICK_ACCESS[appType] });
-      } else if (appType === 'mindmap') {
-        requestPreferMindmap();
-        workbenchBus.launch({
-          typeId: APP_TYPE_TO_WORKBENCH_TYPE_ID[appType],
-          reason: 'shortcut',
-        });
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('workbench:prefer-mindmap-tab', {
-            detail: { forceFocusMindmap: true, preferredView: 'mindmap' },
-          }));
-        }
       } else {
+        if (appType === 'mindmap') requestPreferMindmap();
         workbenchBus.launch({
           typeId: APP_TYPE_TO_WORKBENCH_TYPE_ID[appType],
           reason: 'shortcut',
         });
+        if (appType === 'mindmap') {
+          dispatchTypedEvent('workbench:prefer-mindmap-tab', {
+            forceFocusMindmap: true, preferredView: 'mindmap',
+          });
+        }
       }
       break;
     }

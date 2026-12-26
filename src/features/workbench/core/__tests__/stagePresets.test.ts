@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import * as tauriCore from '@tauri-apps/api/core';
 import { dstu, type DstuNode } from '@/dstu';
+import { addTypedEventListener } from '@/events';
 import { sessionManager } from '@/features/chat';
 import {
   peekPendingChatNavigation,
@@ -13,6 +14,7 @@ import {
   mapStudySpacePresetToStagePreset,
   resetStagePresetStoreForTests,
 } from '../stagePresets';
+import { resetWorkspaceRegistryForTests } from '../../apps/notes/workspaceRegistry';
 import { tilingPairKey } from '../tiling';
 import { handleStudySpaceChanged, saveSpaceWorkbenchEntry } from '../spaceSnapshots';
 import { workbenchBus } from '../workbenchBus';
@@ -42,6 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   workbenchBus.setEnabled(false);
   resetChatNavigationHandshakeForTest();
+  resetWorkspaceRegistryForTests();
   vi.restoreAllMocks();
 });
 
@@ -57,6 +60,17 @@ describe('mapStudySpacePresetToStagePreset', () => {
 });
 
 describe('applyStudyFlowStagePreset', () => {
+  function trackStageEvents() {
+    const events: Array<[string, unknown]> = [];
+    for (const type of [
+      'workbench:hydrate-notes-stage', 'workbench:prefer-mindmap-tab',
+      'workbench:hydrate-recent-resource', 'qbank:control',
+    ]) {
+      onTestFinished(addTypedEventListener(type, (detail) => { events.push([type, detail]); }));
+    }
+    return events;
+  }
+
   function holdRecentNotes() {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -75,6 +89,7 @@ describe('applyStudyFlowStagePreset', () => {
       const release = holdRecentNotes();
       const store = useWindowStore.getState;
       const draft = store().openWindow({ typeId: 'todo', payload: { draft: '未完成' } });
+      const events = trackStageEvents();
       const pending = applyStudyFlowStagePreset(preset, { defaultDeckId: 'deck' });
       await applyStudyFlowStagePreset('freeform-desktop');
       release();
@@ -83,6 +98,7 @@ describe('applyStudyFlowStagePreset', () => {
       expect(Object.keys(store().windows)).toEqual([draft]);
       expect(store().focusStack).toEqual([draft]);
       expect(store().launchPayloads[draft]).toEqual({ draft: '未完成' });
+      expect(events).toEqual([]);
     },
   );
 
@@ -150,6 +166,25 @@ describe('applyStudyFlowStagePreset', () => {
     expect((await pending).cancelled).toBe(true);
     expect(store().focusStack.at(-1)).toBe(draft);
     expect(store().windows[draft].minimized).toBe(false);
+  });
+
+  it('falls back to the latest non-agent chat if the active session is unavailable', async () => {
+    useWindowStore.getState().openWindow({ typeId: 'notes' });
+    vi.spyOn(sessionManager, 'getCurrentSessionId').mockImplementation(() => {
+      throw new Error('offline');
+    });
+    vi.spyOn(tauriCore, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd !== 'chat_v2_list_sessions') return [];
+      return args && 'groupId' in args && args.groupId === '*'
+        ? [
+            { id: 'grouped', updatedAt: '2026-01-02' },
+            { id: 'agent', mode: 'agent', updatedAt: '2026-01-03' },
+          ]
+        : [{ id: 'older', updatedAt: '2026-01-01' }];
+    });
+
+    const result = await applyStudyFlowStagePreset('note-cocreation');
+    expect(useWindowStore.getState().windows[result.rightWindowId!].instanceKey).toBe('grouped');
   });
 
   it('keeps the in-flight navigation of an open chat host when tiling it', async () => {
@@ -235,7 +270,7 @@ describe('applyStudyFlowStagePreset', () => {
     const reader = useWindowStore.getState().openWindow({ typeId: 'file-preview', instanceKey: 'active-document', payload: { activeTab: 'chapter-3' } });
     const notes = useWindowStore.getState().openWindow({ typeId: 'notes', payload: { activeTab: 'my-map' } });
     const preferMindmap = vi.fn();
-    window.addEventListener('workbench:prefer-mindmap-tab', preferMindmap);
+    const dispose = addTypedEventListener('workbench:prefer-mindmap-tab', preferMindmap);
     try {
       await applyStudyFlowStagePreset('deep-reading-map');
       await applyStudyFlowStagePreset('practice-correction');
@@ -247,7 +282,7 @@ describe('applyStudyFlowStagePreset', () => {
       expect(Object.values(useWindowStore.getState().windows).filter((w) => w.typeId === 'notes')).toHaveLength(1);
       expect(preferMindmap).not.toHaveBeenCalled();
     } finally {
-      window.removeEventListener('workbench:prefer-mindmap-tab', preferMindmap);
+      dispose();
     }
   });
 
@@ -266,10 +301,9 @@ describe('applyStudyFlowStagePreset', () => {
     });
 
     const preferEvents: Array<{ rootFolderId: string | null }> = [];
-    const onPreferMindmap = (e: Event) => {
-      preferEvents.push((e as CustomEvent<{ rootFolderId: string | null }>).detail);
-    };
-    window.addEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
+    const dispose = addTypedEventListener<{ rootFolderId: string | null }>(
+      'workbench:prefer-mindmap-tab', (detail) => { preferEvents.push(detail); },
+    );
 
     try {
       const result = await applyStudyFlowStagePreset('deep-reading-map', {
@@ -299,7 +333,7 @@ describe('applyStudyFlowStagePreset', () => {
         sidecarMode: null,
       });
     } finally {
-      window.removeEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
+      dispose();
     }
   });
 
@@ -494,6 +528,7 @@ describe('applyStudyFlowStagePreset', () => {
       return [];
     });
 
+    const events = trackStageEvents();
     // 1. 精读导图 -> binds recent textbook reader + recent mindmap
     const readRes = await applyStudyFlowStagePreset('deep-reading-map');
     let state = useWindowStore.getState();
@@ -505,6 +540,17 @@ describe('applyStudyFlowStagePreset', () => {
       resourceId: 'mm_linear_1',
       title: '特征值知识导图',
     });
+
+    expect(events.splice(0)).toEqual([
+      ['workbench:prefer-mindmap-tab', { rootFolderId: null }],
+    ]);
+
+    await applyStudyFlowStagePreset('deep-reading-map', { rootFolderId: 'fld_math' });
+    expect(events.splice(0)).toStrictEqual([
+      ['workbench:hydrate-notes-stage', {
+        preferredType: 'mindmap', rootFolderId: 'fld_math', preferCorrectionNotes: false,
+      }],
+    ]);
 
     // 2. 笔记共创 (clean desktop) -> binds recent note + recent active chat session
     resetWindowStoreForTests({ w: 1600, h: 900 });
@@ -518,6 +564,12 @@ describe('applyStudyFlowStagePreset', () => {
     });
     expect(state.windows[cocreateRes.rightWindowId!].typeId).toBe('chat');
     expect(state.windows[cocreateRes.rightWindowId!].instanceKey).toBe('sess_study_active');
+
+    expect(events.splice(0)).toEqual([
+      ['workbench:hydrate-notes-stage', {
+        preferredType: 'note', rootFolderId: null, preferCorrectionNotes: false,
+      }],
+    ]);
 
     // 3. 刷题订正 (clean desktop) -> binds recent exam (review_first) + mistake note + active chat
     resetWindowStoreForTests({ w: 1600, h: 900 });
@@ -537,5 +589,22 @@ describe('applyStudyFlowStagePreset', () => {
     });
     expect(state.windows[practiceRes.sidecarWindowId!].typeId).toBe('chat');
     expect(state.windows[practiceRes.sidecarWindowId!].instanceKey).toBe('sess_study_active');
+    const review = ['qbank:control', { action: 'setPracticeMode', payload: { mode: 'review_first' } }];
+    const correction = ['workbench:hydrate-notes-stage', {
+      preferredType: 'note', rootFolderId: null, preferCorrectionNotes: true,
+    }];
+    expect(events.splice(0)).toStrictEqual([
+      ['workbench:hydrate-recent-resource', {
+        type: 'exam', resourceId: 'exam_midterm_1', practiceMode: 'review_first',
+      }],
+      review, correction,
+    ]);
+
+    // 复用已有试卷时不指定资源，避免覆盖用户刚选中的试卷。
+    await applyStudyFlowStagePreset('practice-correction');
+    expect(events).toStrictEqual([
+      ['workbench:hydrate-recent-resource', { type: 'exam', practiceMode: 'review_first' }],
+      review, correction,
+    ]);
   });
 });
