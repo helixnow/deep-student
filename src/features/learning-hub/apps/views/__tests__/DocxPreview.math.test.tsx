@@ -153,6 +153,49 @@ describe('DOCX static equations', () => {
     }
   });
 
+  it('quotes a whole sum with its limits and overbar when selected inside the operand', async () => {
+    const mean = '<m:bar>' + base('x') + '</m:bar>';
+    const sum = '<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr>'
+      + '<m:sub>' + run('j=2') + '</m:sub><m:sup>' + run('m') + '</m:sup>'
+      + '<m:e>' + mean + '</m:e></m:nary>';
+    const [formula] = await renderEquations('<m:f><m:num>' + sum + '</m:num><m:den>' + run('m') + '</m:den></m:f>');
+    const range = document.createRange();
+    range.selectNodeContents(formula.querySelector('mover mtext')!);
+    const selected = readWordSelection(range, range.toString(), 'file_notes', 'Examples.docx', String, 'Unsupported')!;
+    const expected = '$\\frac{\\sum\\limits_{j=2}^{m}\\overline{x}}{m}$';
+    expect(selected.text).toBe(expected);
+    expect(selected.note.content).toContain('> ' + expected + '\n\n');
+    expect(selected.note.content).toContain(selected.source.anchorUri);
+    const rendered = document.createElement('div');
+    rendered.innerHTML = katex.renderToString(selected.text.slice(1, -1), { output: 'mathml', throwOnError: true });
+    // KaTeX may place limits beside the operator in a compact fraction.
+    const operator = rendered.querySelector('mfrac msubsup, mfrac munderover')!;
+    expect(Array.from(operator.children, part => part.textContent)).toEqual(['∑', 'j=2', 'm']);
+    expect(rendered.querySelector('mfrac mover')?.firstElementChild?.textContent).toBe('x');
+  });
+
+  it('distinguishes a bar from one-sided limits and rejects unsupported adornments', async () => {
+    const limit = (side: 'sub' | 'sup', value: string) =>
+      '<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:' + side + '>'
+      + run(value) + '</m:' + side + '>' + base('x') + '</m:nary>';
+    const expressions = await renderEquations(
+      '<m:bar><m:barPr><m:pos m:val="bot"/></m:barPr>' + base('u') + '</m:bar>',
+      limit('sub', 'k'), limit('sup', 'p'),
+      limit('sub', '0').replace('∑', '∫').replace('</m:naryPr>', '<m:limLoc m:val="undOvr"/></m:naryPr>'),
+      limit('sup', '\\href{a}{b}'),
+      '<m:acc><m:accPr><m:chr m:val="^"/></m:accPr>' + base('x') + '</m:acc>',
+      '<m:limLow>' + base('y') + '<m:lim>' + run('t') + '</m:lim></m:limLow>',
+    );
+    expect(expressions.map(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return wordSelectionText(range, range.toString(), 'Unsupported').text;
+    })).toEqual([
+      '$\\underline{u}$', '$\\sum\\limits_{k}x$', '$\\sum\\limits^{p}x$', '$\\int\\limits_{0}x$',
+      'Unsupported', 'Unsupported', 'Unsupported',
+    ]);
+  });
+
   it('keeps surrounding prose, handles double scripts, and warns instead of flattening unsupported structures', async () => {
     const [double, array, unsafe, unknown] = await renderEquations(
       '<m:sSubSup>' + base('v') + '<m:sub>' + run('i') + '</m:sub><m:sup>' + run('3') + '</m:sup></m:sSubSup>',
