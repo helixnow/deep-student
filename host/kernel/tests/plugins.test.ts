@@ -161,6 +161,78 @@ describe('dstu-kernel plugins', () => {
     expect(plugin.runs).toBe(1);
   });
 
+  function pendingBinding() {
+    const harness = manager();
+    const { mgr, plugin } = harness;
+    let finishCheck!: (bound: boolean) => void;
+    const checking = new Promise<void>((started) => {
+      plugin.isBound = () => new Promise<boolean>((resolve) => {
+        finishCheck = resolve;
+        started();
+      });
+    });
+    // The bot reports stopped after scanning, before the manager checks persisted credentials.
+    plugin.login = () => mgr.setState(plugin.id, 'stopped', null);
+    return { ...harness, checking, finish: (bound: boolean) => finishCheck(bound) };
+  }
+
+  it.each([true, false])('ignores a late binding result (%s) after logout and a new login', async (bound) => {
+    const { mgr, settings, plugin, events, checking, finish } = pendingBinding();
+    await mgr.beginLogin(plugin.id);
+    await checking;
+    await mgr.logout(plugin.id);
+    plugin.login = () => new Promise<void>(() => undefined);
+    await mgr.beginLogin(plugin.id);
+    const eventCount = events.length;
+
+    finish(bound);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('false');
+    expect(plugin.runs).toBe(0);
+    expect(mgr.currentState(plugin.id)).toBe('waiting_login');
+    expect(events).toHaveLength(eventCount);
+  });
+
+  it('does not activate a binding that resolves during cancellation', async () => {
+    const { mgr, settings, plugin, checking, finish } = pendingBinding();
+    await mgr.beginLogin(plugin.id);
+    await checking;
+    plugin.cancelLogin = async () => {
+      finish(true);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await mgr.cancelLogin(plugin.id);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(settings.get('plugin.ilinkbot.enabled')).toBeNull();
+    expect(plugin.runs).toBe(0);
+    expect(mgr.currentState(plugin.id)).toBe('stopped');
+  });
+
+  it('persists an enable requested immediately after logout in lifecycle order', async () => {
+    const { mgr, settings, plugin } = manager();
+    await Promise.all([mgr.logout(plugin.id), mgr.setEnabled(plugin.id, true)]);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('true');
+    expect(plugin.runs).toBe(1);
+    expect(mgr.currentState(plugin.id)).toBe('starting');
+  });
+
+  it('settles a failed binding check as a login error and allows retry', async () => {
+    const { mgr, settings, plugin } = manager();
+    vi.spyOn(plugin, 'isBound').mockRejectedValueOnce(new Error('binding unavailable'));
+    await mgr.beginLogin(plugin.id);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(await mgr.getStatus(plugin.id)).toMatchObject({ state: 'error', lastError: 'binding unavailable' });
+    expect(settings.get('plugin.ilinkbot.enabled')).toBeNull();
+    plugin.bound = true;
+    await mgr.beginLogin(plugin.id);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(plugin.runs).toBe(1);
+    expect(settings.get('plugin.ilinkbot.enabled')).toBe('true');
+  });
+
   it('begin_login without persisted credentials settles stopped and never enables polling', async () => {
     const { mgr, settings, plugin } = manager();
     plugin.login = async () => undefined;
