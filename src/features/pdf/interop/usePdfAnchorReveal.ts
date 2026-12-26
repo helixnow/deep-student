@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import type { NormalizedRect, PdfSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { ANCHOR_PULSE_DURATION_MS, clampRevealPage, rotateNormalizedRect, waitForPdfPageElement, waitForPdfTask } from './pdfInteropBridge';
@@ -31,6 +31,7 @@ interface PdfRevealOptions {
   viewportRef: React.RefObject<HTMLElement | null>;
   numPages: number;
   onNavigate: (page: number) => void;
+  cancelPendingRef?: React.Ref<() => void>;
   onRevealFeedback?: (feedback: PdfAnchorRevealFeedback) => void;
   /** Legacy fallback for degraded reveals when onRevealFeedback is absent. */
   onPageOnly?: (page: number, requestedPage: number) => void;
@@ -63,6 +64,13 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
     controllerRef.current?.abort();
     controllerRef.current = null;
   }, [finish]);
+
+  // onNavigate itself interrupts the previous reading jump. Only yield to
+  // subsequent input while waiting for the page, rectangle or text layer.
+  useImperativeHandle(options.cancelPendingRef, () => () => {
+    if (active.current && controllerRef.current) cancel();
+  }, [cancel]);
+
   const matches = useCallback((anchor: PdfSemanticAnchor) => {
     const { resourceIds } = latest.current;
     return resourceIds.includes(anchor.resourceId)

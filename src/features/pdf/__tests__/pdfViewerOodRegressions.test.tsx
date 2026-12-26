@@ -1126,6 +1126,68 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       expect(pageTop).toBeCloseTo(-185);
     });
 
+    it.each(['wheel', 'PageDown', 'back', 'uninterrupted'])('only centers a late anchor quote while the reader is still waiting (%s)', async action => {
+      mockState.virtualItemCount = 2;
+      const { container } = render(<EnhancedPdfViewer url="/reading.pdf" selectionSourceId="pdf_a" />);
+      const viewport = screen.getByTestId('pdf-scroll-viewport');
+      const page = viewport.querySelector<HTMLElement>('[data-page-number="2"]')!;
+      Object.defineProperties(viewport, { clientWidth: { value: 600 }, clientHeight: { value: 450 } });
+      viewport.scrollBy = vi.fn();
+      page.getBoundingClientRect = () => new DOMRect(0, 0, 600, 900);
+      vi.useFakeTimers();
+      await act(async () => {
+        await mockState.registerReveal.mock.lastCall![1].reveal(
+          { kind: 'pdf', resourceId: 'pdf_a', page: 2, quote: 'late passage' }, { pulse: true },
+        );
+        await import('../quoteFlash');
+      });
+      expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' });
+      if (action === 'wheel') fireEvent.wheel(viewport, { deltaY: 200 });
+      if (action === 'PageDown') {
+        fireEvent.keyDown(container.querySelector('.ds-pdf-viewer')!, { key: 'PageDown' });
+        expect(viewport.scrollBy).toHaveBeenCalledOnce();
+      }
+      if (action === 'back') {
+        fireEvent.click(screen.getByText('Back to page 1'));
+        expect(mockState.scrollToIndex).toHaveBeenLastCalledWith(0, { align: 'start' });
+      }
+      // Overscan keeps the old target mounted while PDF.js completes its text layer.
+      const hit = document.createElement('span');
+      hit.textContent = 'late passage';
+      hit.scrollIntoView = vi.fn();
+      page.querySelector('.react-pdf__Page__textContent')!.appendChild(hit);
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(hit.scrollIntoView).toHaveBeenCalledTimes(action === 'uninterrupted' ? 1 : 0);
+      expect(hit.classList.contains('ds-pdf-quote-flash')).toBe(action === 'uninterrupted');
+      expect(mockState.showGlobalNotification).not.toHaveBeenCalled();
+    });
+
+    it('keeps the restored reading center when returning before the anchor page settles', async () => {
+      mockState.virtualItemCount = 2;
+      render(<EnhancedPdfViewer url="/reading.pdf" selectionSourceId="pdf_a" />);
+      const viewport = screen.getByTestId('pdf-scroll-viewport');
+      Object.defineProperties(viewport, { clientWidth: { value: 600 }, clientHeight: { value: 450 } });
+      viewport.getBoundingClientRect = () => new DOMRect(0, 0, 600, 450);
+      viewport.scrollTop = 125;
+      viewport.scrollBy = (({ top }: ScrollToOptions) => { viewport.scrollTop += top ?? 0; }) as typeof viewport.scrollBy;
+      const pages = viewport.querySelectorAll<HTMLElement>('.ds-pdf__page-wrapper');
+      pages.forEach((page, i) => { page.getBoundingClientRect = () => new DOMRect(0, 1000 * i - viewport.scrollTop, 600, 900); });
+      vi.useFakeTimers();
+      await act(async () => {
+        await mockState.registerReveal.mock.lastCall![1].reveal(
+          { kind: 'pdf', resourceId: 'pdf_a', page: 2 }, { pulse: false },
+        );
+      });
+      expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' });
+      viewport.scrollTop = 1000;
+      fireEvent.click(screen.getByText('Back to page 1'));
+      expect(viewport.scrollTop).toBeCloseTo(125);
+      mockState.scrollToIndex.mockClear();
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(mockState.scrollToIndex).not.toHaveBeenCalled();
+      expect(viewport.scrollTop).toBeCloseTo(125);
+    });
+
     it('returns to the page read before opening a review card source, even after an earlier jump', async () => {
       mockState.documentBehavior.numPages = 17;
       const onPageChange = vi.fn();
