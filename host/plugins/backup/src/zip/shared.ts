@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { lstat, open, readdir, realpath, rm, unlink } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { FileError, type FilesService } from '../../../../platform/files/api.ts';
@@ -254,4 +254,14 @@ export async function walkActualFiles(root: string): Promise<string[]> {
   };
   await visit(root, '');
   return files;
+}
+
+/** Keep the checkpoint's directory reachable even if a second interruption stops cleanup. */
+export async function quarantineInterruptedWrites(stage: string): Promise<void> {
+  const files = await walkActualFiles(stage);
+  const fragments = files.filter(path => /^\..+\.[\da-f-]{36}\.tmp$/i.test(basename(path)));
+  for (const fragment of fragments) {
+    const quarantine = join(dirname(stage), `.${basename(stage)}.${randomUUID()}.interrupted`);
+    await rename(join(stage, fragment), quarantine);
+  }
 }
