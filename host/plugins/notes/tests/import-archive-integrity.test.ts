@@ -86,7 +86,7 @@ async function createSyntheticFixture(): Promise<SyntheticFixture> {
   const filePath = '/synthetic/archive.zip';
   const files = new Map<string, Uint8Array>();
   const dirs = new Set<string>();
-  let archiveBytes = new Uint8Array(0);
+  let archiveBytes: Uint8Array = new Uint8Array(0);
   let persistGate: PersistGate | null = null;
 
   const syntheticRuntime: NotesLocalRuntime = {
