@@ -3,7 +3,7 @@
  * 筛选计数、手机布局（底部导入条 + 媒体 accept 的系统选择器）。
  */
 import React from 'react';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react-i18next', async (importOriginal) => ({
@@ -22,10 +22,16 @@ vi.mock('@/components/shared/UnifiedDragDropZone', () => ({
 }));
 vi.mock('@/dstu', () => ({ dstu: { rename: vi.fn(), delete: vi.fn() } }));
 
+const notify = vi.hoisted(() => vi.fn());
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: notify }));
+
 import * as core from '@tauri-apps/api/core';
+import {
+  bilibiliLinkApi, normalizeCreateResult, normalizeLinkDescriptor, normalizeProbe,
+} from '@/features/learning-hub/apps/views/media/bilibiliLinkApi';
+import { normalizeTranscript } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
 import * as platform from '@/utils/platform';
 import { fileManager } from '@/utils/fileManager';
-import * as notifications from '@/components/UnifiedNotification';
 import type { MediaLibraryItem } from '../api';
 import type { MediaLibraryState } from '../useMediaLibrary';
 import type { MediaImportController } from '../useMediaImport';
@@ -74,6 +80,7 @@ function importer(usesFileInput: boolean): MediaImportController {
 
 afterEach(() => {
   cleanup();
+  notify.mockClear();
   vi.restoreAllMocks();
 });
 
@@ -149,7 +156,7 @@ describe('MediaLibraryPage', () => {
     ['txt', 'Txt', 'A < B'],
   ])('exports the selected lesson as %s from the web library menu', async (format, label, content) => {
     vi.spyOn(platform, 'isWebUiShell').mockReturnValue(true);
-    const notify = vi.spyOn(notifications, 'showGlobalNotification');
+    notify.mockClear();
     const save = vi.spyOn(fileManager, 'saveTextFile').mockResolvedValue({ canceled: false });
     const lesson = item('lesson.1', {
       transcript: { status: 'partial', completedSegments: 1, totalSegments: 2, failedSegments: 1, source: 'asr' },
@@ -274,5 +281,202 @@ describe('MediaLibraryPage', () => {
     expect(screen.queryByText('mediaStudio:title')).toBeNull();
     expect(screen.getByText('mediaStudio:count:1')).toBeTruthy();
     expect(screen.getByRole('button', { name: /mediaStudio:import.button/ })).toBeTruthy();
+  });
+});
+
+describe('MediaLibraryPage subtitle selection', () => {
+  const link = (page: number) => normalizeLinkDescriptor({
+    bvid: 'BV1111111111', page, url: `https://www.bilibili.com/video/BV1111111111?p=${page}`,
+  });
+  const probe = normalizeProbe({
+    ...link(2), title: '两节课', pages: [{ page: 1, part: '第一节' }, { page: 2, part: '第二节' }],
+    tracks: [{ lan: 'zh-CN', lanDoc: '中文' }], defaultLan: 'zh-CN',
+  });
+  const transcript = normalizeTranscript({ segments: [{ idx: 0, startMs: 0, endMs: 1000, text: 'B', status: 'done' }] });
+  const input = () => document.querySelector<HTMLInputElement>('[data-bilibili-link-input]')!;
+  const confirm = () => document.querySelector<HTMLButtonElement>('[data-bilibili-confirm]')!;
+
+  function pending<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+    return { promise, resolve, reject };
+  }
+
+  function setup(isSmallScreen = false) {
+    notify.mockClear();
+    const rows = ['a', 'b'].map((id) => item(id, { name: '同名.bilibili', mimeType: 'video/x-bilibili', isLink: true }));
+    const lib = library([...rows, item('local', { name: '同名' })]);
+    const onOpenId = vi.fn();
+    const first = pending<ReturnType<typeof link>>();
+    const read = vi.spyOn(bilibiliLinkApi, 'getLink').mockResolvedValue(link(2)).mockReturnValueOnce(first.promise);
+    const parse = vi.spyOn(bilibiliLinkApi, 'probe').mockResolvedValue(probe);
+    const cancel = vi.spyOn(bilibiliLinkApi, 'cancel').mockResolvedValue(undefined);
+    const attach = vi.spyOn(bilibiliLinkApi, 'importSubtitle').mockResolvedValue(transcript);
+    const props = { library: lib, importer: importer(false), onOpen: vi.fn(), onOpenId, isSmallScreen, titlebarTarget: null };
+    const view = render(<MediaLibraryPage {...props} />);
+    const request = (seq: number) => view.rerender(<MediaLibraryPage {...props} bilibiliRequestSeq={seq} />);
+    choose('a');
+    expect(read).toHaveBeenCalledExactlyOnceWith('a');
+    expect(input()).toBeNull();
+    return { first, read, parse, cancel, attach, onOpenId, request, refresh: lib.refresh, unmount: view.unmount };
+  }
+
+  function choose(id: string) {
+    const row = document.querySelector<HTMLElement>(`[data-media-row="${id}"]`)!;
+    fireEvent.click(within(row).getByRole('button', { name: 'mediaStudio:row.more' }));
+    const action = id === 'local' ? 'fromLink' : 'refetch';
+    fireEvent.click(screen.getByRole('menuitem', { name: `learningHub:mediaBilibili.${action}` }));
+  }
+
+  it('keeps a confirmed import and its success feedback when the first row answers late', async () => {
+    const { first, read, parse, cancel, attach, refresh, onOpenId } = setup();
+    const saved = pending<typeof transcript>();
+    attach.mockReturnValueOnce(saved.promise);
+    choose('b');
+    expect(read.mock.calls).toEqual([['a'], ['b']]);
+    await screen.findByText(probe.title);
+    fireEvent.click(confirm());
+    expect(attach).toHaveBeenCalledExactlyOnceWith('b', link(2).url, 2, 'zh-CN', expect.any(String));
+    await act(async () => first.resolve(link(1)));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(parse).toHaveBeenCalledExactlyOnceWith(link(2).url, 2, expect.any(String));
+    expect(confirm()).toBeDisabled();
+    await act(async () => saved.resolve(transcript));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledExactlyOnceWith('success', 'learningHub:mediaBilibili.attached:1');
+    expect(onOpenId).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2])('keeps the last A after A → B → A even if the first A returns P%i', async (page) => {
+    const { first, read, parse, attach } = setup();
+    const second = pending<ReturnType<typeof link>>();
+    read.mockReturnValueOnce(second.promise);
+    choose('b');
+    choose('a');
+    expect(read.mock.calls).toEqual([['a'], ['b'], ['a']]);
+    await screen.findByText(probe.title);
+    await act(async () => second.resolve(link(1)));
+    await act(async () => first.resolve(link(page)));
+    expect(notify).not.toHaveBeenCalled();
+    expect(parse).toHaveBeenCalledExactlyOnceWith(link(2).url, 2, expect.any(String));
+    expect(input()).toHaveValue(link(2).url);
+    await act(async () => { fireEvent.click(confirm()); });
+    expect(attach).toHaveBeenCalledExactlyOnceWith('a', link(2).url, 2, 'zh-CN', expect.any(String));
+  });
+
+  it('ignores the first reply while a second selection of the same resource is pending', async () => {
+    const { first, read, parse } = setup();
+    const latest = pending<ReturnType<typeof link>>();
+    read.mockReturnValueOnce(latest.promise);
+    choose('a');
+    expect(read.mock.calls).toEqual([['a'], ['a']]);
+    await act(async () => first.resolve(link(2)));
+    expect(input()).toBeNull();
+    expect(parse).not.toHaveBeenCalled();
+    await act(async () => latest.resolve(link(2)));
+    expect(input()).toHaveValue(link(2).url);
+    expect(parse).toHaveBeenCalledOnce();
+  });
+
+  it('reports a current failure once, supports retry and keeps a failed import open', async () => {
+    const { first, attach, refresh } = setup();
+    await act(async () => first.reject(new Error('读取失败')));
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', '读取失败', 'learningHub:mediaBilibili.loadFailed');
+    choose('a');
+    await screen.findByText(probe.title);
+    attach.mockRejectedValueOnce(new Error('导入失败'));
+    fireEvent.click(confirm());
+    await screen.findByText('导入失败');
+    expect(confirm()).toBeEnabled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
+  it.each(['escape', 'cancel', 'overlay'])('does not reopen after %s and allows the same row to be selected again', async (via) => {
+    const { first, parse, cancel } = setup();
+    choose('b');
+    await screen.findByText(probe.title);
+    if (via === 'escape') fireEvent.keyDown(document, { key: 'Escape' });
+    if (via === 'cancel') fireEvent.click(screen.getByRole('button', { name: 'common:cancel' }));
+    if (via === 'overlay') fireEvent.click(document.querySelector('[data-overlay-container]')!.firstElementChild!);
+    await waitFor(() => expect(input()).toBeNull());
+    await act(async () => first.resolve(link(1)));
+    expect(input()).toBeNull();
+    choose('b');
+    await screen.findByText(probe.title);
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it.each(['button', 'menu', 'external', 'attach'])('lets %s replace the pending lookup', async (entry) => {
+    const { first, read, parse, request, attach, refresh, onOpenId } = setup(entry === 'menu');
+    if (entry === 'button') fireEvent.click(document.querySelector('[data-media-bilibili]')!);
+    if (entry === 'external') request(1);
+    if (entry === 'attach') choose('local');
+    if (entry === 'menu') {
+      fireEvent.click(screen.getByRole('button', { name: 'mediaStudio:import.button' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'mediaStudio:import.bilibili' }));
+    }
+    fireEvent.change(input(), { target: { value: 'BV2222222222' } });
+    await act(async () => first.resolve(link(1)));
+    expect(input()).toHaveValue('BV2222222222');
+    expect(document.querySelector('[data-bilibili-dialog]')?.getAttribute('data-bilibili-dialog'))
+      .toBe(entry === 'attach' ? 'attach' : 'create');
+    expect(read).toHaveBeenCalledOnce();
+    expect(parse).not.toHaveBeenCalled();
+    const created = entry !== 'external';
+    const create = vi.spyOn(bilibiliLinkApi, 'create').mockResolvedValue(normalizeCreateResult({
+      fileId: 'saved', name: '同名.bilibili', segments: 3, created,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaBilibili.parse' }));
+    await screen.findByText(probe.title);
+    await act(async () => { fireEvent.click(confirm()); });
+    expect(refresh).toHaveBeenCalledOnce();
+    if (entry === 'attach') {
+      expect(attach).toHaveBeenCalledExactlyOnceWith('local', 'BV2222222222', 2, 'zh-CN', expect.any(String));
+      expect(onOpenId).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    } else {
+      expect(create).toHaveBeenCalledExactlyOnceWith('BV2222222222', 2, 'zh-CN', expect.any(String));
+      expect(onOpenId).toHaveBeenCalledExactlyOnceWith('saved');
+      const key = created ? 'created' : 'updated';
+      expect(notify).toHaveBeenCalledExactlyOnceWith('success', `learningHub:mediaBilibili.${key}:3`);
+    }
+  });
+
+  it('keeps batch ownership through a repeated create request and summarizes a stop without opening a file', async () => {
+    const { first, request, cancel, refresh, onOpenId } = setup();
+    const page = pending<ReturnType<typeof normalizeCreateResult>>();
+    const create = vi.spyOn(bilibiliLinkApi, 'create').mockReturnValueOnce(page.promise);
+    request(1);
+    fireEvent.change(input(), { target: { value: probe.bvid } });
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaBilibili.parse' }));
+    await screen.findByText(probe.title);
+    fireEvent.click(document.querySelector('[data-bilibili-select-all]')!);
+    fireEvent.click(confirm());
+    request(2);
+    await act(async () => first.reject(new Error('旧的读取失败')));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(create.mock.calls[0][3]);
+    await act(async () => page.resolve(normalizeCreateResult({ fileId: 'p1', created: true, segments: 3 })));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(onOpenId).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledExactlyOnceWith('warning',
+      'learningHub:mediaBilibili.batchDone:1；learningHub:mediaBilibili.batchStopped:1');
+    expect(document.querySelector('[data-bilibili-page-check="1"]')).toHaveAttribute('data-state', 'unchecked');
+    expect(document.querySelector('[data-bilibili-page-check="2"]')).toHaveAttribute('data-state', 'checked');
+  });
+
+  it('allows selection shortcuts while loading and ignores errors after unmount', async () => {
+    const { first, unmount } = setup();
+    fireEvent.click(document.querySelector('[data-media-select-toggle]')!);
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(screen.getByText('mediaStudio:select.count:3')).toBeTruthy();
+    unmount();
+    await act(async () => first.reject(new Error('过期读取')));
+    expect(notify).not.toHaveBeenCalled();
   });
 });

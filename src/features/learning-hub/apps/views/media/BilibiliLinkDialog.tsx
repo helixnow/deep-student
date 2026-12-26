@@ -6,7 +6,7 @@
  * - attach：给本地媒体导入同一视频在 B 站上的字幕（替换现有字幕，免去转写费用）
  * - refetch：链接条目重新获取自己的字幕（链接固定，可换字幕轨）
  */
-import React, { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, Television } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -27,13 +27,58 @@ import {
   importBilibiliBatch, runBilibiliCommand,
   type BatchProgress, type BilibiliBatchSummary, type BilibiliLinkDialogResult,
 } from './bilibiliLinkTask';
-import { bilibiliLinkApi, type BilibiliProbe } from './bilibiliLinkApi';
+import { bilibiliLinkApi, stripBilibiliExtension, type BilibiliProbe } from './bilibiliLinkApi';
 import { BilibiliAccountPanel } from './BilibiliAccountPanel';
 
 export type BilibiliLinkDialogMode =
   | { kind: 'create' }
   | { kind: 'attach'; resourceId: string; name: string }
   | { kind: 'refetch'; resourceId: string; name: string; url: string; page: number };
+
+type LinkSelection =
+  | { mode: BilibiliLinkDialogMode | null }
+  | { resourceId: string; name: string }
+  | { error: unknown };
+
+/** 选择条目时即取得归属。描述读取没有可取消的任务 ID，同一条目重选也是一次新选择。 */
+export function useBilibiliLinkSelection(onError: (error: unknown) => void) {
+  const [selection, setSelection] = useState<LinkSelection>({ mode: null });
+  const mode = 'mode' in selection ? selection.mode : null;
+  const replace = useCallback((expected: LinkSelection, next: LinkSelection) => {
+    setSelection((current) => current === expected ? next : current);
+  }, []);
+
+  const select = useCallback(({ id, name, isLink }: { id: string; name: string; isLink: boolean }) => {
+    if (!isLink) {
+      setSelection({ mode: { kind: 'attach', resourceId: id, name } });
+      return;
+    }
+    const reading = { resourceId: id, name: stripBilibiliExtension(name) };
+    setSelection(reading);
+    void bilibiliLinkApi.getLink(reading.resourceId).then(
+      ({ url, page }) => replace(reading, { mode: { kind: 'refetch', ...reading, url, page } }),
+      (error: unknown) => replace(reading, { error }),
+    );
+  }, [replace]);
+
+  const create = useCallback(() => {
+    setSelection((current) =>
+      'mode' in current && current.mode?.kind === 'create' ? current : { mode: { kind: 'create' } },
+    );
+  }, []);
+
+  useEffect(() => {
+    if ('error' in selection) {
+      onError(selection.error);
+      replace(selection, { mode: null });
+    }
+  }, [onError, replace, selection]);
+
+  const onOpenChange = (open: boolean) => {
+    if (!open) replace(selection, { mode: null });
+  };
+  return { mode, select, create, onOpenChange };
+}
 
 export type { BilibiliBatchSummary, BilibiliLinkDialogResult } from './bilibiliLinkTask';
 
