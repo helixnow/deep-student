@@ -7,6 +7,7 @@ import { toRfc3339 } from '../../../platform/time/index.ts';
 import {
   insertApkgCards,
   type ApkgCardInsert,
+  type AnkiRevlogRow,
   insertApkgDocumentTask,
   iterateExistingApkgCards,
 } from '../repository/apkg-import.ts';
@@ -14,7 +15,6 @@ import { getTemplateById, insertTemplate } from '../repository/templates.ts';
 import { isInternalProtocolField } from './apkg-export-model.ts';
 import { rollbackCreatedMedia } from './apkg-import-archive.ts';
 import {
-  emptyApkgMediaReport,
   type ApkgImportResult,
   type ApkgReviewEnqueueReport,
 } from './apkg-types.ts';
@@ -27,12 +27,11 @@ import {
   trimWhitespace,
   rustFileName,
   type ApkgImportRuntime,
-  type FsrsImportEnqueueSummary,
   type ParsedCard,
   type ParsedPackage,
   type TemplateImportCandidate,
 } from './apkg-import-types.ts';
-import { ankiSchedToFsrs, type EnqueueSeed } from './apkg-import-fsrs.ts';
+import { importedReviewBatches } from './apkg-import-history.ts';
 
 // ============================================================================
 // 持久化 + 模板补建
@@ -162,7 +161,7 @@ export function persistPackage(
   parsedPackage: ParsedPackage,
   sourceName: string,
   sessionId: string | null,
-  enqueueForReview: boolean,
+  history: Iterable<AnkiRevlogRow> | null,
   deduplicateExisting = false,
 ): ApkgImportResult {
   const clock = runtime.now ?? Date.now;
@@ -178,7 +177,6 @@ export function persistPackage(
   const warnings = parsedPackage.warnings;
   const cardIds: string[] = [];
   const collectionCrtSecs = parsedPackage.collectionCrtSecs;
-  const reviewSeeds: EnqueueSeed[] = [];
 
   let txOutcome: {
     documentId: string;
@@ -259,23 +257,12 @@ export function persistPackage(
             documentId: effectiveDocumentId,
           });
           if (batch.length === batchSize) flush();
-          if (enqueueForReview) {
-            reviewSeeds.push({
-              cardId,
-              seed: card.ankiSched === null
-                ? null
-                : ankiSchedToFsrs(card.ankiSched, collectionCrtSecs, nowMs),
-              ...(card.ankiRevlog && card.ankiRevlog.length > 0
-                ? { reviewLogs: card.ankiRevlog }
-                : {}),
-            });
-          }
           cardIds.push(cardId);
         });
         if (batch.length > 0) flush();
       }
 
-      if (!enqueueForReview) {
+      if (history === null) {
         return {
           documentId: effectiveDocumentId,
           importedCards,
@@ -290,24 +277,21 @@ export function persistPackage(
           + 'review service does not publish enqueueImportedCardsInTx',
         );
       }
-      let summary: FsrsImportEnqueueSummary;
-      try {
-        summary = fsrsOwner.enqueueImportedCardsInTx(tx, reviewSeeds);
-      } catch (error) {
-        throw databaseError(
-          `Failed to enqueue imported APKG cards for review: ${errorMessage(error)}`,
-        );
+      const reviewEnqueue = { enqueued: 0, withHistory: 0, suspended: 0 };
+      const batches = importedReviewBatches(cardsToInsert, cardIds, history, collectionCrtSecs, nowMs);
+      for (const batch of batches) {
+        try {
+          const summary = fsrsOwner.enqueueImportedCardsInTx(tx, batch);
+          reviewEnqueue.enqueued += summary.enqueued;
+          reviewEnqueue.withHistory += summary.withHistory;
+          reviewEnqueue.suspended += summary.suspended;
+        } catch (error) {
+          throw databaseError(
+            `Failed to enqueue imported APKG cards for review: ${errorMessage(error)}`,
+          );
+        }
       }
-      return {
-        documentId: effectiveDocumentId,
-        importedCards,
-        skippedDuplicates,
-        reviewEnqueue: {
-          enqueued: summary.enqueued,
-          withHistory: summary.withHistory,
-          suspended: summary.suspended,
-        },
-      };
+      return { documentId: effectiveDocumentId, importedCards, skippedDuplicates, reviewEnqueue };
     }, { behavior: 'immediate' });
   } catch (error) {
     if (parsedPackage.createdMediaPaths) rollbackCreatedMedia(parsedPackage.createdMediaPaths);
