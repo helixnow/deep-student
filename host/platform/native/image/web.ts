@@ -7,9 +7,14 @@ function canvas(width: number, height: number): OffscreenCanvasRenderingContext2
   return context;
 }
 
-function put(input: RgbaImage): OffscreenCanvasRenderingContext2D {
+function put(input: RgbaImage, opaque = false): OffscreenCanvasRenderingContext2D {
   const ctx = canvas(input.width, input.height);
-  ctx.putImageData(new ImageData(Uint8ClampedArray.from(input.rgba), input.width, input.height), 0, 0);
+  const pixels = Uint8ClampedArray.from(input.rgba);
+  // Match the desktop JPEG encoder: discard alpha before Canvas can blend the pixels with black.
+  if (opaque) {
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+  }
+  ctx.putImageData(new ImageData(pixels, input.width, input.height), 0, 0);
   return ctx;
 }
 
@@ -49,7 +54,7 @@ export const webImage: NativeImage = {
     return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
   },
   async encode(input, { format, quality }) {
-    const blob = await put(input).canvas.convertToBlob({ type: `image/${format}`,
+    const blob = await put(input, format === 'jpeg').canvas.convertToBlob({ type: `image/${format}`,
       ...(quality === undefined ? {} : { quality: quality / 100 }) });
     if (blob.type !== `image/${format}`) throw new Error(`Encoder unavailable: ${format}`);
     return new Uint8Array(await blob.arrayBuffer());
