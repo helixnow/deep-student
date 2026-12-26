@@ -141,6 +141,7 @@ export function createContentWindowComponent(type: ResourceType): React.FC<AppWi
             strictType
             isActive={isActive}
             isVisible={isVisible}
+            focusScopeId={type === 'file' ? windowId : undefined}
             hostWindowId={windowId}
             onTitleChange={handleTitleChange}
             onClose={requestClose}

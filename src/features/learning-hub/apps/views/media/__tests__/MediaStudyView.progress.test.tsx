@@ -2,7 +2,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MEDIA_STUDIO_FOCUS_SCOPE, useMediaStudioNavStore } from '@/features/media-studio/mediaStudioNavigation';
-import { clearPendingMediaFocus } from '../mediaRefEvents';
+import { clearPendingMediaFocus, requestMediaSeekWithAck } from '../mediaRefEvents';
 import { MediaStudyView } from '../MediaStudyView';
 import { MediaStudyCompanionContext, MEDIA_STUDY_TRANSCRIPT_TAB } from '../mediaStudyCompanion';
 import { mediaTranscriptApi, MediaCommandError } from '../mediaTranscriptApi';
@@ -285,6 +285,33 @@ it('does not let an accumulated rewind replace a later slider seek or scoped ref
   expect(el.currentTime).toBe(90);
   await act(async () => { vi.advanceTimersByTime(750); });
   expect(el.currentTime).toBe(90);
+});
+
+it.each(['ready', 'loading'])('applies an acknowledged seek once with a second player %s', async state => {
+  const { container } = render(<>
+    <MediaStudyView {...props} kind="audio" />
+    <MediaStudyView {...props} kind="audio" focusScopeId={MEDIA_STUDIO_FOCUS_SCOPE} />
+  </>);
+  const [file, studio] = container.querySelectorAll('audio');
+  await ready(file);
+  if (state === 'ready') await ready(studio);
+
+  const seek = (targetScopeId?: string) => {
+    let receipt!: Promise<boolean>;
+    act(() => {
+      receipt = requestMediaSeekWithAck({ resourceId: props.resourceId, seconds: 42, targetScopeId });
+    });
+    return receipt;
+  };
+  await expect(seek()).resolves.toBe(true);
+  if (state === 'loading') await ready(studio);
+  expect([file.currentTime, studio.currentTime]).toEqual([42, 0]);
+  expect(vi.mocked(HTMLMediaElement.prototype.play).mock.contexts).toEqual([file]);
+
+  // A later request to the same timestamp can still target the other player.
+  await expect(seek(MEDIA_STUDIO_FOCUS_SCOPE)).resolves.toBe(true);
+  expect(studio.currentTime).toBe(42);
+  expect(vi.mocked(HTMLMediaElement.prototype.play).mock.contexts).toEqual([file, studio]);
 });
 
 it('retires an undelivered seek when its player becomes inactive before metadata', async () => {
