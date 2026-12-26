@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { once } from 'node:events';
 import { Worker, threadId } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { withTimeout } from '../../concurrency/index.ts';
 import { sqliteBusy } from '../sqlite-busy/index.ts';
 
 let dir: string;
@@ -53,14 +54,15 @@ function startContender(): Worker {
   return worker;
 }
 
-function message<T>(target: Worker, timeoutMs = 10_000): Promise<T> {
-  return Promise.race([
-    once(target, 'message').then(([value]) => value as T),
-    new Promise<T>((_, reject) => {
-      const timer = setTimeout(() => reject(new Error(`no worker message within ${timeoutMs}ms`)), timeoutMs);
-      timer.unref();
-    }),
-  ]);
+async function message<T>(target: Worker, timeoutMs = 10_000): Promise<T> {
+  const controller = new AbortController();
+  try {
+    const [value] = await withTimeout(once(target, 'message', { signal: controller.signal }), timeoutMs,
+      () => new Error(`no worker message within ${timeoutMs}ms`));
+    return value as T;
+  } finally {
+    controller.abort();
+  }
 }
 
 const exposeGc = (): (() => void) => {
