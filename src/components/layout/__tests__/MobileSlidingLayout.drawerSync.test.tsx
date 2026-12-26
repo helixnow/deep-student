@@ -126,6 +126,159 @@ describe('MobileSlidingLayout <-> GlobalPomodoroWidget real drawer sync & a11y',
     }
   });
 
+  describe('text selection and edge navigation', () => {
+    beforeEach(() => {
+      // Some jsdom workers use a different time origin for animation frame timestamps.
+      const frame = window.requestAnimationFrame.bind(window);
+      const clock = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback =>
+        frame(() => callback(performance.now())));
+      return () => clock.mockRestore();
+    });
+    afterEach(() => {
+      window.getSelection()?.removeAllRanges();
+    });
+
+    function reader(position: 'right' | 'center' = 'right') {
+      const navigate = vi.fn();
+      const click = vi.fn();
+      const content = (
+        <div className="ds-pdf-viewer">
+          <span>Selectable passage</span>
+          <button onClick={click}>Annotate</button>
+        </div>
+      );
+      const { container } = render(
+        <MobileHeaderProvider>
+          <MobileSlidingLayout sidebar={<div>Sidebar</div>} sidebarWidth={320}
+            rightPanelEnabled rightPanel={position === 'right' ? content : <div>Details</div>}
+            screenPosition={position} onScreenPositionChange={navigate} showSidebarAppNavigation={false}>
+            {position === 'center' ? content : <div>Library</div>}
+          </MobileSlidingLayout>
+        </MobileHeaderProvider>,
+      );
+      const layout = container.firstElementChild as HTMLElement;
+      const track = layout.firstElementChild as HTMLElement;
+      Object.defineProperty(layout, 'clientWidth', { configurable: true, value: 390 });
+      layout.getBoundingClientRect = () => new DOMRect(0, 0, 390, 844);
+      fireEvent.resize(window);
+      const passage = screen.getByText('Selectable passage');
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      const select = () => {
+        selection.selectAllChildren(passage);
+        fireEvent(document, new Event('selectionchange'));
+      };
+      const point = (clientX: number, clientY = 140) => ({ clientX, clientY });
+      const start = (x: number) => fireEvent.touchStart(passage, { touches: [point(x)] });
+      const move = (x: number, y?: number) => fireEvent.touchMove(passage, { touches: [point(x, y)] });
+      const end = () => fireEvent.touchEnd(passage, { touches: [] });
+      return { navigate, click, track, layout, passage, selection, select, point, start, move, end };
+    }
+
+    it.each([
+      ['right', 9, 220, 'before'], ['right', 20, 229, 'before'], ['right', 21, 230, 'before'],
+      ['right', 9, 220, 'long press'], ['right', 9, 220, 'during drag'], ['right', 9, 220, 'at release'],
+      ['center', 381, 170, 'before'], ['center', 370, 161, 'during drag'],
+    ] as const)('leaves %s text selected from x=%i to %i (%s)', async (position, from, to, when) => {
+      const { navigate, track, layout, selection, select, start, move, end } = reader(position);
+      const origin = track.style.transform;
+      if (when === 'before') select();
+      start(from);
+      if (when === 'during drag' || when === 'at release') {
+        expect(move((from + to) / 2)).toBe(false);
+        expect(track.style.transform).not.toBe(origin);
+      }
+      if (when !== 'before') select();
+      if (when !== 'at release') expect(move(to)).toBe(true);
+      end();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(selection.toString()).toBe('Selectable passage');
+      expect(layout).not.toHaveClass('select-none');
+      await waitFor(() => expect(track.style.transform).toBe(origin), { timeout: 3000 });
+      selection.removeAllRanges();
+      start(9);
+      move(220);
+      end();
+      expect(navigate.mock.calls).toEqual([[position === 'right' ? 'center' : 'left']]);
+    });
+
+    it('yields at release even before the queued selectionchange notification', () => {
+      const { navigate, passage, selection, start, move, end } = reader();
+      start(20);
+      expect(move(229)).toBe(false);
+      selection.selectAllChildren(passage);
+      end();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(selection.toString()).toBe('Selectable passage');
+    });
+
+    it('keeps the canceled drag closed when the selection collapses before release', async () => {
+      const { navigate, track, selection, select, start, move, end } = reader();
+      const origin = track.style.transform;
+      start(9);
+      expect(move(220)).toBe(false);
+      select();
+      selection.removeAllRanges();
+      fireEvent(document, new Event('selectionchange'));
+      expect(move(226)).toBe(true);
+      await waitFor(() => expect(track.style.transform).toBe(origin), { timeout: 3000 });
+      end();
+      expect(navigate).not.toHaveBeenCalled();
+      start(9);
+      move(220);
+      end();
+      expect(navigate.mock.calls).toEqual([['center']]);
+    });
+
+    it('protects mouse selection in this layout while allowing a return with outside text selected', () => {
+      const { navigate, passage, selection, point, select } = reader();
+      fireEvent.mouseDown(passage, point(9));
+      select();
+      expect(fireEvent.mouseMove(document, point(220))).toBe(true);
+      fireEvent.mouseUp(document);
+      expect(navigate).not.toHaveBeenCalled();
+
+      render(<div>Outside the layout</div>);
+      selection.selectAllChildren(screen.getByText('Outside the layout'));
+      fireEvent.mouseDown(passage, point(9));
+      expect(fireEvent.mouseMove(document, point(220))).toBe(false);
+      fireEvent.mouseUp(document);
+      expect(navigate.mock.calls).toEqual([['center']]);
+    });
+
+    it.each([9, 20, 21])('keeps the unselected reader edge at 20px (x=%i)', from => {
+      const { navigate, start, move, end } = reader();
+      start(from);
+      expect(move(from + 215)).toBe(from > 20);
+      end();
+      expect(navigate.mock.calls).toEqual(from > 20 ? [] : [['center']]);
+    });
+
+    it('preserves taps, vertical scrolling, pinch cancellation and the next return', () => {
+      const { navigate, click, passage, point, start, move, end } = reader();
+      start(9);
+      expect(move(15, 350)).toBe(true);
+      end();
+      start(9);
+      fireEvent.touchStart(passage, { touches: [point(9), point(160)] });
+      expect(move(220)).toBe(true);
+      end();
+      start(9);
+      move(220);
+      fireEvent.touchCancel(passage);
+      expect(navigate).not.toHaveBeenCalled();
+      const button = screen.getByText('Annotate');
+      fireEvent.touchStart(button, { touches: [point(9)] });
+      fireEvent.touchEnd(button, { touches: [] });
+      fireEvent.click(button);
+      expect(click).toHaveBeenCalledOnce();
+      start(9);
+      move(220);
+      end();
+      expect(navigate.mock.calls).toEqual([['center']]);
+    });
+  });
+
   it('abandons the old drag position when the viewport changes before release', () => {
     const change = vi.fn();
     const { container } = render(
