@@ -13,7 +13,7 @@ import { resolveBlockSelection } from '../../blockTarget';
 import { isNotionEditing } from '../../editingProfile';
 import { copyBlockWithFreshIdentity } from '../blockIdentity';
 import { handleNotionKeyDown, installNotionRules } from '../notionEditing';
-import { CREPE_BLOCK_GESTURE, CREPE_OPEN_BLOCK_MENU_EVENT } from './events';
+import { CREPE_BLOCK_GESTURE, requestCrepeBlockMenu } from './events';
 import { BlockRangeSelection } from './range';
 import { dragSourcePlugin } from './dragSource';
 
@@ -197,7 +197,7 @@ function keyDown(view: EditorView, event: KeyboardEvent) {
   const sel = selection instanceof BlockRangeSelection ? selection : null;
   if (mod && !event.shiftKey && (key === '/' || event.code === 'Slash')) {
     // A host which does not expose a block menu leaves the shortcut untouched.
-    return !view.dom.dispatchEvent(new CustomEvent(CREPE_OPEN_BLOCK_MENU_EVENT, { bubbles: true, cancelable: true }));
+    return requestCrepeBlockMenu(view.dom, null);
   }
   if (!mod && !event.shiftKey && key === 'escape') {
     const shell = view.dom.closest('.notes-crepe-shell');

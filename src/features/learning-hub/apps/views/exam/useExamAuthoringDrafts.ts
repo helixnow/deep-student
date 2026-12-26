@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { TauriAPI, type ExamSheetSessionDetail } from '@/utils/tauriApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
+import { QBANK_REFRESH_EVENT } from '@/events/qbank';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
@@ -169,25 +171,22 @@ export function useExamAuthoringDrafts({
     };
     setPendingAuthoringDrafts([]);
     refresh();
-    window.addEventListener('qbank:refresh', refresh);
+    const stopRefresh = addTypedEventListener(QBANK_REFRESH_EVENT, refresh);
     return () => {
       cancelled = true;
-      window.removeEventListener('qbank:refresh', refresh);
+      stopRefresh();
     };
   }, [sessionId, questionsLength, completedGenerationTaskSignature]);
 
   useEffect(() => {
-    const onOpenGenerationDraft = (event: Event) => {
-      const detail = (event as CustomEvent<QbankOpenGenerationDraftDetail>).detail;
+    return addTypedEventListener<QbankOpenGenerationDraftDetail>(QBANK_OPEN_GENERATION_DRAFT_EVENT, detail => {
       if (!detail || detail.examId !== sessionId) return;
       setAiGenerationTarget({
         taskId: detail.taskId ?? null,
         jobId: detail.jobId ?? null,
       });
       setShowAiGenerationPanel(true);
-    };
-    window.addEventListener(QBANK_OPEN_GENERATION_DRAFT_EVENT, onOpenGenerationDraft);
-    return () => window.removeEventListener(QBANK_OPEN_GENERATION_DRAFT_EVENT, onOpenGenerationDraft);
+    });
   }, [sessionId]);
 
   // 会话切换时清理上一会话的恢复导入状态
@@ -272,7 +271,7 @@ export function useExamAuthoringDrafts({
       }
       setPendingAuthoringDrafts((prev) => prev.filter((item) => item.job_id !== draft.job_id));
       await refreshQuestionsAndStats();
-      window.dispatchEvent(new CustomEvent('qbank:refresh', { detail: { examId: sessionId } }));
+      dispatchTypedEvent(QBANK_REFRESH_EVENT, { examId: sessionId });
       showGlobalNotification(
         'success',
         t('exam_sheet:aiGeneration.importSuccess', {

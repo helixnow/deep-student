@@ -2,6 +2,7 @@
  * Learning Hub 拖拽导入路由工具
  */
 
+import { dispatchTypedEvent } from '@/events/registry';
 import type { FinderPathLike, FinderViewKind } from './learningHubContracts';
 import { getViewCapabilities } from './learningHubContracts';
 
@@ -166,6 +167,14 @@ export interface ConvertMarkdownToNoteDetail {
   resourceId: string;
   name: string;
   content: string;
+}
+
+export function markdownConversionHandler({ id, name }: { id: string; name: string }, readOnly: boolean) {
+  const dot = name.lastIndexOf('.');
+  if (readOnly || dot < 0 || !MARKDOWN_NOTE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase())) return undefined;
+  return (content: string) => dispatchTypedEvent(CONVERT_MARKDOWN_TO_NOTE_EVENT, {
+    resourceId: id, name, content,
+  } satisfies ConvertMarkdownToNoteDetail);
 }
 
 /** 拆出 Markdown 开头的一级标题（前面只允许空行）；没有则 title 为 null、body 原样返回。 */

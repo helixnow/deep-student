@@ -1,5 +1,7 @@
 import { preferredScrollBehavior } from '@/styles/motion-springs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { publishPreviewSelection } from '@/events/filePreviewSelection';
 import { useIframeTextSelection } from '@/shared/selection';
 import { PdfSelectionActions } from '@/features/pdf/components/PdfSelectionActions';
 import { useTranslation } from 'react-i18next';
@@ -263,9 +265,7 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
       selection.addRange(range);
       setSelectParagraph(false);
     };
-    // eslint-disable-next-line no-restricted-syntax -- same-origin reader iframe
-    doc.addEventListener('click', pick, true);
-    return () => doc.removeEventListener('click', pick, true);
+    return registerEventEntries([{ target: doc, type: 'click', listener: pick as EventListener, options: true }]);
   }, [frameElement, selectParagraph, t]);
   const chapterIndexRef = useRef(chapterIndex);
   chapterIndexRef.current = chapterIndex;
@@ -500,15 +500,12 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
   }, [reportChapter]);
 
   useEffect(() => {
-    // Flushing pending reading progress on window close cannot go through the
-    // app-level event registry (it must run during unload).
-    // eslint-disable-next-line no-restricted-syntax
-    window.addEventListener('beforeunload', flushPersist);
-    // eslint-disable-next-line no-restricted-syntax
-    window.addEventListener('pagehide', flushPersist);
+    const unregister = registerEventEntries([
+      { target: 'window', type: 'beforeunload', listener: flushPersist },
+      { target: 'window', type: 'pagehide', listener: flushPersist },
+    ]);
     return () => {
-      window.removeEventListener('beforeunload', flushPersist);
-      window.removeEventListener('pagehide', flushPersist);
+      unregister();
       flushPersist();
     };
   }, [flushPersist]);
@@ -737,12 +734,9 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
       const selection = frameWindow.getSelection();
       const selectedText = selection?.toString().trim().slice(0, 4_000) ?? '';
       hasSelection = Boolean(selectedText);
-      rootRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', {
-        bubbles: true,
-        detail: selectedText
-          ? { selectedText, locator: `chapter:${chapterIndex + 1}` }
-          : {},
-      }));
+      publishPreviewSelection(rootRef.current, selectedText
+        ? { selectedText, locator: `chapter:${chapterIndex + 1}` }
+        : {});
     };
     const handleClick = (event: MouseEvent) => {
       const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href]');
@@ -831,31 +825,20 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
       }
       updateProgress();
     };
-    frameWindow.addEventListener('scroll', updateProgress, { passive: true });
-    frameWindow.addEventListener('resize', onFrameResize);
-    // The EPUB document lives in an iframe and cannot use the app-level event registry.
-    // eslint-disable-next-line no-restricted-syntax
-    document.addEventListener('selectionchange', updateSelection);
-    // eslint-disable-next-line no-restricted-syntax
-    document.addEventListener('click', handleClick);
-    // eslint-disable-next-line no-restricted-syntax
-    document.addEventListener('keydown', handleKeyDown);
-    // eslint-disable-next-line no-restricted-syntax
-    document.addEventListener('touchstart', handleTouchStart, { passive: true });
-    // eslint-disable-next-line no-restricted-syntax
-    document.addEventListener('touchend', handleTouchEnd, { passive: true });
+    // Register against the iframe's own document, not the app document.
+    const unregister = registerEventEntries([
+      { target: frameWindow, type: 'scroll', listener: updateProgress, options: { passive: true } },
+      { target: frameWindow, type: 'resize', listener: onFrameResize },
+      { target: document, type: 'selectionchange', listener: updateSelection },
+      { target: document, type: 'click', listener: handleClick as EventListener },
+      { target: document, type: 'keydown', listener: handleKeyDown as EventListener },
+      { target: document, type: 'touchstart', listener: handleTouchStart as EventListener, options: { passive: true } },
+      { target: document, type: 'touchend', listener: handleTouchEnd as EventListener, options: { passive: true } },
+    ]);
     iframeCleanupRef.current = () => {
-      frameWindow.removeEventListener('scroll', updateProgress);
-      frameWindow.removeEventListener('resize', onFrameResize);
-      document.removeEventListener('selectionchange', updateSelection);
-      document.removeEventListener('click', handleClick);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('touchstart', handleTouchStart);
-      document.removeEventListener('touchend', handleTouchEnd);
+      unregister();
       if (frameRequest) frameWindow.cancelAnimationFrame(frameRequest);
-      if (hasSelection) {
-        rootRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', { bubbles: true, detail: {} }));
-      }
+      if (hasSelection) publishPreviewSelection(rootRef.current);
     };
   }, [book, chapterIndex, frameMatch, preparedFrame, highlightFrameText, isActive, navigateToChapter, openSearch, pageBy, revokeUrls, searchQuery]);
 

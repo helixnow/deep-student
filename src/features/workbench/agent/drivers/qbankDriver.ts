@@ -8,11 +8,18 @@
  * 见 docs/dev/acr/DESIGN.md §5.4 / ROUND1.md R1-15。
  */
 import i18n from '@/i18n';
+import { collectDomainEntityIds } from '@/events/domainEntityIds';
 import { QBANK_FOCUS_EVENT } from '@/events/examQuestionFocus';
+import {
+  isQbankInlineEditorActive,
+  QBANK_REFRESH_EVENT,
+  type QbankFocusEventDetail,
+  type QbankFocusResult,
+} from '@/events/qbank';
 import { getPracticeRuntimes } from '@/components/practice/practiceRuntime';
 import { isQbankAgentModifyPayload } from '@/stores/qbankAgentDiffStore';
 import { useQuestionBankStore } from '@/stores/questionBankStore';
-import { collectDomainEntityIds, registerDomainListener } from '../domainEvents';
+import { registerDomainListener } from '../domainEvents';
 import { listTickCost } from '../pacing';
 import { withUserPatch } from '../userPatch';
 import { agentFlash, agentFlashMany } from '../visuals/agentFlash';
@@ -29,53 +36,16 @@ import type {
 
 const TYPE_ID = 'exam';
 
-/** ExamContentView 监听：聚焦某题（本地 session 与 store 双写） */
-export { QBANK_FOCUS_EVENT };
-
-export interface QbankFocusResult {
-  handled: boolean;
-  previousQuestionId: string | null;
-}
-
-export interface QbankFocusEventDetail {
-  questionId: string;
-  /** Optional reader instance target, used by embedded relation previews. */
-  targetScopeId?: string;
-  /** Restricts a workbench activation to the currently mounted exam resource. */
-  targetResourceId?: string;
-  acknowledge?: (result: QbankFocusResult) => void;
-}
-
-/** ExamContentView 监听：域变更后刷新本地题目列表 */
-export const QBANK_REFRESH_EVENT = 'qbank:refresh';
-
-/** ExamContentView owns its questions locally, so OS actions use this bridge. */
-export const QBANK_CONTROL_EVENT = 'qbank:control';
-
-export type QbankControlAction =
-  | 'nextQuestion'
-  | 'previousQuestion'
-  | 'setFilters'
-  | 'resetFilters'
-  | 'setPracticeMode'
-  | 'hydratePracticeSession';
-
-export interface QbankControlResult {
-  handled: boolean;
-  code?: string;
-  hint?: string;
-  currentQuestionId?: string | null;
-  acknowledged?: boolean;
-  hydratedSessionId?: string;
-  practiceMode?: 'timed' | 'mock_exam' | 'daily';
-}
-
-export interface QbankControlEventDetail {
-  targetResourceId?: string;
-  action: QbankControlAction;
-  payload?: unknown;
-  acknowledge?: (result: QbankControlResult) => void;
-}
+// Preserve the driver API for existing workbench and practice callers.
+export { QBANK_FOCUS_EVENT, QBANK_REFRESH_EVENT, isQbankInlineEditorActive };
+export {
+  QBANK_CONTROL_EVENT,
+  type QbankControlAction,
+  type QbankControlEventDetail,
+  type QbankControlResult,
+  type QbankFocusEventDetail,
+  type QbankFocusResult,
+} from '@/events/qbank';
 
 let deferredRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 /** 行内编辑期间到达的域事件载荷合并暂存：只保留最新 action/runId，entityIds 取并集 */
@@ -223,26 +193,6 @@ function qbankCancelledReceipt(state: QbankActiveRun, message?: string): AcrRece
     }),
     TYPE_ID,
   );
-}
-
-/**
- * store 无独立「行内编辑」字段；以题库编辑区内的真实可编辑焦点为准。
- * 不能把 Chat/搜索等其他模块的 input 误判为题库 hot。
- */
-export function isQbankInlineEditorActive(): boolean {
-  if (typeof document === 'undefined') return false;
-  const el = document.activeElement;
-  if (!el || !(el instanceof HTMLElement)) return false;
-  const scope = el.closest(
-    '[data-question-inline-editor], [data-agent-qbank-editor]',
-  );
-  if (!scope) return false;
-  const tag = el.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    return true;
-  }
-  if (el.isContentEditable) return true;
-  return Boolean(el.closest('[contenteditable="true"]'));
 }
 
 function flashEntityIds(entityIds: string[] | undefined): void {

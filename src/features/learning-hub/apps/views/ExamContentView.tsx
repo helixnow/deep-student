@@ -489,7 +489,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   }, [loadQuestions, sessionId]);
 
   const broadcastMistakesChanged = useCallback(() => {
-    window.dispatchEvent(new CustomEvent('qbank:mistakes-changed', { detail: { examId: sessionId } }));
+    dispatchTypedEvent('qbank:mistakes-changed', { examId: sessionId });
   }, [sessionId]);
 
   // 使用 Hook 的 submitAnswer（已改名避免冲突）
@@ -1434,7 +1434,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       requestViewMode('list');
       return;
     }
-    window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
+    dispatchTypedEvent('learning-hub:mobile-reset');
   }, [requestViewMode, viewMode]);
 
   const mobileHeaderRightActions = useMemo(() => {

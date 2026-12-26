@@ -82,6 +82,25 @@ describe('nested block drag wiring', () => {
     dispose();
   });
 
+  it('cancels a drag only when the wrapper loses capture of the active pointer', () => {
+    const { view, original, start, hook, dispose } = setup();
+    const wrapper = view.dom.parentElement!;
+    const loseCapture = (target: Element, pointerId: number) => act(() => {
+      target.dispatchEvent(Object.assign(new Event('lostpointercapture', { bubbles: true }), { pointerId }));
+    });
+    try {
+      start();
+      loseCapture(view.dom, 1);
+      loseCapture(wrapper, 2);
+      expect(hook.result.current.dragState).not.toBeNull();
+      loseCapture(wrapper, 1);
+      expect(hook.result.current.dragState).toBeNull();
+      expect(view.state.doc).toBe(original);
+    } finally {
+      dispose();
+    }
+  });
+
   it('releases the drag on composition start without blocking IME', () => {
     const { view, original, start, hook, dispose } = setup();
     start();

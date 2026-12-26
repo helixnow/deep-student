@@ -8,7 +8,7 @@
 import React, { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ClockCounterClockwise } from '@phosphor-icons/react';
-import { useLiquidGlassSurfaceFilter } from '../core/liquidGlassSurface';
+import { useLiquidGlassSurfaceFilter } from '../core/liquidGlassLens';
 import { useAdaptiveGlassTone } from '../core/useAdaptiveGlassTone';
 import '../styles/workbench.css';
 import './EmptyDesktop.css';
@@ -30,7 +30,7 @@ export const EmptyDesktop: React.FC<EmptyDesktopProps> = React.memo(({
   const { t } = useTranslation();
   const pillRef = useRef<HTMLButtonElement | null>(null);
   const showPill = Boolean(restoreAvailable && onRestoreSession);
-  useLiquidGlassSurfaceFilter(pillRef, showPill, { variant: 'clear' });
+  useLiquidGlassSurfaceFilter(pillRef, showPill, 'clear');
   useAdaptiveGlassTone(pillRef, showPill);
 
   if (!showPill || !onRestoreSession) return null;

@@ -375,7 +375,9 @@ describe('P0-7 wikilink / mention atom projection and debounced docChanged updat
       expect(searchHighlightKey).toBeDefined();
 
       let docChangedEvents = 0;
-      view.dom.addEventListener('notes-search-document-changed', () => {
+      let notification: Event | undefined;
+      view.dom.addEventListener('notes-search-document-changed', event => {
+        notification = event;
         docChangedEvents += 1;
       });
 
@@ -394,6 +396,8 @@ describe('P0-7 wikilink / mention atom projection and debounced docChanged updat
 
       vi.advanceTimersByTime(20);
       expect(docChangedEvents).toBe(1);
+      expect(notification?.target).toBe(view.dom);
+      expect(notification).toMatchObject({ detail: null, bubbles: false, cancelable: false });
 
       // Destroying editor while debounce is pending clears timer cleanly
       view.dispatch(view.state.tr.insertText('D', 4));

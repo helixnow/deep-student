@@ -35,7 +35,7 @@ import { resolveTextbookPreviewType } from './textbookPreviewResolver';
 import { RichDocumentPreview } from './RichDocumentPreview';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
-import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
+import { markdownConversionHandler } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
 import { loadTextPreviewContent } from './textPreviewLoader';
 import { usePdfFocusListener } from './usePdfFocusListener';
@@ -697,16 +697,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
             focusScopeId={focusScopeId}
             isActive={isActive}
             canCoEdit={isActive && !readOnly}
-            onConvertToNote={
-              !readOnly && /\.(md|markdown)$/i.test(node.name)
-                ? (content) =>
-                    window.dispatchEvent(
-                      new CustomEvent(CONVERT_MARKDOWN_TO_NOTE_EVENT, {
-                        detail: { resourceId: node.id, name: node.name, content },
-                      }),
-                    )
-                : undefined
-            }
+            onConvertToNote={markdownConversionHandler(node, readOnly)}
           />
         </CustomScrollArea>
       </div>

@@ -72,7 +72,7 @@ import { formatFileSize } from './previewUtils';
 import { RichDocumentPreview } from './RichDocumentPreview';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
-import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
+import { markdownConversionHandler } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
 import {
   decodeTextPreviewBytes,
@@ -1134,16 +1134,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
               canCoEdit={isActive && !readOnly}
               sourceUrl={webpageSourceUrl}
               bibtex={webpageBibtex}
-              onConvertToNote={
-                !readOnly && /\.(md|markdown)$/i.test(node.name)
-                  ? (content) =>
-                      window.dispatchEvent(
-                        new CustomEvent(CONVERT_MARKDOWN_TO_NOTE_EVENT, {
-                          detail: { resourceId: node.id, name: node.name, content },
-                        }),
-                      )
-                  : undefined
-              }
+              onConvertToNote={markdownConversionHandler(node, readOnly)}
             />
           </CustomScrollArea>
           {Boolean(node.id) && (

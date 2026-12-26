@@ -14,6 +14,7 @@ import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
 import {
   MAX_ANSWER_DURATION_MS,
+  stopFsrsDayRolloverTimer,
   useFsrsReviewStore,
 } from '@/features/flashcards/store/fsrsReviewStore';
 
@@ -33,34 +34,15 @@ function farFutureRate(logId: string) {
 
 function seedSession() {
   useFsrsReviewStore.setState({
+    ...useFsrsReviewStore.getInitialState(),
     screen: 'session',
     sessionMode: 'due',
     queue: [
       { id: 'state-1', ankiCardId: 'anki-1', front: 'Q1', back: 'A1' },
       { id: 'state-2', ankiCardId: 'anki-2', front: 'Q2', back: 'A2' },
     ],
-    queueIndex: 0,
-    flipped: false,
-    flippedAtMs: null,
-    ratingBusy: false,
-    error: null,
-    errorKind: null,
-    lastRated: null,
-    lastReview: null,
-    reviewHistory: [],
-    lastSuspended: null,
-    sessionRatedCount: 0,
-    sessionAgainCount: 0,
-    sessionRatingCounts: { 1: 0, 2: 0, 3: 0, 4: 0 },
-    sessionStreak: 0,
-    sessionBestStreak: 0,
     dueTotal: 2,
-    remainingDueAfterSession: null,
-    ratingPreviews: null,
-    lastSchedule: null,
-    recentLocalLogIds: [],
-    pendingExternalRateIds: [],
-  });
+  }, true);
 }
 
 describe('fsrsReviewStore answer duration + multi-level undo', () => {
@@ -76,6 +58,7 @@ describe('fsrsReviewStore answer duration + multi-level undo', () => {
   });
 
   afterEach(() => {
+    stopFsrsDayRolloverTimer();
     vi.restoreAllMocks();
   });
 
@@ -458,5 +441,82 @@ describe('fsrsReviewStore answer duration + multi-level undo', () => {
     expect(useFsrsReviewStore.getState().pendingExternalRateIds).toEqual([]);
     expect(useFsrsReviewStore.getState().queue.map((card) => card.id)).toEqual(['state-2']);
     expect(useFsrsReviewStore.getState().ratingBusy).toBe(false);
+  });
+});
+
+describe('fsrsReviewStore session transitions', () => {
+  const { getState: get, setState: set, getInitialState } = useFsrsReviewStore;
+  const card = { id: 'retry', front: 'Q', back: 'A' };
+  const queue = [{ ...card, id: 'hidden', suspended: true }, card];
+  const receipt = { cardStateId: card.id, logId: 'local', queueIndex: 1 };
+  const retained = { dueTotal: 7, recentLocalLogIds: [receipt.logId] };
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    vi.spyOn(Date, 'now').mockReturnValue(T0);
+    set({
+      ...getInitialState(), ...retained, screen: 'session', sessionMode: 'due', queue, queueIndex: 1,
+      sessionGeneration: 4, statsFetchGen: 8, flipped: true, flippedAtMs: T0, lastRated: 1,
+      lastReview: receipt, reviewHistory: [receipt], lastSuspended: { cardStateId: 'hidden', queueIndex: 0 },
+      sessionRatedCount: 3, sessionAgainCount: 1, sessionAgainCardIds: [card.id],
+      sessionRatingCounts: { 1: 1, 2: 0, 3: 2, 4: 0 }, sessionStreak: 2, sessionBestStreak: 2,
+      sessionStartedAtMs: T0 - 1, remainingDueAfterSession: 4, lastSchedule: { dueMs: T0, scheduledDays: 1 },
+      ratingPreviews: { 1: { dueMs: T0, scheduledDays: 0, intervalMs: 1000 } },
+      pendingExternalRateIds: [card.id], pendingExternalRatePairs: [receipt],
+      pendingRateOp: {
+        cardStateId: card.id, opId: 'old', rating: 1, durationMs: 1000,
+        enforceExpectedLastReview: true, expectedLastReviewMs: null,
+      },
+      retryBatchRequest: { cardIds: ['old'] },
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    set(getInitialState(), true);
+  });
+
+  const reset = { ...getInitialState(), ...retained, sessionGeneration: 5, statsFetchGen: 9 };
+  const started = { ...reset, screen: 'session', sessionStartedAtMs: T0 };
+
+  it('keeps the queue on exit but clears it on an empty due launch', () => {
+    get().endSession();
+    expect(get()).toStrictEqual({ ...reset, queue, queueIndex: 1 });
+    get().startDueSession();
+    expect(get()).toStrictEqual({ ...reset, sessionGeneration: 6, statsFetchGen: 10 });
+  });
+
+  it('starts due review at the first visible card and allocates fresh progress', () => {
+    set({ dueCards: queue, queueIndex: 0 });
+    get().startDueSession();
+    expect(get()).toStrictEqual({ ...started, sessionMode: 'due', dueCards: queue, queue, queueIndex: 1 });
+    const previous = get();
+    get().startDueSession();
+    expect(get().reviewHistory).not.toBe(previous.reviewHistory);
+    expect(get().sessionRatingCounts).not.toBe(previous.sessionRatingCounts);
+  });
+
+  it('restarts forgotten cards locally without carrying the previous review history', async () => {
+    await expect(get().startAgainCardsSession()).resolves.toBe(true);
+    expect(get()).toStrictEqual({
+      ...started, sessionMode: 'batch', queue: [{ ...card, learningDueMs: null, unconfirmedRating: undefined }],
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('clears pending ratings on batch entry and starts the clock only after preparation', async () => {
+    const row = { ...card, ankiCardId: 'saved' };
+    invokeMock.mockResolvedValueOnce({ states: [row] }).mockResolvedValueOnce({ learnAheadMinutes: 15 });
+    const start = get().startBatchSession(['saved']);
+    expect(get()).toStrictEqual({
+      ...reset, screen: 'session', sessionMode: 'batch', loading: true, lastRated: 1,
+      retryBatchRequest: { cardIds: ['saved'] },
+    });
+    const deferred = { pendingExternalRateIds: ['new'], pendingExternalRatePairs: [{ cardStateId: 'new', logId: 'peer' }] };
+    set(deferred);
+    await expect(start).resolves.toBe(true);
+    expect(get()).toStrictEqual({
+      ...started, ...deferred, sessionMode: 'batch', queue: [expect.objectContaining(row)],
+    });
   });
 });

@@ -6,6 +6,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
+import { notifyCrepeImageUploaded } from '@/events/crepe';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { getErrorMessage } from '../../../utils/errorUtils';
 import { extractFileName, extractFileExtension } from '../../../utils/fileManager';
 import { emitImageUploadDebug } from '@/shared/debug/channels/crepeImageUpload';
@@ -557,27 +559,12 @@ export const injectTauriImagePicker = (
     if (!file) return;
 
     try {
-      // 调用上传函数获取 URL
       const url = await uploader(file);
-      
-      // 触发自定义事件，通知编辑器插入图片
-      // Crepe/Milkdown 会监听这个事件来更新图片
-      const event = new CustomEvent('crepe:image-uploaded', {
-        detail: { url, file },
-        bubbles: true,
-      });
-      uploadArea.dispatchEvent(event);
-      
-      console.log('[imageUpload] Image uploaded via Tauri dialog:', url);
+      notifyCrepeImageUploaded(uploadArea, url, file);
     } catch (error) {
       console.error('[imageUpload] Upload failed:', error);
     }
   };
 
-  // 使用 capture 阶段拦截事件
-  container.addEventListener('click', handleClick, { capture: true });
-
-  return () => {
-    container.removeEventListener('click', handleClick, { capture: true });
-  };
+  return registerEventEntries([{ target: container, type: 'click', listener: handleClick, options: { capture: true } }]);
 };

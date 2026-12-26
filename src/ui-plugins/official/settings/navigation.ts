@@ -1,6 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { SettingsSection, SettingsVisibilityContext } from '@/ui-kernel/contracts/settings';
-import type { SlotEntry } from '@/ui-kernel/slots';
+import type { SettingsSection, SettingsVisibilityContext, SlotEntry } from '@/ui-sdk';
 import { settingsIcon } from './isolation';
 import type { SettingsSearchIndexItem, SettingsSidebarCategory, SettingsSidebarNavItem } from '@/features/settings/components/useSettingsNavigation';
 
@@ -59,5 +58,3 @@ export function settingsNavigation(slotEntries: readonly SlotEntry<SettingsSecti
   }
   return { sidebarNavGroups, sidebarNavItems, sidebarCategories, settingsSearchIndex: [...entries.values()] };
 }
-
-export { resolveSettingsBreadcrumbLabel } from '@/ui-kernel/settingsBreadcrumb';

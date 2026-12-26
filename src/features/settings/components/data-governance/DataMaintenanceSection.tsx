@@ -19,7 +19,7 @@ import {
 } from '@/components/ui/DsDialog';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { isNativeMobileShell, isWebUiShell } from '@/utils/platform';
+import { isMobilePlatform, isNativeMobileShell, isWebUiShell } from '@/utils/platform';
 import { TauriAPI } from '@/utils/tauriApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/lib/utils';
@@ -32,11 +32,6 @@ interface DataSpaceSlotInfo {
   active_dir: string;
   inactive_dir: string;
 }
-
-const isMobileRuntime = (): boolean => {
-  if (typeof navigator === 'undefined') return false;
-  return /android|iphone|ipad|ipod/i.test(navigator.userAgent || '');
-};
 
 export const DataMaintenanceSection: React.FC = () => {
   const { t } = useTranslation(['data', 'common']);
@@ -116,10 +111,9 @@ export const DataMaintenanceSection: React.FC = () => {
       await TauriAPI.purgeAllDatabaseFiles();
       setShowClearDataDialog(false);
 
-      const mobile = isMobileRuntime();
       showGlobalNotification(
         'success',
-        mobile
+        isMobilePlatform()
           ? t('data:clear_data.scheduled_mobile')
           : t('data:clear_data.scheduled_desktop')
       );

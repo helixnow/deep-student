@@ -1,7 +1,7 @@
+import type { DstuOpenNoteDetail, NotesFocusModeEventDetail } from '@/features/notes';
 import { pLimit } from '@/utils/concurrency';
 import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import { useMobileResourceMenu } from '@/components/layout/MobileResourceMenuContext';
-import { insertImageFromDevice, runEditorCommand } from '@/features/notes/mobileEditorCommands';
 /**
  * NoteContentView - 笔记内容视图
  *
@@ -55,22 +55,20 @@ import type { CrepeEditorApi } from '@/components/crepe';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
-import { addTypedEventListener } from '@/events';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { useIsMobile } from '@/hooks/useBreakpoint';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
 import i18n from '@/i18n';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { reportError, toVfsError, VfsError, VfsErrorCode, type Result } from '@/shared/result';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { cn } from '@/utils/cn';
-import { NotesCrepeEditor } from '@/features/notes/NotesCrepeEditor';
+import { NotesCrepeEditor, type NotesCrepeEditorProps } from '@/features/notes/NotesCrepeEditor';
 import { NoteGlyph } from '@/features/notes/components/NoteGlyph';
 import {
   assertFullDocumentBaseline,
   assertNoteContentSize,
   type FullDocumentViewHost,
 } from '@/features/notes/fullDocument';
-import type { NotesFocusModeEventDetail } from '@/features/notes/focusModeOwnership';
 import {
   DEFAULT_INITIAL_LINE_WINDOW,
   composeWindowedSave,
@@ -88,7 +86,6 @@ import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
 import { blockIdFromHeading } from '../../../../../contracts/note-block-link';
 import { extractContextSnippet } from '@/shared/notes/backlinkSnippet';
 import { noteOccurrenceMatch, outgoingByStart, storedNoteLinkRange, type StoredOutgoingLink } from '@/shared/notes/wikilinkLocations';
-import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
 import {
   isContentDirty,
   normalizeResourceInstanceKey,
@@ -147,39 +144,10 @@ export function resetNoteContentViewSettingCacheForTests(): void {
   // Instance-scoped cache resets automatically per mount; retained for test suite compatibility.
 }
 
-// ── 零耦合纯辅助函数（对齐 openNoteEvent / focusModeOwnership / noteInputLimits 语义） ──
-const NOTES_OWNED_OPEN_SOURCES: ReadonlySet<string> = new Set([
-  'notes-editor',
-  'wikilink',
-  'mention',
-  'flashcards-library',
-  'flashcards-review',
-  'pdf-selection',
-  'pdf-annotations',
-  'pdf-related',
-  'media-transcript',
-  'essay-grading',
-  'weekly-report',
-  'save-as-note',
-]);
-
-function isWorkbenchOwnedOpenNote(detail: DstuOpenNoteDetail | null | undefined): boolean {
-  return Boolean(detail?.noteId)
-    && (detail?.source == null || NOTES_OWNED_OPEN_SOURCES.has(detail.source));
-}
-
-function applyFocusModeOwnerUpdate(
-  current: ReadonlySet<string>,
-  detail: NotesFocusModeEventDetail | null | undefined,
-  expectedScopeId: string,
-): Set<string> {
-  const next = new Set(current);
-  if (detail?.scopeId !== expectedScopeId) return next;
-  const ownerId = detail?.ownerId?.trim();
-  if (!ownerId) return next;
-  if (detail?.enabled) next.add(ownerId);
-  else next.delete(ownerId);
-  return next;
+// Both panel entry points forward these options unchanged to the editor.
+export interface NoteBreadcrumbProps {
+  noteBreadcrumbs?: NotesCrepeEditorProps['breadcrumbs'];
+  onNoteBreadcrumbClick?: NotesCrepeEditorProps['onBreadcrumbClick'];
 }
 
 function mergePreservingSystemNoteTags(
@@ -809,8 +777,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const contentHostRef = useRef<HTMLDivElement>(null);
   const [contentWidth, setContentWidth] = useState(0);
   const prevContentWidthRef = useRef(0);
-  const isViewportMobile = useIsMobile();
-  const isSmallScreen = isViewportMobile;
+  const isSmallScreen = useIsMobile();
   const smallScreenRef = useRef(isSmallScreen);
   smallScreenRef.current = isSmallScreen;
   const [rightPanelVisible, setRightPanelVisible] = useState(false);
@@ -819,23 +786,16 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   // 专注模式期间收起独立 NoteContentView 的右侧属性/大纲栏
   const fallbackFocusScopeId = useId();
   const effectiveFocusScopeId = hostWindowId ?? fallbackFocusScopeId;
-  const focusModeOwnersRef = useRef<Set<string>>(new Set());
   const [focusModeActive, setFocusModeActive] = useState(false);
   useEffect(() => {
-    focusModeOwnersRef.current = new Set();
+    const owners = new Set<string>();
     setFocusModeActive(false);
     return addTypedEventListener<NotesFocusModeEventDetail>('notes:focus-mode-changed', (detail) => {
-      if (!detail || detail.scopeId !== effectiveFocusScopeId) return;
-      const normalizedDetail: NotesFocusModeEventDetail = detail.ownerId?.trim()
-        ? detail
-        : { ...detail, ownerId: '__default__' };
-      const next = applyFocusModeOwnerUpdate(
-        focusModeOwnersRef.current,
-        normalizedDetail,
-        effectiveFocusScopeId,
-      );
-      focusModeOwnersRef.current = next;
-      setFocusModeActive(next.size > 0);
+      if (detail?.scopeId !== effectiveFocusScopeId) return;
+      const owner = detail.ownerId?.trim() || '__default__';
+      if (detail.enabled) owners.add(owner);
+      else owners.delete(owner);
+      setFocusModeActive(owners.size > 0);
     });
   }, [effectiveFocusScopeId]);
 
@@ -917,11 +877,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       setMobilePanelOpen(false);
       setBacklinksOpen(false);
       if (hostWindowId) {
-        window.dispatchEvent(
-          new CustomEvent<DstuOpenNoteDetail>('DSTU_OPEN_NOTE', {
-            detail: { noteId: targetNoteId, source: source ?? 'wikilink', heading },
-          }),
-        );
+        dispatchTypedEvent('DSTU_OPEN_NOTE', {
+          noteId: targetNoteId, source: source ?? 'wikilink', heading,
+        } satisfies DstuOpenNoteDetail);
         return;
       }
       requestLearningHubIntent('learningHubOpenNote', {
@@ -945,42 +903,29 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     dispatchNavigation();
   }, [hostWindowId]);
 
-  const handleOpenWikilinkNoteEvent = useCallback((event: Event) => {
+  useEffect(() => {
     if (!isActive || hostWindowId) return;
-    const detail = (event as CustomEvent<DstuOpenNoteDetail>).detail;
-    if (!isWorkbenchOwnedOpenNote(detail)) return;
-    const rawId = detail.noteId.trim();
-    const rawTarget = (detail.target ?? detail.noteId).trim();
-
-    const runWithBridge = (bridge: NotesPublicBridge) => {
-      const cached = bridge.getWikilinkNotesCache();
-      if (rawId.startsWith('note_') || cached.some((item) => item.id === rawId)) {
-        navigateToResolvedWikilinkNote(rawId, detail.source, detail.heading);
-        return;
-      }
-      const syncResolved = bridge.resolveWikilinkTarget(rawTarget);
-      if (syncResolved.resolved && syncResolved.noteId) {
-        navigateToResolvedWikilinkNote(syncResolved.noteId, detail.source, detail.heading);
-        return;
-      }
-      void bridge.resolveWikilinkTargetWithRefresh(rawTarget).then((refreshed) => {
-        navigateToResolvedWikilinkNote(refreshed.noteId ?? rawId, detail.source, detail.heading);
-      });
-    };
-
-    if (cachedNotesPublicBridge) {
-      runWithBridge(cachedNotesPublicBridge);
-      return;
-    }
-    void loadNotesPublicBridge().then(runWithBridge);
+    return addTypedEventListener<DstuOpenNoteDetail>('DSTU_OPEN_NOTE', (detail) => {
+      const runWithBridge = (bridge: NotesPublicBridge) => {
+        if (!bridge.shouldWorkbenchHandleOpenNote(detail)) return;
+        const rawId = detail.noteId.trim();
+        const rawTarget = (detail.target ?? detail.noteId).trim();
+        const navigate = (id: string) => navigateToResolvedWikilinkNote(id, detail.source, detail.heading);
+        if (rawId.startsWith('note_') || bridge.getWikilinkNotesCache().some((item) => item.id === rawId)) {
+          navigate(rawId);
+          return;
+        }
+        const target = bridge.resolveWikilinkTarget(rawTarget);
+        if (target.resolved && target.noteId) {
+          navigate(target.noteId);
+          return;
+        }
+        void bridge.resolveWikilinkTargetWithRefresh(rawTarget).then((result) => navigate(result.noteId ?? rawId));
+      };
+      if (cachedNotesPublicBridge) runWithBridge(cachedNotesPublicBridge);
+      else void loadNotesPublicBridge().then(runWithBridge);
+    });
   }, [hostWindowId, isActive, navigateToResolvedWikilinkNote]);
-
-  useEventRegistry(
-    isActive && !hostWindowId
-      ? [{ target: 'window', type: 'DSTU_OPEN_NOTE', listener: handleOpenWikilinkNoteEvent }]
-      : [],
-    [handleOpenWikilinkNoteEvent, hostWindowId, isActive],
-  );
 
   useEffect(() => {
     if (!isActive || hostWindowId) return undefined;
@@ -1341,14 +1286,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       setMarkdownWindow(nextWindow);
       noteDocument.persisted = latest;
       pendingExternalUpdatedAtRef.current = null;
-      window.dispatchEvent(new CustomEvent('notes:external-updated', {
-        detail: {
-          noteId: currentNoteId,
-          content: nextWindow.loadedMarkdown,
-          force: forceApply,
-          windowId: hostWindowId,
-        },
-      }));
+      dispatchTypedEvent('notes:external-updated', {
+        noteId: currentNoteId,
+        content: nextWindow.loadedMarkdown,
+        force: forceApply,
+        windowId: hostWindowId,
+      });
     };
 
     const promise = runRefresh();
@@ -1631,12 +1574,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             setContent(userVersionFull);
             setContentNoteId(conflictNoteId);
             setMarkdownWindow(userWindow);
-            window.dispatchEvent(new CustomEvent('notes:external-updated', {
-              detail: { noteId: conflictNoteId, content: userWindow.loadedMarkdown, force: true, windowId: hostWindowId },
-            }));
-            window.dispatchEvent(new CustomEvent('notes:request-save', {
-              detail: { noteId: conflictNoteId, content: userWindow.loadedMarkdown, windowId: hostWindowId },
-            }));
+            const detail = { noteId: conflictNoteId, content: userWindow.loadedMarkdown, windowId: hostWindowId };
+            dispatchTypedEvent('notes:external-updated', { ...detail, force: true });
+            dispatchTypedEvent('notes:request-save', detail);
             return;
           }
           return writeContent(conflictVersion, userVersionFull).then((restore) => {
@@ -1645,16 +1585,14 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           });
         };
         if (isViewStillCurrent()) {
-          window.dispatchEvent(new CustomEvent('notes:content-conflict', {
-            detail: {
-              noteId: conflictNoteId,
-              windowId: hostWindowId,
-              restoreMine,
-              mineContent: userVersionFull,
-              baseContent: persistedSnapshot,
-              serverContent: latestStr ?? undefined,
-            },
-          }));
+          dispatchTypedEvent('notes:content-conflict', {
+            noteId: conflictNoteId,
+            windowId: hostWindowId,
+            restoreMine,
+            mineContent: userVersionFull,
+            baseContent: persistedSnapshot,
+            serverContent: latestStr ?? undefined,
+          });
         }
         showGlobalNotification(
           'warning',
@@ -2061,19 +1999,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         if (!isActive || readOnly) return;
         const editor = editorApiRef.current;
         if (!editor || editor.isReadonly()) return;
-        if (editor.flushPendingSave) {
-          void editor
-            .flushPendingSave()
-            .then(() => {
-              showGlobalNotification('success', t('notes:actions.save_success'));
-            })
-            .catch((err) => {
-              const msg = err instanceof Error ? err.message : t('notes:actions.save_failed');
-              showGlobalNotification('error', msg);
-            });
-          return;
-        }
-        void handleSave(editor.getMarkdown())
+        const save = editor.flushPendingSave ? editor.flushPendingSave() : handleSave(editor.getMarkdown());
+        void save
           .then(() => {
             showGlobalNotification('success', t('notes:actions.save_success'));
           })
@@ -2092,7 +2019,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       },
       [COMMAND_EVENTS.NOTES_INSERT_MATH]: () => {
         if (!editorInteractive || readOnly || editorApiRef.current?.isReadonly()) return;
-        runEditorCommand(editorApiRef.current, 'math');
+        void editorApiRef.current?.executeCommand?.('math').catch((error) =>
+          showGlobalNotification('error', getErrorMessage(error)),
+        );
       },
       [COMMAND_EVENTS.NOTES_INSERT_TABLE]: () => {
         if (!editorInteractive || readOnly || editorApiRef.current?.isReadonly()) return;
@@ -2108,7 +2037,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       },
       [COMMAND_EVENTS.NOTES_INSERT_IMAGE]: () => {
         if (!editorInteractive || readOnly || editorApiRef.current?.isReadonly()) return;
-        void insertImageFromDevice(editorApiRef.current, noteId);
+        editorApiRef.current?.insertImageFromDevice?.();
       },
     },
     true,

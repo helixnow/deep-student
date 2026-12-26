@@ -388,6 +388,16 @@ describe('workspaceTreeModel', () => {
       expect(updated[0].name).toBe('Newer');
     });
 
+    it('invalidates same-version snapshots only when projected metadata changes', () => {
+      const node = makeNode({ id: 'n', name: 'Note', metadata: { tags: ['A', 'B'], props: { score: 2 } } });
+      const current = [node];
+      const merge = (tags: string[], score: number) =>
+        mergeUpdatedResourceNode(current, { ...node, metadata: { tags, props: { score } } });
+      expect(merge(['A', 'B'], 2)).toBe(current);
+      expect(merge(['B', 'A'], 2)).not.toBe(current);
+      expect(merge(['A', 'B'], 3)).not.toBe(current);
+    });
+
     it('resolves delete targets skipping synthetic folders and parses workspace shortcuts', () => {
       const resources = [makeNode({ id: 'note_1', name: 'Note 1' })];
       const targets = resolveExplorerDeleteTargets(

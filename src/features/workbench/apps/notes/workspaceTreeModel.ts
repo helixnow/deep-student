@@ -2,7 +2,7 @@ import { dstu, type DstuNode } from '@/dstu';
 import { RESOURCE_ID_PREFIX_MAP } from '@/dstu/types/path';
 import type { FolderTreeNode, VfsFolder } from '@/dstu/types/folder';
 import { getMindMapStoreForInstance } from '@/features/mindmap/store';
-import { sameNoteLearningMetadata } from '@/features/notes/noteLearningProps';
+import { sameCourseBaseSource } from './views/courseBaseModel';
 import { isContentDirty, type ContentSaveState } from '../content/contentDirtyRegistry';
 import type { NotesWorkspaceResourceRef } from './workspaceRegistry';
 import type { NotesNavHistoryEntry } from './hooks/useNotesNavHistory';
@@ -754,13 +754,7 @@ export function mergeUpdatedResourceNode(current: DstuNode[], changedNode: DstuN
   if (changedNode.updatedAt < existing.updatedAt) return current;
   // Keep the latest version even on content-only saves, so delayed
   // metadata cannot restore an older learning state. Skip duplicate snapshots.
-  if (
-    existing.name === changedNode.name
-    && existing.path === changedNode.path
-    && existing.type === changedNode.type
-    && existing.updatedAt === changedNode.updatedAt
-    && sameNoteLearningMetadata(existing.metadata, changedNode.metadata)
-  ) return current;
+  if (sameCourseBaseSource(existing, changedNode)) return current;
   const next = [...current];
   next[index] = changedNode;
   return next;
