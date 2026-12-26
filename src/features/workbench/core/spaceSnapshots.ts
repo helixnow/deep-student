@@ -27,6 +27,7 @@ import {
   sanitizeSnapshot,
   saveSnapshot,
   setSnapshotPersistencePaused,
+  trackSpaceSnapshotWrite,
   unregisterSnapshotMirrorHook,
   writeWorkbenchSetting,
 } from './snapshot';
@@ -232,19 +233,11 @@ export function sanitizeSpaceSnapshotsEnvelope(
 let spacePersistChain: Promise<void> | null = null;
 let cachedEnvelope: WorkbenchSpaceSnapshotsEnvelopeV1 | null | undefined;
 
-function enqueueSpaceOperation<T>(task: () => Promise<T>): Promise<T> {
-  const prev = spacePersistChain ?? Promise.resolve();
-  const next = prev.then(task, task);
-  const voidDone = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  spacePersistChain = voidDone;
-  void voidDone.finally(() => {
-    if (spacePersistChain === voidDone) {
-      spacePersistChain = null;
-    }
-  });
+function enqueueSpaceOperation<T>(kind: 'read' | 'write', task: () => Promise<T>): Promise<T> {
+  const next = (spacePersistChain ?? Promise.resolve()).then(task);
+  // Propagate failures to the caller, but keep the queue and quit wait usable after a failure.
+  spacePersistChain = next.then(() => undefined, () => undefined);
+  if (kind === 'write') trackSpaceSnapshotWrite(spacePersistChain);
   return next;
 }
 
@@ -273,7 +266,7 @@ async function writeEnvelopeUnlocked(envelope: WorkbenchSpaceSnapshotsEnvelopeV1
 }
 
 export async function loadSpaceSnapshotsEnvelope(): Promise<WorkbenchSpaceSnapshotsEnvelopeV1 | null> {
-  return enqueueSpaceOperation(() => readEnvelopeUnlocked());
+  return enqueueSpaceOperation('read', readEnvelopeUnlocked);
 }
 
 export async function loadSpaceWorkbenchEntry(
@@ -305,7 +298,7 @@ export async function saveSpaceWorkbenchEntry(params: {
     updatedAt: nextMonotonicTimestamp(),
   };
 
-  await enqueueSpaceOperation(async () => {
+  await enqueueSpaceOperation('write', async () => {
     const existing = await readEnvelopeUnlocked();
     const mergedEntries = evictOverflowSpaceEntries(
       {
