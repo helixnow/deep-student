@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -31,6 +31,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/utils/cn';
 import { SettingsGroup, SwitchRow } from './settingsTabPrimitives';
 import {
+  canEncodeQrCode,
   QrCodeSvg,
   renderQrCodeSvgString,
 } from '../utils/qrCodeSvg';
@@ -372,14 +373,23 @@ export function DevicePairingSection({
   const incomingTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const applyPinInputRef = useRef<HTMLInputElement | null>(null);
 
+  const canRenderQr = useMemo(
+    () => (code ? canEncodeQrCode(code, 'L') : false),
+    [code],
+  );
+
   useEffect(() => {
     const el = codeTextareaRef.current;
     if (!el) return;
+    if (!canRenderQr) {
+      el.style.height = '';
+      return;
+    }
     el.style.height = 'auto';
     if (el.scrollHeight > 0) {
       el.style.height = `${el.scrollHeight}px`;
     }
-  }, [code]);
+  }, [code, canRenderQr]);
 
   const resolveSyncFailureReason = useCallback(
     (caughtError: unknown, fallbackKey: string, fallbackText: string): string => {
@@ -559,25 +569,36 @@ export function DevicePairingSection({
       setGeneratedPinDisplay(targetPin);
       setGeneratedExpiresAt(result.expiresAt ?? null);
       const summary = describeSummary(result.summary, t);
+      const fitsQr = canEncodeQrCode(result.pairingCode, 'L');
       if (sync) {
-        const pushedMsg = t('sync:pairing.qrGeneratedAndPushedStatus', {
-          summary,
-          defaultValue: `同步已完成，已生成配对码（${summary}）`,
-        });
+        const pushedMsg = fitsQr
+          ? t('sync:pairing.qrGeneratedAndPushedStatus', {
+              summary,
+              defaultValue: `同步已完成，已生成配对码（${summary}）`,
+            })
+          : t('sync:pairing.codeGeneratedAndPushedTextOnlyStatus', {
+              summary,
+              defaultValue: `同步已完成并生成加密配对码，内容超出二维码容量，请直接复制下方配对码粘贴接入（${summary}）`,
+            });
         setStatus(pushedMsg);
         showGlobalNotification('success', pushedMsg);
       } else {
         setStatus(
-          t('sync:pairing.qrGeneratedStatus', {
-            summary,
-            defaultValue: `已生成同步二维码（${summary}）`,
-          }),
+          fitsQr
+            ? t('sync:pairing.qrGeneratedStatus', {
+                summary,
+                defaultValue: `已生成同步二维码（${summary}）`,
+              })
+            : t('sync:pairing.codeGeneratedTextOnlyStatus', {
+                summary,
+                defaultValue: `已生成加密配对码，内容超出二维码容量，请直接复制下方配对码粘贴接入（${summary}）`,
+              }),
         );
       }
     });
 
   const handleDownloadQrSvg = () => {
-    if (!code) return;
+    if (!code || !canRenderQr) return;
     try {
       const svgString = renderQrCodeSvgString(code, { size: 480, margin: 4 });
       const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
@@ -1110,17 +1131,40 @@ export function DevicePairingSection({
                   className="flex w-full min-w-0 flex-col items-center justify-center rounded-xl bg-background/70 border border-border/35 p-4 space-y-3 lg:min-w-[300px] lg:max-w-[480px]"
                   data-testid="device-pairing-qr-panel"
                 >
-                  <div
-                    className="max-w-full rounded-xl bg-white p-3 shadow-sm ring-1 ring-black/5"
-                    data-testid="device-pairing-qr-frame"
-                  >
-                    <QrCodeSvg
-                      value={code}
-                      size={code.length > 350 ? 312 : 256}
-                      margin={4}
-                      className="block max-w-full h-auto"
-                    />
-                  </div>
+                  {canRenderQr ? (
+                    <div
+                      className="max-w-full rounded-xl bg-white p-3 shadow-sm ring-1 ring-black/5"
+                      data-testid="device-pairing-qr-frame"
+                    >
+                      <QrCodeSvg
+                        value={code}
+                        size={code.length > 350 ? 312 : 256}
+                        margin={4}
+                        className="block max-w-full h-auto"
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      role="status"
+                      data-testid="device-pairing-qr-overflow-fallback"
+                      className="w-full rounded-xl border border-warning/35 bg-warning/[0.06] px-4 py-3.5 text-left space-y-1.5"
+                    >
+                      <div className="flex items-start gap-2 text-xs font-semibold text-foreground">
+                        <WarningCircle size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden />
+                        <span className="leading-snug">
+                          {t('sync:pairing.qrOverflowTitle', {
+                            defaultValue: '配对内容较多，已切换为文本配对',
+                          })}
+                        </span>
+                      </div>
+                      <p className="pl-6 text-xs text-muted-foreground leading-relaxed">
+                        {t('sync:pairing.qrOverflowDesc', {
+                          defaultValue:
+                            '当前包含的配置较多，无法生成可扫描的二维码。请点击下方「复制配对码」，粘贴到新设备并输入 6 位 PIN 完成接入；如需扫码，可取消勾选「AI 供应商配置与 API 密钥」后重新生成。',
+                        })}
+                      </p>
+                    </div>
+                  )}
                   {generatedPinDisplay && (
                     <div className="text-center space-y-0.5">
                       <div className="text-2xs text-muted-foreground">
@@ -1178,6 +1222,15 @@ export function DevicePairingSection({
                       type="button"
                       variant="outline"
                       size="sm"
+                      disabled={!canRenderQr}
+                      title={
+                        !canRenderQr
+                          ? t('sync:pairing.downloadQrUnavailableTitle', {
+                              defaultValue:
+                                '当前配对码内容较多，无法生成二维码图片，请直接复制下方配对码文本',
+                            })
+                          : undefined
+                      }
                       onClick={handleDownloadQrSvg}
                       data-testid="download-pairing-qr-btn"
                     >
@@ -1196,8 +1249,13 @@ export function DevicePairingSection({
                         })}
                         readOnly
                         value={code}
-                        rows={Math.max(4, Math.ceil(code.length / 34))}
-                        className="mt-1 h-auto max-h-none w-full resize-none overflow-visible whitespace-pre-wrap break-all select-all rounded-lg border border-border/40 bg-background p-2.5 font-mono text-2xs leading-relaxed text-muted-foreground"
+                        rows={canRenderQr ? Math.max(4, Math.ceil(code.length / 34)) : 6}
+                        className={cn(
+                          'mt-1 w-full resize-none whitespace-pre-wrap break-all select-all rounded-lg border border-border/40 bg-background p-2.5 font-mono text-2xs leading-relaxed text-muted-foreground',
+                          canRenderQr
+                            ? 'h-auto max-h-none overflow-visible'
+                            : 'max-h-40 overflow-y-auto',
+                        )}
                       />
                     </label>
                     <div className="flex flex-wrap items-center justify-center gap-1.5">

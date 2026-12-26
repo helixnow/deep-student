@@ -323,6 +323,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       const settings = ctx.reflect.get('settings') as SettingsStore | undefined;
       if (!settings) throw new Error('Settings service unavailable');
       return {
+        openCrypto: () => ctx.secrets.openCrypto(ctx.app.dataDir),
         get: key => settings.get(key),
         save: (key, value) => settings.save(key, value),
         publishCloud: async (raw, credentials) => {
