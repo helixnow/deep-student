@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.33](https://github.com/helixnow/deep-student/compare/v0.20.32...v0.20.33) (2026-12-26)
+
+
+### Bug Fixes
+
+* **chat,workbench,translation,essay:** optimize stream flushes, preserve delayed saves and layouts, and isolate session state ([#689](https://github.com/helixnow/deep-student/issues/689)) ([1ae8b42](https://github.com/helixnow/deep-student/commit/1ae8b42eefe78ffc74d28f5c94a3784c5492fbb8))
+* **chat:** reject conversation snapshots that change during export ([#665](https://github.com/helixnow/deep-student/issues/665)) ([7fde999](https://github.com/helixnow/deep-student/commit/7fde99945216771e65140a6824822212464ba3d4))
+* **electron:** allow loopback dynamic port for bilibili bridge opener URLs ([#662](https://github.com/helixnow/deep-student/issues/662)) ([77be1fa](https://github.com/helixnow/deep-student/commit/77be1fa4e13293c82d0ef82c9b4e42d6ae08f446))
+* **electron:** keep Windows title-bar drags in sync during native input fallback ([#666](https://github.com/helixnow/deep-student/issues/666)) ([4df8fd6](https://github.com/helixnow/deep-student/commit/4df8fd6862040c08d7450d9c2a59a808f8c14ef2))
+* **host,browser:** harden shutdown lifecycle, IPC close bounds, browser session recovery, and Starlark deadlines ([#686](https://github.com/helixnow/deep-student/issues/686)) ([f51a263](https://github.com/helixnow/deep-student/commit/f51a2636531804c61f5bcd18466693e752cb5b97))
+* **llm,mcp:** enforce cancellation, deadlines, and stream cleanup across LLM, MCP, RAG, and translation ([#683](https://github.com/helixnow/deep-student/issues/683)) ([0be92ab](https://github.com/helixnow/deep-student/commit/0be92ab4f8261e62d729d360a058c8e93acce9b0))
+* **media,pdf,learning-hub:** harden Office/EPUB/OCR parsing, PDF anchor jumps, media seeks, and shared folder picker state ([#688](https://github.com/helixnow/deep-student/issues/688)) ([13e5b37](https://github.com/helixnow/deep-student/commit/13e5b3721e7e8225ee20f76d2b12be3991015063))
+* **mobile,essay,recovery,stats:** harden Android file/share handling, essay mobile/landscape usability, and usage source grouping ([#691](https://github.com/helixnow/deep-student/issues/691)) ([7d83b4c](https://github.com/helixnow/deep-student/commit/7d83b4c9b30a2b066f056779a73e8d263247e7cf))
+* **notes:** isolate pending writes and sync updates across note switches ([#668](https://github.com/helixnow/deep-student/issues/668)) ([3bc1a5f](https://github.com/helixnow/deep-student/commit/3bc1a5fa335e5d98c895c08b7c1228c7a8a29ae9))
+* **notes:** keep live split editors registered when a mirror closes ([#669](https://github.com/helixnow/deep-student/issues/669)) ([2d85a03](https://github.com/helixnow/deep-student/commit/2d85a03498c46f5272b11343ac51ed79e32a0073))
+* **storage,sync,files:** harden SQLite upgrade recovery, sync receipts, restore cancellation, and file handle cleanup ([#681](https://github.com/helixnow/deep-student/issues/681)) ([e8b5347](https://github.com/helixnow/deep-student/commit/e8b53474f3c901d15661a541c8e373fd7dd2ef7f))
+* **storage:** release failed operation locks without removing replacement holders ([#664](https://github.com/helixnow/deep-student/issues/664)) ([8dfbfee](https://github.com/helixnow/deep-student/commit/8dfbfee94770e04150263ca8336084a1ab38a290))
+* **study,anki,flashcards:** harden practice grading, APKG history, sprint replay, memory privacy, and available flashcard counts ([#687](https://github.com/helixnow/deep-student/issues/687)) ([851ccc0](https://github.com/helixnow/deep-student/commit/851ccc0fcfe1ee962be80fbe575e6544a3688543))
+* **study:** preserve DOCX math excerpts, subtitle frame alignment, question previews, and essay draft status ([#680](https://github.com/helixnow/deep-student/issues/680)) ([7e047c0](https://github.com/helixnow/deep-student/commit/7e047c05dd6f457277f5d00291d1742ea8576e84))
+* **vfs:** harden index recovery, profile error reporting, and shared SQLite column readers ([#682](https://github.com/helixnow/deep-student/issues/682)) ([6b6a040](https://github.com/helixnow/deep-student/commit/6b6a040ced91ed4fad0d426ac1aef652b9d89088))
+
 ## [0.20.32](https://github.com/helixnow/deep-student/compare/v0.20.31...v0.20.32) (2026-12-26)
 
 
