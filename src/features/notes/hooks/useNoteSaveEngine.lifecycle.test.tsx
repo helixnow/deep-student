@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CrepeEditorApi } from '@/components/crepe';
+import { isContentDirty } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { fullDocumentRecoveryStore } from '../fullDocument';
 import { useNoteSaveEngine } from './useNoteSaveEngine';
 
@@ -21,8 +22,8 @@ function mount(onSave = vi.fn(async (_text: string) => {}), tabKey?: string, nor
   const sourceModeRef = { current: false };
   const dropZoneRef = { current: null };
   const params = { noteId, onSave, initialContent: normalize ? 'A\n' : 'A' };
-  const hook = renderHook((props: typeof params) => useNoteSaveEngine({
-    ...props, editorApi: null, readOnly: false, effectiveReadOnly: false,
+  const hook = renderHook((props: typeof params & { editorApi?: CrepeEditorApi }) => useNoteSaveEngine({
+    ...props, editorApi: props.editorApi ?? null, readOnly: false, effectiveReadOnly: false,
     dirtyRegistryKey: { typeId: 'note', instanceKey: props.noteId },
     hostInstanceId: tabKey ?? 'hub', acrWindowId: windowId, lifecycleApiRef, editorNoteIdRef,
     currentRenderedNoteRef, programmaticUpdateRef, sourceModeRef, dropZoneRef, onCharCountChange: vi.fn(),
@@ -35,10 +36,10 @@ function mount(onSave = vi.fn(async (_text: string) => {}), tabKey?: string, nor
       hook.result.current.handleDocumentChange();
       hook.result.current.handleChange(text);
     }),
-    switchTo: (id: string, save: typeof onSave) => {
+    switchTo: (id: string, save: typeof onSave, editorApi?: CrepeEditorApi) => {
       editorNoteIdRef.current = id;
       currentRenderedNoteRef.current = id;
-      hook.rerender({ noteId: id, initialContent: 'second', onSave: save });
+      hook.rerender({ noteId: id, initialContent: 'second', onSave: save, editorApi });
     },
   };
 }
@@ -156,6 +157,68 @@ describe('note save ownership', () => {
     expect(hook.result.current.contentRef.current).toBe('second edited');
     expect(second.mock.calls).toEqual([['second edited']]);
     expect(hook.onSave).not.toHaveBeenCalled();
+  });
+
+  it.each(['notes:external-updated', 'canvas:content-changed'])(
+    'accepts %s for a clean second note while the first note is still saving',
+    async event => {
+      let finish!: () => void;
+      const save = vi.fn((_text: string) => new Promise<void>(resolve => { finish = resolve; }));
+      const hook = mount(save);
+      hook.edit('first edit');
+      await tick(1500);
+      const second = vi.fn(async (_text: string) => {});
+      const setMarkdown = vi.fn();
+      hook.switchTo('note_2', second, { getMarkdown: () => 'second', setMarkdown } as unknown as CrepeEditorApi);
+      await tick(450);
+      const detail = event === 'notes:external-updated'
+        ? { noteId: 'note_2', content: 'remote edit' }
+        : { noteId: 'note_2', newContent: 'remote edit' };
+      act(() => { window.dispatchEvent(new CustomEvent(event, { detail })); });
+      expect(setMarkdown).toHaveBeenCalledWith('remote edit');
+      expect(hook.result.current.contentRef.current).toBe('remote edit');
+      expect(isContentDirty('note', 'note_2')).toBe(false);
+      expect(hook.result.current.saveStatus).toBe('saved');
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+      await act(async () => { finish(); await hook.result.current.inFlightSaveRef.current; });
+      await act(async () => { await hook.result.current.flushNoteDraft(); });
+      expect(save.mock.calls).toEqual([['first edit']]);
+      expect(second).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the saving indicator and dirty check with the active write across a note switch', async () => {
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    const hook = mount(vi.fn((_text: string) => new Promise<void>(resolve => { finishFirst = resolve; })));
+    hook.edit('first edit');
+    await tick(2000);
+    expect(hook.result.current.saveStatus).toBe('saving');
+    const second = vi.fn((_text: string) => new Promise<void>(resolve => { finishSecond = resolve; }));
+    hook.switchTo('note_2', second);
+    expect(hook.result.current.saveStatus).toBe('saved');
+    expect(isContentDirty('note', 'note_2')).toBe(false);
+    hook.edit('second edit');
+    await tick(1500);
+    expect(second).not.toHaveBeenCalled();
+    expect(isContentDirty('note', 'note_2')).toBe(true);
+    await act(async () => { finishFirst(); });
+    await tick(450);
+    expect(second.mock.calls).toEqual([['second edit']]);
+    expect(hook.result.current.saveStatus).toBe('saving');
+    hook.edit('second');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('notes:external-updated', {
+        detail: { noteId: 'note_2', content: 'remote edit' },
+      }));
+    });
+    expect(hook.result.current.contentRef.current).toBe('second');
+    expect(isContentDirty('note', 'note_2')).toBe(true);
+    await act(async () => { finishSecond(); await hook.result.current.inFlightSaveRef.current; });
+    second.mockResolvedValue(undefined);
+    await tick(1500);
+    expect(second.mock.calls).toEqual([['second edit'], ['second']]);
+    expect(isContentDirty('note', 'note_2')).toBe(false);
   });
 
   it('keeps one recoverable checkpoint for a failed autosave including its previous text', async () => {
