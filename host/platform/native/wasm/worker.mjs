@@ -25,17 +25,8 @@ function serveSync({ port, flag, wasmPath }) {
     let reply;
     try {
       writeFileSync(join(outputDir, 'request.json'), JSON.stringify(request));
-      const stderr = openSync(stderrPath, 'w');
-      let failure;
-      try {
-        module ??= new WebAssembly.Module(readFileSync(wasmPath));
-        const wasi = new WASI({ version: 'preview1', args: ARGS, env: {}, preopens: { '/out': outputDir }, returnOnExit: true, stderr });
-        wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
-      } catch (error) {
-        failure = describe(error);
-      } finally {
-        closeSync(stderr);
-      }
+      module ??= new WebAssembly.Module(readFileSync(wasmPath));
+      const failure = runGuest({ module, stderrPath, preopens: { '/out': outputDir } });
       reply = { stderr: readFileSync(stderrPath, 'utf8'), ...(failure === undefined ? {} : { error: failure }) };
       if (failure === undefined) {
         try {
@@ -74,20 +65,29 @@ function holdAt(wasiImport, { call, nth, gate }) {
   };
 }
 
-async function runOnce() {
-  const stderr = openSync(workerData.stderrPath, 'w');
-  let failure;
+function runGuest({ module, stderrPath, preopens, hold }) {
+  const stderr = openSync(stderrPath, 'w');
   try {
-    const wasi = new WASI({ version: 'preview1', args: ARGS, env: {}, preopens: workerData.preopens, returnOnExit: true, stderr });
+    const wasi = new WASI({ version: 'preview1', args: ARGS, env: {}, preopens, returnOnExit: true, stderr });
     const imports = wasi.getImportObject();
-    if (workerData.hold) imports.wasi_snapshot_preview1 = holdAt(imports.wasi_snapshot_preview1, workerData.hold);
-    const instance = await WebAssembly.instantiate(workerData.module, imports);
-    wasi.start(instance);
+    if (hold) imports.wasi_snapshot_preview1 = holdAt(imports.wasi_snapshot_preview1, hold);
+    const instance = new WebAssembly.Instance(module, imports);
+    try {
+      wasi.start(instance);
+    } finally {
+      // Without a bound memory, fd_close would mask the original startup error.
+      if (instance.exports.memory instanceof WebAssembly.Memory) {
+        // Node assigns preopens after guest stdio. Worker exit alone leaks their host descriptors.
+        Object.keys(preopens).forEach((_, index) => wasi.wasiImport.fd_close(3 + index));
+      }
+    }
   } catch (error) {
-    failure = describe(error);
+    return describe(error);
   } finally { closeSync(stderr); }
-  parentPort.postMessage(failure === undefined ? { ok: true } : { ok: false, error: failure });
 }
 
 if (workerData.sync) serveSync(workerData.sync);
-else await runOnce();
+else {
+  const failure = runGuest(workerData);
+  parentPort.postMessage(failure === undefined ? { ok: true } : { ok: false, error: failure });
+}
