@@ -29,10 +29,32 @@ public class LegacyDataPlugin extends Plugin {
     private final Map<String, File> sources = new LinkedHashMap<>();
     private File cache;
     private String currentToken;
+    private volatile boolean destroyed;
+
+    @Override
+    protected void handleOnDestroy() {
+        destroyed = true;
+        // Capacitor drains immediate plugin tasks after this callback. Finish any active file I/O first.
+        execute(this::discardSnapshot);
+    }
+
+    private void requireActive() throws IOException {
+        if (destroyed) throw new IOException("Legacy snapshot is unavailable");
+    }
+
+    synchronized void createSnapshot(File parent, UUID token) throws IOException {
+        requireActive();
+        File directory = new File(parent, "legacy-upgrade-" + token);
+        if (!directory.mkdir()) throw new IOException("Cannot create legacy database snapshot directory");
+        // Only a directory this instance successfully created belongs to its cleanup path.
+        cache = directory;
+        currentToken = token.toString();
+    }
 
     @PluginMethod
     public synchronized void inspect(PluginCall call) {
         try {
+            requireActive();
             discardSnapshot();
             // The published Tauri Android build resolves its app data directory
             // to ApplicationInfo.dataDir, so its slots are siblings of files/.
@@ -44,9 +66,7 @@ public class LegacyDataPlugin extends Plugin {
             }
             if (slot == null) { call.resolve(new JSObject().put("available", false)); return; }
 
-            currentToken = UUID.randomUUID().toString();
-            cache = new File(getContext().getCacheDir(), "legacy-upgrade-" + currentToken);
-            if (!cache.mkdir()) throw new IOException("Cannot create legacy database snapshot directory");
+            createSnapshot(getContext().getCacheDir(), UUID.randomUUID());
             JSArray descriptors = new JSArray();
             for (String relative : DATABASES) {
                 File db = contained(root, new File(slot, relative));
@@ -68,6 +88,7 @@ public class LegacyDataPlugin extends Plugin {
             if (seed.isFile() && readText(seed).trim().matches("[a-fA-F0-9]{64}")) {
                 addTree(root, secure, ".secure", "root", descriptors);
             }
+            requireActive();
             call.resolve(new JSObject().put("available", true).put("slot", slot.getName())
                 .put("token", currentToken).put("files", descriptors));
         } catch (Exception e) {
@@ -109,10 +130,12 @@ public class LegacyDataPlugin extends Plugin {
     }
 
     private void requireToken(PluginCall call) throws IOException {
+        requireActive();
         if (currentToken == null || !currentToken.equals(call.getString("token"))) throw new IOException("Legacy snapshot is unavailable");
     }
 
     private void addDatabase(File root, File original, String name, String kind, JSArray entries) throws IOException {
+        requireActive();
         File snapshot = new File(cache, sources.size() + ".db");
         copy(original, snapshot);
         File wal = contained(root, new File(original.getPath() + "-wal"));
@@ -132,6 +155,7 @@ public class LegacyDataPlugin extends Plugin {
     }
 
     private void addTree(File root, File path, String name, String kind, JSArray entries) throws IOException {
+        requireActive();
         File source = contained(root, path);
         if (source.isFile() && isAppleDouble(source)) return;
         if (source.isDirectory()) {
@@ -179,10 +203,13 @@ public class LegacyDataPlugin extends Plugin {
         return hasA ? a : null;
     }
 
-    private static void copy(File source, File output) throws IOException {
+    private void copy(File source, File output) throws IOException {
         try (FileInputStream in = new FileInputStream(source); FileOutputStream out = new FileOutputStream(output)) {
             byte[] bytes = new byte[128 * 1024];
-            for (int count; (count = in.read(bytes)) != -1;) out.write(bytes, 0, count);
+            for (int count; (count = in.read(bytes)) != -1;) {
+                requireActive();
+                out.write(bytes, 0, count);
+            }
         }
     }
 
@@ -195,7 +222,7 @@ public class LegacyDataPlugin extends Plugin {
         }
     }
 
-    private void discardSnapshot() {
+    private synchronized void discardSnapshot() {
         sources.clear();
         currentToken = null;
         if (cache == null) return;
