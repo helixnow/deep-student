@@ -4,17 +4,31 @@ import { AsyncSemaphore, type AcquireOptions } from '../../../platform/concurren
 /** Minimal `tokio::sync::watch` channel of booleans. */
 export class BoolWatch {
   private current: boolean;
-  private waiters: Array<() => void> = [];
+  private readonly waiters = new Set<() => void>();
   constructor(initial = false) { this.current = initial; }
   get value(): boolean { return this.current; }
   send(value: boolean): void {
     this.current = value;
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const wake of waiters) wake();
+    for (const wake of this.waiters) wake();
   }
   changed(): Promise<void> {
-    return new Promise((resolve) => { this.waiters.push(resolve); });
+    return new Promise((resolve) => {
+      const wake = () => { this.waiters.delete(wake); resolve(); };
+      this.waiters.add(wake);
+    });
+  }
+
+  /** Stop waiting for a non-cancellable operation when signalled. Detach the
+   * waiter on either outcome so finished pages don't accumulate listeners. */
+  async untilTrue<T>(operation: Promise<T>): Promise<T | undefined> {
+    let wake!: () => void;
+    const cancelled = new Promise<undefined>((resolve) => {
+      wake = () => { if (this.current) resolve(undefined); };
+      this.waiters.add(wake);
+      wake();
+    });
+    try { return await Promise.race([operation, cancelled]); }
+    finally { this.waiters.delete(wake); }
   }
 }
 
@@ -105,8 +119,8 @@ export class OcrTaskSet {
           log.error(`[PdfOcrService] OCR task panicked: ${messageOf(result.error)}`);
         }
       }
-      // The caller marks in-flight bodies aborted before this drain. Completed errors survive
-      // abort_all; cancelled tasks don't log a panic or wait for the external OCR provider.
+      // Page tasks observe the session watch directly. Retain prior errors on
+      // cancellation without waiting for outstanding work.
       if (cancelled || this.running.size === 0) return;
       await Promise.race(this.running);
     }
