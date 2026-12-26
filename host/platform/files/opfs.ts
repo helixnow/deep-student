@@ -507,6 +507,41 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     }
   }
 
+  function writeStream(sah: OpfsSyncAccessHandle, path: string, position: number, atomic?: {
+    publish(size: number): Promise<void>;
+    discard(): Promise<boolean>;
+  }): WritableStream<Uint8Array> {
+    const discard = async () => {
+      sah.close();
+      await atomic?.discard();
+    };
+    return new WritableStream<Uint8Array>({
+      async write(chunk) {
+        try {
+          position = writeAll(sah, chunk, position);
+        } catch (error) {
+          // An errored WritableStream will not invoke the sink's abort().
+          await discard();
+          throw toFileError('openWrite', path, error, 'file');
+        }
+      },
+      async close() {
+        try {
+          try {
+            sah.flush();
+          } finally {
+            sah.close();
+          }
+          await atomic?.publish(position);
+        } catch (error) {
+          await atomic?.discard();
+          throw toFileError('openWrite', path, error, 'file');
+        }
+      },
+      abort: discard,
+    });
+  }
+
   function isRootPath(target: Target): boolean {
     if (target.boundary !== null && samePath(target.parsed, target.boundary, flavor)) return true;
     return roots.some((entry) => samePath(target.parsed, entry.parsed, flavor));
@@ -691,30 +726,12 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
             await removeQuietly(parent, tempName);
             throw toFileError('openWrite', target.input, error, 'file');
           }
-          let position = 0;
-          return new WritableStream<Uint8Array>({
-            write(chunk) {
-              try {
-                position = writeAll(sah, chunk, position);
-              } catch (error) {
-                throw toFileError('openWrite', target.input, error, 'file');
-              }
+          return writeStream(sah, target.input, 0, {
+            async publish(size) {
+              if ((await temp.getFile()).size !== size) throw new Error('Incomplete OPFS write');
+              await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, 'openWrite', target.input);
             },
-            async close() {
-              try {
-                sah.flush();
-                sah.close();
-                if ((await temp.getFile()).size !== position) throw new Error('Incomplete OPFS write');
-                await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, 'openWrite', target.input);
-              } catch (error) {
-                await removeQuietly(parent, tempName);
-                throw toFileError('openWrite', target.input, error, 'file');
-              }
-            },
-            async abort() {
-              sah.close();
-              await removeQuietly(parent, tempName);
-            },
+            discard: () => removeQuietly(parent, tempName),
           });
         }
         const { sah } = await writableFile(target, 'openWrite', createParents, mode === 'exclusive');
@@ -729,27 +746,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
           sah.close();
           throw toFileError('openWrite', target.input, error, 'file');
         }
-        return new WritableStream<Uint8Array>({
-          write(chunk) {
-            try {
-              position = writeAll(sah, chunk, position);
-            } catch (error) {
-              throw toFileError('openWrite', target.input, error, 'file');
-            }
-          },
-          close() {
-            try {
-              sah.flush();
-            } catch (error) {
-              throw toFileError('openWrite', target.input, error, 'file');
-            } finally {
-              sah.close();
-            }
-          },
-          abort() {
-            sah.close();
-          },
-        });
+        return writeStream(sah, target.input, position);
       },
 
       async openFile(path, options = {}) {

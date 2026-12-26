@@ -23,6 +23,21 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+it.each(['openRead', 'openFile'] as const)('closes the handle when %s cannot stat the opened file', async (operation) => {
+  const target = join(root, 'in.txt');
+  await writeFile(target, 'original');
+  handle = await open(target, 'r');
+  const failure = Object.assign(new Error('stat failed'), { code: 'EIO' });
+  vi.spyOn(handle, 'stat').mockRejectedValueOnce(failure);
+  vi.mocked(open).mockResolvedValueOnce(handle);
+
+  const scope = createNodeFiles({ roots: [{ name: 'appData', path: root }] }).scope(root);
+  await expect(scope[operation]('in.txt')).rejects.toMatchObject({
+    kind: 'Other', operation, path: 'in.txt', osCode: 'EIO', cause: failure,
+  });
+  expect(handle.fd).toBe(-1);
+});
+
 it.each(['overwrite', 'append', 'exclusive', 'atomic'] as const)('closes a failed %s write stream, including when piped', async (mode) => {
   const target = join(root, 'out.txt');
   if (mode === 'atomic') await writeFile(target, 'original');

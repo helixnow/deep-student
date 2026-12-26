@@ -948,7 +948,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     setCurrentJobOperation(op);
   }, []);
 
-  // File pickers and disk checks precede the host job. Reserve the controls
+  // File pickers and read-only checks precede the host job. Reserve the controls
   // now, but never start a job from an obsolete picker or a closed dashboard.
   const runBackupPreflight = useCallback(async <T,>(prepare: () => Promise<T>) => {
     if (pendingPreflight.current || currentJobOperationRef.current) return null;
@@ -957,7 +957,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     setBackupProgress(null);
     setIsBackupRunning(true);
     try {
-      // The disk probe itself cannot be interrupted over IPC. Release the UI
+      // A running IPC probe cannot be interrupted. Release the UI
       // on dismissal and discard its eventual reply before any write starts.
       const cancelled = new Promise<null>(resolve => {
         token.signal.addEventListener('abort', () => resolve(null), { once: true });
@@ -996,10 +996,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     setRestoreBlockedNotice(message);
     setRestoreBlockedSeq((n) => n + 1);
   }, []);
-  const [restoreSyncStatus, setRestoreSyncStatus] = useState<SyncStatusResponse | null>(null);
-  const [restoreSyncStatusLoaded, setRestoreSyncStatusLoaded] = useState(false);
-  const [restoreSyncStatusError, setRestoreSyncStatusError] = useState(false);
-  const [restoreSyncChecking, setRestoreSyncChecking] = useState(false);
+  const [restoreSyncResult, setRestoreSyncResult] = useState<{
+    status: SyncStatusResponse | null;
+    error: boolean;
+  } | null>(null);
   const restoreSyncCheckGen = useRef(0);
   const [recoveryPendingOverwriteAck, setRecoveryPendingOverwriteAck] = useState(false);
   const [importPendingOverwriteAck, setImportPendingOverwriteAck] = useState(false);
@@ -1071,6 +1071,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   const cancelManagedReview = useCallback((options?: { restoreFocus?: boolean }) => {
     const current = pendingManagedReviewRef.current;
+    if (current) pendingPreflight.current?.abort();
     if (options?.restoreFocus) {
       if (current?.returnFocusBackupId) {
         pendingManagedReviewReturnFocusRef.current = {
@@ -1098,54 +1099,42 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   useEffect(() => () => {
     managedReviewGenRef.current += 1;
+    restoreSyncCheckGen.current += 1;
     backupListRestoreOpenerRef.current = null;
     pendingManagedReviewReturnFocusRef.current = null;
   }, []);
 
-  const recheckRestoreSyncGuard = useCallback(async () => {
+  const recheckRestoreSyncGuard = useCallback(async (generation?: number) => {
     const gen = ++restoreSyncCheckGen.current;
-    setRestoreSyncChecking(true);
-    try {
-      const status = await DataGovernanceApi.getSyncStatus();
-      if (gen === restoreSyncCheckGen.current) {
-        setRestoreSyncStatus(status ?? null);
-        setRestoreSyncStatusLoaded(true);
-        setRestoreSyncStatusError(false);
-        setRestoreSyncChecking(false);
+    setRestoreSyncResult(null);
+    const read = async () => {
+      try {
+        const status = await DataGovernanceApi.getSyncStatus();
+        return { status: status ?? null, error: false };
+      } catch {
+        return { status: null, error: true };
       }
-      return { status: status ?? null, error: false };
-    } catch {
-      if (gen === restoreSyncCheckGen.current) {
-        setRestoreSyncStatus(null);
-        setRestoreSyncStatusLoaded(true);
-        setRestoreSyncStatusError(true);
-        setRestoreSyncChecking(false);
-      }
-      return { status: null, error: true };
-    }
-  }, []);
+    };
+    // Only explicit confirmations reserve the job controls. Never let an
+    // abandoned read update the next dialog or authorize a restore.
+    const result = generation === undefined ? await read() : await runBackupPreflight(read);
+    if (!result || gen !== restoreSyncCheckGen.current ||
+        (generation !== undefined && generation !== managedReviewGenRef.current)) return null;
+    setRestoreSyncResult(result);
+    return result;
+  }, [runBackupPreflight]);
 
   const syncStrategyUnavailable = useGlobalSyncStore(isSyncStrategyUnavailable);
   const restoreSyncGuard = React.useMemo(
     () => evaluateRestoreSyncGuard({
-      checking: restoreSyncChecking,
       isSyncing: globalSyncing || isSyncRunning,
       strategyUnavailable: syncStrategyUnavailable,
       syncProgress,
-      syncStatus: restoreSyncStatus,
-      syncStatusLoaded: restoreSyncStatusLoaded,
-      syncStatusError: restoreSyncStatusError,
+      syncStatus: restoreSyncResult?.status,
+      syncStatusLoaded: restoreSyncResult !== null,
+      syncStatusError: restoreSyncResult?.error,
     }),
-    [
-      restoreSyncChecking,
-      globalSyncing,
-      isSyncRunning,
-      syncStrategyUnavailable,
-      syncProgress,
-      restoreSyncStatus,
-      restoreSyncStatusLoaded,
-      restoreSyncStatusError,
-    ],
+    [restoreSyncResult, globalSyncing, isSyncRunning, syncStrategyUnavailable, syncProgress],
   );
 
   useEffect(() => {
@@ -2241,6 +2230,54 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
   }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, stopTabLoading]);
 
+  const confirmRestoreSync = useCallback(async (generation: number, allowPendingOverwrite: boolean) => {
+    const preStore = useGlobalSyncStore.getState();
+    if (preStore.isSyncing || isSyncRunning) {
+      showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
+      return false;
+    }
+    if (hasLiveManagedSyncPending(preStore.progress)) {
+      const msg = t('data:governance.restore_blocked_managed_sync_pending');
+      setRestoreBlockedNotice(msg);
+      showGlobalNotification('warning', msg);
+      return false;
+    }
+    if (isSyncStrategyUnavailable(preStore)) {
+      showGlobalNotification('warning', t('data:governance.restore_guard_status_unknown'));
+      return false;
+    }
+
+    const freshSync = await recheckRestoreSyncGuard(generation);
+    if (!freshSync) return false;
+    const afterSyncStore = useGlobalSyncStore.getState();
+    const liveGuard = evaluateRestoreSyncGuard({
+      checking: false,
+      isSyncing: afterSyncStore.isSyncing || isSyncRunning,
+      strategyUnavailable: isSyncStrategyUnavailable(afterSyncStore),
+      syncProgress: afterSyncStore.progress,
+      syncStatus: freshSync.status,
+      syncStatusLoaded: true,
+      syncStatusError: freshSync.error,
+    });
+    if (!canConfirmRestoreWithGuard(liveGuard, allowPendingOverwrite)) {
+      setRecoveryPendingOverwriteAck(false);
+      setImportPendingOverwriteAck(false);
+      const warnText = liveGuard.kind === 'managed_pending'
+        ? t('data:governance.restore_blocked_managed_sync_pending')
+        : liveGuard.kind === 'syncing'
+          ? t('data:governance.restore_guard_syncing')
+          : liveGuard.kind === 'status_unknown'
+            ? t('data:governance.restore_guard_status_unknown')
+            : liveGuard.kind === 'pending_changes' && liveGuard.pendingCount > 0
+              ? t('data:governance.restore_guard_pending_changes', { count: liveGuard.pendingCount })
+              : t('data:governance.restore_guard_pending_changes_unknown_count');
+      if (liveGuard.kind === 'managed_pending') setRestoreBlockedNotice(warnText);
+      showGlobalNotification('warning', warnText);
+      return false;
+    }
+    return true;
+  }, [isSyncRunning, recheckRestoreSyncGuard, t]);
+
   // 恢复备份（异步，含同步状态防误覆盖预检、磁盘空间预检查与桌面受管记录二次核对）
   const restoreBackup = useCallback(async (
     backupId: string,
@@ -2256,18 +2293,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       showGlobalNotification('warning', t('data:governance.backup_already_running'));
       return false;
     }
-    const preStore = useGlobalSyncStore.getState();
-    if (preStore.isSyncing || isSyncRunning) {
-      showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
-      return false;
-    }
-    if (hasLiveManagedSyncPending(preStore.progress)) {
-      const msg = t('data:governance.restore_blocked_managed_sync_pending');
-      setRestoreBlockedNotice(msg);
-      showGlobalNotification('warning', msg);
-      return false;
-    }
-
     const selectedBackup = backups.find((backup) => backup.path === backupId);
     const verification = verificationStatusMap[backupId];
     if (!selectedBackup || backupListError) {
@@ -2284,33 +2309,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       return false;
     }
 
-    const freshSync = await recheckRestoreSyncGuard();
-    if (reviewGen !== managedReviewGenRef.current) return false;
-    const afterSyncStore = useGlobalSyncStore.getState();
-    const liveGuard = evaluateRestoreSyncGuard({
-      checking: false,
-      isSyncing: afterSyncStore.isSyncing || isSyncRunning,
-      strategyUnavailable: isSyncStrategyUnavailable(afterSyncStore),
-      syncProgress: afterSyncStore.progress,
-      syncStatus: freshSync.status,
-      syncStatusLoaded: true,
-      syncStatusError: freshSync.error,
-    });
-    if (!canConfirmRestoreWithGuard(liveGuard, options?.allowPendingOverwrite === true)) {
-      setRecoveryPendingOverwriteAck(false);
-      setImportPendingOverwriteAck(false);
-      const warnText = liveGuard.kind === 'managed_pending'
-        ? t('data:governance.restore_blocked_managed_sync_pending')
-        : liveGuard.kind === 'syncing'
-          ? t('data:governance.restore_guard_syncing')
-          : liveGuard.kind === 'status_unknown'
-            ? t('data:governance.restore_guard_status_unknown')
-            : liveGuard.kind === 'pending_changes' && liveGuard.pendingCount > 0
-              ? t('data:governance.restore_guard_pending_changes', { count: liveGuard.pendingCount })
-              : t('data:governance.restore_guard_pending_changes_unknown_count');
-      showGlobalNotification('warning', warnText);
-      return false;
-    }
+    if (!await confirmRestoreSync(reviewGen, options?.allowPendingOverwrite === true)) return false;
 
     // Task 1: 恢复前磁盘空间与桌面受管记录检查
     setRestoreBlockedNotice(null);
@@ -2432,7 +2431,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     backupListError,
     verificationStatusMap,
     runBackupPreflight,
-    recheckRestoreSyncGuard,
+    confirmRestoreSync,
     importedBackupNames,
     recoverySnapshotAriaLabels,
     isNativeMobile,
@@ -2441,7 +2440,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     describeBackupError,
     t,
     isBackupRunning,
-    isSyncRunning,
     startTabLoading,
     stopTabLoading,
   ]);
@@ -2459,58 +2457,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     // Single-use review token: consume immediately and capture confirmGen so any
     // cancel, entry switch, target change, or unmount during the async recheck aborts.
     const confirmGen = ++managedReviewGenRef.current;
-    pendingManagedReviewReturnFocusRef.current = null;
-    backupListRestoreOpenerRef.current = null;
-    pendingManagedReviewRef.current = null;
-    setPendingManagedReview(null);
-    setManagedReviewAckChecked(false);
-
-    const preStore = useGlobalSyncStore.getState();
-    if (preStore.isSyncing || isSyncRunning) {
-      showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
-      return;
-    }
-    if (hasLiveManagedSyncPending(preStore.progress)) {
-      const msg = t('data:governance.restore_blocked_managed_sync_pending');
-      setRestoreBlockedNotice(msg);
-      showGlobalNotification('warning', msg);
-      return;
-    }
-    if (isSyncStrategyUnavailable(preStore)) {
-      showGlobalNotification('warning', t('data:governance.restore_guard_status_unknown'));
-      return;
-    }
-
-    const freshSync = await recheckRestoreSyncGuard();
-    if (confirmGen !== managedReviewGenRef.current) {
-      return;
-    }
-    const afterSyncStore = useGlobalSyncStore.getState();
-    const liveGuard = evaluateRestoreSyncGuard({
-      checking: false,
-      isSyncing: afterSyncStore.isSyncing || isSyncRunning,
-      strategyUnavailable: isSyncStrategyUnavailable(afterSyncStore),
-      syncProgress: afterSyncStore.progress,
-      syncStatus: freshSync.status,
-      syncStatusLoaded: true,
-      syncStatusError: freshSync.error,
-    });
-    if (!canConfirmRestoreWithGuard(liveGuard, review.allowPendingOverwrite)) {
-      const warnText = liveGuard.kind === 'managed_pending'
-        ? t('data:governance.restore_blocked_managed_sync_pending')
-        : liveGuard.kind === 'syncing'
-          ? t('data:governance.restore_guard_syncing')
-          : liveGuard.kind === 'status_unknown'
-            ? t('data:governance.restore_guard_status_unknown')
-            : liveGuard.kind === 'pending_changes' && liveGuard.pendingCount > 0
-              ? t('data:governance.restore_guard_pending_changes', { count: liveGuard.pendingCount })
-              : t('data:governance.restore_guard_pending_changes_unknown_count');
-      if (liveGuard.kind === 'managed_pending') {
-        setRestoreBlockedNotice(warnText);
-      }
-      showGlobalNotification('warning', warnText);
-      return;
-    }
+    const confirmed = await confirmRestoreSync(confirmGen, review.allowPendingOverwrite);
+    if (confirmGen !== managedReviewGenRef.current) return;
+    cancelManagedReview();
+    if (!confirmed) return;
 
     const current = latestBackups.current?.find((item) => item.path === review.backupId);
     const verification = verificationStatusMap[review.backupId];
@@ -2538,8 +2488,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     pendingManagedReview,
     managedReviewAckChecked,
     isBackupRunning,
-    isSyncRunning,
-    recheckRestoreSyncGuard,
+    confirmRestoreSync,
+    cancelManagedReview,
     verificationStatusMap,
     backupListError,
     startTabLoading,

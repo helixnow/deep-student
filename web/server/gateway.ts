@@ -19,7 +19,7 @@ import {
 import { mkdir, rm, stat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { basename, extname, join, resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
@@ -67,6 +67,7 @@ import {
   BROWSER_SURFACE_RECONNECTED_EVENT,
   WebBrowserBridge,
 } from './browser-bridge.ts';
+import { prepareWebFileName } from './file-names.ts';
 import type { WebSocketConnection } from './ws.ts';
 
 const DEFAULT_MAX_STAGE_UPLOAD_BYTES = 200 * 1024 * 1024;
@@ -226,28 +227,8 @@ interface ConnectedTab {
 
 interface PreparedExport {
   path: string;
-  fileName: string;
+  contentDisposition: string;
   expiresAt: number;
-}
-
-function sanitizeUploadFileName(rawName: string): string {
-  const sanitized = Array.from(basename(rawName.trim().replace(/\\/g, '/')), (ch) => {
-    const code = ch.charCodeAt(0);
-    if (code <= 0x1f || code === 0x7f || '<>:"|?*'.includes(ch)) return '_';
-    return ch;
-  }).join('');
-  const base = sanitized.replace(/[. ]+$/, '');
-  if (!base || base === '.' || base === '..') return 'file.bin';
-  // 文件系统按 UTF-8 字节限制单个文件名，不能按 JS UTF-16 字符数截断。
-  const suffix = extname(base);
-  const extension = Buffer.byteLength(suffix, 'utf8') < 200 ? suffix : '';
-  let result = '';
-  const stem = extension ? base.slice(0, -extension.length) : base;
-  for (const char of stem) {
-    if (Buffer.byteLength(result + char + extension, 'utf8') > 200) break;
-    result += char;
-  }
-  return result + extension;
 }
 
 function createPurePathPlugin(): BuiltinPlugin {
@@ -1613,7 +1594,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
     },
 
     async handleStageUpload(fileName: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
-      const safeName = sanitizeUploadFileName(fileName);
+      const { fileName: safeName } = prepareWebFileName(fileName);
       const slotDir = join(stagingRoot, randomUUID());
       await mkdir(slotDir, { recursive: true });
       const destPath = join(slotDir, safeName);
@@ -1708,22 +1689,22 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         }
       }
       const rawDefault = typeof parsed.defaultPath === 'string' ? parsed.defaultPath : 'export.bin';
-      const safeName = sanitizeUploadFileName(rawDefault);
+      const { fileName, contentDisposition } = prepareWebFileName(rawDefault);
       const exportId = randomUUID();
       const slotDir = join(exportsRoot, exportId);
       await mkdir(slotDir, { recursive: true });
-      const targetPath = join(slotDir, safeName);
+      const targetPath = join(slotDir, fileName);
 
       fsRuntime.allowFile(targetPath);
       assetScope.allowFile(targetPath);
       preparedExports.set(exportId, {
         path: targetPath,
-        fileName: safeName,
+        contentDisposition,
         expiresAt: Date.now() + EXPORT_TTL_MS,
       });
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ path: targetPath, exportId, fileName: safeName }));
+      res.end(JSON.stringify({ path: targetPath, exportId, fileName }));
     },
 
     async handleDownloadExport(exportId: string, res: ServerResponse): Promise<void> {
@@ -1755,15 +1736,10 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         return;
       }
 
-      const asciiName = entry.fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
-      const extension = extname(asciiName);
-      const stem = asciiName.slice(0, asciiName.length - extension.length).replace(/_+/g, '_').replace(/^_|_$/g, '');
-      const asciiFallback = `${/[a-z0-9]/i.test(stem) ? stem : 'deep-student-export'}${extension}`;
-      const encodedName = encodeURIComponent(entry.fileName).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(info.size),
-        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`,
+        'Content-Disposition': entry.contentDisposition,
         'Cache-Control': 'no-store',
       });
       await pipeline(createReadStream(entry.path), res).catch(() => undefined);

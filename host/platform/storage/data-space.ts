@@ -6,7 +6,7 @@ import type { CryptoPublication } from '../secrets/api.ts';
 import { assertDataSpaceRoot, CORE_DATABASES, coreDatabasePath, DataSpace, dirHasData, existingCoreFiles, legacyRootEntryNames, slotFromName, type SlotName, type RestoreCutoverLease } from './locations.ts';
 import { atomicWriteBytes, atomicWriteJson, copyPathDurable, errorText, isDirectory, isFile, movePathPreserving, pathsEqual, readJson, removeFileIfExists, removePath, renameSyncWithRetry, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
-import { isValidSqliteDatabase } from './repository/data-space.ts';
+import { checkSqliteDatabase, type DatabaseCheck } from './repository/data-space.ts';
 import { calculateFileHash } from './backup-common.ts';
 import { shouldPurgeOnStart } from './startup-cleanup.ts';
 import { rustTrim } from '../util/portable.ts';
@@ -131,7 +131,9 @@ export class DataSpaceManager extends DataSpace {
         throw new Error(`目标数据槽 ${active} 未找到核心数据库，请检查数据目录后重启`);
       }
       if (lease) this.checkRestoreSelection(active, current, lease, switching);
-      this.checkCoreFiles(active, switching || Boolean(lease));
+      // A verified restore must match the original snapshot until pending is consumed.
+      const activation = switching && lease?.core_sha256 ? 'readonly' : 'activate';
+      this.checkCoreFiles(active, switching || lease ? activation : 'presence');
     }
     if (state.pending !== null) {
       state.active = active;
@@ -168,10 +170,9 @@ export class DataSpaceManager extends DataSpace {
       }
     }
   }
-  private checkCoreFiles(slot: SlotName, verify: boolean): void {
+  private checkCoreFiles(slot: SlotName, policy: DatabaseCheck): void {
     for (const file of existingCoreFiles(this.slotDir(slot))) {
-      const meta = fs.lstatSync(file);
-      if (!meta.isFile() || meta.size === 0 || (verify && !isValidSqliteDatabase(file))) {
+      if (!checkSqliteDatabase(file, policy)) {
         throw new Error(`数据槽 ${slot} 的核心数据库 ${path.basename(file)} 为空或未通过检查，请保留原文件并检查数据目录后重试`);
       }
     }
@@ -234,7 +235,7 @@ export class DataSpaceManager extends DataSpace {
     if (!dirHasData(dir)) throw new Error(`目标插槽 ${target} 目录为空，没有可用数据，无法切换`);
     const state = this.readState();
     if (state.restore_cutover_pending) throw new Error('已有待激活的恢复，请先重启应用');
-    this.checkCoreFiles(target, true);
+    this.checkCoreFiles(target, { previewDir: path.join(this.baseDir, 'recovery') });
     state.pending = target; this.writeState(state);
   }
   markRestoreCutoverPending(target: SlotName, backupId: string, coreHashes?: Readonly<Record<string, string>>): void {
@@ -243,7 +244,7 @@ export class DataSpaceManager extends DataSpace {
     const state = this.readState(), lease = state.restore_cutover_pending;
     if (lease && (lease.target_slot !== target || lease.backup_id !== backupId)) throw new Error(`已有恢复维护租约: backup=${lease.backup_id}, target=${lease.target_slot}`);
     if (lease) return;
-    this.checkCoreFiles(target, false);
+    this.checkCoreFiles(target, 'presence');
     state.pending = target;
     state.restore_cutover_pending = {
       target_slot: target, backup_id: backupId, created_at: utcNow(), activation_committed: false, core_sha256: coreHashes,
