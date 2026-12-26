@@ -51,6 +51,7 @@ async function setup(activated = false, installBackup = true) {
   const dataSpace = new DataSpaceManager(root, secrets.publication);
   mkdirSync(dataSpace.slotDir('slotA'), { recursive: true });
   mkdirSync(dataSpace.slotDir('slotB'), { recursive: true });
+  dataSpace.writeState({ active: 'slotA', pending: null });
   if (activated) {
     // 模拟 F3 已在启动迁移前完成 pending-slot 切换；读取 storage.locations 前固定活动槽。
     createDatabaseFile(join(dataSpace.slotDir('slotB'), 'chat_v2.db'));
