@@ -454,12 +454,12 @@ export class CodexAuthManager {
     return decodeTokenResponse(body);
   }
   request(url: string, method: string, headers: Record<string, string>, body: string | undefined, stage: string, signal?: AbortSignal): Promise<CodexHttpResponse> {
+    if (signal?.aborted) return Promise.reject(new CodexAuthError('Cancelled'));
     const controller = new AbortController();
-    const abort = (): void => controller.abort();
+    const abort = (): void => { settle(); controller.abort(); };
     const timer = setTimeout(abort, 60000);
-    const external = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', external); };
-    signal?.addEventListener('abort', external, { once: true });
-    const settle = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', external); };
+    const settle = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
+    signal?.addEventListener('abort', abort, { once: true });
     return this._fetch(url, { method, headers, body: body ?? null, signal: controller.signal, redirect: 'manual' }).then(response => ({
       status: response.status,
       headers: response.headers,
@@ -467,7 +467,7 @@ export class CodexAuthManager {
         try { return await readResponseBody(response, controller, stage); }
         finally { settle(); }
       },
-      discard: () => { settle(); controller.abort(); },
+      discard: abort,
     }), () => { settle(); throw new CodexAuthError('Network', { stage }); });
   }
   dispose(): void { this._state.activeAttempt?.cancel.abort(); }
