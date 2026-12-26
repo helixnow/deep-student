@@ -87,6 +87,18 @@ describe('folder_repo.rs', { timeout: 120_000 }, () => {
     expect(retrieved!.icon).toBe('📁');
   });
 
+  it('keeps nullable folder fields absent and enforces the signed sort order range', () => {
+    const folder = newFolder('Column checks');
+    repo().createFolder(db, folder);
+    const saved = repo().getFolder(db, folder.id);
+    expect(saved).not.toBeNull();
+    expect(saved).not.toHaveProperty('parentId');
+    db.run('UPDATE folders SET sort_order = 2147483648 WHERE id = ?1', [folder.id]);
+    expect(() => repo().getFolder(db, folder.id)).toThrow(expect.objectContaining({
+      code: 'VFS_STORAGE', message: 'Database error: Invalid column type Integer at index: 7, name: sort_order',
+    }));
+  });
+
   it('test_nested_folders_recursive', () => {
     const rootFolder = newFolder('根目录');
     repo().createFolder(db, rootFolder);

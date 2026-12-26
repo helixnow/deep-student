@@ -66,6 +66,17 @@ describe('textbook_repo.rs', { timeout: 120_000 }, () => {
     expect(textbook.status).toBe('active');
   });
 
+  it('omits a malformed textbook page count while the file reader reports its column', () => {
+    const { id } = textbooks().createTextbook(db, 'sha_columns', 'columns.pdf', 1024, null, null);
+    db.run("UPDATE files SET page_count = 'invalid' WHERE id = ?1", [id]);
+    const textbook = textbooks().getTextbook(db, id);
+    expect(textbook).toMatchObject({ id, size: 1024 });
+    expect(textbook).not.toHaveProperty('pageCount');
+    expect(() => host.ctx.vfsRepo.files.getFile(db, id)).toThrow(expect.objectContaining({
+      code: 'VFS_STORAGE', message: 'Database error: Invalid column type Text at index: 7, name: page_count',
+    }));
+  });
+
   it('test_textbook_dedup_by_sha256', () => {
     const first = textbooks().createTextbook(db, 'sha256_same', '教材1.pdf', 1024, null, null);
     const second = textbooks().createTextbook(db, 'sha256_same', '教材2.pdf', 2048, null, null);
