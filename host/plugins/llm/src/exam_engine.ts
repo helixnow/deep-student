@@ -206,7 +206,7 @@ const pendingReceives = new WeakMap<OcrResultChannel, Promise<OcrRequestResult |
 export class LocalOcrRequests {
   private readonly completions: OcrRequestResult[] = [];
   private readonly inFlight = new Set<number>();
-  private readonly listeners: (() => void)[] = [];
+  private readonly listeners = new Set<() => void>();
   private sequence = 0;
 
   add(idx: number, request: Promise<string>): void {
@@ -226,7 +226,7 @@ export class LocalOcrRequests {
 
   private finish(result: OcrRequestResult): void {
     this.completions.push(result);
-    for (const listener of this.listeners.splice(0)) listener();
+    for (const listener of this.listeners) listener();
   }
 
   isEmpty(): boolean {
@@ -237,11 +237,12 @@ export class LocalOcrRequests {
     return this.completions.shift() ?? null;
   }
 
-  /** 等待下一次本地请求完成（供 nextOcrResult 与后台通道并发等待）。 */
-  changed(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      this.listeners.push(resolve);
-    });
+  /** 每次选择独立订阅，远端先返回时也要解除本地等待。 */
+  waitForChange(): { changed: Promise<void>; release: () => void } {
+    let listener!: () => void;
+    const changed = new Promise<void>(resolve => { listener = resolve; });
+    this.listeners.add(listener);
+    return { changed, release: () => this.listeners.delete(listener) };
   }
 }
 
@@ -259,21 +260,17 @@ export async function nextOcrResult(
     if (buffered !== null) return buffered;
     let remote = pendingReceives.get(channel);
     if (remote === undefined) { remote = channel.next(); pendingReceives.set(channel, remote); }
-    if (localRequests.isEmpty()) {
-      const result = await remote;
-      pendingReceives.delete(channel);
-      return result;
-    }
 
-    const changed = localRequests.changed();
-    const winner = await Promise.race([
-      changed.then(() => ({ source: 'local' as const })),
-      remote.then((result) => ({ source: 'remote' as const, result })),
-    ]);
-    if (winner.source === 'local') continue;
-    pendingReceives.delete(channel);
-    if (winner.result !== null) return winner.result;
-    // 后台通道关闭：等待本地请求完成，而不是返回 None 提前结束。
-    await changed;
+    // 渐进对冲可能在等待远端期间加入本地请求，通道关闭时才判断是否还有本地工作。
+    const { changed, release } = localRequests.waitForChange();
+    try {
+      const result = await Promise.race([changed, remote]);
+      if (result === undefined) continue;
+      pendingReceives.delete(channel);
+      if (result !== null || localRequests.isEmpty()) return result;
+      await changed;
+    } finally {
+      release();
+    }
   }
 }
