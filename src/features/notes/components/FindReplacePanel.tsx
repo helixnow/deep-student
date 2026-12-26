@@ -466,7 +466,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   const replaceDisabled = readOnly || isClosing || busy || !findText || regexInvalid || matchCount === 0;
 
   /** Apply only published results. A cancelled worker must never restart on Enter. */
-  const replaceMatches = useCallback(async (all: boolean) => {
+  const replaceMatches = async (all: boolean, source: 'button' | 'input') => {
     if (replaceDisabled || replacingRef.current || composingRef.current) return;
     const view = getView();
     const api = editorApi as FullDocumentSearchApi | null;
@@ -500,9 +500,12 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       // Dispatch is synchronous, including appendTransaction (e.g. a trailing paragraph).
       // Later edits during the save must invalidate this particular Undo action.
       const applied = view.state.doc;
+      const changed = applied !== result.doc && transaction.docChanged;
+      // Return button actions to the editor now. A later save receipt must never move focus.
+      if (source === 'button' && changed && ownsGlobalInput() && view.dom?.isConnected) view.focus();
       await pending;
       if (replacingRef.current !== operation || view.isDestroyed) return;
-      if (view.state.doc === applied && applied !== result.doc && transaction.docChanged) {
+      if (changed && view.state.doc === applied) {
         replacedDocRef.current = applied;
         if (!all && search && !search.signal.aborted) {
           afterReplacementRef.current = transaction.mapping.map(matches[0].to);
@@ -518,9 +521,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         setDocumentTick(tick => tick + 1);
       }
     }
-  }, [replaceDisabled, getView, editorApi, findText, currentIndex, replaceText, showReplaceFeedback, caseSensitive, wholeWord, useRegex]);
-  const handleReplaceCurrent = useCallback(() => { void replaceMatches(false); }, [replaceMatches]);
-  const handleReplaceAll = useCallback(() => { void replaceMatches(true); }, [replaceMatches]);
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.defaultPrevented || composingRef.current || isComposingKeyEvent(e)) return;
@@ -536,11 +537,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     if (e.defaultPrevented || composingRef.current || isComposingKeyEvent(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (e.metaKey || e.ctrlKey) {
-        handleReplaceAll();
-      } else {
-        handleReplaceCurrent();
-      }
+      void replaceMatches(e.metaKey || e.ctrlKey, 'input');
     }
   };
 
@@ -802,7 +799,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
               size="sm"
               className="px-2 text-xs ui-press"
               disabled={replaceDisabled}
-              onClick={handleReplaceCurrent}
+              onClick={() => { void replaceMatches(false, 'button'); }}
             >
               {t('notes:findReplace.replace')}
             </DsButton>
@@ -811,7 +808,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
               size="sm"
               className="px-2 text-xs ui-press"
               disabled={replaceDisabled}
-              onClick={handleReplaceAll}
+              onClick={() => { void replaceMatches(true, 'button'); }}
             >
               {t('notes:findReplace.replaceAll')}
             </DsButton>
