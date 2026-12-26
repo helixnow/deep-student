@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.32](https://github.com/helixnow/deep-student/compare/v0.20.31...v0.20.32) (2026-12-26)
+
+
+### Features
+
+* unify core host/frontend architecture and harden data recovery, sync receipts, and mobile migrations ([#660](https://github.com/helixnow/deep-student/issues/660)) ([265c20f](https://github.com/helixnow/deep-student/commit/265c20ff508cb45a3c5007f19e006599b9ff5d54))
+
 ## [0.20.31](https://github.com/helixnow/deep-student/compare/v0.20.30...v0.20.31) (2026-12-23)
 
 
