@@ -179,6 +179,79 @@ describe('DailySprintService & dstu.review remote integration', () => {
     });
   });
 
+  it('projects the same revision and live anchors on a cache hit and a hit during generation', async () => {
+    const { sprint, generator, questions } = await mistakeSprintHarness(1);
+    const original = questions.get('question_0')!;
+    const live = 'ds-anchor://v1/qbank/exam?q=other';
+    const child = {
+      ...original, id: 'child', parent_id: original.id, updated_at: '2026-11-07T08:00:00Z',
+      content: 'Another example', options: [], answer: null,
+      structured_data: { anchors: [live, 'ds-anchor://v1/pdf/missing'] },
+    };
+    const lookup = vi.spyOn(generator, 'getCachedVariant').mockReturnValue(child);
+    const resolve = vi.spyOn(generator, 'resolveOrGenerateVariant');
+    const cached = await sprint.buildDailySprintPlan({ spaceId: null, maxLiveVariants: 0 });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(cached.items[0]).toMatchObject({
+      questionId: child.id, originalQuestionId: original.id, isVariant: true, variantBadgeReason: 'high_lapses',
+      originalUpdatedAt: original.updated_at, variantUpdatedAt: child.updated_at,
+      originalPromptPreview: original.content, originalAnswerPreview: original.answer,
+      content: child.content, options: null, answer: null, structuredData: { anchors: [live] },
+    });
+
+    lookup.mockReturnValueOnce(null);
+    const refreshed = await sprint.buildDailySprintPlan({ spaceId: null, maxLiveVariants: 1 });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(refreshed.items).toStrictEqual(cached.items);
+    expect(refreshed.generatedVariantsCount).toBe(1);
+  });
+
+  it('skips generation for material images and keeps the original wire shape without a variant revision', async () => {
+    const { sprint, generator, questions } = await mistakeSprintHarness(1);
+    const original = questions.get('question_0')!;
+    original.materials = [{
+      id: ' diagram ', content: 'Graph', version: Number.NaN, source_refs: [],
+      images: [{ id: ' plot ', name: '', mime: ' ', hash: '', role: ' Source ' }],
+    }];
+    const generate = vi.spyOn(generator, 'resolveOrGenerateVariant');
+    const plan = await sprint.buildDailySprintPlan({ spaceId: null });
+    expect(plan.items[0]).toMatchObject({
+      isVariant: false, options: original.options,
+      materials: [{ id: 'diagram', version: 1, images: [{ id: 'plot', mime: 'image/png', role: 'source' }] }],
+    });
+    const result = await sprint.generateMistakeVariant({ questionId: original.id, forceRegenerate: true });
+    expect(result).toStrictEqual({
+      variantQuestionId: original.id, originalQuestionId: original.id, isVariant: false, fromCache: false,
+      content: original.content, options: original.options, answer: original.answer, explanation: original.explanation,
+      structuredData: null, questionType: original.question_type, fallbackReason: 'image_question_unsupported',
+    });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('keeps misses as a history signal before clamping and tests weakness before wire rounding', async () => {
+    const { sprint, host, db } = await mistakeSprintHarness(0);
+    db.exec(`INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES ('res', 'map', 'mindmap', 0, 0);
+      INSERT INTO mindmaps (id, resource_id, title, created_at, updated_at) VALUES ('mm', 'res', 'Map', 0, 0);`);
+    const children = ['capped', 'miss', 'near'].map(id => ({ id, text: 'Term: ' + id }));
+    Object.assign(host.ctx.get('vfsRepo') as VfsReposService, { mindmaps: {
+      listMindmaps: () => [{ id: 'mm', resourceId: 'res', title: 'Map' }],
+      getMindmapContent: () => JSON.stringify({ id: 'root', text: 'Parent', children }),
+    } });
+    const signal = (nodeId: string, attempts: number, misses: number) =>
+      ({ mindmapId: ' mm ', nodeId, attempts, misses, lastReviewedAtMs: null });
+    const plan = await sprint.buildDailySprintPlan({ spaceId: null, clientMindmapSignals: [
+      signal('capped', 4, 0), signal(' capped ', 2.9, 9), signal('miss', -1, 1),
+      signal('near', 9_999_998, 4_499_998), // 0.4499999 becomes 0.45 on the wire.
+    ] });
+    expect(plan.readinessBefore).toMatchObject({ totalActiveItems: 3, breakdown: { mindmapWeakCount: 2 } });
+    expect(plan.items).toHaveLength(2);
+    expect(plan.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ nodeId: 'capped', attempts: 2, misses: 2, smoothedErrorRate: 0.75 }),
+      expect.objectContaining({ nodeId: 'miss', attempts: 0, misses: 0, smoothedErrorRate: 0.5 }),
+    ]));
+  });
+
   it('recomputes budget and deferrals after cached variants lengthen choice mistakes', async () => {
     const { sprint, generator } = await mistakeSprintHarness(10);
     vi.spyOn(generator, 'getCachedVariant').mockImplementation((q) => ({ ...q, id: `variant_${q.id}` }));

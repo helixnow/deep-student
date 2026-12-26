@@ -8,6 +8,7 @@ import type {
   SprintMistakeQuestionOption,
 } from './examHorizonScheduler.ts';
 import type { ReviewPlan } from './review-plan-types.ts';
+import { isPlainRecord, nullableTrimmed } from './sprint-input.ts';
 
 export const DEFAULT_VARIANT_TIMEOUT_MS = 8000;
 export const MAX_VARIANT_LRU_ENTRIES = 256;
@@ -89,10 +90,6 @@ interface ValidatedVariantPayload {
   explanation: string | null;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * Pure 32-bit FNV-1a hex digest (zero Node crypto dependency; mobile-safe).
  */
@@ -119,15 +116,21 @@ export function buildVariantCacheKey(
   return `${question.id}:${fingerprint}`;
 }
 
+export function hasQuestionImages(question: Pick<MistakeQuestionRecord, 'images'>): boolean {
+  return Array.isArray(question.images) && question.images.length > 0;
+}
+
+export function hasMaterialImages(question: Pick<MistakeQuestionRecord, 'materials'>): boolean {
+  return Array.isArray(question.materials) && question.materials.some(hasQuestionImages);
+}
+
 export function resolveVariantEligibility(
   plan: Pick<ReviewPlan, 'consecutive_failures' | 'is_difficult'> | null | undefined,
   question: Pick<MistakeQuestionRecord, 'attempt_count' | 'correct_count' | 'images' | 'materials'>,
 ): VariantEligibility {
-  const hasQuestionImages = Array.isArray(question.images) && question.images.length > 0;
-  const hasMaterialImages =
-    Array.isArray(question.materials) &&
-    question.materials.some((material) => Array.isArray(material.images) && material.images.length > 0);
-  if (hasQuestionImages || hasMaterialImages) {
+  const questionImages = hasQuestionImages(question);
+  const materialImages = hasMaterialImages(question);
+  if (questionImages || materialImages) {
     return { eligible: false, badgeReason: null };
   }
 
@@ -158,7 +161,7 @@ function normalizePromptCompareText(text: string): string {
   return text.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function toWireOptions(options: readonly QuestionOption[] | null | undefined): SprintMistakeQuestionOption[] | null {
+export function toWireOptions(options: readonly QuestionOption[] | null | undefined): SprintMistakeQuestionOption[] | null {
   if (!Array.isArray(options) || options.length === 0) return null;
   return options.map((opt) => ({
     key: String(opt.key),
@@ -189,6 +192,17 @@ function toResultFromQuestion(
     questionType: question.question_type,
     fallbackReason: params.fallbackReason,
   };
+}
+
+export function cachedVariantResult(
+  question: MistakeQuestionRecord,
+  originalQuestionId: string,
+): GenerateMistakeVariantResult {
+  return toResultFromQuestion(question, originalQuestionId, {
+    isVariant: true,
+    fromCache: true,
+    fallbackReason: null,
+  });
 }
 
 function stripJsonCodeFence(rawText: string): string {
@@ -246,23 +260,20 @@ export function parseAndValidateVariantJson(
     return { ok: false, reason: 'json_not_object' };
   }
 
-  const rawContent = typeof parsed.content === 'string' ? parsed.content.trim() : '';
-  if (rawContent.length < 6) {
+  const rawContent = nullableTrimmed(parsed.content);
+  if (rawContent === null || rawContent.length < 6) {
     return { ok: false, reason: 'content_too_short' };
   }
   if (normalizePromptCompareText(rawContent) === normalizePromptCompareText(originalQuestion.content)) {
     return { ok: false, reason: 'content_identical_to_original' };
   }
 
-  const rawAnswer = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
-  if (rawAnswer.length === 0) {
+  const rawAnswer = nullableTrimmed(parsed.answer);
+  if (rawAnswer === null) {
     return { ok: false, reason: 'empty_answer' };
   }
 
-  const rawExplanation =
-    typeof parsed.explanation === 'string' && parsed.explanation.trim().length > 0
-      ? parsed.explanation.trim()
-      : null;
+  const rawExplanation = nullableTrimmed(parsed.explanation);
 
   const qType = originalQuestion.question_type;
   const originalHadOptions =
@@ -281,9 +292,9 @@ export function parseAndValidateVariantJson(
       if (!isPlainRecord(entry)) {
         return { ok: false, reason: 'invalid_option_item' };
       }
-      const key = typeof entry.key === 'string' ? entry.key.trim() : '';
-      const optContent = typeof entry.content === 'string' ? entry.content.trim() : '';
-      if (key.length === 0 || optContent.length === 0) {
+      const key = nullableTrimmed(entry.key);
+      const optContent = nullableTrimmed(entry.content);
+      if (key === null || optContent === null) {
         return { ok: false, reason: 'empty_option_key_or_content' };
       }
       const upperKey = key.toUpperCase();
@@ -521,50 +532,33 @@ export class MistakeVariantGenerator {
 
     if (!forceRegenerate) {
       const cached = this.getCachedVariant(original);
-      if (cached !== null) {
-        return toResultFromQuestion(cached, original.id, {
-          isVariant: true,
-          fromCache: true,
-          fallbackReason: null,
-        });
-      }
+      if (cached !== null) return cachedVariantResult(cached, original.id);
     }
 
+    const fallback = (fallbackReason: string) => toResultFromQuestion(original, original.id, {
+      isVariant: false,
+      fromCache: false,
+      fallbackReason,
+    });
     if (!allowLiveGeneration) {
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: 'live_generation_budget_exhausted',
-      });
+      return fallback('live_generation_budget_exhausted');
     }
 
     if (options.signal?.aborted) {
       this.debug(`[mistake-variant] Aborted before synthesis for ${original.id}`);
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: 'aborted',
-      });
+      return fallback('aborted');
     }
 
     const rawPrompt = this.deps.getRawPrompt();
     if (rawPrompt === null) {
       this.debug(`[mistake-variant] llmRawPrompt unavailable for ${original.id}`);
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: 'llm_unavailable',
-      });
+      return fallback('llm_unavailable');
     }
 
     const qbank = this.deps.getQbank();
     if (qbank === null) {
       this.debug(`[mistake-variant] qbank service unavailable for ${original.id}`);
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: 'qbank_unavailable',
-      });
+      return fallback('qbank_unavailable');
     }
 
     const timeoutMs = Number.isFinite(this.deps.timeoutMs)
@@ -602,11 +596,7 @@ export class MistakeVariantGenerator {
       if (controller.signal.aborted) throw controller.signal.reason;
       if (output.cancelled) {
         this.debug(`[mistake-variant] LLM output marked cancelled for ${original.id}`);
-        return toResultFromQuestion(original, original.id, {
-          isVariant: false,
-          fromCache: false,
-          fallbackReason: timedOut ? 'timeout' : 'aborted',
-        });
+        return fallback(timedOut ? 'timeout' : 'aborted');
       }
       llmText = output.assistant_message;
     } catch (error) {
@@ -618,11 +608,7 @@ export class MistakeVariantGenerator {
       this.debug(
         `[mistake-variant] Synthesis failed (${reason}) for ${original.id}: ${errorText(error)}`,
       );
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: reason,
-      });
+      return fallback(reason);
     } finally {
       clearTimeout(timer);
       if (options.signal !== undefined) {
@@ -635,11 +621,7 @@ export class MistakeVariantGenerator {
       this.debug(
         `[mistake-variant] Validation failed (${validated.reason}) for ${original.id}`,
       );
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: validated.reason,
-      });
+      return fallback(validated.reason);
     }
 
     const hashPart = cacheKey.slice(original.id.length + 1);
@@ -662,11 +644,7 @@ export class MistakeVariantGenerator {
       this.debug(
         `[mistake-variant] qbank.createQuestion failed for ${original.id}: ${errorText(error)}`,
       );
-      return toResultFromQuestion(original, original.id, {
-        isVariant: false,
-        fromCache: false,
-        fallbackReason: 'persist_failed',
-      });
+      return fallback('persist_failed');
     }
 
     const existingBucket = this.touchBucket(cacheKey);
