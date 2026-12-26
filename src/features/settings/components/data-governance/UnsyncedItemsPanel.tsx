@@ -27,6 +27,7 @@ import {
 
 import { DsButton } from "@/components/ui/DsButton";
 import { addTypedEventListener } from "@/events";
+import { DATA_GOVERNANCE_EVENTS } from "@/events/dataGovernance";
 import { GroupTitle } from "../settingsTabPrimitives";
 import {
   resolveCloudStorageConfig,
@@ -293,10 +294,10 @@ export const UnsyncedItemsPanel: React.FC<{
   }, [refresh, refreshSignal]);
 
   useEffect(() => {
-    const offLocal = addTypedEventListener("data-governance:local-change", () => {
+    const offLocal = addTypedEventListener(DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, () => {
       refresh();
     });
-    const offCloudConfig = addTypedEventListener("data-governance:cloud-config-changed", () => {
+    const offCloudConfig = addTypedEventListener(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED, () => {
       reportTarget.current = undefined;
       setReport(null);
       setError(null);

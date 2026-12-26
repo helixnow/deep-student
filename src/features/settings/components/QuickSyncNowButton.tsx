@@ -10,7 +10,8 @@ import * as cloudApi from '@/utils/cloudStorageApi';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { APP_EVENTS, dispatchAppEvent, dispatchTypedEvent } from '@/events';
+import { DATA_GOVERNANCE_EVENTS, notifyLocalDataChange } from '@/events/dataGovernance';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
   localizeCloudStorageError,
@@ -114,14 +115,14 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
     [
       {
         target: 'window',
-        type: 'data-governance:local-change',
+        type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE,
         listener: () => { refreshConflictCount(); },
       },
       ...(cloudConfiguredOverride === undefined
         ? [
             {
               target: 'window' as const,
-              type: 'data-governance:cloud-config-changed',
+              type: DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED,
               listener: () => { void refreshConfigured(); },
             },
             {
@@ -144,15 +145,10 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
   );
 
   const handleOpenConflicts = useCallback(() => {
-    useSettingsShellStore.getState().applySettingsRoute({
-      tab: 'data-governance',
-      dataGovernanceTab: 'sync',
-    });
-    dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, {
-      tab: 'data-governance',
-      dataGovernanceTab: 'sync',
-    });
-    window.dispatchEvent(new CustomEvent('data-governance:jump-to-conflicts'));
+    const route = { tab: 'data-governance', dataGovernanceTab: 'sync' } as const;
+    useSettingsShellStore.getState().applySettingsRoute(route);
+    dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, route);
+    dispatchTypedEvent(DATA_GOVERNANCE_EVENTS.JUMP_TO_CONFLICTS);
   }, []);
 
   const effectiveConfigured =
@@ -249,7 +245,7 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
           useGlobalSyncStore?.getState?.()?.setUnresolvedConflictCount?.(effectiveConflictCount);
         }
 
-        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        notifyLocalDataChange();
 
         if (
           result.success &&

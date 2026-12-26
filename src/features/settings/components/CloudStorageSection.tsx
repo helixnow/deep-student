@@ -12,6 +12,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { GroupTitle } from './settingsTabPrimitives';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { DATA_GOVERNANCE_EVENTS, notifyLocalDataChange } from '@/events/dataGovernance';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { DataGovernanceApi } from '@/api/dataGovernance';
@@ -31,7 +32,7 @@ import { ProviderConfigTabs } from './cloud-sync/ProviderConfigTabs';
 import { SyncStatusAndHistoryCard } from './cloud-sync/SyncStatusAndHistoryCard';
 import type { CloudStorageSectionProps, SyncOpProgress } from './cloud-sync/types';
 import { useCloudBackupRestore } from './cloud-sync/useCloudBackupRestore';
-import { useCloudConfigController } from './cloud-sync/useCloudConfigController';
+import { CLOUD_STORAGE_SOURCE, useCloudConfigController } from './cloud-sync/useCloudConfigController';
 
 export type { CloudStorageSectionProps } from './cloud-sync/types';
 
@@ -56,10 +57,10 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
     [
       {
         target: 'window',
-        type: 'data-governance:cloud-config-changed',
+        type: DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED,
         listener: (event: Event) => {
           const detail = (event as CustomEvent<{ source?: string }>).detail;
-          if (detail?.source === 'cloud-storage-section') return;
+          if (detail?.source === CLOUD_STORAGE_SOURCE) return;
           setPairingRevision((value) => value + 1);
         },
       },
@@ -126,7 +127,7 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
           notifyErrorDeduped('error', localized);
           return false;
         }
-        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        notifyLocalDataChange();
         return true;
       } catch (e: unknown) {
         if (preflight.signal.aborted || isSyncCancellation(e instanceof Error ? e.message : String(e))) {
