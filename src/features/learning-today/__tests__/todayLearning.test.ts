@@ -11,7 +11,12 @@ vi.mock('@/features/learning-hub/navigation/quickAccessRequest', () => ({ reques
 import { requestFlashcardsDueRefresh } from '@/events/flashcards';
 import { notifyLearningSync } from '@/events/learningSync';
 import { loadTodayLearning, openDueNotesReview, type TodayLearning } from '../todayLearning';
-import { ensureTodayLearning, subscribeTodayLearning } from '../todayLearningStore';
+import {
+  ensureTodayLearning,
+  getTodayLearningSnapshot,
+  refreshTodayLearning,
+  subscribeTodayLearning,
+} from '../todayLearningStore';
 
 const note = (id: string, reviewDate?: string) => ({
   id, name: id, type: 'note', metadata: reviewDate ? { props: { study_review_date: reviewDate } } : {},
@@ -137,6 +142,35 @@ describe('today learning event reads', () => {
     invoke.mockClear();
     list.mockClear();
   }
+
+  it.each(['during a subscription gap', 'before unmount'])(
+    'never publishes a card read started %s or uses it as fallback on remount',
+    async timing => {
+      const previous = getTodayLearningSnapshot();
+      expect(previous.cards).toBe(2);
+      let finish!: (stats: { due: number }) => void;
+      invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      if (timing === 'during a subscription gap') {
+        unsubscribe();
+        void refreshTodayLearning();
+      } else {
+        requestFlashcardsDueRefresh();
+        await Promise.resolve();
+        unsubscribe();
+      }
+      expect(invoke).toHaveBeenCalledWith('fsrs_get_stats');
+
+      invoke.mockRejectedValueOnce(new Error('offline'));
+      const observed: TodayLearning[] = [];
+      unsubscribe = subscribeTodayLearning(() => observed.push(getTodayLearningSnapshot()));
+      const fresh = ensureTodayLearning();
+      finish({ due: 37 });
+      await fresh;
+
+      expect(observed).toEqual([{ ...previous, failed: ['cards'] }]);
+      expect(getTodayLearningSnapshot()).toBe(observed[0]);
+    },
+  );
 
   it('reads only cards on a rating and reconciles all sources on sync, midnight and polling', async () => {
     requestFlashcardsDueRefresh();
