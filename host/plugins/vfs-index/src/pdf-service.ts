@@ -13,7 +13,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ProcessingProgress, ProcessingStage } from '../api.ts';
 import type { MediaError } from '../../media/api.ts';
 import {
-  cancelMediaRow, getMediaMetadata, getProcessingRow, listInterruptedFiles, RESTART_RECOVERY_REASON,
+  cancelMediaRow, getMediaMetadata, getProcessingRow, isRecoveryPending, listInterruptedFiles, RESTART_RECOVERY_REASON,
   recoveredPendingWriter, setProcessingErrorRow, updateProcessingStatusRow,
 } from '../repository/pdf.ts';
 import { hasRetriableFailure, parseProcessingProgress, processingProgressSnapshot, processingStageFromString, serializeProcessingProgress } from './pdf-processing.ts';
@@ -472,6 +472,10 @@ export class PdfProcessingService {
       : mediaType === 'image' ? 'image_compression' : 'queued';
     if (mediaType !== 'pdf') this.updateStatus(fileId, 'pending', null, null);
     await this.startPipeline(fileId, startStage);
+  }
+
+  isRecoveryPending(fileId: string): boolean {
+    return isRecoveryPending(this.db, fileId);
   }
 
   /** pdf_processing_service.rs:3034-3090; resuming is vfs-index startup recovery's scoped loop. */

@@ -85,6 +85,14 @@ export function listInterruptedFiles(db: SqlExecutor, stages: readonly string[])
   ).map((row) => text(row['id']));
 }
 
+export function isRecoveryPending(db: SqlExecutor, fileId: string): boolean {
+  return db.get(
+    `SELECT 1 FROM files WHERE id = ?1 AND status = 'active' AND deleted_at IS NULL
+       AND processing_status = 'pending' AND processing_error = ?2`,
+    [fileId, RESTART_RECOVERY_REASON],
+  ) !== undefined;
+}
+
 export function markRecoveredPendingRow(db: SqlExecutor, fileId: string): number {
   return recoveredPendingWriter(db)(fileId);
 }

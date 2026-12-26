@@ -13,12 +13,13 @@ import secretsPlugin from '../../../platform/secrets/index.ts';
 import settingsPlugin from '../../../platform/settings/index.ts';
 // boundary-allow cross-plugin-impl: real L11 owner performs the recovery UPDATEs
 import reposPlugin from '../../vfs-repos/index.ts';
+import { MediaError } from '../../media/api.ts';
 import plugin from '../index.ts';
 import type { PdfProcessingService } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import {
   VFS_INDEX_STARTUP_RECOVERY_FINALIZER, registerVfsIndexStartupRecovery, resumeRecoveredTasksScoped,
-  runVfsIndexStartupRecovery,
+  runVfsIndexStartupRecovery, type VfsIndexStartupRecoveryOptions,
 } from '../src/startup-recovery.ts';
 import { pathsServiceDouble } from './support/paths-service.ts';
 
@@ -165,6 +166,45 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
 
     markReady(true);
     await vi.waitFor(() => { expect(start).toHaveBeenCalledWith('file_ocr', null); });
+  }, 60_000);
+
+  it('only hands off active files that still have their recovery marker', async () => {
+    let open!: (ready: boolean) => void;
+    const gate = new Promise<boolean>(resolve => { open = resolve; });
+    const failure = new MediaError('NotFound', 'missing media source');
+    const transcribe = vi.fn(async () => { throw failure; });
+    const { pdf, vfs, instance } = await host({
+      startupGate: { waitStartupReady: () => gate },
+      mediaTranscriber: { transcribe },
+    });
+    const { files } = instance.ctx.vfsRepo;
+    const start = vi.spyOn(pdf, 'startPipeline');
+    const index = vi.spyOn(instance.ctx.vfsIndex.indexing, 'indexResource').mockResolvedValue([0, 0]);
+    for (const id of ['file_trashed', 'file_waiting', 'file_live']) {
+      seedFile(vfs, id, 'audio/mpeg', id + '.mp3', 'asr');
+    }
+    seedFile(vfs, 'file_reset', 'application/pdf', 'reset.pdf', 'ocr_processing');
+    files.deleteFile(vfs, 'file_trashed');
+
+    await instance.ctx.storage.runStartupFinalizers();
+    expect(vfs.get("SELECT processing_status, processing_error FROM files WHERE id = 'file_trashed'"))
+      .toEqual({ processing_status: 'pending', processing_error: 'recovered: interrupted by app restart' });
+    expect(pdf.getStatus('file_waiting')?.stage).toBe('pending');
+    files.deleteFile(vfs, 'file_waiting');
+    vfs.run("UPDATE files SET processing_error = NULL WHERE id = 'file_reset'");
+    open(true);
+
+    await vi.waitFor(() => expect(pdf.getStatus('file_live')?.error).toBe(failure.toPayloadString()));
+    expect(start.mock.calls).toEqual([['file_live', null]]);
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(instance.eventsNamed('media-processing-error')).toEqual([
+      { fileId: 'file_live', mediaType: 'audio', stage: 'queued', error: failure.toPayloadString() },
+    ]);
+    expect(index).not.toHaveBeenCalled();
+    files.restoreFile(vfs, 'file_trashed');
+    files.restoreFile(vfs, 'file_waiting');
+    expect(pdf.getStatus('file_waiting')?.stage).toBe('pending');
+    expect(pdf.recoverStuckTasks()).toEqual([]);
   }, 60_000);
 
   it('honours cancellation while waiting and requeues only PDFs interrupted during a previous recovery', async () => {
@@ -338,7 +378,7 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
     const effects: unknown[] = [];
     const ctx = { storage: {}, effect: (fn: unknown) => { effects.push(fn); } };
     expect(() => registerVfsIndexStartupRecovery(ctx as never, {
-      pdf: {} as PdfProcessingService, indexing: { recoverStuckIndexing: () => 0 }, logger: log,
+      pdf: {} as VfsIndexStartupRecoveryOptions['pdf'], indexing: { recoverStuckIndexing: () => 0 }, logger: log,
     })).not.toThrow();
     expect(lines).toEqual([expect.stringContaining('warn startup recovery finalizer not registered:')]);
     expect(effects).toEqual([]);
@@ -387,9 +427,7 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
     const pdf = {
       runningCount: () => busy,
       isRunning: (id: string) => id === 'b',
-      getStatus: (fileId: string) => ({
-        fileId, stage: 'pending', progress: { stage: 'pending', percent: 0, readyModes: [] },
-      }),
+      isRecoveryPending: () => true,
       startPipeline: async (id: string, stage?: unknown) => {
         expect(stage).toBeNull();
         started.push(id);
