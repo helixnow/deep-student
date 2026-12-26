@@ -12,7 +12,7 @@
  */
 import React, { createRef } from 'react';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import { EditorState, TextSelection, type Transaction } from '@milkdown/prose/state';
@@ -20,6 +20,7 @@ import { EditorView as ProseView } from '@milkdown/prose/view';
 import { history } from '@milkdown/prose/history';
 import type { CrepeEditorApi } from '@/components/crepe/types';
 import { bullet, doc, item, p, textPos, wrap } from '@/components/crepe/__tests__/blockCommandFixtures';
+import { waitForBlockMenuHost } from '@/components/crepe/__tests__/blockMenuHost';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 
 const GOLDEN = 'src/ui-plugins/official/editor/__tests__/__golden__/block-menus.json';
@@ -136,8 +137,7 @@ async function mountHost() {
   const ref = createRef<CrepeEditorApi>();
   const ready = vi.fn();
   render(<CrepeEditor ref={ref} noteId="note-a" onReady={ready} />);
-  await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
-  const { view, handle } = instances.at(-1)!;
+  const { view, handle } = await waitForBlockMenuHost(instances, ready, 1);
   const open = (keyboard = false) => {
     const operation = handle.children[1];
     if (keyboard) fireEvent.keyDown(operation, { key: 'Enter' });

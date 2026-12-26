@@ -8,7 +8,7 @@
  *   rejecting row against its plugin; a throwing `rows()` only drops that entry.
  */
 import React, { createRef } from 'react';
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { EditorView as ProseView } from '@milkdown/prose/view';
@@ -16,6 +16,7 @@ import { history } from '@milkdown/prose/history';
 import type { EditorBlockMenuRow, EditorBlockMenuTarget, SelectionToolbarBuilder } from '@/ui-sdk';
 import type { CrepeEditorApi, CrepeSelectionAction } from '../types';
 import { bullet, doc, item, p, textPos, wrap } from './blockCommandFixtures';
+import { waitForBlockMenuHost } from './blockMenuHost';
 
 const original = doc(wrap('callout', bullet(item(p('first')), item(p('target')), item(p('last')))), p('outside'));
 const instances: Array<{ options: Record<string, any>; view: ProseView; handle: HTMLElement }> = [];
@@ -139,8 +140,8 @@ async function mount(actions?: CrepeSelectionAction[]) {
       <CrepeEditor ref={ref} noteId="note-a" selectionActions={actions} onReady={ready} />
     </UiKernelProvider>,
   );
-  await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
-  return { ref: ref.current!, ...instances.at(-1)! };
+  const instance = await waitForBlockMenuHost(instances, ready, 1);
+  return { ref: ref.current!, ...instance };
 }
 
 /** Crepe 7.22 `getGroups`: built-in formatting / function groups, then `buildToolbar(builder)`. */
@@ -198,7 +199,9 @@ it('RF-W18-block-menu-contributions B1: End/Enter never executes a disabled comm
     } });
   } }));
   const { handle } = await mount();
-  await openDesktopMenu(handle);
+  const menu = await openDesktopMenu(handle);
+  expect(menu).toBeInTheDocument();
+  expect(menu!.querySelector('[data-command="disabled"]')).toBeDisabled();
   fireEvent.keyDown(window, { key: 'End' });
   fireEvent.keyDown(window, { key: 'Enter' });
   expect(run).not.toHaveBeenCalled();
