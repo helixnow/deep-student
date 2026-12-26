@@ -160,7 +160,8 @@ export function useNoteSaveEngine({
   const lastInitializedNoteIdRef = useRef<string | null>(null);
 
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const isSaving = savingNoteId !== null && savingNoteId === noteId;
   const [isDirty, setIsDirty] = useState(false);
   const [saveError, setSaveError] = useState<'failed' | 'conflict' | null>(null);
 
@@ -352,18 +353,20 @@ export function useNoteSaveEngine({
     if (inFlightSaveRef.current) return inFlightSaveRef.current;
     if (pendingSaveQueueRef.current.length === 0) return Promise.resolve();
 
-    if (!savingTimerRef.current) {
-      savingTimerRef.current = setTimeout(() => {
-        if (!isUnmountedRef.current) setIsSaving(true);
-      }, SAVING_INDICATOR_DELAY_MS);
-    }
-
     // One shared promise drains every payload queued while a save is in flight.
     const terminalErrorsByNote = new Map<string, unknown>();
     const promise = (async () => {
       try {
         let payload = pendingSaveQueueRef.current.shift() ?? null;
         while (payload) {
+          const target = payload.noteId;
+          if (!isUnmountedRef.current && activeSavePayloadRef.current?.noteId !== target) {
+            if (savingTimerRef.current) clearTimeout(savingTimerRef.current);
+            setSavingNoteId(null);
+            savingTimerRef.current = setTimeout(() => {
+              if (!isUnmountedRef.current) setSavingNoteId(target);
+            }, SAVING_INDICATOR_DELAY_MS);
+          }
           activeSavePayloadRef.current = payload;
           try {
             await executeSave(payload);
@@ -397,7 +400,6 @@ export function useNoteSaveEngine({
               }
             }
           }
-          activeSavePayloadRef.current = null;
           payload = pendingSaveQueueRef.current.shift() ?? null;
         }
         if (terminalErrorsByNote.size > 0) throw terminalErrorsByNote.values().next().value;
@@ -406,7 +408,7 @@ export function useNoteSaveEngine({
         inFlightSaveRef.current = null;
         inFlightErrorsRef.current = null;
         if (savingTimerRef.current) { clearTimeout(savingTimerRef.current); savingTimerRef.current = null; }
-        if (!isUnmountedRef.current) setIsSaving(false);
+        if (!isUnmountedRef.current) setSavingNoteId(null);
       }
     })();
     inFlightSaveRef.current = promise;
@@ -504,12 +506,16 @@ export function useNoteSaveEngine({
     [readOnly, editorNoteIdRef, lifecycleApiRef, sourceModeRef],
   );
 
+  // The queue drains across note switches. Only the owning note needs to
+  // defer incoming content, even when its draft has just been undone.
+  const hasPendingWrite = useCallback((id: string) =>
+    activeSavePayloadRef.current?.noteId === id ||
+    pendingSaveQueueRef.current.some(payload => payload.noteId === id), []);
+
   const isPureReserialization = useCallback((targetNoteId: string, raw: string, markdown: string): boolean => {
     // An undo can look exactly like a clean reserialization. It must still
     // replace a write already in the queue or an unconfirmed restore.
-    if (unconfirmedRestoreRef.current === targetNoteId ||
-        activeSavePayloadRef.current?.noteId === targetNoteId ||
-        pendingSaveQueueRef.current.some(payload => payload.noteId === targetNoteId)) return false;
+    if (unconfirmedRestoreRef.current === targetNoteId || hasPendingWrite(targetNoteId)) return false;
     // Crepe appends a terminal paragraph on focus, even before the normalizer
     // is ready. Match the dirty/close checks, but never normalize source edits.
     if (raw && normalizeComparableNoteMarkdown(raw) === normalizeComparableNoteMarkdown(markdown)) return true;
@@ -523,7 +529,7 @@ export function useNoteSaveEngine({
       normalizedBaselineRef.current = cached;
     }
     return cached.normalized !== null && cached.normalized === markdown;
-  }, [lifecycleApiRef]);
+  }, [hasPendingWrite, lifecycleApiRef]);
 
   const flushNoteDraft = useCallback(
     (targetNoteId?: string | null) => {
@@ -873,6 +879,13 @@ export function useNoteSaveEngine({
     };
   }, [dropZoneRef, readOnly, flushInlineCardSync, currentRenderedNoteRef]);
 
+  const shouldDeferIncomingContent = useCallback((id: string) => {
+    const draft = draftByNoteRef.current.get(id);
+    return unsavedDocChangeRef.current || unconfirmedRestoreRef.current === id ||
+      (typeof draft === 'string' && draft !== (lastSavedMapRef.current.get(id) ?? '')) ||
+      hasPendingWrite(id);
+  }, [hasPendingWrite]);
+
   // 监听 canvas:content-changed 事件
   useEffect(() => {
     return addTypedEventListener<{ noteId: string; newContent?: string }>(
@@ -880,15 +893,7 @@ export function useNoteSaveEngine({
       ({ noteId: updatedNoteId, newContent }) => {
         const currentNoteId = noteIdRef.current;
         if (updatedNoteId !== currentNoteId || newContent === undefined || !editorApi || !currentNoteId) return;
-        const draft = draftByNoteRef.current.get(currentNoteId);
-        const lastSavedSnapshot = lastSavedMapRef.current.get(currentNoteId) ?? '';
-        const dirty =
-          unsavedDocChangeRef.current ||
-          unconfirmedRestoreRef.current === currentNoteId ||
-          (typeof draft === 'string' && draft !== lastSavedSnapshot) ||
-          pendingSaveQueueRef.current.some((p) => p.noteId === currentNoteId) ||
-          inFlightSaveRef.current !== null;
-        if (dirty) {
+        if (shouldDeferIncomingContent(currentNoteId)) {
           showGlobalNotification('warning', t('notes:host.ai_update_deferred', 'AI 的更新未应用：这篇笔记有尚未保存的修改。保存后若出现冲突提示，可在其中对比并选择版本。'));
           return;
         }
@@ -909,7 +914,7 @@ export function useNoteSaveEngine({
         onExternalContentSyncRef.current?.(newContent);
       },
     );
-  }, [editorApi, t, sourceModeRef, onCharCountChange]);
+  }, [editorApi, t, sourceModeRef, onCharCountChange, shouldDeferIncomingContent]);
 
   // ★ R3 修复：监听外部更新事件，原位刷新编辑器内容
   useEffect(() => {
@@ -920,17 +925,8 @@ export function useNoteSaveEngine({
         if (!currentNoteId || targetNoteId !== currentNoteId) return;
         if (force && targetWindowId && targetWindowId !== acrWindowId) return;
 
-        if (!force) {
-          const draft = draftByNoteRef.current.get(currentNoteId);
-          const lastSavedSnapshot = lastSavedMapRef.current.get(currentNoteId) ?? '';
-          const dirty =
-            unsavedDocChangeRef.current ||
-            unconfirmedRestoreRef.current === currentNoteId ||
-            (typeof draft === 'string' && draft !== lastSavedSnapshot) ||
-            pendingSaveQueueRef.current.some((p) => p.noteId === currentNoteId) ||
-            inFlightSaveRef.current !== null;
-          if (dirty) return;
-        } else {
+        if (!force && shouldDeferIncomingContent(currentNoteId)) return;
+        if (force) {
           unconfirmedRestoreRef.current = null;
           cancelDebounce();
           pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((p) => p.noteId !== currentNoteId);
@@ -968,7 +964,7 @@ export function useNoteSaveEngine({
         if (!isUnmountedRef.current) { setSaveError(null); setIsDirty(false); }
       },
     );
-  }, [editorApi, acrWindowId, cancelDebounce, bumpDocumentRevision, onCharCountChange, sourceModeRef]);
+  }, [editorApi, acrWindowId, cancelDebounce, bumpDocumentRevision, onCharCountChange, sourceModeRef, shouldDeferIncomingContent]);
 
   // ★ F1 修复：显式保存请求（冲突恢复"恢复我的版本"等场景）
   useEffect(() => {
@@ -1050,10 +1046,9 @@ export function useNoteSaveEngine({
       unsavedDocChangeRef.current ||
       unconfirmedRestoreRef.current === currentNoteId ||
       hasDraftChange ||
-      pendingSaveQueueRef.current.some((payload) => payload.noteId === currentNoteId) ||
-      inFlightSaveRef.current !== null
+      hasPendingWrite(currentNoteId)
     );
-  }, [sourceModeRef]);
+  }, [sourceModeRef, hasPendingWrite]);
 
   // ACR R1-13：把真实 isDirty 接入 contentDirtyRegistry
   const dirtyTypeId = dirtyRegistryKey?.typeId;
