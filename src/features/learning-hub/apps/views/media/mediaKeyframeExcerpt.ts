@@ -24,6 +24,7 @@ import {
   parseSemanticAnchor,
   type AnchorEdgeRecord,
   type ExcerptDragInput,
+  type MediaSemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
 import {
   CUE_NEAREST_TOLERANCE_MS,
@@ -221,6 +222,8 @@ export function captureVideoKeyframeDataUrl(
 export interface EnrichMediaExcerptOptions extends KeyframeCaptureOptions {
   /** When false, leaves the excerpt untouched without capturing a keyframe (default: true). */
   includeKeyframe?: boolean;
+  /** Selected cues may have gaps inside the excerpt's overall time range. */
+  cues?: readonly TranscriptCue[];
   /** Optional pre-captured keyframe data URL; if omitted, captures from `videoEl`. */
   keyframeDataUrl?: string | null;
 }
@@ -247,6 +250,14 @@ export function enrichMediaExcerptWithKeyframe<T extends ExcerptDragInput>(
         ? candidate
         : null;
   } else {
+    // A drag must finish synchronously. Never seek the player or attach the previous
+    // frame while it is decoding a new position. Cue ends belong to the next interval.
+    const { anchor } = excerpt;
+    if (!videoEl || videoEl.seeking || anchor.kind !== 'media') return excerpt;
+    const time = videoEl.currentTime;
+    const containsFrame = ({ startMs, endMs }: Pick<MediaSemanticAnchor, 'startMs' | 'endMs'>) =>
+      endMs != null && startMs / 1000 <= time && time < endMs / 1000;
+    if (!containsFrame(anchor) || (options?.cues && !options.cues.some(containsFrame))) return excerpt;
     dataUrl = captureVideoKeyframeDataUrl(videoEl, options);
   }
 

@@ -298,7 +298,14 @@ describe('TranscriptPanel interop', () => {
   }
 
   it('starts an excerpt drag from the cue handle with a compact drag image and resets on dragend', () => {
-    renderPanel();
+    const video = document.createElement('video');
+    Object.defineProperties(video, {
+      readyState: { value: 4 }, videoWidth: { value: 640 }, videoHeight: { value: 360 },
+    });
+    video.currentTime = 2;
+    const { onSeek } = renderPanel({
+      interop: { resourceId: 'file_lecture', getVideoElement: () => video },
+    });
     const handles = screen.getAllByTestId('cue-drag-handle');
     expect(handles).toHaveLength(3);
     const setDragImage = vi.fn();
@@ -306,6 +313,10 @@ describe('TranscriptPanel interop', () => {
     expect(startExcerptDragMock).toHaveBeenCalledTimes(1);
     const input = startExcerptDragMock.mock.calls[0][1] as { anchor: { startMs: number; endMs: number }; text: string };
     expect(input.text).toBe('学习率太大会震荡');
+    expect(input).toMatchObject({ excerptKind: 'transcript-cue' });
+    expect(input).not.toHaveProperty('imageDataUrl');
+    expect(video.currentTime).toBe(2);
+    expect(onSeek).not.toHaveBeenCalled();
     expect(input.anchor).toMatchObject({ kind: 'media', resourceId: 'file_lecture', startMs: 4000, endMs: 9000 });
     expect(setDragImage).toHaveBeenCalledTimes(1);
     expect(sharedMediaExcerptGuard.isDragging()).toBe(true);

@@ -132,6 +132,40 @@ describe('mediaKeyframeExcerpt — video keyframe snapshot & cross-origin safety
     ).toBeNull();
   });
 
+  it('captures only settled frames within the selected transcript cues without seeking the player', () => {
+    const cues = [
+      { idx: 2, startMs: 4000, endMs: 6000 },
+      { idx: 3, startMs: 7500, endMs: 9000 },
+    ];
+    const excerpt: ExcerptDragInput = {
+      excerptKind: 'transcript-cue',
+      text: 'Two selected lines',
+      anchor: { kind: 'media', resourceId: 'lecture', startMs: 4000, endMs: 9000 },
+    };
+    const imageDataUrl = 'data:image/jpeg;base64,ZmFrZS1mcmFtZQ==';
+    const createCanvas = vi.fn(() => ({
+      getContext: () => ({ drawImage: vi.fn() }),
+      toDataURL: () => imageDataUrl,
+    } as unknown as HTMLCanvasElement));
+    const capture = (currentTime: number, seeking = false) => {
+      const video = Object.assign(makeMockVideo({}), { currentTime, seeking });
+      const result = enrichMediaExcerptWithKeyframe(excerpt, video, { createCanvas, cues });
+      expect(video.currentTime).toBe(currentTime);
+      return result;
+    };
+
+    for (const time of [1.5, 3.9999, 6, 7.2, 9, Number.NaN]) {
+      expect(capture(time)).toBe(excerpt);
+    }
+    expect(capture(4.5, true)).toBe(excerpt);
+    expect(createCanvas).not.toHaveBeenCalled();
+
+    for (const time of [4, 5.9, 7.5, 8.9999]) {
+      expect(capture(time)).toEqual({ ...excerpt, excerptKind: 'region-image', imageDataUrl });
+    }
+    expect(createCanvas).toHaveBeenCalledTimes(4);
+  });
+
   it('enriches media cue excerpt with keyframe or falls back non-destructively to transcript-cue', () => {
     const baseExcerpt: ExcerptDragInput = {
       excerptKind: 'transcript-cue',
