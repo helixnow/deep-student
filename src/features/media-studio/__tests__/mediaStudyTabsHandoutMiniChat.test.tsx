@@ -441,14 +441,15 @@ describe('MediaStudyTabs — HandoutReaderView & ContextualMiniChat integration'
     expect(screen.getByTestId('mini-chat-anchor-pill').textContent).toContain('02:05');
   });
 
-  it('11. imports HandoutReaderView & ContextualMiniChat strictly via top-level feature barrels and uses @/utils/cn', () => {
+  it('11. uses the handout barrel, local companion card and @/utils/cn without importing chat', () => {
     const sourcePath = path.resolve(__dirname, '../components/MediaStudyTabs.tsx');
     const code = fs.readFileSync(sourcePath, 'utf-8');
 
     expect(code).toContain("from '@/utils/cn'");
     expect(code).not.toContain("from '@/lib/utils'");
     expect(code).toContain("from '@/features/learning-hub'");
-    expect(code).toContain("from '@/features/chat'");
+    expect(code).toContain("from './MediaCompanionQaCard'");
+    expect(code).not.toContain('@/features/chat');
     expect(code).not.toContain('@/features/learning-hub/components/HandoutReaderView');
     expect(code).not.toContain('@/features/chat/components/ContextualMiniChat');
   });

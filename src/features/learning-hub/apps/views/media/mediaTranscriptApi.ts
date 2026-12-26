@@ -302,6 +302,12 @@ export const mediaTranscriptApi = {
     await invoke('media_transcript_export', { resourceId, format, dest });
   },
 
+  async getWebExport(resourceId: string, format: TranscriptExportFormat): Promise<string> {
+    const { segments } = await mediaTranscriptApi.get(resourceId);
+    const { formatTranscriptForWebExport } = await import('./transcriptExport');
+    return formatTranscriptForWebExport(segments, format);
+  },
+
   async getProgress(resourceId: string): Promise<MediaPlaybackProgress | null> {
     return normalizePlaybackProgress(await invoke('media_progress_get', { resourceId }));
   },
