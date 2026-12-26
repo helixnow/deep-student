@@ -61,6 +61,43 @@ describe('liveCardProjector (Universal Live Flashcard Projection Service)', () =
     expect(adapter.enqueueNewCards).toHaveBeenCalledTimes(1);
   });
 
+  it('enqueues a new card when two sources stop sharing the same persisted ID', async () => {
+    const first = { ...input(), sourceKind: 'note_inline' as const, sourceId: 'note:first', cardId: 'a' };
+    const second = { ...first, sourceId: 'note:second', cardId: 'b' };
+    const split = { ...second, back: '不同答案' };
+    const saveCards = vi.fn()
+      .mockResolvedValueOnce({
+        savedIds: ['a'],
+        cardIdMappings: [
+          { inputId: 'a', persistedId: 'a' },
+          { inputId: 'b', persistedId: 'a' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        savedIds: ['b'],
+        cardIdMappings: [{ inputId: 'b', persistedId: 'b' }],
+      })
+      .mockResolvedValueOnce({
+        duplicatedIds: ['a', 'b'],
+        cardIdMappings: [
+          { inputId: 'a', persistedId: 'a' },
+          { inputId: 'b', persistedId: 'b' },
+        ],
+      });
+    const adapter = host({ saveCards });
+    const sync = (cards: typeof first[]) => upsertProjectedFlashcardsBatch(cards, { adapter });
+
+    expect((await sync([first, second])).persistedIds).toEqual(['a', 'a']);
+    expect((await sync([first, split])).persistedIds).toEqual(['a', 'b']);
+    const edited = [first, split].map(card => ({ ...card, front: '修订问题' }));
+    await sync(edited);
+    expect((await sync(edited)).skippedUnchanged).toBe(true);
+    expect(saveCards).toHaveBeenCalledTimes(3);
+    expect(adapter.enqueueNewCards).toHaveBeenCalledTimes(2);
+    expect(adapter.enqueueNewCards).toHaveBeenNthCalledWith(1, ['a']);
+    expect(adapter.enqueueNewCards).toHaveBeenNthCalledWith(2, ['b']);
+  });
+
   it('participates in all document locks for mixed-document batches', async () => {
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => { release = resolve; });
