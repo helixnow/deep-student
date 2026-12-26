@@ -8,7 +8,7 @@
  * 番茄状态项文案区分状态：专注剩余 / 已专注（正计时）/ 休息剩余 / 已暂停
  *（data-status = focus|break|paused 供 CSS 暂停态压暗）。
  */
-import React, { useSyncExternalStore } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChartBar, Robot, Stack, Timer, Warning } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
@@ -16,10 +16,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { SlotOutlet } from '@/ui-kernel/outlet';
 import { workbenchBus } from '../core/workbenchBus';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
-import { useGlobalSyncStore } from '@/stores/syncStatusStore';
-import { useSettingsShellStore } from '@/stores/settingsShellStore';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
+import { openSyncConflicts, useSyncConflictCount } from '@/hooks/useSyncConflictBadge';
 import type { AutomationSummary } from '@/features/settings/components/automationSettingsApi';
 import './StatusBar.css';
 
@@ -85,39 +82,15 @@ function launchAutomations(): void {
 
 function launchSyncConflicts(onBeforeNavigate?: () => void): void {
   onBeforeNavigate?.();
-  const route = {
-    tab: 'data-governance' as const,
-    dataGovernanceTab: 'sync',
-  };
-  setPendingSettingsRoute(route);
-  useSettingsShellStore.getState().applySettingsRoute(route);
-  useGlobalSyncStore?.getState?.()?.requestJumpToConflicts?.();
-  dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
-  dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, route);
-  workbenchBus.launch({ typeId: 'settings', reason: 'api' });
-  window.dispatchEvent(new CustomEvent('data-governance:jump-to-conflicts'));
+  openSyncConflicts(() => workbenchBus.launch({ typeId: 'settings', reason: 'api' }));
 }
-
-const subscribeGlobalSyncConflicts = (listener: () => void): (() => void) =>
-  typeof useGlobalSyncStore?.subscribe === 'function'
-    ? useGlobalSyncStore.subscribe(listener)
-    : () => {};
-
-const readGlobalUnresolvedConflictCount = (): number =>
-  typeof useGlobalSyncStore?.getState === 'function'
-    ? (useGlobalSyncStore.getState().unresolvedConflictCount ?? 0)
-    : 0;
 
 /** 全局持久同步冲突信号项：无冲突时不渲染任何节点（零占位），有未解决冲突时跨路由/重载常驻顶栏 */
 const SyncConflictStatusItem: React.FC<{ onBeforeNavigate?: () => void }> = ({
   onBeforeNavigate,
 }) => {
   const { t } = useTranslation('workbench');
-  const unresolvedConflictCount = useSyncExternalStore(
-    subscribeGlobalSyncConflicts,
-    readGlobalUnresolvedConflictCount,
-    () => 0,
-  );
+  const unresolvedConflictCount = useSyncConflictCount();
   if (unresolvedConflictCount <= 0) {
     return null;
   }

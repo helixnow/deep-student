@@ -124,6 +124,7 @@ vi.mock('@/components/ui/DsDialog', () => ({
 
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DataGovernanceApi } from '@/api/dataGovernance';
+import { addTypedEventListener } from '@/events/registry';
 import { TauriAPI } from '@/utils/tauriApi';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { useAutoSyncStore, useGlobalSyncStore } from '@/stores/syncStatusStore';
@@ -548,12 +549,22 @@ describe('CloudStorageSection cloud UI guarantees', () => {
     vi.mocked(cloudApi.publishCloudConfig).mockResolvedValueOnce({
       ok: true, generation: 2, provider: 'webdav', config: { ...config, root: 'B' },
     } as never);
-    const options = { t: ((s: string) => s) as never, pairingRevision: 0, setOpProgress: vi.fn() };
+    const notifications: unknown[] = [];
+    const options = {
+      t: ((s: string) => s) as never, pairingRevision: 0, setOpProgress: vi.fn(),
+      onConfigChanged: () => notifications.push('callback'),
+    };
     const { result } = renderHook(() => useCloudConfigController(options));
     await waitFor(() => expect(result.current.versions[0]?.id).toBe('version-A'));
     act(() => result.current.setRoot('B'));
     expect(result.current.versions).toEqual([]);
-    await act(async () => { await result.current.doSaveConfig(false); });
+    const stop = addTypedEventListener('data-governance:cloud-config-changed', detail => notifications.push(detail));
+    try {
+      await act(async () => { await result.current.doSaveConfig(false); });
+      expect(notifications).toEqual([{ source: 'cloud-storage-section' }, 'callback']);
+    } finally {
+      stop();
+    }
     expect(result.current.versions).toEqual([]);
     expect(result.current.historyState).toBe('failed');
     await act(async () => { await result.current.refreshStatus(); });

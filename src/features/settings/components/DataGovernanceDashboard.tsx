@@ -11,7 +11,7 @@
  */
 
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -109,7 +109,8 @@ import {
   getDatabaseDisplayName,
   hasCompleteSyncStatus,
 } from '@/types/dataGovernance';
-import { APP_EVENTS, useAppEvent } from '@/events';
+import { APP_EVENTS, addTypedEventListener, useAppEvent } from '@/events';
+import { DATA_GOVERNANCE_EVENTS, notifyLocalDataChange } from '@/events/dataGovernance';
 import { QuickSyncNowButton, probeStoredCloudConfigured } from './QuickSyncNowButton';
 import {
   BackupImportDialog,
@@ -1312,15 +1313,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     void refreshCloudSyncConfigured();
   }, [refreshCloudSyncConfigured]);
 
-  useEffect(() => {
-    const onCloudConfigChanged = () => {
-      handleCloudConfigChanged();
-    };
-    window.addEventListener('data-governance:cloud-config-changed', onCloudConfigChanged);
-    return () => {
-      window.removeEventListener('data-governance:cloud-config-changed', onCloudConfigChanged);
-    };
-  }, [handleCloudConfigChanged]);
+  useEffect(
+    () => addTypedEventListener(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED, handleCloudConfigChanged),
+    [handleCloudConfigChanged],
+  );
 
   // 加载概览数据
   const loadOverviewData = useCallback(async () => {
@@ -2605,7 +2601,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     try {
       // A committed transfer must never be replayed just to refresh its checks.
       const { quarantine, issue } = await verifySyncCompletion();
-      if (quarantine) window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+      if (quarantine) notifyLocalDataChange();
       if (!issue && wasFocused && (document.activeElement === trigger || document.activeElement === document.body)) {
         panel?.focus({ preventScroll: true });
       }
@@ -2727,7 +2723,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       if (result.success === true) {
         const { quarantine: unresolvedQuarantine, conflicts: effectiveConflictCount, issue, destination } =
           await verifySyncCompletion(result.conflicts_detected);
-        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        notifyLocalDataChange();
         if (destination === null || (destination && !cloudApi.matchesCloudDestination(cloudConfig, destination))) {
           showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
         } else if (result.error_message) {
@@ -2967,14 +2963,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       }
     };
     const intervalId = window.setInterval(refreshSilently, 5000);
-    window.addEventListener('data-governance:local-change', refreshSilently);
-    window.addEventListener('focus', refreshSilently);
-    document.addEventListener('visibilitychange', handleVisibility);
+    const unsubscribe = registerEventEntries([
+      { target: 'window', type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, listener: refreshSilently },
+      { target: 'window', type: 'focus', listener: refreshSilently },
+      { target: 'document', type: 'visibilitychange', listener: handleVisibility },
+    ]);
     return () => {
       window.clearInterval(intervalId);
-      window.removeEventListener('data-governance:local-change', refreshSilently);
-      window.removeEventListener('focus', refreshSilently);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      unsubscribe();
     };
   }, [activeTab, loadSyncStatus]);
 
@@ -3190,12 +3186,12 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     [
       {
         target: 'window',
-        type: 'data-governance:local-change',
+        type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE,
         listener: () => { refreshUnresolvedConflicts(); },
       },
       {
         target: 'window',
-        type: 'data-governance:jump-to-conflicts',
+        type: DATA_GOVERNANCE_EVENTS.JUMP_TO_CONFLICTS,
         listener: () => { jumpToRecordConflicts(); },
       },
     ],

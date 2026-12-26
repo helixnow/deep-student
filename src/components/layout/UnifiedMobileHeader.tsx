@@ -7,46 +7,20 @@
  * - 4 层阶梯渐进模糊垫层（MobileProgressiveBlurBar），向外延伸 14px 羽化尾迹
  */
 
-import React, { useSyncExternalStore } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretLeft, CaretRight, List, Warning } from '@phosphor-icons/react';
 import { DESKTOP_SHELL } from '@/app/shell/desktopShell';
 import { DsButton } from '@/components/ui/DsButton';
 import { shellIconButtonClassName } from '@/components/ui/buttonPrimitiveContract';
 import { MOBILE_LAYOUT } from '@/config/mobileLayout';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { usePhoneLandscape } from '@/hooks/useBreakpoint';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
-import { useSettingsShellStore } from '@/stores/settingsShellStore';
-import { useGlobalSyncStore } from '@/stores/syncStatusStore';
+import { openSyncConflicts, useSyncConflictCount } from '@/hooks/useSyncConflictBadge';
 import { cn } from '@/utils/cn';
-import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { isMacOS, isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import { useMobileHeaderContextSafe, useMobileHeaderNav, type MobileHeaderConfig } from './MobileHeaderContext';
 import { useMobileLayoutSafe } from './MobileLayoutContext';
-
-const subscribeGlobalSyncConflicts = (listener: () => void): (() => void) =>
-  typeof useGlobalSyncStore?.subscribe === 'function'
-    ? useGlobalSyncStore.subscribe(listener)
-    : () => {};
-
-const readGlobalUnresolvedConflictCount = (): number =>
-  typeof useGlobalSyncStore?.getState === 'function'
-    ? (useGlobalSyncStore.getState().unresolvedConflictCount ?? 0)
-    : 0;
-
-function openMobileSyncConflicts(): void {
-  const route = {
-    tab: 'data-governance' as const,
-    dataGovernanceTab: 'sync',
-  };
-  setPendingSettingsRoute(route);
-  useSettingsShellStore.getState().applySettingsRoute(route);
-  useGlobalSyncStore?.getState?.()?.requestJumpToConflicts?.();
-  dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
-  dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, route);
-  window.dispatchEvent(new CustomEvent('data-governance:jump-to-conflicts'));
-}
 
 const MobileSyncConflictBadge: React.FC<{ count: number }> = ({ count }) => {
   const { t } = useTranslation(['data']);
@@ -60,7 +34,7 @@ const MobileSyncConflictBadge: React.FC<{ count: number }> = ({ count }) => {
       data-testid="global-sync-conflict-badge"
       aria-label={label}
       title={label}
-      onClick={openMobileSyncConflicts}
+      onClick={() => openSyncConflicts()}
       className="shrink-0 gap-1 rounded-full border-warning/45 bg-warning/15 px-2.5 text-xs font-medium text-warning hover:bg-warning/25"
     >
       <Warning size={14} weight="fill" className="shrink-0" aria-hidden="true" />
@@ -173,11 +147,7 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
 }) => {
   const { t } = useTranslation(['common']);
   const isPhoneLandscape = usePhoneLandscape();
-  const unresolvedConflictCount = useSyncExternalStore(
-    subscribeGlobalSyncConflicts,
-    readGlobalUnresolvedConflictCount,
-    () => 0,
-  );
+  const unresolvedConflictCount = useSyncConflictCount();
   const ctx = useMobileHeaderContextSafe();
   const config = configOverride ?? ctx?.config ?? {
     title: '',
