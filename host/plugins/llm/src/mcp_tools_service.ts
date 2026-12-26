@@ -34,6 +34,7 @@ function decodeTools(value: unknown): FrontendMcpTool[] {
 export function createMcpToolsService(settings: Pick<SettingsStore, 'get'>, bridge: McpFrontendBridge,
   now: () => number = () => performance.now()): LlmMcpTools {
   let cache: { tools: FrontendMcpTool[]; at: number; ttl: bigint } | null = null;
+  const pending = new Set<(value: unknown) => void>();
   function setting(key: string): string | null { try { return settings.get(key); } catch { return null; } }
   function ttl(): bigint {
     const raw = setting('mcp.performance.cache_ttl_ms');
@@ -41,30 +42,36 @@ export function createMcpToolsService(settings: Pick<SettingsStore, 'get'>, brid
     const value = BigInt(raw); return value <= 0xffff_ffff_ffff_ffffn ? value : 300_000n;
   }
   function list(key: string): string[] { return (setting(key) ?? '').split(',').map(rustTrim).filter(Boolean); }
-  async function request(window: WindowRef): Promise<FrontendMcpTool[]> {
-    const correlationId = randomUUID();
-    let receive!: (value: unknown) => void;
-    const response = new Promise<unknown>(resolve => { receive = resolve; });
-    const dispose = bridge.listenWindow(window, `mcp-bridge-tools-response:${correlationId}`, receive);
-    try { bridge.emit('mcp-bridge-tools-request', { correlationId }); }
-    catch (error) { throw new Error(`emit failed: ${error instanceof Error ? error.message : String(error)}`); }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const value = await Promise.race([response, new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('timeout waiting tools response')), 15_000);
-      })]);
-      return decodeTools(value);
-    } finally { clearTimeout(timer); dispose(); }
-  }
   async function getCached(window: WindowRef, cacheTtl: bigint): Promise<FrontendMcpTool[]> {
     if (cache !== null && cache.tools.length > 0 && BigInt(Math.floor((now() - cache.at) * 1_000_000)) <= cache.ttl * 1_000_000n) {
       return structuredClone(cache.tools);
     }
-    let tools: FrontendMcpTool[];
-    try { tools = await request(window); }
-    catch (error) { logWarn(`MCP tools bridge failed: ${error instanceof Error ? error.message : String(error)}`); tools = []; }
-    cache = { tools: structuredClone(tools), at: now(), ttl: cacheTtl };
-    return tools;
+    let receive!: (value: unknown) => void;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let dispose: (() => void) | undefined;
+    try {
+      const correlationId = randomUUID();
+      const response = new Promise<unknown>((resolve, reject) => {
+        receive = resolve;
+        timer = setTimeout(() => reject(new Error('timeout waiting tools response')), 15_000);
+      });
+      pending.add(receive);
+      dispose = bridge.listenWindow(window, `mcp-bridge-tools-response:${correlationId}`, receive);
+      bridge.emit('mcp-bridge-tools-request', { correlationId });
+      const value = await response;
+      // A reload can invalidate a delivered reply before this continuation runs.
+      if (!pending.has(receive)) return [];
+      const tools = decodeTools(value);
+      cache = { tools: structuredClone(tools), at: now(), ttl: cacheTtl };
+      return tools;
+    } catch (error) {
+      logWarn(`MCP tools bridge failed: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    } finally {
+      pending.delete(receive);
+      clearTimeout(timer);
+      dispose?.();
+    }
   }
   return {
     async build(window) {
@@ -99,6 +106,11 @@ export function createMcpToolsService(settings: Pick<SettingsStore, 'get'>, brid
       return result;
     },
     preheat: async window => (await getCached(window, ttl())).length,
-    clear() { cache = null; logInfo('MCP tool cache cleared'); },
+    clear() {
+      cache = null;
+      for (const receive of pending) receive(null);
+      pending.clear();
+      logInfo('MCP tool cache cleared');
+    },
   };
 }

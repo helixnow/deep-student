@@ -4,11 +4,10 @@
 // 发送点与文案：multimodal_service.rs:446-468（嵌入进度转发）、:835-841（saving）、:1450-1592（by-source 的
 // preparing / completed / failed|pending），嵌入进度文案来自 embedding_service.rs:273-345。
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { setupMigratedStorage } from './support/migrated-storage.ts';
 import { testFiles } from './support/files.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
@@ -22,36 +21,16 @@ import { MM_INDEX_PROGRESS_EVENT, VfsMultimodalService, type IndexProgressEvent,
 import { bindVfsTableOwners } from '../repository/owners.ts';
 import { pathsServiceDouble } from './support/paths-service.ts';
 
-type TestStorage = ReturnType<typeof createStorageService>;
-
-let templateDir = '';
-const roots: string[] = [];
-const storages: TestStorage[] = [];
+const migratedStorage = setupMigratedStorage('vfs-mm-progress-');
 const hosts: TestHost[] = [];
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mm-progress-template-'));
-  const storage = createStorageService({ baseDir: templateDir, dataLocalDir: path.join(templateDir, 'local') });
-  try {
-    const report = await storage.migrations.runAll();
-    if (!report.success) throw new Error(report.error ?? 'vfs migration failed');
-  } finally {
-    storage.dispose();
-  }
-}, 180_000);
 
 afterEach(async () => {
   while (hosts.length > 0) await hosts.pop()!.dispose();
-  while (storages.length > 0) storages.pop()!.dispose();
-  while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
 async function harness() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mm-progress-'));
-  roots.push(base);
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  storages.push(storage);
+  const storage = migratedStorage();
+  const base = storage.locations.baseDir;
   const host = await createTestHost({ plugins: [reposPlugin, plugin], provide: { files: testFiles(storage),  storage, paths: pathsServiceDouble() } });
   hosts.push(host);
   const db = storage.database('vfs');

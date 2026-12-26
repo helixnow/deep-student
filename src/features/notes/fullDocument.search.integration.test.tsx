@@ -1,11 +1,12 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupMilkdownTimers } from '@/components/crepe/__tests__/milkdownTimers';
 setupMilkdownTimers();
 import { Crepe } from '@milkdown/crepe';
 import { editorViewCtx } from '@milkdown/kit/core';
-import { undo, redo, undoDepth } from '@milkdown/prose/history';
+import { undo, redo, undoDepth, redoDepth } from '@milkdown/prose/history';
 import { createFullDocumentApi, type FullDocumentViewHost } from './fullDocument';
 import { FindReplacePanel } from './components/FindReplacePanel';
 import { searchHighlightPlugin, collectSearchMatches, replaceAllSearchMatches } from '@/components/crepe/plugins/searchHighlight';
@@ -189,6 +190,64 @@ describe('editor search boundaries', () => {
     fireEvent.change(replace, { target: { value: replacement } });
     return { ...host, panel, find, replace };
   }
+
+  function shortcut(key: 'z' | 'y') {
+    return fireEvent.keyDown(document.activeElement!, {
+      key, code: 'Key' + key.toUpperCase(), ctrlKey: true, keyCode: key.toUpperCase().charCodeAt(0),
+    });
+  }
+
+  it.each(['replace', 'replaceAll'])('routes Ctrl+Z and redo to the clicked %s transaction only', async action => {
+    const { view, api, save } = await createHost('alpha middle alpha');
+    view.dispatch(view.state.tr.insertText('draft ', 1));
+    const before = view.state.doc.textContent;
+    const user = userEvent.setup();
+    render(<FindReplacePanel editorApi={api} initialQuery="alpha" onClose={vi.fn()} />);
+    await screen.findByText('1/2');
+    await user.click(screen.getByRole('button', { name: 'notes:findReplace.showReplace' }));
+    const field = screen.getByRole('textbox', { name: 'notes:findReplace.replaceLabel' });
+    fireEvent.change(field, { target: { value: 'omega' } });
+    await user.click(screen.getByRole('button', { name: 'notes:findReplace.' + action }));
+    await screen.findByRole('button', { name: 'notes:findReplace.undoReplace' });
+    const after = action === 'replace' ? 'draft omega middle alpha' : 'draft omega middle omega';
+    expect(view.state.doc.textContent).toBe(after);
+    expect(save).toHaveBeenCalledOnce();
+    expect(undoDepth(view.state)).toBe(2);
+    expect(shortcut('z')).toBe(false);
+    expect(view.state.doc.textContent).toBe(before);
+    expect(undoDepth(view.state)).toBe(1);
+    expect(redoDepth(view.state)).toBe(1);
+    expect(shortcut('y')).toBe(false);
+    expect(view.state.doc.textContent).toBe(after);
+    expect(redoDepth(view.state)).toBe(0);
+  });
+
+  it.each([false, true])('keeps native field history after Enter (all %s)', async ctrlKey => {
+    const { replace, view } = await showSearch('alpha middle alpha', 'alpha', 'omega');
+    replace.focus();
+    fireEvent.keyDown(replace, { key: 'Enter', ctrlKey });
+    await screen.findByRole('button', { name: 'notes:findReplace.undoReplace' });
+    expect(replace).toHaveFocus();
+    expect(shortcut('z')).toBe(true);
+    expect(shortcut('y')).toBe(true);
+    expect(view.state.doc.textContent).toBe(ctrlKey ? 'omega middle omega' : 'omega middle alpha');
+    expect(undoDepth(view.state)).toBe(1);
+  });
+
+  it('leaves focus with another editor when a delayed save completes', async () => {
+    const other = await createHost('other pane');
+    const { view, save } = await showSearch('alpha', 'alpha', 'omega');
+    let finish!: () => void;
+    save.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    await userEvent.setup().click(screen.getByRole('button', { name: 'notes:findReplace.replace' }));
+    expect(view.state.doc.textContent).toBe('omega');
+    act(() => other.view.focus());
+    await act(async () => finish());
+    await screen.findByRole('button', { name: 'notes:findReplace.undoReplace' });
+    expect(other.view.dom).toHaveFocus();
+    expect(other.view.state.doc.textContent).toBe('other pane');
+    expect(undoDepth(other.view.state)).toBe(0);
+  });
 
   it('does not restart a cancelled regex worker and save after the panel was closed', async () => {
     const { replace, panel, save, crepe } = await showSearch('cat cat', 'cat', 'dog');

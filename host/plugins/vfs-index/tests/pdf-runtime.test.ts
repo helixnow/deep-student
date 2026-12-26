@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
@@ -18,14 +18,8 @@ import { bindVfsTableOwners } from '../repository/owners.ts';
 import { listPdfIdsMissingPreview } from '../repository/pdf.ts';
 import { realOwner } from './support/real-owner.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
-
-const harnesses: Harness[] = [];
-const tempHashes = new Map<string, { data: Uint8Array; path: string }>();
+const freshDb = setupVfsDatabase('vfs-pdf-runtime-');
+const tempHashes = new Map<string, string>();
 
 it('R12-08 PdfPreviewJson serde rejects missing or mistyped required fields without invented defaults', () => {
   const page = { pageIndex: 0, blobHash: 'image', width: 30, height: 40, mimeType: 'image/png' };
@@ -49,42 +43,14 @@ it('R12-08 PdfPreviewJson serde rejects missing or mistyped required fields with
   expect(parsePreviewJson(JSON.stringify({ ...valid, pages: [{ ...page, compressedBlobHash: null }] })))
     .toEqual({ ...valid, isTruncated: false, maxRenderedPages: 0 });
 });
-let templateDir = '';
 
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-pdf-runtime-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
+afterEach(() => { tempHashes.clear(); });
 
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-pdf-runtime-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = { db: storage.database('vfs'), base, storage };
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-  tempHashes.clear();
-});
-
-function storeBlob(data: Uint8Array): string {
+function storeBlob(db: DatabaseHandle, data: Uint8Array): string {
   const hash = `blob_${tempHashes.size}`;
-  const filePath = path.join(os.tmpdir(), `vfs-pdf-runtime-${process.pid}-${hash}`);
+  const filePath = path.join(path.dirname(db.path), hash);
   fs.writeFileSync(filePath, data);
-  tempHashes.set(hash, { data, path: filePath });
+  tempHashes.set(hash, filePath);
   return hash;
 }
 
@@ -96,9 +62,9 @@ function repositories(db: DatabaseHandle): VfsReposService {
   const owner = realOwner();
   const repos = {
     blobs: {
-      getBlobPath: (_db: unknown, _dir: unknown, hash: string) => tempHashes.get(hash)?.path ?? null,
+      getBlobPath: (_db: unknown, _dir: unknown, hash: string) => tempHashes.get(hash) ?? null,
       persistBlob: async () => undefined,
-      storeBlob: (_db: unknown, _dir: unknown, data: Uint8Array) => ({ hash: storeBlob(data) }),
+      storeBlob: (_db: unknown, _dir: unknown, data: Uint8Array) => ({ hash: storeBlob(db, data) }),
       getBlob: () => null,
       blobExists: (hash: string) => tempHashes.has(hash),
       incrementRef: () => 1,
@@ -223,8 +189,8 @@ function insertFile(
 describe('Rust pdf_processing_service.rs native stages', () => {
   it.each(['rebound', 'empty', 'newer'])('keeps foreground OCR from overwriting a changed source or cache (%s)', async mode => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([1]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([1]));
     const pages = [{ pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' }];
     db.run("UPDATE files SET page_count=1, preview_json=? WHERE id='file_pdf'",
       [JSON.stringify({ pages, totalPages: 1, renderDpi: 150, renderedAt: 'now' })]);
@@ -247,8 +213,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it.each(['offline', 'cancel', 'marker'])('keeps the original cache when no new page succeeded (%s)', async mode => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([1]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([1]));
     const pages = [0, 1].map(pageIndex => ({
       pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png',
     }));
@@ -277,9 +243,9 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it.each(['page text', ''])('advertises only nonempty OCR when paused after a page containing "%s"', async text => {
     const { db, base } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
     const pages = [0, 1].map(pageIndex => {
-      const blobHash = storeBlob(Uint8Array.of(pageIndex));
+      const blobHash = storeBlob(db, Uint8Array.of(pageIndex));
       return { pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' };
     });
     db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'",
@@ -309,9 +275,9 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it.each(['model', 'read'])('preserves good and blank pages after %s failure; retry only reprocesses the failed page', async (failure) => {
     const { db, base } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
     const pages = [0, 1, 2].map(pageIndex => {
-      const blobHash = storeBlob(new Uint8Array([pageIndex]));
+      const blobHash = storeBlob(db, new Uint8Array([pageIndex]));
       return { pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' };
     });
     db.run("UPDATE files SET page_count = 3, preview_json = ?1, extracted_text = '引言' WHERE id = 'file_pdf'",
@@ -322,7 +288,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     const files = context.deps.files();
     const read = files.readBytes.bind(files);
     vi.spyOn(files, 'readBytes').mockImplementation(async (filePath) => {
-      if (offline && failure === 'read' && filePath === tempHashes.get(pages[1]!.blobHash)?.path) {
+      if (offline && failure === 'read' && filePath === tempHashes.get(pages[1]!.blobHash)) {
         throw new Error('local page temporarily unreadable');
       }
       return read(filePath);
@@ -377,8 +343,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     threshold, text, count, stored, expected,
   }) => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([9]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([9]));
     const pages = count === 0 ? [] : [
       { pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' },
     ];
@@ -405,7 +371,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
   it('compresses upload previews, OCRs scanned pages and indexes without re-extracting (Rust has no Stage 1/1.5)', async () => {
     const { db, base } = freshDb();
     fs.writeFileSync(path.join(base, 'scan.pdf'), '%PDF-1.4');
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4')));
     insertFile(db, blobHash);
     db.run("UPDATE files SET page_count = 2 WHERE id = 'file_pdf'");
     const context = deps(db, { pdfium: pdfium(new Uint8Array(), '') });
@@ -465,7 +431,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('backfills missing previews for historical PDFs with page_count', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4')));
     insertFile(db, blobHash);
     db.run("UPDATE files SET page_count = 2 WHERE id = 'file_pdf'");
     const context = deps(db, { pdfium: pdfium(new Uint8Array(), 'page text') });
@@ -480,8 +446,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('detects gaps inside a capped preview and reports partial text when OCR is disabled', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([2]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([2]));
     const page = (pageIndex: number) => ({ pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' });
     const preview = { pages: [page(0), page(2)], totalPages: 3, renderDpi: 150, renderedAt: 'now' };
     const saved = JSON.stringify({ totalPages: 3, pages: [{ pageIndex: 0, text: 'kept' }] });
@@ -504,8 +470,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('backfills a missing first page once even when later cached pages meet the cap', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const second = { pageIndex: 1, blobHash: storeBlob(new Uint8Array([2])), width: 2, height: 2, mimeType: 'image/jpeg' };
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const second = { pageIndex: 1, blobHash: storeBlob(db, new Uint8Array([2])), width: 2, height: 2, mimeType: 'image/jpeg' };
     const preview = { pages: [second], totalPages: 2, renderDpi: 150, renderedAt: 'now' };
     db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'", [JSON.stringify(preview)]);
     db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
@@ -526,8 +492,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
   it.each(['missing image', 'duplicate page', 'short file count', 'empty preview'])(
     'restores missing scan pages without repeating cached OCR (%s)', async scenario => {
       const { db } = freshDb();
-      insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-      const blobHash = storeBlob(new Uint8Array([1, 2, 3]));
+      insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+      const blobHash = storeBlob(db, new Uint8Array([1, 2, 3]));
       const first = { pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' };
       const pages = scenario === 'empty preview' ? [] : [first];
       if (scenario === 'duplicate page') pages.push(first);
@@ -557,9 +523,9 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('exposes the only readable OCR page when two other pages fail', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
     const pages = [0, 1, 2].map(pageIndex => {
-      const blobHash = storeBlob(new Uint8Array([pageIndex]));
+      const blobHash = storeBlob(db, new Uint8Array([pageIndex]));
       return { pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' };
     });
     db.run("UPDATE files SET page_count = 3, preview_json = ?1, extracted_text = ?2 WHERE id = 'file_pdf'",
@@ -577,8 +543,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('only OCRs empty pages of long mixed PDFs after they enter the configured page range', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([1]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([1]));
     const pages = [0, 1, 2].map(pageIndex => ({
       pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg',
     }));
@@ -612,8 +578,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
   it.each(['complete preview', 'missing first page', 'cached second OCR'])(
     'limits OCR by physical page without trimming the preview or existing OCR (%s)', async scenario => {
       const { db } = freshDb();
-      insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-      const blobHash = storeBlob(new Uint8Array([1]));
+      insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+      const blobHash = storeBlob(db, new Uint8Array([1]));
       const second = { pageIndex: 1, blobHash, width: 2, height: 2, mimeType: 'image/jpeg' };
       const pages = scenario === 'complete preview' ? [{ ...second, pageIndex: 0, compressedBlobHash: blobHash }, second] : [second];
       const cached = scenario === 'cached second OCR'
@@ -646,7 +612,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it.each(['ocr', 'text'])('leaves a retry when all previews are lost and only partial %s survives', async mode => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
     const saved = mode === 'ocr' ? JSON.stringify(['page one']) : null;
     db.run("UPDATE files SET page_count = 2, extracted_text = ?1, ocr_pages_json = ?2 WHERE id = 'file_pdf'",
       [mode === 'text' ? 'page 1' : '', saved]);
@@ -661,7 +627,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it.each(['missing preview', 'missing blobs'])('keeps page two and retries only page one after rendering fails (%s)', async mode => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
     const preview = mode === 'missing preview' ? null : JSON.stringify({
       pages: [0, 1].map(pageIndex => ({
         pageIndex, blobHash: 'missing-' + pageIndex, width: 2, height: 2, mimeType: 'image/jpeg',
@@ -691,8 +657,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('keeps OCR for the readable page and reports a missing page when the original cannot be opened', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const blobHash = storeBlob(new Uint8Array([1]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array([1]));
     const preview = { renderDpi: 150, totalPages: 2, renderedAt: 'now', pages: [
       { pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' },
     ] };
@@ -709,8 +675,8 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('persists physical page numbers when previews are truncated and an earlier OCR page is missing', async () => {
     const { db } = freshDb();
-    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
-    const pageBlob = storeBlob(new Uint8Array([1, 2, 3]));
+    insertFile(db, storeBlob(db, new TextEncoder().encode('%PDF-1.4')));
+    const pageBlob = storeBlob(db, new Uint8Array([1, 2, 3]));
     const preview = { totalPages: 75, renderDpi: 150, renderedAt: 'recorded', isTruncated: true,
       pages: [ { pageIndex: 0, blobHash: 'missing' }, { pageIndex: 46, blobHash: pageBlob } ].map(p => ({
         ...p, compressedBlobHash: p.blobHash, width: 2, height: 2, mimeType: 'image/png',
@@ -728,7 +694,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
   it('a backfill whose scope is already aborted hands its task to the scope and renders nothing', async () => {
     const { db, base } = freshDb();
     fs.writeFileSync(path.join(base, 'scan.pdf'), '%PDF-1.4');
-    insertFile(db, storeBlob(new Uint8Array(Buffer.from('%PDF-1.4'))));
+    insertFile(db, storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4'))));
     db.run("UPDATE files SET page_count = 2 WHERE id = 'file_pdf'");
     const context = deps(db, { pdfium: pdfium(new Uint8Array(), 'page text') });
     const runtime = new NativePdfStageRuntime(context.deps);
@@ -742,9 +708,9 @@ describe('Rust pdf_processing_service.rs native stages', () => {
   it('retries preview expansion without joining or publishing an aborted final page', async () => {
     const { db } = freshDb();
     const bytes = Uint8Array.of(1, 2);
-    insertFile(db, storeBlob(bytes));
+    insertFile(db, storeBlob(db, bytes));
     const preview = JSON.stringify({
-      pages: [{ pageIndex: 0, blobHash: storeBlob(bytes), width: 2, height: 2, mimeType: 'image/jpeg' }],
+      pages: [{ pageIndex: 0, blobHash: storeBlob(db, bytes), width: 2, height: 2, mimeType: 'image/jpeg' }],
       renderDpi: 150, totalPages: 2, renderedAt: 'recorded', isTruncated: true, maxRenderedPages: 1,
     });
     db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'", [preview]);
@@ -767,10 +733,10 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('expands eager-truncated (2-page) PDF previews up to PREVIEW_MAX_PAGES without re-rendering cached pages', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4')));
     insertFile(db, blobHash);
-    const cached0 = storeBlob(new Uint8Array([10, 11]));
-    const cached1 = storeBlob(new Uint8Array([12, 13]));
+    const cached0 = storeBlob(db, new Uint8Array([10, 11]));
+    const cached1 = storeBlob(db, new Uint8Array([12, 13]));
     const eagerPreview = {
       pages: [
         { pageIndex: 0, blobHash: cached0, width: 2, height: 2, mimeType: 'image/jpeg' },
@@ -836,10 +802,10 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('expands >50-page PDFs in full by default (0), honors explicit indexing.pdf_preview_max_pages caps, and deduplicates concurrent calls', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4')));
     insertFile(db, blobHash);
-    const cached0 = storeBlob(new Uint8Array([1, 2]));
-    const cached1 = storeBlob(new Uint8Array([3, 4]));
+    const cached0 = storeBlob(db, new Uint8Array([1, 2]));
+    const cached1 = storeBlob(db, new Uint8Array([3, 4]));
     const eagerPreview = {
       pages: [
         { pageIndex: 0, blobHash: cached0, width: 2, height: 2, mimeType: 'image/jpeg' },
@@ -921,9 +887,9 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 
   it('runs incremental OCR only on newly expanded PDF pages, updates resources.ocr_text, and caches blank pages', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('%PDF-1.4')));
     insertFile(db, blobHash);
-    const pageBlobs = Array.from({ length: 4 }, (_, i) => storeBlob(new Uint8Array([20 + i])));
+    const pageBlobs = Array.from({ length: 4 }, (_, i) => storeBlob(db, new Uint8Array([20 + i])));
     const preview = {
       pages: pageBlobs.map((hash, pageIndex) => ({
         pageIndex,
@@ -992,7 +958,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
 describe('Rust pdf_processing_service.rs media transcription hook', () => {
   it('delegates audio transcription to L18 mediaTranscriber and schedules transcript indexing', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('audio-bytes')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('audio-bytes')));
     insertFile(db, blobHash, 'audio/mpeg', 'clip.mp3');
     const requests: Array<{ fileId: string; imported: boolean }> = [];
     const segments: Array<{ completedSegments?: number | null; totalSegments?: number | null }> = [];
@@ -1033,7 +999,7 @@ describe('Rust pdf_processing_service.rs media transcription hook', () => {
 
   it('fails explicitly until the L18 mediaTranscriber provider is on main', async () => {
     const { db } = freshDb();
-    const blobHash = storeBlob(new Uint8Array(Buffer.from('audio-bytes')));
+    const blobHash = storeBlob(db, new Uint8Array(Buffer.from('audio-bytes')));
     insertFile(db, blobHash, 'audio/mpeg', 'clip.mp3');
     const runtime = new NativePdfStageRuntime(deps(db).deps);
 

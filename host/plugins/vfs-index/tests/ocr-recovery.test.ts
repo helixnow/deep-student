@@ -1,8 +1,7 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { VfsResourceRecord } from '../repository/index-units.ts';
@@ -10,51 +9,19 @@ import { VfsOcrRecovery } from '../src/ocr-recovery.ts';
 import { bindVfsTableOwners } from '../repository/owners.ts';
 import { realOwner } from './support/real-owner.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
-
-const harnesses: Harness[] = [];
+const freshDb = setupVfsDatabase('vfs-ocr-recovery-');
 const blobFiles = new Map<string, string>();
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-ocr-recovery-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-ocr-recovery-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = { db: storage.database('vfs'), base, storage };
-  harnesses.push(harness);
-  return harness;
-}
 
 afterEach(() => {
   vi.restoreAllMocks();
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
   blobFiles.clear();
 });
 
 /** 生产由 `ctx.files.readBytes` 提供；测试直接走 Node 的测试夹具文件。 */
 const readBytes = async (file: string): Promise<Uint8Array> => new Uint8Array(fs.readFileSync(file));
 
-function blob(hash: string, text: string): string {
-  const filePath = path.join(os.tmpdir(), `vfs-ocr-recovery-${process.pid}-${hash}`);
+function blob(db: DatabaseHandle, hash: string, text: string): string {
+  const filePath = path.join(path.dirname(db.path), hash);
   fs.writeFileSync(filePath, text);
   blobFiles.set(hash, filePath);
   return hash;
@@ -127,8 +94,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     const { db } = freshDb();
     insertFile(db, mode === 'image' ? null : preview);
     if (mode === 'image') db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1' WHERE id='file_ocr'");
-    blob('page_1', 'first');
-    blob('page_2', 'second');
+    blob(db, 'page_1', 'first');
+    blob(db, 'page_2', 'second');
     const emit = vi.fn();
     const recognize = vi.fn(async () => {
       if (mode === 'trashed') db.run("UPDATE files SET deleted_at=1 WHERE id='file_ocr'");
@@ -166,8 +133,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
   it('preserves native pages and only recovers an aligned blank page once', async () => {
     const { db } = freshDb();
     insertFile(db, preview);
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     const recognize = vi.fn(async () => 'second');
     const recovery = new VfsOcrRecovery({
       readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
@@ -190,8 +157,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     sparse.pages.reverse();
     insertFile(db, JSON.stringify(sparse));
     db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     const recognize = vi.fn(async () => 'second').mockResolvedValueOnce('first');
     const recovery = new VfsOcrRecovery({
       readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
@@ -214,7 +181,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
   ])('retries a missing or explicitly failed page behind older coverage metadata (%#)', async cache => {
     const { db } = freshDb();
     insertFile(db, preview, JSON.stringify(cache));
-    blob('page_2', 'second page');
+    blob(db, 'page_2', 'second page');
     const recognize = vi.fn(async () => '第二页');
     const recovery = new VfsOcrRecovery({
       readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
@@ -230,8 +197,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
   it('retries only failed pages after recovery, even when another page succeeded', async () => {
     const { db } = freshDb();
     insertFile(db, preview);
-    blob('page_1', 'A');
-    blob('page_2', 'B');
+    blob(db, 'page_1', 'A');
+    blob(db, 'page_2', 'B');
     const calls: string[] = [];
     const events: Array<Record<string, unknown>> = [];
     const recovery = new VfsOcrRecovery({
@@ -255,8 +222,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
   it('caches successful blank pages without reporting OCR text ready or probing the engine again', async () => {
     const { db } = freshDb();
     insertFile(db, preview);
-    blob('page_1', 'A');
-    blob('page_2', 'B');
+    blob(db, 'page_1', 'A');
+    blob(db, 'page_2', 'B');
     const available = vi.fn(async () => true);
     const recognize = vi.fn(async () => ' \n');
     const events: Array<Record<string, unknown>> = [];
@@ -274,8 +241,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('R12-08 try_auto_ocr_pdf_pages preserves and orders exact preview indices in persisted OCR', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview.replace('"pageIndex":0', '"pageIndex":9007199254740993')
       .replace('"pageIndex":1', '"pageIndex":9007199254740992'));
     const recovery = new VfsOcrRecovery({ readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
@@ -313,8 +280,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('OCRs preview pages, persists ocr_pages_json/ocr_text and emits progress', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     const calls: string[] = [];
     const events: Array<Record<string, unknown>> = [];
@@ -356,8 +323,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('V03-01 auto-OCR readiness emits media/pdf-processing-progress before auto_ocr_completed (indexing.rs:3814-3831)', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     const timeline: string[] = [];
     const backend: Array<{ event: string; payload: unknown }> = [];
@@ -388,8 +355,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('V03-01 already ocr-ready progress is left as is but still emits both progress events', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     const stored = '{"stage":"completed","percent":100,"readyModes":["text","ocr"],"mediaType":"pdf"}';
     db.run(`UPDATE files SET processing_progress = ?1 WHERE id = 'file_ocr'`, [stored]);
@@ -417,8 +384,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('V03-01 unparsable progress is skipped without writeback or progress events (indexing.rs:3799)', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     db.run(`UPDATE files SET processing_progress = 'not json' WHERE id = 'file_ocr'`);
     const backend: string[] = [];
@@ -440,8 +407,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('X6-UD-0089 OCR readiness writeback preserves exact persisted page counters', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     db.run(`UPDATE files SET processing_progress = ?1 WHERE id = 'file_ocr'`, [
       '{"stage":"ocr_processing","current_page":9007199254740993,"total_pages":18446744073709551615,"percent":-0.0,"ready_modes":["image"]}',
@@ -461,8 +428,8 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
 
   it('R12-06 resource cache failure warns but retains OCR text and completion (indexing.rs:3776-3786)', async () => {
     const { db } = freshDb();
-    blob('page_1', 'first page');
-    blob('page_2', 'second page');
+    blob(db, 'page_1', 'first page');
+    blob(db, 'page_2', 'second page');
     insertFile(db, preview);
     const owner = repositories(db);
     db.exec(`CREATE TEMP TRIGGER reject_recovery_cache BEFORE UPDATE OF ocr_text ON resources
@@ -500,7 +467,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
       insertFile(db, null);
       db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status=? WHERE id='file_ocr'",
         [state === 'cancelled' ? 'cancelled' : 'completed']);
-      blob('page_1', 'image bytes');
+      blob(db, 'page_1', 'image bytes');
       const recognize = vi.fn(async () => 'forbidden');
       const recovery = new VfsOcrRecovery({
         db, readBytes, blobsDir: '/unused', repositories: () => repositories(db),
@@ -522,7 +489,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     insertFile(db, null);
     db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status='completed', processing_progress=? WHERE id='file_ocr'",
       [JSON.stringify({ stage: 'completed', mediaType: 'image', readyModes: ['image'], percent: 100 })]);
-    blob('page_1', 'image bytes');
+    blob(db, 'page_1', 'image bytes');
     const emit = vi.fn();
     const recognize = vi.fn(async () => {
       if (state === 'cancelled') db.run("UPDATE files SET processing_status='cancelled' WHERE id='file_ocr'");
@@ -587,7 +554,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
        VALUES ('file_img', 'res_img', 'img_1', 'sha', 'scan.png', 12, 'file', 'image/png',
          'active', 1, 42, NULL, NULL, NULL)`,
     );
-    blob('img_1', 'image bytes');
+    blob(db, 'img_1', 'image bytes');
     const recovery = new VfsOcrRecovery({
       readBytes,
       db,

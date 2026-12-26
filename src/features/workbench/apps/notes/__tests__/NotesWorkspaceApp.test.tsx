@@ -122,6 +122,7 @@ vi.mock('@/features/mindmap/MindMapContentView', () => ({
 }));
 
 import { dstu } from '@/dstu';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events/registry';
 import { DSTU_FOLDER_CHANGE_EVENT } from '@/dstu/folderEvents';
 import { registerContentCloseConfirmationHandler } from '../../content/ContentCloseConfirmation';
 import { __resetContentDirtyRegistry, registerContentDirtyChecker } from '../../content/contentDirtyRegistry';
@@ -159,9 +160,7 @@ function props(overrides: Partial<AppWindowProps> = {}): AppWindowProps {
 
 function dispatchWorkspaceCommand(action: NotesWorkspaceCommandAction): void {
   act(() => {
-    window.dispatchEvent(new CustomEvent<NotesWorkspaceCommandDetail>(NOTES_WORKSPACE_COMMAND_EVENT, {
-      detail: { action },
-    }));
+    dispatchTypedEvent(NOTES_WORKSPACE_COMMAND_EVENT, { action } satisfies NotesWorkspaceCommandDetail);
   });
 }
 
@@ -906,11 +905,7 @@ describe('NotesWorkspaceApp', () => {
     render(<NotesWorkspaceApp {...props()} />);
     await screen.findByText('课堂笔记');
 
-    act(() => {
-      window.dispatchEvent(new CustomEvent(NOTES_WORKSPACE_COMMAND_EVENT, {
-        detail: { action: 'create-note' },
-      }));
-    });
+    dispatchWorkspaceCommand('create-note');
 
     await waitFor(() => expect(createEmpty).toHaveBeenCalledWith({ type: 'note', folderId: undefined }));
   });
@@ -1068,6 +1063,47 @@ describe('NotesWorkspaceApp', () => {
       noteId: 'note_1', query: '内容', readFirst: true,
       match: { index: 1, before: '第二段', after: '待复习', rendered: true },
     }));
+  });
+
+  it('delivers editor commands once to the active window and releases them on unmount', async () => {
+    const first = props({ instanceKey: 'note_1' });
+    const second = props({ instanceKey: 'note_1', windowId: 'second' });
+    const windows = (firstActive: boolean) => (
+      <>
+        <NotesWorkspaceApp {...first} isActive={firstActive} />
+        <NotesWorkspaceApp {...second} isActive={!firstActive} />
+      </>
+    );
+    const { rerender, unmount } = render(windows(true));
+    await waitFor(() => expect(screen.getAllByTestId('note-editor-note_1')).toHaveLength(2));
+
+    const received: unknown[] = [];
+    const stop = addTypedEventListener('notes:open-inline-copilot', detail => received.push(detail));
+    try {
+      dispatchWorkspaceCommand('open-inline-copilot');
+      rerender(windows(false));
+      dispatchWorkspaceCommand('open-inline-copilot');
+      unmount();
+      dispatchWorkspaceCommand('open-inline-copilot');
+      expect(received).toEqual([
+        { windowId: first.windowId, noteId: 'note_1', paneId: 'main' },
+        { windowId: second.windowId, noteId: 'note_1', paneId: 'main' },
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('applies inspector commands in order within one render batch', async () => {
+    render(<NotesWorkspaceApp {...props({ instanceKey: 'note_1' })} />);
+    await screen.findByTestId('note-editor-note_1');
+    dispatchWorkspaceCommand('toggle-backlinks');
+    const panel = await screen.findByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ });
+    act(() => {
+      dispatchWorkspaceCommand('toggle-outline');
+      dispatchWorkspaceCommand('toggle-outline');
+    });
+    expect(panel).not.toBeVisible();
   });
 
   it('toggles the backlinks panel from a workspace command', async () => {

@@ -132,7 +132,7 @@ it('rejects publication without emitting completed progress for an import that c
   expect(events.filter(event => event.phase === 'completed' || event.progress === 100)).toEqual([]);
 });
 
-it('offers only an interrupted, unpublished ZIP job on reopen and resumes it without stray temporary data', async () => {
+async function interruptedImport() {
   const host = await setup();
   const zipPath = join(host.app.dataDir, 'restart.zip');
   expect(await run(host, combined, { outputPath: zipPath })).toMatchObject({ status: 'completed' });
@@ -155,6 +155,11 @@ it('offers only an interrupted, unpublished ZIP job on reopen and resumes it wit
   writeFileSync(join(stage, fragment), 'incomplete');
   writeFileSync(path, checkpoint!);
   expect(await host.invoke(pending)).toEqual([]);
+  return { host, zipPath, jobId, path, checkpoint, fragment };
+}
+
+it('offers only an interrupted, unpublished ZIP job on reopen and resumes it without stray temporary data', async () => {
+  const { host, jobId, path, checkpoint, fragment } = await interruptedImport();
   const reopened = await setup(host.app.dataDir);
   const jobs = await reopened.invoke<Array<{ progress: number }>>(pending);
   expect(jobs).toMatchObject([{ job_id: jobId, kind: 'import', status: 'failed', requires_password: false }]);
@@ -171,6 +176,41 @@ it('offers only an interrupted, unpublished ZIP job on reopen and resumes it wit
   expect(await again.invoke(pending)).toEqual([]);
   await expect(again.invoke(resume, { jobId })).rejects.toBeDefined();
   expect(await again.invoke('data_governance_get_backup_list')).toHaveLength(2);
+});
+
+it('can resume the same ZIP import after a second interruption during staging cleanup', async () => {
+  const { host, zipPath, jobId, path, checkpoint, fragment } = await interruptedImport();
+  const source = sha256(readFileSync(zipPath));
+  const retry = await setup(host.app.dataDir);
+  const { promises } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const rename = promises.rename;
+  const stop = vi.spyOn(promises, 'rename').mockImplementation(async (from, to) => {
+    await rename(from, to);
+    if (!String(to).endsWith('.interrupted')) return;
+    // Leave the disk exactly as it was at interruption, before a terminal job record can be written.
+    vi.spyOn(retry.ctx.backup.jobs, 'persistJob').mockImplementation(() => { throw new Error('worker stopped'); });
+    throw new Error('interrupted after quarantine');
+  });
+  syncBuiltinESMExports();
+  try {
+    expect(await run(retry, resume, { jobId })).toMatchObject({
+      status: 'failed', message: expect.stringContaining('interrupted after quarantine'),
+    });
+  } finally {
+    stop.mockRestore();
+    syncBuiltinESMExports();
+  }
+  expect(readFileSync(path)).toEqual(checkpoint);
+  expect(existsSync(join(hostBackupRoot(host), 'after-restart'))).toBe(false);
+
+  const reopened = await setup(host.app.dataDir);
+  expect(await reopened.invoke(pending)).toMatchObject([{ job_id: jobId, status: 'failed' }]);
+  expect(await run(reopened, resume, { jobId })).toMatchObject({ status: 'completed' });
+  expect(sha256(readFileSync(zipPath))).toBe(source);
+  expect(existsSync(join(hostBackupRoot(host), 'after-restart', fragment))).toBe(false);
+  expect(await reopened.invoke('data_governance_verify_backup_with_assets', { backupId: 'after-restart' })).toMatchObject({ is_valid: true });
+  expect(await reopened.invoke(pending)).toEqual([]);
 });
 
 it('does not import a different archive which replaced a failed job’s input at the same path', async () => {

@@ -1,8 +1,7 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { describe, expect, it } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 import type { DatabaseHandle, Row } from '../../../platform/storage/api.ts';
 import type {
@@ -480,55 +479,14 @@ describe('Rust vfs/unified_retriever.rs tests', () => {
 
 // ------------------------------------------------------------------ database tests
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  blobsDir: string;
-  storage: ReturnType<typeof createStorageService>;
-}
+const freshDb = setupVfsDatabase('vfs-retriever-', bindRealOwner);
+type Harness = ReturnType<typeof freshDb>;
 
 /** `ctx.files` 作用域的真实路径判断（生产由 `dstu.platform.files` 提供）。 */
 function confineFor(harness: Harness, blobsDir = harness.blobsDir) {
   const files = createNodeFiles({ roots: [{ name: 'appData', path: harness.base }] });
   return blobConfine(() => files, blobsDir);
 }
-
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retriever-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retriever-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness: Harness = {
-    db: storage.database('vfs'),
-    base,
-    blobsDir: path.join(base, 'vfs_blobs'),
-    storage,
-  };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-});
 
 function insertLexicalUnit(
   db: DatabaseHandle,

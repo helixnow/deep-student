@@ -6,6 +6,7 @@ import {
   NOTES_WORKSPACE_COMMAND_EVENT,
   type NotesWorkspaceCommandDetail,
 } from '@/command-palette/modules/notes.commands';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type { DependencyResolver } from '@/command-palette/registry/types';
 import {
   registerWorkspaceHost,
@@ -31,6 +32,16 @@ function createDeps(
   };
 }
 
+function listenForNewNote() {
+  const workspaceListener = vi.fn();
+  const legacyListener = vi.fn();
+  const stop = registerEventEntries([
+    { target: 'window', type: NOTES_WORKSPACE_COMMAND_EVENT, listener: workspaceListener },
+    { target: 'window', type: 'NOTES_CREATE_NEW', listener: legacyListener },
+  ]);
+  return { workspaceListener, legacyListener, stop };
+}
+
 describe('notes command workbench scope', () => {
   const newNote = notesCommands.find((command) => command.id === 'notes.new');
 
@@ -47,10 +58,7 @@ describe('notes command workbench scope', () => {
   it('uses the workspace bridge instead of the legacy new-note event in the Workbench', () => {
     if (!newNote) throw new Error('notes.new command must be registered');
 
-    const workspaceListener = vi.fn();
-    const legacyListener = vi.fn();
-    window.addEventListener(NOTES_WORKSPACE_COMMAND_EVENT, workspaceListener);
-    window.addEventListener('NOTES_CREATE_NEW', legacyListener);
+    const { workspaceListener, legacyListener, stop } = listenForNewNote();
 
     try {
       newNote.execute(createDeps('workbench', 'notes'));
@@ -60,18 +68,14 @@ describe('notes command workbench scope', () => {
       const event = workspaceListener.mock.calls[0][0] as CustomEvent<NotesWorkspaceCommandDetail>;
       expect(event.detail).toEqual({ action: 'create-note' });
     } finally {
-      window.removeEventListener(NOTES_WORKSPACE_COMMAND_EVENT, workspaceListener);
-      window.removeEventListener('NOTES_CREATE_NEW', legacyListener);
+      stop();
     }
   });
 
   it('keeps the legacy event path for Learning Hub', () => {
     if (!newNote) throw new Error('notes.new command must be registered');
 
-    const workspaceListener = vi.fn();
-    const legacyListener = vi.fn();
-    window.addEventListener(NOTES_WORKSPACE_COMMAND_EVENT, workspaceListener);
-    window.addEventListener('NOTES_CREATE_NEW', legacyListener);
+    const { workspaceListener, legacyListener, stop } = listenForNewNote();
 
     try {
       newNote.execute(createDeps('learning-hub'));
@@ -79,8 +83,39 @@ describe('notes command workbench scope', () => {
       expect(workspaceListener).not.toHaveBeenCalled();
       expect(legacyListener).toHaveBeenCalledTimes(1);
     } finally {
-      window.removeEventListener(NOTES_WORKSPACE_COMMAND_EVENT, workspaceListener);
-      window.removeEventListener('NOTES_CREATE_NEW', legacyListener);
+      stop();
+    }
+  });
+
+  it.each([
+    ['notes.new-folder', 'create-folder', 'NOTES_CREATE_FOLDER', 'learningHub:create-folder'],
+    ['notes.search', 'search-content', 'NOTES_FOCUS_SEARCH', 'learningHub:focus-search'],
+    ['notes.save', 'force-save', 'NOTES_FORCE_SAVE', null],
+    ['notes.insert-math', 'insert-math', 'NOTES_INSERT_MATH', null],
+    ['notes.insert-table', 'insert-table', 'NOTES_INSERT_TABLE', null],
+    ['notes.insert-codeblock', 'insert-codeblock', 'NOTES_INSERT_CODEBLOCK', null],
+    ['notes.insert-link', 'insert-link', 'NOTES_INSERT_LINK', null],
+    ['notes.insert-image', 'insert-image', 'NOTES_INSERT_IMAGE', null],
+  ])('routes %s once per supported view', (id, action, legacy, files) => {
+    const command = notesCommands.find(item => item.id === id)!;
+    const received: Array<[string, unknown]> = [];
+    const types = [NOTES_WORKSPACE_COMMAND_EVENT, legacy, 'learningHub:create-folder', 'learningHub:focus-search'];
+    const stop = registerEventEntries(types.map(type => ({
+      target: 'window',
+      type,
+      listener: (event: Event) => received.push([event.type, (event as CustomEvent).detail]),
+    })));
+    try {
+      command.execute(createDeps('workbench', 'notes'));
+      expect(received.splice(0)).toEqual([[NOTES_WORKSPACE_COMMAND_EVENT, { action }]]);
+      command.execute(createDeps('learning-hub'));
+      expect(received.splice(0)).toEqual([[legacy, null]]);
+      command.execute(createDeps('workbench', 'files'));
+      expect(received.splice(0)).toEqual(files ? [[files, null]] : []);
+      command.execute(createDeps('workbench', 'chat'));
+      expect(received).toEqual([]);
+    } finally {
+      stop();
     }
   });
 
