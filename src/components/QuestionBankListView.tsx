@@ -243,6 +243,8 @@ export interface QuestionBankListViewProps {
   onQuestionClick?: (index: number) => void;
   /** 只读查看答案/解析（独立于开练入口，index 为全量题目下标） */
   onViewAnswer?: (index: number) => void;
+  /** 只读预览模式：隐藏计时/保存进度开练提示 */
+  readOnly?: boolean;
   /** 后端筛选回调（如果提供，则使用后端筛选而不是本地过滤） */
   onFilterChange?: (filters: QuestionListFilters) => void;
   /** 是否正在加载（后端筛选时使用） */
@@ -654,6 +656,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   stats,
   onQuestionClick,
   onViewAnswer,
+  readOnly = false,
   onFilterChange,
   isLoading = false,
   onDelete,
@@ -1253,7 +1256,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   
   const practiceFiltered = !!onStartGroupPractice && filteredQuestions.length < questions.length;
   const entryHintId = React.useId();
-  const practiceHintId = !isEditMode && onViewAnswer && (onQuestionClick || practiceFiltered)
+  const practiceHintId = !isEditMode && !readOnly && onViewAnswer && (onQuestionClick || practiceFiltered)
     ? entryHintId : undefined;
   const QuestionItem = viewType === 'grid' ? QuestionGridCard : QuestionListRow;
   const handleQuestionClick = useCallback((index: number) => {
