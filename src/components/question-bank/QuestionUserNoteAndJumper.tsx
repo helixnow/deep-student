@@ -228,7 +228,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
           <CaretDown size={14} className="text-muted-foreground" />
         </DsButton>
       </PopoverTrigger>
-      <PopoverContent className="@container/jumper w-[min(20rem,calc(100vw-2rem))] p-3.5" align="center" side="top" sideOffset={8}>
+      <PopoverContent className="flex w-[min(20rem,calc(100vw-2rem))] flex-col p-3.5" align="center" side="top" sideOffset={8}>
         <div className="relative mb-3">
           <MagnifyingGlass size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -245,7 +245,12 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
             : t('editor.jumpToQuestion')}
         </div>
         <div
-          className="grid max-h-48 grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain pr-0.5 @[18rem]/jumper:grid-cols-8"
+          className={cn(
+            'grid max-h-48 min-h-[var(--touch-target-size)] gap-1.5 overflow-y-auto overscroll-contain pr-0.5 empty:min-h-0',
+            'grid-cols-[repeat(auto-fill,minmax(var(--touch-target-size),1fr))]',
+            // Match DsButton's compact desktop size. Android WebViews can report a fine pointer.
+            'lg:gap-x-1 lg:[@media(pointer:fine)]:[html:not(.is-android)_&]:grid-cols-[repeat(auto-fill,minmax(var(--button-icon-size),1fr))]',
+          )}
           onWheel={(event) => event.stopPropagation()}
         >
           {(filteredQuestionIndices || questions.map((_, idx) => idx)).map((idx) => {
@@ -263,7 +268,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
                   onSearchQueryChange('');
                 }}
                 className={cn(
-                  '!w-full !rounded-lg border font-mono text-xs tabular-nums [contain-intrinsic-size:auto_28px] [content-visibility:auto]',
+                  'native-touch-target !w-full !rounded-lg border font-mono text-xs tabular-nums [contain-intrinsic-size:auto_28px] [content-visibility:auto]',
                   idx === currentIndex && 'border-primary bg-primary font-semibold text-primary-foreground',
                   idx !== currentIndex && status === 'mastered' && 'border-success/35 bg-success/[0.08] text-success hover:bg-success/15',
                   idx !== currentIndex && status === 'review' && 'border-warning/35 bg-warning/[0.08] text-warning hover:bg-warning/15',
@@ -276,7 +281,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
             );
           })}
         </div>
-        <div className="mt-3 flex items-center gap-3 border-t border-border/35 pt-2 text-2xs text-muted-foreground">
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/35 pt-2 text-2xs text-muted-foreground">
           <span className="inline-flex items-center gap-1.5 text-success">
             <span className="h-3 w-3 rounded-[3px] border border-success/35 bg-success/[0.08]" aria-hidden="true" />
             {t('editor.legendMastered')}

@@ -6,6 +6,20 @@ import { CommonTooltip } from '../../shared/CommonTooltip';
 import { OverlayCoordinatorProvider } from '../../shared/OverlayCoordinator';
 import { Popover, PopoverContent, PopoverTrigger, resolvePopoverPosition } from './Popover';
 
+function captureResizes() {
+  const resizeCallbacks: ResizeObserverCallback[] = [];
+  class ResizeObserverMock {
+    constructor(callback: ResizeObserverCallback) {
+      resizeCallbacks.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  vi.stubGlobal('ResizeObserver', ResizeObserverMock);
+  return resizeCallbacks;
+}
+
 describe('Popover overlay coordination', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -98,17 +112,7 @@ describe('Popover overlay coordination', () => {
   });
 
   it('repositions an open top popover when its content height changes', async () => {
-    const resizeCallbacks: ResizeObserverCallback[] = [];
-    class ResizeObserverMock {
-      constructor(callback: ResizeObserverCallback) {
-        resizeCallbacks.push(callback);
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    }
-    vi.stubGlobal('ResizeObserver', ResizeObserverMock);
-
+    const resizeCallbacks = captureResizes();
     let contentHeight = 100;
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
       if (this.getAttribute('role') === 'dialog') {
@@ -196,5 +200,139 @@ describe('Popover overlay coordination', () => {
     });
 
     expect(position).toEqual({ left: 144, top: 16, translateX: 0 });
+  });
+});
+
+describe('Popover anchored placement', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a long menu on the roomier side while the keyboard pans and shrinks the viewport', () => {
+    const viewport = Object.assign(new EventTarget(), { width: 390, height: 760, offsetLeft: 0, offsetTop: 0 });
+    vi.stubGlobal('visualViewport', viewport);
+    const { unmount } = render(
+      <Popover>
+        <PopoverTrigger>Actions</PopoverTrigger>
+        <PopoverContent role="menu" align="end"><button role="menuitem">Last</button></PopoverContent>
+      </Popover>,
+    );
+    const trigger = screen.getByRole('button');
+    trigger.getBoundingClientRect = () => new DOMRect(300, 325, 40, 32);
+    fireEvent.click(trigger);
+    const menu = screen.getByRole('menu');
+    Object.defineProperties(menu, {
+      offsetWidth: { value: 320 },
+      offsetHeight: { get: () => parseFloat(menu.style.maxHeight) || 580 },
+      scrollHeight: { value: 580 },
+    });
+    fireEvent.resize(window);
+    expect(menu).toHaveStyle({ top: '365px', left: '20px', maxHeight: '387px', overflowY: 'auto' });
+    expect(menu.style.getPropertyValue('--ui-zoom-origin')).toBe('320px top');
+    const item = screen.getByRole('menuitem');
+    item.focus();
+    item.scrollIntoView = vi.fn();
+    act(() => {
+      Object.assign(viewport, { width: 260, height: 280, offsetLeft: 114, offsetTop: 128 });
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(menu).toHaveStyle({ top: '136px', left: '122px', maxWidth: '244px', maxHeight: '181px' });
+    expect(menu.style.getPropertyValue('--ui-zoom-origin')).toBe('218px bottom');
+    expect(item).toHaveFocus();
+    expect(item.scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({ block: 'nearest' }));
+    fireEvent.scroll(menu);
+    expect(item.scrollIntoView).toHaveBeenCalledTimes(1);
+    act(() => {
+      viewport.height = 590;
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    // The previous cap is not the natural height of the menu.
+    expect(menu).toHaveStyle({ top: '365px', maxHeight: '345px' });
+    expect(menu.style.getPropertyValue('--ui-zoom-origin')).toBe('218px top');
+    fireEvent.keyDown(item, { key: 'Escape' });
+    expect(trigger).toHaveFocus();
+    expect(menu.style.getPropertyValue('--ui-zoom-origin')).toBe('218px top');
+    unmount();
+  });
+
+  it('releases and restores the height cap as a searchable list shrinks and grows above the keyboard', () => {
+    const viewport = Object.assign(new EventTarget(), { width: 390, height: 750, offsetTop: 0 });
+    vi.stubGlobal('visualViewport', viewport);
+    const resizes = captureResizes();
+    const select = vi.fn();
+    function Materials() {
+      const [filter, setFilter] = React.useState('');
+      return (
+        <Popover>
+          <PopoverTrigger>Materials</PopoverTrigger>
+          <PopoverContent>
+            <input aria-label="Find" value={filter} onChange={event => setFilter(event.target.value)} />
+            <div role="group">
+              {!filter && <button>First</button>}
+              <button onClick={select}>Last</button>
+            </div>
+          </PopoverContent>
+        </Popover>
+      );
+    }
+    render(<Materials />);
+    const trigger = screen.getByRole('button');
+    trigger.getBoundingClientRect = () => new DOMRect(260, 8, 48, 48);
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole('dialog');
+    const input = screen.getByRole('textbox');
+    const list = screen.getByRole('group');
+    // JSDOM has no layout. Model the measured panel before and after filtering.
+    const height = () => list.childElementCount === 1 ? 134 : 438;
+    Object.defineProperties(dialog, {
+      offsetHeight: { get: () => Math.min(height(), parseFloat(dialog.style.maxHeight) || Infinity) },
+      scrollHeight: { get: height },
+    });
+    input.focus();
+    input.scrollIntoView = vi.fn();
+    viewport.height = 285;
+    act(() => { viewport.dispatchEvent(new Event('resize')); });
+    expect(dialog).toHaveStyle({ top: '64px', maxHeight: '213px' });
+    expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(input, { target: { value: 'Last' } });
+    act(() => resizes[0]([], {} as ResizeObserver));
+    expect(dialog.style.maxHeight).toBe('');
+    fireEvent.change(input, { target: { value: '' } });
+    act(() => resizes[0]([], {} as ResizeObserver));
+    expect(dialog.style.maxHeight).toBe('213px');
+    fireEvent.scroll(list);
+    expect(input).toHaveFocus();
+    expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Last' }));
+    expect(select).toHaveBeenCalledTimes(1);
+  });
+
+  it('fits an ordinary dialog into a zoomed viewport and follows the actual trigger inside a scroller', () => {
+    const viewport = Object.assign(new EventTarget(), { width: 195, height: 380, offsetLeft: 100, offsetTop: 70 });
+    vi.stubGlobal('visualViewport', viewport);
+    render(
+      <div data-testid="scroller">
+        <Popover>
+          <PopoverTrigger>Materials</PopoverTrigger>
+          <PopoverContent align="start">Details</PopoverContent>
+        </Popover>
+      </div>,
+    );
+    const trigger = screen.getByRole('button');
+    trigger.parentElement!.getBoundingClientRect = () => new DOMRect(105, 100, 180, 300);
+    let y = 190;
+    trigger.getBoundingClientRect = () => new DOMRect(240, y, 40, 32);
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole('dialog');
+    Object.defineProperties(dialog, { offsetWidth: { value: 320 }, offsetHeight: { value: 580 } });
+    fireEvent.resize(window);
+    expect(dialog).toHaveStyle({ top: '230px', left: '108px', maxWidth: '179px', maxHeight: '212px', overflowY: 'auto' });
+    expect(dialog.style.getPropertyValue('--ui-zoom-origin')).toBe('132px top');
+    y = 340;
+    fireEvent.scroll(screen.getByTestId('scroller'));
+    expect(dialog).toHaveStyle({ top: '78px', maxHeight: '254px' });
+    expect(dialog.style.getPropertyValue('--ui-zoom-origin')).toBe('132px bottom');
   });
 });

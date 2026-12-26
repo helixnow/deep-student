@@ -17,6 +17,7 @@ import {
   computePreviewBoxDimensions,
 } from '../playerMicroInteractions';
 import { MediaScrubber } from '../MediaScrubber';
+import { PlaybackRateMenu } from '../PlaybackRateMenu';
 import { VideoPlayer } from '../VideoPlayer';
 
 describe('playerMicroInteractions controllers & component integration', () => {
@@ -549,6 +550,24 @@ describe('keyboard and pointer playback controls', () => {
     pointer('pointermove', 1, 80);
     expect(onSeek.mock.calls).toEqual([[20], [expect.closeTo(55, 9)]]);
     expect(slider).toHaveFocus();
+  });
+
+  it('opens without scrolling and keeps focus explicitly moved by a playback rate change', () => {
+    render(
+      <>
+        <PlaybackRateMenu rate={1} onRateChange={() => screen.getByRole('button', { name: 'Other control' }).focus()} />
+        <button>Other control</button>
+      </>,
+    );
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    fireEvent.click(screen.getByRole('button', { name: '播放速度' }));
+    const choices = screen.getAllByRole('menuitemradio');
+    expect(screen.getByRole('menuitemradio', { name: '1×' })).toHaveFocus();
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    expect(choices[3]).toHaveFocus();
+    fireEvent.click(choices[3]);
+    expect(screen.getByRole('button', { name: 'Other control' })).toHaveFocus();
   });
 
   it('uses the selected speed as the media element reload default, leaving temporary holds transient', () => {
