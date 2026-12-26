@@ -2,18 +2,19 @@
 import { logDebug, logInfo, logWarn } from './logger.ts';
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { nanoid } from 'nanoid';
-import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type ResourceRepository,
-  type StorageMode,
-  type VfsCreateResourceResult,
-  type VfsResource,
-  type VfsResourceMetadata,
-  type VfsResourceType,
+import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import { VfsRepositoryError } from '../types/common.ts';
+import type {
+  ResourceRepository,
+  StorageMode,
+  VfsCreateResourceResult,
+  VfsResource,
+  VfsResourceMetadata,
+  VfsResourceType,
 } from '../api.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, notFound } from './errors.ts';
+import { readInteger, readOptionalText, readText } from './sql-columns.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 
 const RESOURCE_COLUMNS = `id, hash, type, source_id, source_table, storage_mode, data,
@@ -23,43 +24,10 @@ const KNOWN_TYPES = new Set([
   'note', 'textbook', 'exam', 'translation', 'essay', 'image', 'file', 'retrieval', 'mindmap',
 ]);
 
-function notFoundResource(id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `Resource not found: ${id}`, { resourceType: 'Resource', id });
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
-}
 function serializationMessage(message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_STORAGE', `Serialization error: ${message}`);
 }
 
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readOptionalText(row: Row, name: string, index: number): string | null {
-  const value = row[name];
-  if (value === null || value === undefined) return null;
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
 function readTimestamp(row: Row, name: string, index: number): number {
   const value = row[name];
   if (typeof value === 'bigint') return Number(value);
@@ -181,7 +149,7 @@ export class ResourceRepo implements ResourceRepository {
       logDebug(`[VFS::ResourceRepo] Hash collision detected, querying existing resource for hash: ${hash}`);
       const existing = this.getByHash(conn, hash);
       if (existing === null) {
-        throw notFoundResource(`hash=${hash} (race condition edge case: should exist but not found)`);
+        throw notFound('Resource', `hash=${hash} (race condition edge case: should exist but not found)`);
       }
       logDebug(`[VFS::ResourceRepo] Reusing existing resource: ${existing.id}`);
       return { resourceId: existing.id, hash, isNew: false };
@@ -209,7 +177,7 @@ export class ResourceRepo implements ResourceRepository {
 
       const existing = this.getByHash(conn, contentHash);
       if (existing === null) {
-        throw notFoundResource(`hash=${contentHash} (race condition edge case: should exist but not found)`);
+        throw notFound('Resource', `hash=${contentHash} (race condition edge case: should exist but not found)`);
       }
       logDebug(`[VFS::ResourceRepo] Reusing existing external resource: ${existing.id}`);
       return { resourceId: existing.id, hash: contentHash, isNew: false };
@@ -375,7 +343,7 @@ export class ResourceRepo implements ResourceRepository {
     return databaseResult(() => {
       let newHash = this.computeHash(newData);
       const current = this.getResource(conn, resourceId);
-      if (current === null) throw notFoundResource(resourceId);
+      if (current === null) throw notFound('Resource', resourceId);
 
       const saltedCurrent = this.computeHashWithSalt(newData, resourceId);
       if (newHash === current.hash || saltedCurrent === current.hash) {

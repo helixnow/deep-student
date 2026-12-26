@@ -1,15 +1,15 @@
 /** Port of dstu-vfs index_segment_repo.rs. All functions take the caller's connection. */
 import { nanoid } from 'nanoid';
-import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type CreateSegmentInput,
-  type IndexSegmentRepository,
-  type LanceTableExpectedCount,
-  type ModalityDimStats,
-  type VfsIndexSegment,
+import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import type {
+  CreateSegmentInput,
+  IndexSegmentRepository,
+  LanceTableExpectedCount,
+  ModalityDimStats,
+  VfsIndexSegment,
 } from '../api.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, internalError, notFound } from './errors.ts';
+import { columnError, readInteger, readOptionalInteger, readOptionalText, readText } from './sql-columns.ts';
 import { exactInteger, safeIntegerQuery } from './sql-integers.ts';
 
 const SEGMENT_COLUMNS = `id, unit_id, segment_index, modality, embedding_dim, lance_row_id,
@@ -19,48 +19,6 @@ const SEGMENT_COLUMNS = `id, unit_id, segment_index, modality, embedding_dim, la
 function nowMs(): number { return Date.now(); }
 function generateSegmentId(): string { return `seg_${nanoid(10)}`; }
 
-function notFound(id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `Segment not found: ${id}`, { resourceType: 'Segment', id });
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
-}
-function otherMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INTERNAL', message);
-}
-
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
-function readOptionalText(row: Row, name: string, index: number): string | null {
-  const value = row[name];
-  if (value === null || value === undefined) return null;
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readOptionalInteger(row: Row, name: string, index: number): number | null {
-  const value = row[name];
-  if (value === null || value === undefined) return null;
-  return readInteger(row, name, index);
-}
 /** i64 generation (R12-09): exact, never rounded through Number. */
 function readGeneration(row: Row, name: string, index: number): number | bigint {
   const value = row[name];
@@ -89,6 +47,7 @@ const SELECT_UNIT_PROFILE_BY_FLAG = safeIntegerQuery(
       CASE WHEN ?2 THEN mm_generation ELSE text_generation END AS generation
    FROM vfs_index_units WHERE id = ?1`, 'vfsRepos.segment.batchUnitProfile');
 
+/** Rust `VfsIndexSegment` row defaults: missing profile → None, missing generation → 0. */
 function rowToSegment(row: Row): VfsIndexSegment {
   return {
     id: readText(row, 'id', 0),
@@ -107,12 +66,6 @@ function rowToSegment(row: Row): VfsIndexSegment {
     createdAt: readInteger(row, 'created_at', 13),
     updatedAt: readInteger(row, 'updated_at', 14),
   };
-}
-
-/** Rust `VfsIndexSegment` row defaults: missing profile → None, missing generation → 0. */
-function rowToSegmentTolerant(row: Row): VfsIndexSegment {
-  const segment = rowToSegment(row);
-  return segment;
 }
 
 function normalizeDimsModality(modality: string): string {
@@ -192,8 +145,8 @@ function createInner(conn: SqlExecutor, input: CreateSegmentInput): VfsIndexSegm
     indexProfileId, generation, now, now]);
 
   const created = conn.get(SELECT_SEGMENT_BY_ID, [id]);
-  if (created === undefined) throw notFound(id);
-  return rowToSegmentTolerant(created);
+  if (created === undefined) throw notFound('Segment', id);
+  return rowToSegment(created);
 }
 
 function batchCreateInner(conn: SqlExecutor, inputs: readonly CreateSegmentInput[]): VfsIndexSegment[] {
@@ -284,17 +237,17 @@ export class IndexSegmentRepo implements IndexSegmentRepository {
   getById(conn: SqlExecutor, id: string): VfsIndexSegment | null {
     return databaseResult(() => {
       const row = conn.get(SELECT_SEGMENT_BY_ID, [id]);
-      return row === undefined ? null : rowToSegmentTolerant(row);
+      return row === undefined ? null : rowToSegment(row);
     });
   }
 
   getByUnit(conn: SqlExecutor, unitId: string): VfsIndexSegment[] {
-    return databaseResult(() => conn.all(SELECT_SEGMENTS_BY_UNIT, [unitId]).map(rowToSegmentTolerant));
+    return databaseResult(() => conn.all(SELECT_SEGMENTS_BY_UNIT, [unitId]).map(rowToSegment));
   }
 
   getByUnitAndModality(conn: SqlExecutor, unitId: string, modality: string): VfsIndexSegment[] {
     return databaseResult(() => conn.all(SELECT_SEGMENTS_BY_UNIT_MODALITY, [unitId, modality])
-      .map(rowToSegmentTolerant));
+      .map(rowToSegment));
   }
 
   deleteByUnit(conn: SqlExecutor, unitId: string): number {
@@ -326,7 +279,7 @@ export class IndexSegmentRepo implements IndexSegmentRepository {
     modality: string, inputs: readonly CreateSegmentInput[]): VfsIndexSegment[] {
     return databaseResult(() => {
       if (inputs.some(input => input.unitId !== unitId || input.modality !== modality)) {
-        throw otherMessage(`segment replacement scope mismatch: unit=${unitId}, modality=${modality}`);
+        throw internalError(`segment replacement scope mismatch: unit=${unitId}, modality=${modality}`);
       }
       const keepIds = new Set(inputs.map(input => input.lanceRowId));
       for (const keepId of keepIds) {
