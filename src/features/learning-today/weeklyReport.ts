@@ -22,7 +22,7 @@ const sourceLabels: Record<WeeklySource, string> = {
   focus: 'weekly_report.focus_source',
   studyTime: 'weekly_report.study_source',
   mastery: 'weekly_report.weak_title',
-  cards: 'today_center.cards_due',
+  cards: 'today_center.cards_available',
   mistakes: 'today_center.mistakes_due',
   notes: 'today_center.notes_due',
 };
@@ -225,7 +225,7 @@ export function buildWeeklyReportMarkdown(data: WeeklyReportData, t: Translate):
   sum(`## ${t('weekly_report.next_title', { defaultValue: '接下来' })}`);
   sum('');
   const count = (key: LearningSource) => failed.includes(key) ? '—' : data.due[key];
-  sum(`- ${t('weekly_report.due', { cards: count('cards'), mistakes: count('mistakes'), notes: count('notes'), defaultValue: '当前待复习：卡片 {{cards}} 张、题目 {{mistakes}} 道、笔记 {{notes}} 篇' })}`);
+  sum(`- ${t('weekly_report.due', { cards: count('cards'), mistakes: count('mistakes'), notes: count('notes'), defaultValue: '当前可练闪卡 {{cards}} 张（含可提前复习的卡和限额内的新卡），待复习题目 {{mistakes}} 道、笔记 {{notes}} 篇' })}`);
   if (activityComplete && data.activeDays < 4) {
     sum(`- ${t('weekly_report.tip_consistency', { defaultValue: '本周学习天数偏少，试着每天固定一小段时间，哪怕只复习到期卡片。' })}`);
   }

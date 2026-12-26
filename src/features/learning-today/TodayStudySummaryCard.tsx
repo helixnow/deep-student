@@ -1,6 +1,6 @@
 /**
  * 统一「今日学习汇总」卡片（待办 / 今日学习入口共用）：
- * 一处清晰聚合展示全部到期项（到期闪卡、到期题目 FSRS、待复习笔记、今日待办），
+ * 一处清晰聚合展示今日学习项（可练闪卡、到期题目 FSRS、待复习笔记、今日待办），
  * 并提供每一项的一键直达按钮与一键开启「今日冲刺」入口，消除分散入口的迷茫感。
  */
 import React, { useSyncExternalStore } from 'react';
@@ -35,7 +35,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
   onOpenTodos,
   className,
 }) => {
-  const { t } = useTranslation(['todo', 'review']);
+  const { t } = useTranslation(['todo', 'review', 'data']);
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
   const plan = useSprintPreview(useSprintLauncherSnapshot());
   const { decision, refreshing } = presentTodayReview(today, plan);
@@ -65,7 +65,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
       key: 'cards',
       testId: 'today-summary-cards',
       icon: <Cards size={14} aria-hidden="true" />,
-      label: t('todo:reviewLink.cardsLabel', { defaultValue: '到期闪卡' }),
+      label: t('data:today_center.cards_available'),
       count: today.cards,
       onClick: () => openTodayReviewTarget('cards'),
     },

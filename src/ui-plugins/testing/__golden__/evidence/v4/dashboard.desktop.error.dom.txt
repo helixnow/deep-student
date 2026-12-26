@@ -1,0 +1,96 @@
+<div>
+  <div .sota-dashboard>
+    <div .sota-content>
+      <div .sota-unified-content>
+        <div .flex.gap-2.items-center.mb-4>
+          <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.flex.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-1.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:text-xs.max-lg:[&_svg]:h-[18px].max-lg:[&_svg]:w-[18px].motion-reduce:transition-none.outline-none.px-[var(--button-padding-x-sm)].rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.whitespace-nowrap type="button">
+            <svg viewBox="0 0 256 256" />
+            "返回"
+          <div .flex-1 />
+          <div .flex.gap-2.items-center>
+            <div .bg-transparent.border.focus:outline-none.focus:ring-2.focus:ring-offset-2.focus:ring-offset-background.focus:ring-ring.font-medium.inline-flex.items-center.px-1.5.py-0.5.rounded.text-muted-foreground.text-xs.transition-colors data-shad-badge>
+              "自动刷新"
+              "每分钟"
+            <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.flex.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-1.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:text-xs.max-lg:[&_svg]:h-[18px].max-lg:[&_svg]:w-[18px].motion-reduce:transition-none.outline-none.px-[var(--button-padding-x-sm)].rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.whitespace-nowrap disabled type="button">
+              <svg viewBox="0 0 256 256" />
+              "导出统计"
+        <div .mb-6>
+          <div .flex.gap-2.items-baseline.mb-2>
+            <h2 .font-semibold.text-[15px].text-foreground>
+              "今日"
+            <span .text-[12px].text-muted-foreground/60>
+              "暂无待处理事项"
+            <span .flex.flex-wrap.gap-1.items-center.ml-auto>
+              <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)].[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].aria-disabled:opacity-50.bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-1.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:bg-[var(--interactive-hover)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:text-xs.max-lg:[&_svg]:h-[18px].max-lg:[&_svg]:w-[18px].max-md:min-h-9.max-md:px-2.motion-reduce:transition-none.outline-none.px-1.5.px-[var(--button-padding-x-sm)].py-0.5.rounded.rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.text-xs.transition-[background-color,border-color,color].transition-colors.ui-press-coarse.whitespace-nowrap aria-busy="false" aria-disabled="false" type="button">
+                <svg aria-hidden="true" viewBox="0 0 256 256" />
+                "本周周报"
+              <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)].[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].aria-disabled:opacity-50.bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-1.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:bg-[var(--interactive-hover)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:text-xs.max-lg:[&_svg]:h-[18px].max-lg:[&_svg]:w-[18px].max-md:min-h-9.max-md:px-2.motion-reduce:transition-none.outline-none.px-1.5.px-[var(--button-padding-x-sm)].py-0.5.rounded.rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.text-xs.transition-[background-color,border-color,color].transition-colors.ui-press-coarse.whitespace-nowrap aria-busy="false" aria-disabled="false" type="button">
+                <svg aria-hidden="true" viewBox="0 0 256 256" />
+                "与 AI 复盘"
+          <div .flex.flex-wrap.gap-3>
+            <button .bg-card.border.border-border.flex.flex-1.gap-3.group.hover:bg-muted/50.items-center.min-w-[180px].px-4.py-3.rounded-lg.text-left.transition-colors type="button">
+              <span .bg-muted.flex.flex-shrink-0.h-9.items-center.justify-center.rounded-md.text-muted-foreground.w-9>
+                <svg viewBox="0 0 256 256" />
+              <span .flex-1.min-w-0>
+                <span .block.text-[13px].text-muted-foreground>
+                  "可练闪卡"
+                <span .block.font-semibold.leading-tight.tabular-nums.text-[20px].text-foreground>
+                  "0"
+              <span .[@media(pointer:coarse)]:text-muted-foreground/70.flex.gap-0.5.group-hover:text-muted-foreground.items-center.text-[12px].text-muted-foreground/0.transition-colors>
+                "前往"
+                <svg viewBox="0 0 256 256" />
+            <button .bg-card.border.border-border.flex.flex-1.gap-3.group.hover:bg-muted/50.items-center.min-w-[180px].px-4.py-3.rounded-lg.text-left.transition-colors type="button">
+              <span .bg-muted.flex.flex-shrink-0.h-9.items-center.justify-center.rounded-md.text-muted-foreground.w-9>
+                <svg viewBox="0 0 256 256" />
+              <span .flex-1.min-w-0>
+                <span .block.text-[13px].text-muted-foreground>
+                  "题库复习"
+                <span .block.font-semibold.leading-tight.tabular-nums.text-[20px].text-foreground>
+                  "0"
+              <span .[@media(pointer:coarse)]:text-muted-foreground/70.flex.gap-0.5.group-hover:text-muted-foreground.items-center.text-[12px].text-muted-foreground/0.transition-colors>
+                "前往"
+                <svg viewBox="0 0 256 256" />
+            <button .bg-card.border.border-border.flex.flex-1.gap-3.group.hover:bg-muted/50.items-center.min-w-[180px].px-4.py-3.rounded-lg.text-left.transition-colors type="button">
+              <span .bg-muted.flex.flex-shrink-0.h-9.items-center.justify-center.rounded-md.text-muted-foreground.w-9>
+                <svg viewBox="0 0 256 256" />
+              <span .flex-1.min-w-0>
+                <span .block.text-[13px].text-muted-foreground>
+                  "待复习笔记"
+                <span .block.font-semibold.leading-tight.tabular-nums.text-[20px].text-foreground>
+                  "0"
+              <span .[@media(pointer:coarse)]:text-muted-foreground/70.flex.gap-0.5.group-hover:text-muted-foreground.items-center.text-[12px].text-muted-foreground/0.transition-colors>
+                "前往"
+                <svg viewBox="0 0 256 256" />
+            <button .bg-card.border.border-border.flex.flex-1.gap-3.group.hover:bg-muted/50.items-center.min-w-[180px].px-4.py-3.rounded-lg.text-left.transition-colors type="button">
+              <span .bg-muted.flex.flex-shrink-0.h-9.items-center.justify-center.rounded-md.text-muted-foreground.w-9>
+                <svg viewBox="0 0 256 256" />
+              <span .flex-1.min-w-0>
+                <span .block.text-[13px].text-muted-foreground>
+                  "今日待办"
+                <span .block.font-semibold.leading-tight.tabular-nums.text-[20px].text-foreground>
+                  "0"
+              <span .[@media(pointer:coarse)]:text-muted-foreground/70.flex.gap-0.5.group-hover:text-muted-foreground.items-center.text-[12px].text-muted-foreground/0.transition-colors>
+                "前往"
+                <svg viewBox="0 0 256 256" />
+            <button .bg-card.border.border-border.flex.flex-1.gap-3.group.hover:bg-muted/50.items-center.min-w-[180px].px-4.py-3.rounded-lg.text-left.transition-colors type="button">
+              <span .bg-muted.flex.flex-shrink-0.h-9.items-center.justify-center.rounded-md.text-muted-foreground.w-9>
+                <svg viewBox="0 0 256 256" />
+              <span .flex-1.min-w-0>
+                <span .block.text-[13px].text-muted-foreground>
+                  "运行中任务"
+                <span .block.font-semibold.leading-tight.tabular-nums.text-[20px].text-foreground>
+                  "0"
+              <span .[@media(pointer:coarse)]:text-muted-foreground/70.flex.gap-0.5.group-hover:text-muted-foreground.items-center.text-[12px].text-muted-foreground/0.transition-colors>
+                "前往"
+                <svg viewBox="0 0 256 256" />
+        <div .sota-error role="alert">
+          <svg viewBox="0 0 256 256" />
+          <p>
+            "加载失败"
+            ":"
+            "Failed to get enhanced statistics: database is locked"
+          <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height)].lg:text-ui.max-lg:[&_svg]:h-[18px].max-lg:[&_svg]:w-[18px].motion-reduce:transition-none.mt-2.outline-none.px-[var(--button-padding-x)].rounded-[var(--button-radius)].select-none.shrink-0.text-base.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.whitespace-nowrap type="button">
+            "重试"
+  <div data-evidence="mobile-header" data-hidden="false" data-show-menu="true" data-title="总览">
+    <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].[@media(pointer:coarse)]:min-w-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:w-[var(--button-height-sm)].max-lg:[&_svg]:h-5.max-lg:[&_svg]:w-5.motion-reduce:transition-none.outline-none.p-0.rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.w-[var(--touch-target-size)].whitespace-nowrap aria-label="导出统计" disabled type="button">
+      <svg viewBox="0 0 256 256" />

@@ -123,12 +123,12 @@ describe('TodayReviewHint', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('sends each due line to its own review instead of a generic page', () => {
+  it('shows the available card count and opens the corresponding review for each item', () => {
     Object.assign(snapshot, { cards: 2, mistakes: 3, notes: 1 });
     todoState.count = 4;
     render(<TodayReviewHint />);
     fireEvent.click(screen.getByText('题库复习'));
-    fireEvent.click(screen.getByText('到期卡片'));
+    fireEvent.click(screen.getByRole('button', { name: '2 可练闪卡' }));
     fireEvent.click(screen.getByText('待复习笔记'));
     fireEvent.click(screen.getByText('今日待办'));
     expect(openTodayReviewTarget.mock.calls).toEqual([['mistakes'], ['cards'], ['notes'], ['todos']]);

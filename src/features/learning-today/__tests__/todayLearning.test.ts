@@ -23,6 +23,22 @@ const note = (id: string, reviewDate?: string) => ({
 });
 
 describe('loadTodayLearning', () => {
+  it.each([
+    { due: 3, dueLearning: 2, dueNew: 1, dueReview: 0, backlogNew: 1 },
+    { due: 0, dueLearning: 0, dueNew: 0, dueReview: 0, backlogNew: 2 },
+  ])('uses the available card count ($due) alongside future question and note reviews', async (stats) => {
+    invoke.mockReset()
+      .mockResolvedValueOnce({ ...stats, total: 12 })
+      .mockResolvedValueOnce({ due_today: 0, total_plans: 1, next_refresh_in_ms: 60_000 });
+    list.mockReset().mockResolvedValueOnce({ ok: true, value: [note('later', '2026-10-02')] });
+
+    const today = await loadTodayLearning(new Date('2026-10-01T12:00:00'));
+    expect(today).toMatchObject({
+      cards: stats.due, cardsTotal: 12, mistakes: 0, plansTotal: 1, notes: 0, notesTotal: 1, dueNotes: [],
+    });
+    expect(today.failed).toBeUndefined();
+  });
+
   it('keeps untouched totals, alarms, notes and failures through selective recovery', async () => {
     invoke.mockReset().mockResolvedValueOnce({ due: 4, total: 10 });
     list.mockReset().mockResolvedValueOnce({ ok: true, value: [note('new', '2026-09-30')] });
@@ -65,7 +81,7 @@ describe('loadTodayLearning', () => {
     expect(offline.planRefreshAt).toBeUndefined();
   });
 
-  it('sums the three review lines with one shared definition of "due"', async () => {
+  it('keeps the card queue, due review plans and dated notes separate', async () => {
     // 后端 due_today = next_review_date ≤ 今天，已含 overdue_count，不能再相加
     invoke.mockImplementation(async (cmd: string) => cmd === 'fsrs_get_stats' ? { due: 7 } : { due_today: 5, overdue_count: 3 });
     list.mockResolvedValue({ ok: true, value: [note('a', '2026-09-30'), note('b', '2026-10-01'), note('c', '2026-10-05'), note('d')] });

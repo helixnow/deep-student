@@ -45,12 +45,12 @@ describe('StatusBarItems 顶栏发现性与无障碍文案', () => {
     expect(screen.queryByTestId('wb-menubar-automations-tag')).toBeNull();
   });
 
-  it('到期闪卡与制卡任务提供语义短标签与明确操作提示', () => {
+  it('可练闪卡与制卡任务提供语义短标签与明确操作提示', () => {
     render(<StatusBarItems dueCount={5} taskCount={2} automation={null} />);
 
     const flashcardsBtn = screen.getByTestId('wb-menubar-flashcards');
-    expect(screen.getByTestId('wb-menubar-flashcards-tag').textContent).toBe('待复习');
-    expect(flashcardsBtn.getAttribute('aria-label')).toContain('到期闪卡');
+    expect(screen.getByTestId('wb-menubar-flashcards-tag').textContent).toBe('可练');
+    expect(flashcardsBtn.getAttribute('aria-label')).toContain('可练闪卡');
     expect(flashcardsBtn.getAttribute('aria-label')).toContain('5');
     expect(flashcardsBtn.getAttribute('title')).toContain('点击立即复习');
 
