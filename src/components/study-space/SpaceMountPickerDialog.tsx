@@ -9,12 +9,13 @@ import {
   FolderSimple,
   LinkSimple,
 } from '@phosphor-icons/react';
-import { DsDialog } from '@/components/ui/DsDialog';
+import { DsDialog, DsDialogBody } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { Badge } from '@/components/ui/shad/Badge';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { dstu, type DstuNode } from '@/dstu';
+import { checkPreviewSource } from '@/dstu/previewFile';
 import type { SessionGroup } from '@/features/chat/types/group';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -23,6 +24,18 @@ import { toSpaceMountItemType } from '@/shared/study-space/studySpaceApi';
 import { useActiveStudySpace } from './useActiveStudySpace';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { stripEmojiText } from '@/shared/study-space/spaceCountdown';
+
+function MountName({ name }: { name: string }) {
+  const parts = splitFilenameForMiddleEllipsis(name);
+  if (!parts) return <span className="block min-w-0 truncate" title={name}>{name}</span>;
+  return (
+    <span className="flex min-w-0" title={name}>
+      <span className="sr-only">{name}</span>
+      <span aria-hidden="true" className="min-w-0 truncate">{parts.head}</span>
+      <span aria-hidden="true" className="shrink-0 whitespace-pre">{parts.tail}</span>
+    </span>
+  );
+}
 
 export interface MountableItemTarget {
   itemId: string;
@@ -60,8 +73,8 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
   const [spaceRetry, setSpaceRetry] = useState(0);
 
   // Mode B browser state
-  const [browsePath, setBrowsePath] = useState<string>('/');
-  const [browseStack, setBrowseStack] = useState<Array<{ path: string; label: string }>>([]);
+  const [browseStack, setBrowseStack] = useState<Array<{ id: string; label: string }>>([]);
+  const browseFolderId = browseStack.at(-1)?.id;
   const [browseNodes, setBrowseNodes] = useState<DstuNode[]>([]);
   const [browseFailed, setBrowseFailed] = useState(false);
   const [browseRetry, setBrowseRetry] = useState(0);
@@ -116,26 +129,31 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
 
   React.useLayoutEffect(() => {
     setExplicitSpaceId(null);
-    setBrowsePath('/');
     setBrowseStack([]);
     setBrowseNodes([]);
     setSubmitting(false);
     return () => {
       pendingMount.current = null;
     };
-  }, [open, item?.itemId, item?.itemType, targetSpace?.spaceId]);
+  }, [open, item?.itemId, item?.itemType, targetSpace?.spaceId, targetSpace?.rootFolderId]);
 
   const browseRoot = !item ? targetSpace?.rootFolderId : undefined;
   // Mode B: Load VFS directory listing for picking an item to mount into targetSpace
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!open || !browseRoot) return;
     let cancelled = false;
     setBrowseLoading(true);
     setBrowseFailed(false);
-    dstu
-      .list(browsePath)
-      .then((res) => {
+    // Let a space switch reset the stack before dispatching the old folder's request.
+    Promise.resolve()
+      .then(() => {
         if (cancelled) return;
+        return browseFolderId
+          ? dstu.list(`/${browseFolderId}`, { folderId: browseFolderId })
+          : dstu.list('/');
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
         if (res.ok) {
           const filtered = res.value.filter(
             (node) => node.id !== browseRoot,
@@ -154,7 +172,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [browsePath, browseRetry, browseRoot, open, targetSpace?.spaceId]);
+  }, [browseFolderId, browseRetry, browseRoot, open, targetSpace?.spaceId]);
 
   const mountResource = useCallback(async (
     space: NonNullable<SpaceMountPickerDialogProps['targetSpace']>,
@@ -168,6 +186,21 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
     pendingMount.current = request;
     setSubmitting(true);
     try {
+      const check = checkPreviewSource(itemId, { includeAttachments: true });
+      if (check) {
+        const status = await check;
+        if (pendingMount.current !== request) return;
+        if (item && useStudySpaceStore.getState().getStudySpace(space.spaceId)?.rootFolderId !== space.rootFolderId) {
+          showGlobalNotification('error', t('learningHub:spaceMount.chooseAnotherSpace'));
+          return;
+        }
+        if (status !== 'available') {
+          showGlobalNotification('error', t(status === 'missing'
+            ? 'learningHub:error.resourceNotFound'
+            : 'learningHub:error.loadFailedRetry'));
+          return;
+        }
+      }
       const mount = await mountItemToSpace({
         spaceId: space.spaceId,
         targetFolderId: space.rootFolderId,
@@ -193,7 +226,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
         setSubmitting(false);
       }
     }
-  }, [mountItemToSpace, onMounted, onOpenChange, open, t]);
+  }, [item, mountItemToSpace, onMounted, onOpenChange, open, t]);
 
   return (
     <DsDialog
@@ -226,22 +259,22 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
               ) : (
                 <FileText size={13} className="shrink-0 text-muted-foreground" />
               )}
-              <span className="truncate">
-                {stripEmojiText(item.title) ||
+              <MountName
+                name={stripEmojiText(item.title) ||
                   (item.itemType === 'folder'
                     ? t('learningHub:spaceMount.untitledFolder')
                     : t('learningHub:spaceMount.untitledItem'))}
-              </span>
+              />
             </div>
           ) : targetSpace ? (
-            <p className="mt-1 truncate text-sm font-medium">
-              {stripEmojiText(targetSpace.name) || t('learningHub:spaceMount.untitledSpace')}
+            <p className="mt-1 text-sm font-medium">
+              <MountName name={stripEmojiText(targetSpace.name) || t('learningHub:spaceMount.untitledSpace')} />
             </p>
           ) : null}
         </div>
 
-        <ScrollArea className="max-h-[320px]">
-          <div className="p-4">
+        <DsDialogBody className="max-h-[320px]">
+          <div className="py-2">
             {item && explicitSpaceId && !selectedSpace && candidateSpaces.length > 0 && (
               <p role="status" className="mb-2 text-sm text-muted-foreground">
                 {t('learningHub:spaceMount.chooseAnotherSpace')}
@@ -265,7 +298,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                   {t('learningHub:spaceMount.noSpacesAvailable')}
                 </div>
               ) : (
-                <div className="divide-y divide-border/35 rounded-[var(--radius-shell-control)] border border-border/35">
+                <div className="divide-y divide-border/35">
                   {candidateSpaces.map((space) => {
                     const alreadyMounted = space.mountedResourceIds.includes(item.itemId);
                     const isSelected = selectedSpace?.spaceId === space.spaceId;
@@ -315,8 +348,8 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                             }
                           />
                           <div className="min-w-0">
-                            <div className="truncate text-sm font-medium">
-                              {cleanSpaceName}
+                            <div className="text-sm font-medium">
+                              <MountName name={cleanSpaceName} />
                             </div>
                             {spaceSubtitle ? (
                               <div className="truncate text-2xs tabular-nums text-muted-foreground">
@@ -343,22 +376,24 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
             ) : targetSpace ? (
               <div className="space-y-2">
                 {browseStack.length > 0 ? (
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => {
-                      const nextStack = browseStack.slice(0, -1);
-                      const prev = nextStack[nextStack.length - 1];
-                      setBrowseStack(nextStack);
-                      setBrowsePath(prev ? prev.path : '/');
-                    }}
-                    className="gap-1.5 text-xs"
-                  >
-                    <ArrowLeft size={13} />
-                    <span>{t('common:back')}</span>
-                  </DsButton>
+                  <div className="flex items-start gap-2">
+                    <DsButton
+                      key={browseFolderId}
+                      autoFocus
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => setBrowseStack((prev) => prev.slice(0, -1))}
+                      className="gap-1.5 text-xs"
+                    >
+                      <ArrowLeft size={13} />
+                      <span>{t('common:back')}</span>
+                    </DsButton>
+                    <p role="status" className="min-w-0 self-center text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                      {browseStack.map(({ label }) => label).join(' / ')}
+                    </p>
+                  </div>
                 ) : null}
 
                 {browseLoading ? (
@@ -378,7 +413,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                     {t('chatV2:studySpace.mounts.empty')}
                   </div>
                 ) : (
-                  <div className="divide-y divide-border/35 rounded-[var(--radius-shell-control)] border border-border/35">
+                  <div className="divide-y divide-border/35">
                     {browseNodes.map((node) => {
                       const alreadyMounted = targetSpace.mountedResourceIds.includes(
                         node.id,
@@ -390,7 +425,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                       return (
                         <div
                           key={node.id}
-                          className="flex items-center justify-between gap-2 px-3 py-2 text-sm"
+                          className="flex items-center justify-between gap-2 py-1 text-sm"
                         >
                           <DsButton
                             variant="nav"
@@ -398,15 +433,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                             disabled={submitting || (!isFolder && alreadyMounted)}
                             onClick={() => {
                               if (isFolder) {
-                                const folderPath = `/${node.id}`;
-                                setBrowseStack((prev) => [
-                                  ...prev,
-                                  {
-                                    path: folderPath,
-                                    label: nodeName,
-                                  },
-                                ]);
-                                setBrowsePath(folderPath);
+                                setBrowseStack((prev) => [...prev, { id: node.id, label: nodeName }]);
                               } else if (!alreadyMounted) {
                                 void mountResource(targetSpace, node.id, node.type);
                               }
@@ -424,7 +451,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                                 className="shrink-0 text-muted-foreground"
                               />
                             )}
-                            <span className="truncate">{nodeName}</span>
+                            <MountName name={nodeName} />
                           </DsButton>
 
                           {alreadyMounted ? (
@@ -439,9 +466,10 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                               disabled={submitting}
                               onClick={() => void mountResource(targetSpace, node.id, node.type)}
                               aria-label={`${t('chatV2:studySpace.mounts.add')} · ${nodeName}`}
-                              className="!h-7 px-2 text-xs"
+                              className="min-w-[var(--touch-target-size)] !px-2 text-xs"
                             >
-                              {t('chatV2:studySpace.mounts.add')}
+                              <span className="sm:hidden">{t('common:add')}</span>
+                              <span className="hidden sm:inline">{t('chatV2:studySpace.mounts.add')}</span>
                             </DsButton>
                           )}
                         </div>
@@ -452,7 +480,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
               </div>
             ) : null}
           </div>
-        </ScrollArea>
+        </DsDialogBody>
 
         {item ? (
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border/35 px-5 py-3">
