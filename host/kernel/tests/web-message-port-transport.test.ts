@@ -127,3 +127,72 @@ describe('webMessagePortTransport', () => {
     expect(proc.listenerCount('disconnect')).toBe(0);
   });
 });
+
+describe('Electron parentPort startup messages', () => {
+  const handshake = { kind: 'handshake', protocol: HOST_PROTOCOL_VERSION };
+  const next = { kind: 'window' };
+  const last = { kind: 'shutdown' };
+
+  it('stops draining buffered messages when the first callback closes the transport', async () => {
+    const parent = Object.assign(new EventEmitter(), { postMessage() {} });
+    const opening = electronParentPortTransport(parent);
+    for (const data of [handshake, next, last]) parent.emit('message', { data, ports: [] });
+    const transport = await opening;
+    const received: unknown[] = [];
+    transport.onMessage(message => {
+      received.push(message);
+      transport.close();
+    });
+
+    expect(received).toEqual([handshake]);
+    expect(parent.listenerCount('message')).toBe(0);
+  });
+
+  it('keeps messages received during startup replay behind the existing buffer', async () => {
+    const parent = Object.assign(new EventEmitter(), { postMessage() {} });
+    const opening = electronParentPortTransport(parent);
+    for (const data of [handshake, next]) parent.emit('message', { data, ports: [] });
+    const transport = await opening;
+    const received: unknown[] = [];
+    transport.onMessage(message => {
+      received.push(message);
+      if (message === handshake) parent.emit('message', { data: last, ports: [] });
+    });
+    transport.close();
+
+    expect(received).toEqual([handshake, next, last]);
+  });
+
+  it.each(['local', 'peer'])('drops the initial protocol message after %s close of a transferred port', async (side) => {
+    const parent = Object.assign(new EventEmitter(), { postMessage() {} });
+    const port = Object.assign(new EventEmitter(), { postMessage() {}, close() {} });
+    const opening = electronParentPortTransport(parent);
+    parent.emit('message', { data: handshake, ports: [port] });
+    const transport = await opening;
+    const received: unknown[] = [];
+    transport.onClose(() => received.push('closed'));
+    if (side === 'peer') port.emit('close');
+    else transport.close();
+    transport.onMessage(message => received.push(message));
+
+    expect(received).toEqual(side === 'peer' ? ['closed'] : []);
+    expect(port.listenerCount('message')).toBe(0);
+    expect(port.listenerCount('close')).toBe(0);
+  });
+
+  it('delivers the initial handshake before starting the transferred port', async () => {
+    const parent = Object.assign(new EventEmitter(), { postMessage() {} });
+    const port = Object.assign(new EventEmitter(), {
+      postMessage() {}, close() {},
+      start() { port.emit('message', { data: next }); },
+    });
+    const opening = electronParentPortTransport(parent);
+    parent.emit('message', { data: handshake, ports: [port] });
+    const transport = await opening;
+    const received: unknown[] = [];
+    transport.onMessage(message => received.push(message));
+    transport.close();
+
+    expect(received).toEqual([handshake, next]);
+  });
+});
