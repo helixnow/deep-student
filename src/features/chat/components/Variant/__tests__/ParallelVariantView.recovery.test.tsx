@@ -1,11 +1,12 @@
 import React from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import { createChatStore } from '../../../core/store/createChatStore';
 import { clearVariantDebounceTimersForSession } from '../../../core/store/variantActions';
+import type { Block } from '../../../core/types/block';
 import type { LoadSessionResponseType } from '../../../core/types/store';
 import '../../../plugins/blocks/content';
 import { MessageItem } from '../../MessageItem';
@@ -126,5 +127,66 @@ describe('parallel history without a local stream', () => {
     expect(button('全部重试')).toBeEnabled();
     await user.click(button(/重试.*Beta/));
     expect(retry).toHaveBeenCalledWith(messageId, 'b', undefined);
+  });
+});
+
+describe('parallel tool progress', () => {
+  function cards(ids: string[], blocks: Block[], streaming: boolean) {
+    const store = createChatStore(sessionId);
+    store.setState({
+      sessionStatus: streaming ? 'streaming' : 'idle',
+      currentStreamingMessageId: streaming ? messageId : null,
+      streamingVariantIds: new Set(streaming ? ['b'] : []),
+      messageOrder: [messageId],
+      messageMap: new Map([[messageId, {
+        id: messageId, role: 'assistant', timestamp: 1, activeVariantId: 'a', blockIds: ['first', ...ids],
+        variants: [
+          { id: 'a', modelId: 'Alpha', status: 'success', createdAt: 1, blockIds: ['first'] },
+          { id: 'b', modelId: 'Beta', status: streaming ? 'streaming' : 'success', createdAt: 2, blockIds: ids },
+        ],
+      }]]),
+      blocks: new Map<string, Block>([
+        ['first', { id: 'first', messageId, type: 'content', status: 'success', content: 'finished' }],
+        ...blocks.map(block => [block.id, block] as const),
+      ]),
+    });
+    render(
+      <ContainerSizeProvider width={360}>
+        <MessageItem store={store} messageId={messageId} isLatest />
+      </ContainerSizeProvider>,
+    );
+    return { store, card: within(screen.getByRole('group', { name: '2 · Beta' })) };
+  }
+
+  it('mounts a late tool on its inactive card and follows the real progress without switching answers', () => {
+    const { store, card } = cards(['late'], [], true);
+    expect(card.getByRole('status')).toHaveTextContent('正在思考');
+    const tool: Block = {
+      id: 'late', messageId, type: 'mcp_tool', toolName: 'builtin-chatanki_start',
+      toolInput: { deckName: '概率复习' }, status: 'running', content: '',
+    };
+    act(() => store.setState(state => ({
+      blocks: new Map(state.blocks).set(tool.id, tool),
+      activeBlockIds: new Set([tool.id]),
+    })));
+    const trigger = card.getByRole('button', { name: /制作闪卡/ });
+    expect(trigger).toHaveTextContent('进行中');
+    expect(card.queryByText('正在思考')).toBeNull();
+    expect(card.queryByText(/概率复习/)).toBeNull();
+    act(() => store.getState().updateBlock(tool.id, { status: 'error', error: '模板不可用' }));
+    expect(card.getByText(/模板不可用/)).toBeVisible();
+    expect(card.queryByText('进行中')).toBeNull();
+    expect(store.getState().getActiveVariant(messageId)?.id).toBe('a');
+  });
+
+  it('keeps the final tool limit reachable through an empty tail until text actually arrives', () => {
+    const { store, card } = cards(['limit', 'tail'], [
+      { id: 'limit', messageId, type: 'tool_limit', status: 'success', content: '' },
+      { id: 'tail', messageId, type: 'content', status: 'success', content: '  ' },
+    ], false);
+    expect(card.getByRole('button', { name: '继续执行' })).toBeEnabled();
+    act(() => store.getState().updateBlock('tail', { content: '补充答案' }));
+    expect(card.getByText('补充答案')).toBeVisible();
+    expect(card.queryByRole('button', { name: '继续执行' })).toBeNull();
   });
 });

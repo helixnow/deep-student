@@ -71,10 +71,6 @@ vi.mock('../BlockRenderer', () => ({
   },
 }));
 
-vi.mock('../ThinkingIndicator', () => ({
-  ThinkingIndicator: () => <div>thinking-indicator</div>,
-}));
-
 vi.mock('../ui/ThreadContentShell', () => ({
   ThreadContentShell: ({ children, className }: { children: React.ReactNode; className?: string }) => (
     <div className={className}>{children}</div>
@@ -258,6 +254,42 @@ function createMessageItemStore() {
 describe('MessageItem streaming content visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('keeps one wait through missing, pending and whitespace blocks until the first visible token', () => {
+    const store = createMessageItemStore();
+    const body = { ...store.getState().blocks.get('blk_content')!, status: 'pending' as const };
+    store.setState({ sessionStatus: 'streaming', blocks: new Map() });
+    render(<MessageItem messageId="msg_test" store={store as unknown as StoreApi<any>} isLatest />);
+
+    const waiting = screen.getByRole('status', { name: 'messageList.waitingLabel' });
+    act(() => store.setState({ blocks: new Map([[body.id, body]]) }));
+    expect(screen.getByRole('status', { name: 'messageList.waitingLabel' })).toBe(waiting);
+    const write = (content: string) => act(() => store.setState({
+      blocks: new Map([[body.id, { ...body, content, status: 'running' }]]),
+    }));
+    write('  \n');
+    expect(screen.getByRole('status', { name: 'messageList.waitingLabel' })).toBe(waiting);
+    write('开');
+    expect(waiting).not.toBeInTheDocument();
+    const answer = screen.getByTestId('block-blk_content');
+    write('开始回答');
+    expect(answer).toHaveTextContent('开始回答');
+    expect(screen.queryByTestId('message-actions')).toBeNull();
+  });
+
+  it('replaces thinking with the stop in progress, then the terminal result', () => {
+    const store = createMessageItemStore();
+    const body = store.getState().blocks.get('blk_content')!;
+    store.setState({ sessionStatus: 'aborting', blocks: new Map() });
+    render(<MessageItem messageId="msg_test" store={store as unknown as StoreApi<any>} isLatest />);
+    expect(screen.getByRole('status')).toHaveTextContent('inputBar.stopping');
+    act(() => store.setState({
+      sessionStatus: 'idle',
+      blocks: new Map([[body.id, { ...body, status: 'error', error: 'aborted' }]]),
+    }));
+    expect(screen.getByRole('status')).toHaveTextContent('messageItem.stoppedByUser');
+    expect(screen.queryByText('messageItem.failure.retry')).toBeNull();
   });
 
   it('adds a translation to the latest draft of the window that opened the popover', () => {
