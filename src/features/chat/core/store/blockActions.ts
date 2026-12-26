@@ -1,8 +1,8 @@
+import { freeze, produce } from 'immer';
 import type { Block, BlockType, BlockStatus } from '../types/block';
-import type { ChatStoreState, SetState, GetState } from './types';
+import type { SetState, GetState } from './types';
 import {
   updateSingleBlock,
-  updateMultipleBlocks,
   batchUpdate,
   addToSet,
   removeFromSet,
@@ -33,6 +33,32 @@ export function createBlockActions(
   set: SetState,
   getState: GetState,
 ) {
+  function appendChunks(updates: Array<{ blockId: string; content: string }>): void {
+    set(state => {
+      const now = Date.now();
+      let blocks = state.blocks;
+      for (const { blockId, content } of updates) {
+        const block = blocks.get(blockId);
+        if (!block) continue;
+        const next = produce(block, draft => {
+          if (!draft.firstChunkAt && content.length > 0) draft.firstChunkAt = now;
+          draft.content = (draft.content || '') + content;
+          // 延迟到达的分片仍要追加，但不能重新打开已结束的块。
+          if (draft.status !== 'success' && draft.status !== 'error') draft.status = 'running';
+        });
+        if (next === block) continue;
+
+        // 每批只复制一次索引。仅为目标块创建草稿，避免 Immer 每次遍历历史块。
+        if (blocks === state.blocks) blocks = new Map(blocks);
+        blocks.set(blockId, next);
+      }
+      if (blocks === state.blocks) return state;
+      // 首次写入恢复的可变快照时也要冻结历史块。之后复用已冻结的条目。
+      if (!Object.isFrozen(state.blocks)) blocks.forEach(block => freeze(block, true));
+      return { blocks: freeze(blocks) };
+    });
+  }
+
   return {
         // ========== 块 Actions ==========
 
@@ -54,49 +80,10 @@ export function createBlockActions(
         },
 
         updateBlockContent: (blockId: string, chunk: string): void => {
-          // ✅ P0-006: 使用 immer 优化，避免每次都复制整个 Map
-          set(updateSingleBlock(blockId, (draft) => {
-            // 🔧 记录第一个有效 chunk 到达时间（用于排序）
-            if (!draft.firstChunkAt && chunk.length > 0) {
-              draft.firstChunkAt = Date.now();
-            }
-            draft.content = (draft.content || '') + chunk;
-            // 🛡️ 防止 race condition：流式 chunk 延迟到达时覆盖已完成块的终态
-            // 若块已标记为 'success' 或 'error'，保留终态不回退为 'running'
-            if (draft.status !== 'success' && draft.status !== 'error') {
-              draft.status = 'running';
-            }
-          }));
+          appendChunks([{ blockId, content: chunk }]);
         },
 
-        /**
-         * 批量更新多个块的内容（性能优化）
-         * ✅ P0-006: 使用 immer 优化批量更新
-         */
-        batchUpdateBlockContent: (
-          updates: Array<{ blockId: string; content: string }>
-        ): void => {
-          if (updates.length === 0) return;
-
-          set(updateMultipleBlocks((draft) => {
-            const now = Date.now();
-            for (const { blockId, content } of updates) {
-              const block = draft.get(blockId);
-              if (block) {
-                // 🔧 记录第一个有效 chunk 到达时间（用于排序）
-                if (!block.firstChunkAt && content.length > 0) {
-                  block.firstChunkAt = now;
-                }
-                block.content = (block.content || '') + content;
-                // 🛡️ 防止 race condition：流式 chunk 延迟到达时覆盖已完成块的终态
-                // 若块已标记为 'success' 或 'error'，保留终态不回退为 'running'
-                if (block.status !== 'success' && block.status !== 'error') {
-                  block.status = 'running';
-                }
-              }
-            }
-          }));
-        },
+        batchUpdateBlockContent: appendChunks,
 
         updateBlockStatus: (blockId: string, status: BlockStatus): void => {
           // ✅ CRITICAL-002 修复: 在 batchUpdate 内部完成所有更新
