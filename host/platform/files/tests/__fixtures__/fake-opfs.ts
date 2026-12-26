@@ -14,6 +14,7 @@ export interface FakeOpfsOptions {
   readonly withoutFileMove?: boolean;
   /** 单个文件超过该字节数时 `write` 抛 `QuotaExceededError`。 */
   readonly quotaBytes?: number;
+  readonly flushError?: DOMException;
 }
 
 interface FileNode { kind: 'file'; data: Uint8Array; lastModified: number; locked: boolean }
@@ -96,6 +97,7 @@ export function createFakeOpfs(options: FakeOpfsOptions = {}): OpfsDirectoryHand
           getSize: () => live().data.length,
           flush() {
             live();
+            if (options.flushError) throw options.flushError;
           },
           close() {
             if (open) target.locked = false;

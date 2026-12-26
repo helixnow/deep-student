@@ -205,6 +205,35 @@ describe('OPFS failure paths', () => {
     expect(error.osCode).toBe('QuotaExceededError');
   });
 
+  it.each(['overwrite', 'append', 'exclusive', 'atomic'] as const)('releases a failed %s stream after quota exhaustion', async (mode) => {
+    const files = opfsFiles({ quotaBytes: 4 });
+    const path = DATA + '/out.txt';
+    if (mode !== 'exclusive') await files.writeText(path, 'old', { createParents: true });
+    const output = await files.openWrite(path, { mode, createParents: true });
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(1));
+        controller.enqueue(Uint8Array.of(2, 3, 4, 5));
+        controller.close();
+      },
+    });
+    const error = await fileError(source.pipeTo(output), 'StorageFull');
+    expect(error).toMatchObject({ operation: 'openWrite', path, osCode: 'QuotaExceededError' });
+    if (mode === 'atomic') expect(await files.readText(path)).toBe('old');
+    expect((await files.readDir(DATA)).map((entry) => entry.name)).toEqual(['out.txt']);
+    await files.writeText(path, 'ok');
+    expect(await files.readText(path)).toBe('ok');
+  });
+
+  it('removes the atomic temporary file if flushing the stream fails', async () => {
+    const flushError = new DOMException('quota exceeded', 'QuotaExceededError');
+    const files = opfsFiles({ flushError });
+    const writer = (await files.openWrite(DATA + '/out.txt', { mode: 'atomic', createParents: true })).getWriter();
+    await writer.write(Uint8Array.of(1));
+    expect((await fileError(writer.close(), 'StorageFull')).cause).toBe(flushError);
+    expect(await files.readDir(DATA)).toEqual([]);
+  });
+
   it('a second writer on the same file is rejected while the first stream is open', async () => {
     const files = opfsFiles();
     const first = (await files.openWrite(`${DATA}/locked.txt`, { createParents: true })).getWriter();
