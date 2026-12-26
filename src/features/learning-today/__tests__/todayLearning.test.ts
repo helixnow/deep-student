@@ -11,13 +11,34 @@ vi.mock('@/features/learning-hub/navigation/quickAccessRequest', () => ({ reques
 import { requestFlashcardsDueRefresh } from '@/events/flashcards';
 import { notifyLearningSync } from '@/events/learningSync';
 import { loadTodayLearning, openDueNotesReview, type TodayLearning } from '../todayLearning';
-import { ensureTodayLearning, subscribeTodayLearning } from '../todayLearningStore';
+import {
+  ensureTodayLearning,
+  getTodayLearningSnapshot,
+  refreshTodayLearning,
+  subscribeTodayLearning,
+} from '../todayLearningStore';
 
 const note = (id: string, reviewDate?: string) => ({
   id, name: id, type: 'note', metadata: reviewDate ? { props: { study_review_date: reviewDate } } : {},
 });
 
 describe('loadTodayLearning', () => {
+  it.each([
+    { due: 3, dueLearning: 2, dueNew: 1, dueReview: 0, backlogNew: 1 },
+    { due: 0, dueLearning: 0, dueNew: 0, dueReview: 0, backlogNew: 2 },
+  ])('uses the available card count ($due) alongside future question and note reviews', async (stats) => {
+    invoke.mockReset()
+      .mockResolvedValueOnce({ ...stats, total: 12 })
+      .mockResolvedValueOnce({ due_today: 0, total_plans: 1, next_refresh_in_ms: 60_000 });
+    list.mockReset().mockResolvedValueOnce({ ok: true, value: [note('later', '2026-10-02')] });
+
+    const today = await loadTodayLearning(new Date('2026-10-01T12:00:00'));
+    expect(today).toMatchObject({
+      cards: stats.due, cardsTotal: 12, mistakes: 0, plansTotal: 1, notes: 0, notesTotal: 1, dueNotes: [],
+    });
+    expect(today.failed).toBeUndefined();
+  });
+
   it('keeps untouched totals, alarms, notes and failures through selective recovery', async () => {
     invoke.mockReset().mockResolvedValueOnce({ due: 4, total: 10 });
     list.mockReset().mockResolvedValueOnce({ ok: true, value: [note('new', '2026-09-30')] });
@@ -60,7 +81,7 @@ describe('loadTodayLearning', () => {
     expect(offline.planRefreshAt).toBeUndefined();
   });
 
-  it('sums the three review lines with one shared definition of "due"', async () => {
+  it('keeps the card queue, due review plans and dated notes separate', async () => {
     // 后端 due_today = next_review_date ≤ 今天，已含 overdue_count，不能再相加
     invoke.mockImplementation(async (cmd: string) => cmd === 'fsrs_get_stats' ? { due: 7 } : { due_today: 5, overdue_count: 3 });
     list.mockResolvedValue({ ok: true, value: [note('a', '2026-09-30'), note('b', '2026-10-01'), note('c', '2026-10-05'), note('d')] });
@@ -137,6 +158,35 @@ describe('today learning event reads', () => {
     invoke.mockClear();
     list.mockClear();
   }
+
+  it.each(['during a subscription gap', 'before unmount'])(
+    'never publishes a card read started %s or uses it as fallback on remount',
+    async timing => {
+      const previous = getTodayLearningSnapshot();
+      expect(previous.cards).toBe(2);
+      let finish!: (stats: { due: number }) => void;
+      invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      if (timing === 'during a subscription gap') {
+        unsubscribe();
+        void refreshTodayLearning();
+      } else {
+        requestFlashcardsDueRefresh();
+        await Promise.resolve();
+        unsubscribe();
+      }
+      expect(invoke).toHaveBeenCalledWith('fsrs_get_stats');
+
+      invoke.mockRejectedValueOnce(new Error('offline'));
+      const observed: TodayLearning[] = [];
+      unsubscribe = subscribeTodayLearning(() => observed.push(getTodayLearningSnapshot()));
+      const fresh = ensureTodayLearning();
+      finish({ due: 37 });
+      await fresh;
+
+      expect(observed).toEqual([{ ...previous, failed: ['cards'] }]);
+      expect(getTodayLearningSnapshot()).toBe(observed[0]);
+    },
+  );
 
   it('reads only cards on a rating and reconciles all sources on sync, midnight and polling', async () => {
     requestFlashcardsDueRefresh();

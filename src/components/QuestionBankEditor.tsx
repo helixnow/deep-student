@@ -11,7 +11,7 @@ import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { usePracticeShortcuts, type PracticeShortcutOptions } from './practice/usePracticeShortcuts';
 import { ImageCropDialog } from '@/components/ImageCropDialog';
-import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
+import { useQuestionBankImages } from './QuestionBankImageCache';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { QuestionExplanation } from './practice/QuestionExplanation';
 import {
@@ -36,8 +36,6 @@ import {
   getNextQuestionIndex,
   parseNumericInput,
   encodeImageAnswerUserAnswer,
-  isAnswerQuestionImage,
-  normalizeQuestionImageRole,
   isSubjectiveQuestionType,
   parseImageAnswerEnvelope,
   IMAGE_ANSWER_MAX_IMAGES,
@@ -319,14 +317,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   // 已提交的信封回显（结果卡只读缩略图；切题/重做时清空）
   const [submittedImageAnswer, setSubmittedImageAnswer] = useState<ImageAnswerPayload | null>(null);
 
-  // 题目图片预览
-  const [questionImageUrls, setQuestionImageUrls] = useState<Record<string, string>>({});
-  // ref 镜像：题目切换 effect 里读取最新缓存，避免把 questionImageUrls 放进依赖导致循环
-  const questionImageUrlsRef = useRef(questionImageUrls);
-  questionImageUrlsRef.current = questionImageUrls;
   // 原始图片裁剪（内联工具，非模态）
   const [cropDialogOpen, setCropDialogOpen] = useState(false);
-  const [imageRefreshKey, setImageRefreshKey] = useState(0);
 
   // 题目切换方向（用于滑动过渡动画）：>=0 下一题（从右滑入），<0 上一题（从左滑入）
   const prevIndexForAnimRef = useRef(currentIndex);
@@ -546,44 +538,9 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   // 答案配图仅在浏览模式或交卷且非流式判分中按需加载，防止客观题暗记揭示选项时或答题前提前预取剧透
   const canRevealAnswerImages =
     browseMode || Boolean(submitResult && !(submitResult.needsManualGrading && aiGrading.state.isGrading));
-  useEffect(() => {
-    let cancelled = false;
-    const allImages = currentQuestion?.images ?? [];
-    const eligibleImages = allImages.filter((img) =>
-      normalizeQuestionImageRole(img.role) !== 'source' && (canRevealAnswerImages || !isAnswerQuestionImage(img)));
-    if (eligibleImages.length === 0) return;
-
-    const loadImages = async () => {
-      const cachedSnapshot = questionImageUrlsRef.current;
-      const imagesToLoad = eligibleImages.filter(
-        (img) => !cachedSnapshot[img.id] || cachedSnapshot[img.id] === QUESTION_IMAGE_LOAD_ERROR,
-      );
-      const cachedUrls: Record<string, string> = {};
-      eligibleImages.forEach((img) => {
-        if (cachedSnapshot[img.id] && cachedSnapshot[img.id] !== QUESTION_IMAGE_LOAD_ERROR) {
-          cachedUrls[img.id] = cachedSnapshot[img.id];
-        }
-      });
-      if (imagesToLoad.length === 0) return;
-      // 失败也写入 'error' 哨兵，占位显示加载失败而不是无限转圈（#465）
-      const loadedUrls = await loadQuestionImageUrls(imagesToLoad);
-      if (cancelled) return;
-      const urls: Record<string, string> = { ...cachedUrls, ...loadedUrls };
-      setQuestionImageUrls((prev) => {
-        const merged = { ...prev, ...urls };
-        const keys = Object.keys(merged);
-        if (keys.length > 50) {
-          const toRemove = keys.slice(0, keys.length - 50);
-          toRemove.forEach((k) => delete merged[k]);
-        }
-        return merged;
-      });
-    };
-    void loadImages();
-    return () => {
-      cancelled = true;
-    };
-  }, [currentQuestion?.id, currentQuestion?.images, canRevealAnswerImages, imageRefreshKey]);
+  const { urls: questionImageUrls, refresh: reloadImages } = useQuestionBankImages(
+    currentQuestion?.id, currentQuestion?.images, canRevealAnswerImages,
+  );
 
   // 题目搜索过滤
   const filteredQuestionIndices = useMemo(() => {
@@ -964,11 +921,6 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const handleCropImageAdded = useCallback(() => {
     if (!currentQuestion?.id) return;
 
-    const reloadImages = () => {
-      setQuestionImageUrls({});
-      setImageRefreshKey(k => k + 1);
-    };
-
     if (onRefreshQuestion) {
       onRefreshQuestion(currentQuestion.id)
         .catch((err) => {
@@ -979,7 +931,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     }
 
     reloadImages();
-  }, [currentQuestion?.id, onRefreshQuestion]);
+  }, [currentQuestion?.id, onRefreshQuestion, reloadImages]);
 
   // 从 question 数据读取收藏状态（SSOT: store -> question -> UI）
   const isFavorite = currentQuestion?.isFavorite ?? false;

@@ -77,6 +77,15 @@ describe('nextRepeatOccurrence', () => {
     ).toBe('2027-06-10');
   });
 
+  it('按原到期日补齐跨过平年的闰日计划，仍遵守间隔和含当天的截止日', () => {
+    const rule = { freq: 'yearly' as const, interval: 2, until: '2028-02-29' };
+    expect(nextRepeatOccurrence(rule, '2024-02-29', '2026-03-01')).toBe('2028-02-29');
+    expect(nextRepeatOccurrence(rule, '2024-02-29', '2028-02-29')).toBe('2028-02-29');
+    expect(nextRepeatOccurrence(rule, '2024-02-29', '2028-03-01')).toBeNull();
+    expect(nextRepeatOccurrence({ ...rule, until: '2028-02-28' }, '2024-02-29', '2028-02-28')).toBeNull();
+    expect(nextRepeatOccurrence(rule, '2024-02-28', '2028-02-28')).toBe('2028-02-28');
+  });
+
   it('monthly byMonthDay 同月匹配，跨月遵守 interval 并收敛月末', () => {
     const rule = { freq: 'monthly' as const, interval: 2, byMonthDay: [1, 15, 31] };
     expect(nextRepeatOccurrence(rule, '2026-02-01', '2026-02-01')).toBe('2026-02-15');

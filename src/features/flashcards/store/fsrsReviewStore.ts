@@ -117,6 +117,8 @@ export interface ReviewReceipt {
   ankiCardId?: string;
   /** true 表示该回执来自跨刷新/冷启动持久化查询（fsrs_get_last_undoable_review） */
   persisted?: boolean;
+  /** 本次评分首次把卡加入本轮遗忘列表。更早的 Again 回执可能已超出撤销栈上限。 */
+  addedToAgainList?: boolean;
   previousStreak?: number;
   previousBestStreak?: number;
 }
@@ -1953,10 +1955,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const sessionRatedCount = state.sessionRatedCount + 1;
         const sessionAgainCount =
           rating === 1 ? state.sessionAgainCount + 1 : state.sessionAgainCount;
-        const sessionAgainCardIds = rating === 1
-          ? (state.sessionAgainCardIds.includes(current.id)
-            ? state.sessionAgainCardIds
-            : [...state.sessionAgainCardIds, current.id])
+        const addedToAgainList = rating === 1 && !state.sessionAgainCardIds.includes(current.id);
+        const sessionAgainCardIds = addedToAgainList
+          ? [...state.sessionAgainCardIds, current.id]
           : state.sessionAgainCardIds;
         const sessionRatingCounts: SessionRatingCounts = { ...state.sessionRatingCounts };
         sessionRatingCounts[rating] += 1;
@@ -1975,6 +1976,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           queueSnapshot,
           ...(buriedSiblingIds.size > 0 ? { buriedSiblingIds: Array.from(buriedSiblingIds) } : {}),
           rating,
+          addedToAgainList,
           previousStreak: state.sessionStreak,
           previousBestStreak: state.sessionBestStreak,
         };
@@ -2310,10 +2312,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const reviewHistory = s.reviewHistory.filter(
           (receipt) => receipt.logId !== lastReview.logId,
         );
-        const stillRatedAgain = reviewHistory.some(
-          (receipt) => receipt.cardStateId === lastReview.cardStateId && receipt.rating === 1,
-        );
-        const sessionAgainCardIds = !lastReview.persisted && lastReview.rating === 1 && !stillRatedAgain
+        const sessionAgainCardIds = lastReview.addedToAgainList
           ? s.sessionAgainCardIds.filter((id) => id !== lastReview.cardStateId)
           : s.sessionAgainCardIds;
         return {

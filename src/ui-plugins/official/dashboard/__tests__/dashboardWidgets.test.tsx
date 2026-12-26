@@ -167,7 +167,7 @@ describe('dashboard.widgets', () => {
       'example.around-the-row:insight',
       'weak-concepts',
     ]);
-    expect(rowItems(container)).toEqual(['到期卡片', '题库复习', '待复习笔记', '今日待办', '运行中任务']);
+    expect(rowItems(container)).toEqual(['可练闪卡', '题库复习', '待复习笔记', '今日待办', '运行中任务']);
     const insight = section.querySelector('[data-ds-plugin="example.around-the-row"] > section[data-ds-widget="insight"]');
     expect(insight?.className).toBe('flex basis-full flex-col gap-2');
     expect(insight?.querySelector('[data-testid="insight"]')?.textContent).toBe('cards 3');
@@ -186,7 +186,7 @@ describe('dashboard.widgets', () => {
     const { container, getByTestId, queryByTestId } = await renderToday(kernel);
 
     expect(rowItems(container)).toEqual([
-      '到期卡片', '题库复习', 'example.study-stats:quick-note', '待复习笔记', '今日待办', '运行中任务',
+      '可练闪卡', '题库复习', 'example.study-stats:quick-note', '待复习笔记', '今日待办', '运行中任务',
       'example.study-stats:study-stats',
     ]);
     expect(queryByTestId('phone-only')).toBeNull();
@@ -198,7 +198,7 @@ describe('dashboard.widgets', () => {
       await kernel.unload('example.study-stats');
     });
     expect(container.querySelector('[data-ds-plugin]')).toBeNull();
-    expect(rowItems(container)).toEqual(['到期卡片', '题库复习', '待复习笔记', '今日待办', '运行中任务']);
+    expect(rowItems(container)).toEqual(['可练闪卡', '题库复习', '待复习笔记', '今日待办', '运行中任务']);
     await kernel.dispose();
   });
 
@@ -218,7 +218,7 @@ describe('dashboard.widgets', () => {
     try {
       const { container } = await renderToday(kernel);
       expect(rowItems(container)).toEqual([
-        '到期卡片', 'example.broken-widget:undefined', '题库复习', '待复习笔记', '今日待办', '运行中任务',
+        '可练闪卡', 'example.broken-widget:undefined', '题库复习', '待复习笔记', '今日待办', '运行中任务',
       ]);
       expect(kernel.errors.list().map((report) => [report.pluginId, report.slot, report.entryId])).toEqual([
         ['example.broken-widget', 'dashboard.widgets', 'broken'],

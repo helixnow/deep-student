@@ -138,6 +138,7 @@ describe('Dashboard stats alignment, heatmap local dates, and WeeklyReportAction
     await waitFor(() => {
       expect(mocks.createTodoItem).toHaveBeenCalledTimes(5);
     });
+    expect(mocks.createTodoItem).toHaveBeenCalledWith(expect.objectContaining({ title: '练习 8 张闪卡' }));
     expect(mocks.showGlobalNotification).toHaveBeenCalledWith('success', expect.any(String));
   });
 

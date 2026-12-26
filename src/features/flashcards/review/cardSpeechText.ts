@@ -65,28 +65,20 @@ export function getReviewCardSpeechText(
     return extra && extra !== rendered ? `${rendered}。${extra}` : rendered;
   }
 
-  if (!flipped) {
-    const front = stripToSpeakableText(
-      sanitized.front || extraFieldLookup(sanitized.extraFields, ['Front', 'Question', 'Word', 'Term']),
-    );
-    if (front) return front;
-    const spec = parseOcclusionSpec(sanitized.extraFields);
-    if (spec && spec.boxes.length > 0) {
-      return spec.boxes.map((b) => b.label).filter(Boolean).join('，');
-    }
-    return '';
-  }
+  const face = flipped
+    ? sanitized.back || extraFieldLookup(sanitized.extraFields, ['Back', 'Answer', 'Explanation', 'Definition', 'Extra'])
+    : sanitized.front || extraFieldLookup(sanitized.extraFields, ['Front', 'Question', 'Word', 'Term']);
+  const speech = stripToSpeakableText(face);
+  if (speech) return speech;
 
-  const back = stripToSpeakableText(
-    sanitized.back
-      || extraFieldLookup(sanitized.extraFields, ['Back', 'Answer', 'Explanation', 'Definition', 'Extra']),
-  );
-  if (back) return back;
   const spec = parseOcclusionSpec(sanitized.extraFields);
   if (spec && spec.boxes.length > 0) {
     return spec.boxes.map((b) => b.label).filter(Boolean).join('，');
   }
-  return '';
+
+  // 无模板且当前面缺失时，ReviewCardSurface 用 text 显示正文。
+  // 纯音频题面或模板可能把 text 留给答案，不能因题面没有可读文字就朗读它。
+  return !face && !sanitized.templateId ? stripToSpeakableText(sanitized.text) : '';
 }
 
 /** 检测卡片是否包含 APKG 音频（[sound:...] 标记或音频媒体附件）。 */

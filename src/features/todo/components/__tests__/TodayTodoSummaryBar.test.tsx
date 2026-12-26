@@ -59,6 +59,7 @@ describe('TodayTodoSummaryBar (compact narrow layout & learner language)', () =>
     const mistakesBtn = screen.getByTestId('today-summary-mistakes');
     const todosBtn = screen.getByTestId('today-summary-todos');
     expect(cardsBtn).toHaveTextContent('5');
+    expect(cardsBtn).toHaveAccessibleName('可练闪卡 5');
     expect(mistakesBtn).toHaveTextContent('题目');
     expect(mistakesBtn).toHaveTextContent('1');
     expect(todosBtn).toHaveTextContent('3');

@@ -399,8 +399,7 @@
     "withOverdue": "{{overdue}} of them are overdue",
     "action": "Review",
     "hubTitle": "Today's Study Hub",
-    "hubTotal": "{{count}} due today",
-    "cardsLabel": "Due Cards",
+    "hubTotal": "{{count}} items today",
     "mistakesLabel": "Question review",
     "notesLabel": "Review Notes",
     "todosLabel": "Todos Today",
@@ -599,7 +598,7 @@
     "titleJoin": ", "
   },
   "learningDigest": {
-    "title": "{{count}} items due for review today",
+    "title": "{{count}} items to study today",
     "body": "{{cards}} cards, {{mistakes}} mistakes, {{notes}} notes"
   },
   "dailyDigest": {

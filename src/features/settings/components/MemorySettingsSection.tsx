@@ -7,7 +7,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, Check, CircleNotch, WarningCircle, ArrowClockwise } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { addTypedEventListener } from '@/events';
+import { notifyMemoryConfigChanged, observeMemoryConfig } from '@/events/memory';
 import { registerDomainListener } from '@/features/workbench';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { AppSelect } from '@/components/ui/app-menu';
@@ -105,12 +105,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
     }
   }, [flattenFolders, refreshConfig]);
 
-  useEffect(() => {
-    loadData();
-    return addTypedEventListener('memory-config-changed', () => {
-      void loadData();
-    });
-  }, [loadData]);
+  useEffect(() => observeMemoryConfig(loadData), [loadData]);
 
   useEffect(() => registerDomainListener('memory://changed', ({ action }) => {
     if (action === 'privacy_mode') void refreshConfig();
@@ -124,7 +119,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
         await setMemoryRootFolder(folderId);
         const newConfig = await getMemoryConfig();
         setConfig(newConfig);
-        window.dispatchEvent(new CustomEvent('memory-config-changed'));
+        notifyMemoryConfigChanged();
         showGlobalNotification('success', t('settings:memory.setSuccess'));
       } catch (error: unknown) {
         console.error('设置记忆文件夹失败:', error);
@@ -189,7 +184,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
       setSaving(true);
       await setMemoryAutoExtractFrequency(freq as AutoExtractFrequency);
       setConfig((prev) => (prev ? { ...prev, autoExtractFrequency: freq as AutoExtractFrequency } : prev));
-      window.dispatchEvent(new CustomEvent('memory-config-changed'));
+      notifyMemoryConfigChanged();
       showGlobalNotification('success', t('settings:memory.autoExtractFrequencyUpdated'));
     } catch (error: unknown) {
       console.error('更新自动提取频率失败:', error);

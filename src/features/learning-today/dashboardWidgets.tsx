@@ -11,7 +11,7 @@ const CardsDueWidget: React.FC<DashboardWidgetProps> = ({ today }) => {
   return (
     <ActionCard
       icon={<Cards size={18} />}
-      label={t('today_center.cards_due', { defaultValue: '到期卡片' })}
+      label={t('today_center.cards_available')}
       count={today.unavailable?.includes('cards') && !today.cardsDue ? null : today.cardsDue}
       hint={t('today_center.go')}
       highlight={today.cardsDue > 0}

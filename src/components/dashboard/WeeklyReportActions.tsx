@@ -81,7 +81,7 @@ export function buildTomorrowTodosFromReport(
     items.push({
       title: t('weekly_report.todo_due_cards', {
         count: data.due.cards,
-        defaultValue: '完成 {{count}} 张到期闪卡复习',
+        defaultValue: '练习 {{count}} 张闪卡',
       }),
       priority: 'medium',
       dueDate: tomorrowDate,

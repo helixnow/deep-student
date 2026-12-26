@@ -272,8 +272,9 @@
   "workbench": {
     "briefing_label": "AI 学习简报",
     "briefing": {
-      "due_flashcards_title": "到期闪卡",
+      "due_flashcards_title": "可练闪卡",
       "due_trend_due": "待复习",
+      "flashcards_empty": "暂无可练",
       "due_trend_none": "暂无到期",
       "progress_title": "待办进度",
       "todos_title": "待办",
@@ -289,7 +290,7 @@
       "tile_notes": "笔记",
       "overdue_short": "逾期 {{count}}",
       "due_total": "今日待复习 {{count}}",
-      "all_clear": "今天没有到期复习"
+      "all_clear": "今天暂无待复习内容"
     },
     "dashboard": {
       "title": "AI 学习仪表盘",
@@ -303,10 +304,10 @@
       "open_task_dashboard": "打开制卡任务",
       "review_calendar_title": "复习日历",
       "review_empty_title": "待复习",
-      "review_empty": "今日暂无到期复习",
+      "review_empty": "今天暂无待复习内容",
       "idle_alert_title": "学习节奏空闲",
-      "idle_alert_description": "当前没有到期闪卡、待办或制卡任务",
-      "workload_chart_title": "到期与待办",
+      "idle_alert_description": "当前没有可练闪卡、待办或制卡任务",
+      "workload_chart_title": "学习与待办",
       "chart_pending": "待办",
       "chart_overdue": "逾期",
       "workload_chart_series": "数量",

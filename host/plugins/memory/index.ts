@@ -8,7 +8,7 @@ import type { VfsReposService } from '../vfs-repos/api.ts';
 import type {} from '../vfs-handlers/api.ts';
 import { createInsightCommandService } from './src/insight-api.ts';
 import { InsightService } from './src/insight-service.ts';
-import { createMasteryProfileSink } from './src/mastery-sink.ts';
+import { createLearningUpdates } from './src/learning-updates.ts';
 import { createQuickAssistantService } from './src/quick-assistant.ts';
 import { createHpiasResearchService } from './src/hpias-service.ts';
 import { cryptoOf } from './src/crypto.ts';
@@ -131,8 +131,12 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     const study = new StudyEvidence(ctx, service);
     ctx.effect(() => () => study.dispose());
     const rawMemoryProvider = new LocalMemoryProvider(toProviderHost(service));
+    const updates = createLearningUpdates(rawMemoryProvider, service, action => {
+      ctx.backendEvents.emit('memory://changed', { source: 'signal', action, entityIds: [] });
+    });
     ctx.effect(() => () => rawMemoryProvider.dispose());
     const memoryProvider: typeof rawMemoryProvider = Object.assign(rawMemoryProvider, {
+      ingestSignal: updates.ingestSignal,
       manageStudy: study.manageStudy.bind(study),
       verifyStudyDelivery: study.verifyStudyDelivery.bind(study),
       verifyMemoryReadDelivery: study.verifyMemoryReadDelivery.bind(study),
@@ -144,10 +148,6 @@ export default definePlugin<MemoryPluginConfig | undefined>({
         const view = LocalMemoryProvider.prototype.mutateFromUser.call(rawMemoryProvider, mutation, scope);
         ctx.backendEvents.emit('memory://changed', { source: 'user', action: mutation.kind, entityIds: [] });
         return view;
-      },
-      ingestSignal: (signal: Parameters<typeof rawMemoryProvider.ingestSignal>[0]) => {
-        LocalMemoryProvider.prototype.ingestSignal.call(rawMemoryProvider, signal);
-        ctx.backendEvents.emit('memory://changed', { source: 'signal', action: signal.kind, entityIds: [] });
       },
     });
     ctx.provide('memoryProvider', memoryProvider);
@@ -251,7 +251,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
       },
       runJobs: batchSize => service.runInsightJobs(batchSize),
     }));
-    ctx.provide('masteryProfileSink', createMasteryProfileSink(service));
+    ctx.provide('masteryProfileSink', updates.masteryProfileSink);
     ctx.provide('memoryRetrieval', {
       isCurrent: currentRecallRows,
       getRootFolderId: () => service.getRootFolderId(),

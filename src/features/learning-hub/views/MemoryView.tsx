@@ -1,3 +1,6 @@
+import { notifyMemoryConfigChanged, observeMemoryConfig } from '@/events/memory';
+import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { addTypedEventListener } from '@/events/registry';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import {
   consumePendingMemoryLocate,
@@ -465,14 +468,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     }
   }, [config?.memoryRootFolderId, t]);
 
-  useEffect(() => {
-    loadConfig();
-    const onConfigChanged = () => {
-      void loadConfig();
-    };
-    window.addEventListener('memory-config-changed', onConfigChanged);
-    return () => window.removeEventListener('memory-config-changed', onConfigChanged);
-  }, [loadConfig]);
+  useEffect(() => observeMemoryConfig(loadConfig), [loadConfig]);
 
   useEffect(() => {
     if (config?.memoryRootFolderId) {
@@ -959,9 +955,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       });
     } else {
       // 回退方案：通过事件通知
-      window.dispatchEvent(new CustomEvent('learningHubOpenNote', {
-        detail: { noteId },
-      }));
+      dispatchAppEvent(APP_EVENTS.LEARNING_HUB_OPEN_NOTE, { noteId });
     }
   }, [onOpenApp]);
 
@@ -1014,8 +1008,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     };
 
     tryConsume();
-    window.addEventListener(PENDING_MEMORY_LOCATE_EVENT, tryConsume);
-    return () => window.removeEventListener(PENDING_MEMORY_LOCATE_EVENT, tryConsume);
+    return addTypedEventListener(PENDING_MEMORY_LOCATE_EVENT, tryConsume);
   }, [config, handleClearSearch, t]);
 
   // ========== 删除记忆（行内二次确认，替代阻塞式 confirm） ==========
@@ -1446,14 +1439,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     if (config?.autoExtractFrequency === freq) return;
     try {
       await setMemoryAutoExtractFrequency(freq);
-      loadConfig();
-      window.dispatchEvent(new CustomEvent('memory-config-changed'));
+      notifyMemoryConfigChanged();
       showGlobalNotification('success', t('memory.frequency_changed'));
     } catch (error: unknown) {
       console.error('[MemoryView] Set frequency failed:', error);
       showGlobalNotification('error', t('memory.frequency_change_error'));
     }
-  }, [t, loadConfig, config?.autoExtractFrequency]);
+  }, [t, config?.autoExtractFrequency]);
 
   // ========== 设置根文件夹 ==========
   const handleSelectRootFolder = useCallback(async (folderId: string) => {

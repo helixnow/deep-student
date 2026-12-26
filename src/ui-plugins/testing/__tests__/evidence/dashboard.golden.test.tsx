@@ -1,10 +1,10 @@
 /**
  * FE-B8 evidence: the dashboard (总览, `SOTADashboardLite`) as the app mounts it, desktop 1440 and mobile 390.
  * The demo shell stubs this page, so the FE-A1 DOM/screenshot layers do not see it; this golden does.
- * - `v3/dashboard.<viewport>.<state>.dom.txt`: DOM (plus the mobile top-bar config the page publishes) for
+ * - `v4/dashboard.<viewport>.<state>.dom.txt`: DOM (plus the mobile top-bar config the page publishes) for
  *   loaded / empty / error / loading data, and the embedded form on desktop.
  * - `dashboard.json`: IPC call shapes per state and a hash of the page's inline stylesheet.
- * - `v3/dashboard.actions.json`: what each button of the loaded desktop dashboard does (navigation callback,
+ * - `v4/dashboard.actions.json`: what each button of the loaded desktop dashboard does (navigation callback,
  *   window events, IPC, downloads, the dialog it opens and what that dialog's buttons do).
  * Data comes from fixed IPC fixtures; the clock is fixed so the weekly report window is stable.
  */
@@ -242,7 +242,7 @@ describe('FE-B8 evidence: dashboard', () => {
     ];
     for (const [viewport, state, handlers, props] of cases) {
       const { view } = await mountDashboard(viewport, handlers, props);
-      expectGolden(`v3/dashboard.${viewport}.${state}.dom.txt`, snapshot(view.container));
+      expectGolden(`v4/dashboard.${viewport}.${state}.dom.txt`, snapshot(view.container));
       evidence[`${viewport}.${state}`] = { ipc: shapes(), style: styleHash(view.container), charts: chartSummary(view.container) };
       view.unmount();
       cleanup();
@@ -252,7 +252,7 @@ describe('FE-B8 evidence: dashboard', () => {
       let release: (value: unknown) => void = () => {};
       const pending = new Promise((resolve) => { release = resolve; });
       const { view } = await mountDashboard(viewport, { ...LOADED, get_enhanced_statistics: () => pending });
-      expectGolden(`v3/dashboard.${viewport}.loading.dom.txt`, snapshot(view.container));
+      expectGolden(`v4/dashboard.${viewport}.loading.dom.txt`, snapshot(view.container));
       evidence[`${viewport}.loading`] = { ipc: shapes() };
       release(LOADED.get_enhanced_statistics!('get_enhanced_statistics'));
       await flush();
@@ -352,7 +352,7 @@ describe('FE-B8 evidence: dashboard', () => {
         actions[key] = result;
       }
       expect(buttons.length).toBeGreaterThan(0);
-      expectGolden('v3/dashboard.actions.json', { buttons, actions });
+      expectGolden('v4/dashboard.actions.json', { buttons, actions });
       view.unmount();
     } finally {
       URL.createObjectURL = realCreateObjectURL;

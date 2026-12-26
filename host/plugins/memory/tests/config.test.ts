@@ -6,6 +6,7 @@ import { StorageError } from '../../../platform/storage/api.ts';
 import { createMigratedMemoryStorage } from './fixtures/migrated-schema.ts';
 import memory from '../index.ts';
 import { i64ToF32 } from '../src/f32.ts';
+import { emptyProfileUpdate } from '../src/learner-profile.ts';
 import {
   createIndexDouble, createLogDouble, createNotesDouble, createReposDouble, createRetrievalDouble,
   createSettingsDouble,
@@ -101,6 +102,64 @@ it('persists configuration and signals privacy changes separately from memory ed
   expect(host.eventsNamed('memory://changed')).toEqual([privacyChanged]);
   await host.invoke('memory_set_privacy_mode', { enabled: false });
   expect(host.eventsNamed('memory://changed')).toEqual([privacyChanged, privacyChanged]);
+});
+
+it('pauses automatic learning signals in privacy mode without blocking manual edits', async () => {
+  const { host } = await setup();
+  const provider = host.ctx.memoryProvider;
+  const learn = () => {
+    provider.ingestSignal({
+      kind: 'essay_graded', examType: 'writing', essayId: 'essay-1',
+      rubricDimensions: [{ name: 'Structure', score: 2, maxScore: 5 }],
+    });
+    provider.ingestSignal({
+      kind: 'study_artifact_friction', source: 'notes', concept: 'Series', detail: 'Ratio test',
+    });
+    provider.ingestSignal({ kind: 'chat_correction', sessionId: 's1', ruleOrFeedback: 'Use diagrams' });
+  };
+
+  await host.invoke('memory_set_privacy_mode', { enabled: true });
+  learn();
+  expect(host.ctx.memory.getRootFolderId()).toBeNull();
+  expect(host.eventsNamed('memory://changed')).toEqual([{ source: 'user', action: 'privacy_mode', entityIds: [] }]);
+
+  const manual = provider.mutateFromUser({
+    kind: 'update_profile', update: { ...emptyProfileUpdate(), recent_status: 'Exam practice' },
+  });
+  expect(manual.learnerProfile.recent_status).toBe('Exam practice');
+  expect(manual.renderedKernelPreview).toBe('');
+  learn();
+  expect(provider.inspect()).toEqual(manual);
+
+  await host.invoke('memory_set_auto_extract_frequency', { frequency: 'off' });
+  await host.invoke('memory_set_privacy_mode', { enabled: false });
+  learn();
+  const resumed = provider.inspect();
+  expect(resumed.learnerProfile.weak_points.map(point => point.knowledge_point).sort()).toEqual(['Series', 'Structure']);
+  expect(resumed.hardRules.rules.map(rule => rule.instruction)).toEqual(['Use diagrams']);
+  expect(resumed.renderedKernelPreview).toContain('Exam practice');
+  expect(host.eventsNamed('memory://changed')).toContainEqual({ source: 'signal', action: 'essay_graded', entityIds: [] });
+});
+
+it('pauses mastery additions and recoveries in privacy mode and resumes on the next review', async () => {
+  const { host, db } = await setup();
+  const { masteryProfileSink: sink, memoryProvider: provider } = host.ctx;
+  const evidence = { score: 0.2, total: 5, wrongCount: 4, recentWrongSummary: 'q1' };
+  sink.upsertWeakPointFromMastery(db, 'Fractions', evidence);
+  const before = provider.inspect();
+  expect(before.learnerProfile.weak_points.map(point => point.knowledge_point)).toEqual(['Fractions']);
+
+  await host.invoke('memory_set_privacy_mode', { enabled: true });
+  sink.removeWeakPointFromMastery(db, 'Fractions');
+  sink.upsertWeakPointFromMastery(db, 'Decimals', evidence);
+  const paused = provider.inspect();
+  expect(paused.learnerProfile).toEqual(before.learnerProfile);
+  expect(paused.profileHistory).toEqual(before.profileHistory);
+
+  await host.invoke('memory_set_privacy_mode', { enabled: false });
+  sink.removeWeakPointFromMastery(db, 'Fractions');
+  sink.upsertWeakPointFromMastery(db, 'Decimals', evidence);
+  expect(provider.inspect().learnerProfile.weak_points.map(point => point.knowledge_point)).toEqual(['Decimals']);
 });
 
 it('never treats an unreadable or invalid privacy setting as disabled', async () => {

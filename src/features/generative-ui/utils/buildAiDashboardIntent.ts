@@ -29,6 +29,8 @@ export interface AiDashboardLabels extends LearningBriefingLabels {
   ankiTasksTrendActive: string;
   openTaskDashboard: string;
   ankiTasksTrendIdle?: string;
+  /** 闪卡统计可练量，题目和笔记统计到期量。 */
+  flashcardsEmpty?: string;
   reviewCalendarTitle?: string;
   reviewEmptyTitle?: string;
   reviewEmpty?: string;
@@ -52,7 +54,10 @@ export function buildAiDashboardIntent(
   labels: AiDashboardLabels,
 ): GenerativeUIIntent {
   const { activeAnkiTasks = 0, dueMistakes = 0, dueNotes = 0, reviewDays, unavailable = {}, ...briefingInput } = input;
-  const briefing = buildLearningBriefingIntent(briefingInput, labels);
+  const briefing = buildLearningBriefingIntent(briefingInput, {
+    ...labels,
+    dueTrendNone: labels.flashcardsEmpty ?? labels.dueTrendNone,
+  });
   const blocks = briefing.blocks.filter((block) => !((unavailable.todos || unavailable.cards) && block.type === 'table'));
   const missingMetric = { value: '—', trend: 'neutral', trendLabel: labels.unavailable };
   const dueFlashcards = briefingInput.dueFlashcards ?? 0;

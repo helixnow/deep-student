@@ -66,6 +66,81 @@ describe('timer recovery across independent store instances', () => {
     }
   });
 
+  it.each([false, true])('locks a recovered paused phase before settings change overnight (countUp %s)', async countUp => {
+    localStorage.setItem('pomodoro-storage', JSON.stringify({ version: 0, state: {
+      mode: 'work', status: 'paused', timeLeft: countUp ? 15 : 45, settings: { countUp, workDuration: 60 },
+      sessionStartTime: new Date(Date.now() - 15_000).toISOString(),
+    } }));
+    const a = await openTimer();
+    a().updateSettings({ countUp: !countUp, workDuration: 180 });
+    vi.advanceTimersByTime(90_000);
+    const b = await openTimer();
+    b().resume();
+    vi.advanceTimersByTime(10_000);
+    b().tick();
+    expect(b()).toMatchObject({
+      status: 'running', timeLeft: countUp ? 25 : 35, lastActiveDate: '2027-01-01',
+      sessionCountUp: countUp, sessionDuration: countUp ? null : 60,
+    });
+    b().stop();
+    expect(bridge.write).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      requestId: a().phaseId, status: 'interrupted', duration: countUp ? 25 : 60, actualDuration: 25,
+    }));
+    b().start();
+    expect(b()).toMatchObject({ sessionCountUp: !countUp, timeLeft: countUp ? 180 : 0 });
+  });
+
+  it.each([false, true])('prefers the running clock to changed legacy preferences after pause (countUp %s)', async countUp => {
+    localStorage.setItem('pomodoro-storage', JSON.stringify({ version: 0, state: {
+      mode: 'work', status: 'running', timeLeft: countUp ? 15 : 45, settings: { countUp: !countUp, workDuration: 60 },
+      sessionStartTime: new Date(Date.now() - 15_000).toISOString(),
+      ...(countUp ? { phaseStartedAt: Date.now() - 15_000 } : { phaseEndsAt: Date.now() + 45_000 }),
+    } }));
+    const state = await openTimer();
+    state().pause();
+    state().resume();
+    vi.advanceTimersByTime(10_000);
+    state().tick();
+    expect(state().timeLeft).toBe(countUp ? 25 : 35);
+  });
+
+  it.each(['short_break', 'long_break'])('records the recovered %s duration after preferences change', async mode => {
+    localStorage.setItem('pomodoro-storage', JSON.stringify({ version: 0, state: {
+      mode, status: 'running', timeLeft: 45, settings: { shortBreak: 60, longBreak: 120 },
+      phaseEndsAt: Date.now() + 45_000, sessionStartTime: new Date(Date.now() - 75_000).toISOString(),
+    } }));
+    const state = await openTimer();
+    state().updateSettings({ shortBreak: 180, longBreak: 300 });
+    vi.advanceTimersByTime(45_000);
+    state().syncWallClock();
+    const duration = mode === 'short_break' ? 60 : 120;
+    expect(bridge.write).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: mode, status: 'completed', duration, actualDuration: duration,
+    }));
+  });
+
+  it('does not borrow the previous window’s clock or extensions when rehydrating an older snapshot', async () => {
+    const state = await openTimer();
+    state().start('old', 'History');
+    const previousId = state().phaseId;
+    state().extendPhase(120);
+    localStorage.setItem('pomodoro-storage', JSON.stringify({ version: 0, state: {
+      mode: 'work', status: 'running', timeLeft: 15, settings: { countUp: true },
+      sessionStartTime: new Date(Date.now() - 15_000).toISOString(),
+    } }));
+    state().syncWallClock();
+    const other = await openTimer();
+    expect(state().phaseId).not.toBe(previousId);
+    expect(state().phaseId).toBe(other().phaseId);
+    expect(state().phaseId).toEqual(expect.any(String));
+    vi.advanceTimersByTime(10_000);
+    state().tick();
+    expect(state()).toMatchObject({
+      timeLeft: 25, phaseEndsAt: null, phaseExtraSeconds: 0, sessionCountUp: true, sessionDuration: null,
+      currentTaskId: null, currentTaskTitle: null,
+    });
+  });
+
   it('keeps a paused legacy phase frozen until the user resumes', async () => {
     localStorage.setItem('pomodoro-storage', JSON.stringify({ version: 0, state: {
       mode: 'work', status: 'paused', timeLeft: 45, sessionDuration: 60,
