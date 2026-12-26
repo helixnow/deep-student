@@ -134,15 +134,16 @@ export const useSuperAgentEnabledStore = create<SuperAgentEnabledState>()((set, 
   sessionId: readCachedSessionId(),
   synced: false,
   setMirror: (enabled, sessionId) => {
+    // 后端事件或写入已确认新状态，后续读取不能再复用之前的请求。
+    inFlightRefresh = null;
     const nextSessionId = sessionId === undefined ? get().sessionId : sessionId;
     writeCached(enabled, nextSessionId);
-    set({ enabled, sessionId: nextSessionId });
+    set({ enabled, sessionId: nextSessionId, synced: true });
   },
   setEnabled: async (enabled) => {
     const state = await superSessionCommands.setEnabled(enabled);
     const nextEnabled = typeof state?.enabled === 'boolean' ? state.enabled : enabled;
     get().setMirror(nextEnabled, state?.sessionId ?? null);
-    set({ synced: true });
     emitSessionsUpdated();
   },
   syncFromBackend: () => {
@@ -154,10 +155,12 @@ export const useSuperAgentEnabledStore = create<SuperAgentEnabledState>()((set, 
     const task = (async (): Promise<SuperSessionChangedPayload | null> => {
       try {
         const s = await superSessionCommands.getState();
-        const next = { enabled: !!s?.enabled, sessionId: s?.sessionId ?? null };
-        writeCached(next.enabled, next.sessionId);
-        set({ ...next, synced: true });
-        return next;
+        if (inFlightRefresh === task) {
+          get().setMirror(!!s?.enabled, s?.sessionId ?? null);
+        }
+        // 删除会话后的调用方用返回值跳转，过期读取也必须返回最新镜像。
+        const { enabled, sessionId } = get();
+        return { enabled, sessionId };
       } catch {
         // 后端未就绪：保持缓存值，下次挂载再试
         return null;
