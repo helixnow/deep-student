@@ -46,7 +46,7 @@ import {
 } from './examHorizonScheduler.ts';
 import { buildFsrsChangedPayloadAfterWrite } from './fsrs-events.ts';
 import { logicalDayBoundsMs } from './fsrs-scheduler.ts';
-import { DEFAULT_DECK_ID, MS_PER_DAY } from './fsrs-types.ts';
+import { DEFAULT_DECK_ID, MS_PER_DAY, type FsrsRateResult } from './fsrs-types.ts';
 import { localDateKey } from './local-date.ts';
 import { mediaCitationSecondsFor } from './media-source.ts';
 import {
@@ -786,6 +786,27 @@ function normalizeConceptTag(raw: string): string | null {
   return trimmed.length <= MAX_CONCEPT_KEY_CHARS
     ? trimmed
     : trimmed.slice(0, MAX_CONCEPT_KEY_CHARS);
+}
+
+interface SprintAttempts {
+  final: SprintCompletedItemRecord;
+  again: SprintCompletedItemRecord[];
+  selected?: SprintCompletedItemRecord;
+}
+
+/** One settlement per item, ordered by first appearance. A retry can omit its choice. */
+function groupSprintAttempts(records: readonly SprintCompletedItemRecord[]) {
+  const items = new Map<string, SprintAttempts>();
+  for (const record of records) {
+    const attempts: SprintAttempts = items.get(record.sprintItemId) ?? { final: record, again: [] };
+    attempts.final = record;
+    if (record.rating === 1) attempts.again.push(record);
+    if (record.kind === 'mistake_question' && nullableTrimmed(record.choiceAnswer)) {
+      attempts.selected = record;
+    }
+    items.set(record.sprintItemId, attempts);
+  }
+  return items;
 }
 
 export function sm2QualityFromSprintRating(rating: 1 | 2 | 3 | 4, passed: boolean): number {
@@ -2111,25 +2132,13 @@ export class DailySprintService {
       return concept;
     };
 
-    const changedFsrsCards: Array<readonly [string, string]> = [];
-    const changedFsrsLogIds: Array<string | null> = [];
+    const finalRatings: FsrsRateResult[] = [];
     const changedExamIds = new Set<string>();
 
     const rawCompletedItems = Array.isArray(request.completedItems) ? request.completedItems : [];
-    const againByItem = new Map<string, number>();
-    const lastChoice = new Map<string, SprintCompletedItemRecord>();
-    const dedupedMap = new Map<string, (typeof rawCompletedItems)[number]>();
-    for (const rawItem of rawCompletedItems) {
-      if (rawItem.rating === 1) {
-        againByItem.set(rawItem.sprintItemId, (againByItem.get(rawItem.sprintItemId) ?? 0) + 1);
-      }
-      if (rawItem.kind === 'mistake_question' && nullableTrimmed(rawItem.choiceAnswer)) {
-        lastChoice.set(rawItem.sprintItemId, rawItem);
-      }
-      dedupedMap.set(rawItem.sprintItemId, rawItem);
-    }
+    const attempts = groupSprintAttempts(rawCompletedItems);
     const confirmedItems: SprintCompletedItemRecord[] = [];
-    for (const item of dedupedMap.values()) {
+    for (const { final: item, again, selected } of attempts.values()) {
       const operationId = `sprint:${request.planSessionId}:${item.sprintItemId}`;
       const rating = item.rating;
       if (!item.alreadyCommittedInline && ![1, 2, 3, 4].includes(rating)) continue;
@@ -2139,7 +2148,6 @@ export class DailySprintService {
       const rawConceptTags = Array.isArray(item.conceptTags) ? item.conceptTags : [];
       // A retry without a selection still has a final rating. Only a later
       // selection of the same question and version may replace a real choice.
-      const selected = lastChoice.get(item.sprintItemId);
       if (selected && (selected.questionId !== item.questionId || selected.variantUpdatedAt !== item.variantUpdatedAt
           || selected.originalUpdatedAt !== item.originalUpdatedAt)) continue;
       const choiceAnswer = nullableTrimmed(selected?.choiceAnswer);
@@ -2153,9 +2161,10 @@ export class DailySprintService {
       } else if (item.alreadyCommittedInline) {
         confirmedPass = this.inlineSprintVerdict(item, operationId, vfsDb, repos);
       } else if (item.kind === 'fsrs_card') {
-        if (item.cardStateId) {
+        const cardStateId = item.cardStateId;
+        if (cardStateId) {
           try {
-            const stateBefore = fsrsSvc.getCardState(item.cardStateId);
+            const stateBefore = fsrsSvc.getCardState(cardStateId);
             const ankiCardId = item.ankiCardId ?? stateBefore?.ankiCardId ?? null;
             const dbTags = ankiCardId !== null ? fsrsSvc.getCardConceptTags(ankiCardId) : [];
             const mergedTags = [...new Set([...rawConceptTags, ...dbTags])]
@@ -2170,9 +2179,6 @@ export class DailySprintService {
                 ? (mastery.getState(preConcept)?.score ?? null)
                 : null;
 
-            const durationMs = Number.isFinite(item.elapsedMs)
-              ? Math.max(100, Math.round(item.elapsedMs))
-              : null;
             const compressInterval = (
               scheduledDays: number,
               stabilityAfter: number,
@@ -2185,37 +2191,20 @@ export class DailySprintService {
                 effectiveTargetRetention,
                 fsrsParams,
               });
-            if (againByItem.has(item.sprintItemId) && rating >= 2) {
-              const lapseRated = fsrsSvc.rateWithMasteryBias(
-                item.cardStateId,
-                1,
-                durationMs,
-                preScore,
-                null,
-                {
-                  operationId: `${operationId}:lapse`,
-                  desiredRetention: effectiveTargetRetention,
-                  compressInterval,
-                },
+            const rate = (attempt: SprintCompletedItemRecord, id: string) => {
+              const durationMs = Number.isFinite(attempt.elapsedMs)
+                ? Math.max(100, Math.round(attempt.elapsedMs))
+                : null;
+              return fsrsSvc.rateWithMasteryBias(
+                cardStateId, attempt.rating, durationMs, preScore, null,
+                { operationId: id, desiredRetention: effectiveTargetRetention, compressInterval },
               );
-              changedFsrsLogIds.push(lapseRated.logId);
-            }
-            const rated = fsrsSvc.rateWithMasteryBias(
-              item.cardStateId,
-              rating,
-              durationMs,
-              preScore,
-              null,
-              {
-                operationId,
-                desiredRetention: effectiveTargetRetention,
-                compressInterval,
-              },
-            );
+            };
+            if (again[0] && rating >= 2) rate(again[0], `${operationId}:lapse`);
+            const rated = rate(item, operationId);
 
             confirmedPass = rating > 1;
-            changedFsrsCards.push([item.cardStateId, rated.cardState.ankiCardId]);
-            changedFsrsLogIds.push(rated.logId);
+            finalRatings.push(rated);
 
             if (mastery !== null) {
               const tagsForMastery =
@@ -2368,13 +2357,13 @@ export class DailySprintService {
       if (confirmedPass) {
         passedCount += 1;
         // Only Again triggers a retry. Its eventual pass is not a first-rating pass.
-        if (!againByItem.has(item.sprintItemId)) {
+        if (again.length === 0) {
           firstRatingPassedCount += 1;
           if (aiHelpItems && !aiHelpItems.has(item.sprintItemId)) firstRatingWithoutAiCount += 1;
         }
       }
       if (aiHelpItems?.has(item.sprintItemId)) aiHelpOpenedCount += 1;
-      againCount += againByItem.get(item.sprintItemId) ?? 0;
+      againCount += again.length;
       if (item.kind === 'fsrs_card') byKind.fsrsCards += 1;
       if (item.kind === 'mindmap_cloze') byKind.mindmapNodes += 1;
       if (item.kind === 'mistake_question') {
@@ -2404,14 +2393,14 @@ export class DailySprintService {
       }
     }
 
-    if (changedFsrsCards.length > 0) {
+    if (finalRatings.length > 0) {
       const payload = buildFsrsChangedPayloadAfterWrite(
         true,
         'user',
         'rate',
-        changedFsrsCards,
+        finalRatings.map(({ cardState }) => [cardState.id, cardState.ankiCardId] as const),
         [],
-        changedFsrsLogIds,
+        finalRatings.map(({ logId }) => logId),
       );
       if (payload !== null) {
         try {
@@ -2505,7 +2494,7 @@ export class DailySprintService {
       readinessAfter,
       readinessDeltaPctPoints,
       totalCompleted: confirmedItems.length,
-      unconfirmedCount: dedupedMap.size - confirmedItems.length,
+      unconfirmedCount: attempts.size - confirmedItems.length,
       passedCount,
       firstRatingPassedCount,
       ...(aiHelpItems ? { aiHelpOpenedCount, firstRatingWithoutAiCount } : {}),
