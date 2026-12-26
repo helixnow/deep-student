@@ -3,12 +3,12 @@
  * 走出全部运行时依赖，补齐 electron-builder 收集漏掉的包（软链的 node_modules 让 `npm ls` 把依赖标为
  * missing；平台可选包如 `@koromix/koffi-darwin-arm64` 也会被漏掉）。
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { builderFilter } from './builder-filter.ts';
 
 interface Target { platform: string; arch: string }
@@ -21,6 +21,12 @@ const { collectProductionClosure, productionFileSets, packageFilter, officeEngin
 };
 const builderConfig = require('../electron-builder.config.cjs') as { files: string[]; asarUnpack: string[] };
 
+function tempRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), 'ds-closure-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
 function pkg(dir: string, manifest: Record<string, unknown>): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest));
@@ -29,7 +35,7 @@ function pkg(dir: string, manifest: Record<string, unknown>): void {
 
 /** 项目目录的 node_modules 是指向共享安装的软链（与工作树相同的布局）。 */
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'ds-closure-'));
+  const root = tempRoot();
   const shared = join(root, 'shared', 'node_modules');
   const project = join(root, 'project');
   mkdirSync(project, { recursive: true });
@@ -144,26 +150,33 @@ describe('production node_modules closure', () => {
 });
 
 const repoRoot = join(import.meta.dirname, '..', '..');
-const SKIP_DIRS = new Set(['node_modules', 'tests', '__tests__', '__fixtures__', 'fixtures', 'equivalence', 'e2e', 'testing', '.build', 'scripts']);
+const SKIP_BARE_DIRS = new Set(['tests', '__tests__', '__fixtures__', 'fixtures', 'equivalence', 'e2e', 'testing', '.build', 'scripts']);
+
+// 遍历数千份语法树时，避免为每个节点反复读取 Vitest 包装的模块导出。
+const {
+  SyntaxKind, forEachChild, isCallExpression, isExportDeclaration, isIdentifier,
+  isImportDeclaration, isImportEqualsDeclaration, isPropertyAccessExpression, isStringLiteralLike,
+} = ts;
 
 const FUNCTION_SCOPES = new Set([
-  ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.FunctionExpression, ts.SyntaxKind.ArrowFunction, ts.SyntaxKind.MethodDeclaration,
-  ts.SyntaxKind.Constructor, ts.SyntaxKind.GetAccessor, ts.SyntaxKind.SetAccessor,
+  SyntaxKind.FunctionDeclaration, SyntaxKind.FunctionExpression, SyntaxKind.ArrowFunction, SyntaxKind.MethodDeclaration,
+  SyntaxKind.Constructor, SyntaxKind.GetAccessor, SyntaxKind.SetAccessor,
 ]);
 
 function isCreateRequireCall(node: ts.Expression): boolean {
-  if (!ts.isCallExpression(node)) return false;
+  if (!isCallExpression(node)) return false;
   const callee = node.expression;
-  return (ts.isIdentifier(callee) && callee.text === 'createRequire') || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'createRequire');
+  return (isIdentifier(callee) && callee.text === 'createRequire') || (isPropertyAccessExpression(callee) && callee.name.text === 'createRequire');
 }
 
 /**
- * 离 `use` 最近的 `require` 声明：`createRequire(…)` 的结果为 `'loader'`，其他声明（局部函数、参数、别的值）为
+ * 离调用处最近的 `require` 声明：`createRequire(…)` 的结果为 `'loader'`，其他声明（局部函数、参数、别的值）为
  * `'other'`；作用域链上都没有时为 `null`（CommonJS 的全局 require）。
  */
-function requireBinding(use: ts.Identifier): 'loader' | 'other' | null {
-  const named = (name: ts.Node | undefined) => name !== undefined && ts.isIdentifier(name) && name.text === 'require';
-  for (let scope: ts.Node | undefined = use.parent; scope !== undefined; scope = scope.parent) {
+function requireBinding(parents: readonly ts.Node[]): 'loader' | 'other' | null {
+  const named = (name: ts.Node | undefined) => name !== undefined && isIdentifier(name) && name.text === 'require';
+  for (let index = parents.length - 1; index >= 0; index--) {
+    const scope = parents[index]!;
     if (FUNCTION_SCOPES.has(scope.kind)) {
       const fn = scope as ts.SignatureDeclaration;
       if (fn.parameters.some((parameter) => named(parameter.name))) return 'other';
@@ -176,7 +189,7 @@ function requireBinding(use: ts.Identifier): 'loader' | 'other' | null {
     if (!ts.isSourceFile(scope) && !ts.isBlock(scope) && !ts.isModuleBlock(scope) && !ts.isCaseClause(scope) && !ts.isDefaultClause(scope)) continue;
     for (const statement of scope.statements) {
       if (ts.isFunctionDeclaration(statement) && named(statement.name)) return 'other';
-      if (ts.isImportDeclaration(statement) && statement.importClause !== undefined) {
+      if (isImportDeclaration(statement) && statement.importClause !== undefined) {
         const { name, namedBindings } = statement.importClause;
         if (named(name) || (namedBindings !== undefined && (ts.isNamespaceImport(namedBindings)
           ? named(namedBindings.name)
@@ -191,9 +204,9 @@ function requireBinding(use: ts.Identifier): 'loader' | 'other' | null {
 }
 
 /** `require` 未声明（CommonJS 全局）或绑定到 `createRequire(…)`，以及直接调用 `createRequire(…)` 的结果。 */
-function isModuleLoader(node: ts.Expression): boolean {
+function isModuleLoader(node: ts.Expression, parents: readonly ts.Node[]): boolean {
   if (isCreateRequireCall(node)) return true;
-  return ts.isIdentifier(node) && node.text === 'require' && requireBinding(node) !== 'other';
+  return isIdentifier(node) && node.text === 'require' && requireBinding(parents) !== 'other';
 }
 
 /**
@@ -201,62 +214,65 @@ function isModuleLoader(node: ts.Expression): boolean {
  * `import x = require()`、模块加载器调用与其 `.resolve()`（见 {@link isModuleLoader}）。只认字符串字面量。
  */
 function moduleSpecifiers(fileName: string, source: string): string[] {
-  const kind = /\.[cm]?ts$/.test(fileName) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
-  const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, kind);
+  // 运行时依赖不在 JSDoc 中。遍历时保留祖先栈，省去给整棵树填 parent 的额外遍历。
+  const file = ts.createSourceFile(fileName, source, {
+    languageVersion: ts.ScriptTarget.Latest, jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+  }, false);
   const specs: string[] = [];
-  const add = (node: ts.Node | undefined) => { if (node !== undefined && ts.isStringLiteralLike(node)) specs.push(node.text); };
+  const parents: ts.Node[] = [];
   const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) add(node.moduleSpecifier);
-    else if (ts.isExportDeclaration(node) && !node.isTypeOnly) add(node.moduleSpecifier);
-    else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression);
-    else if (ts.isCallExpression(node)) {
+    let spec: ts.Node | undefined;
+    if (isImportDeclaration(node) && !node.importClause?.isTypeOnly) spec = node.moduleSpecifier;
+    else if (isExportDeclaration(node) && !node.isTypeOnly) spec = node.moduleSpecifier;
+    else if (isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+      spec = node.moduleReference.expression;
+    } else if (isCallExpression(node)) {
       const callee = node.expression;
-      if (callee.kind === ts.SyntaxKind.ImportKeyword || isModuleLoader(callee)
-        || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'resolve' && isModuleLoader(callee.expression))) add(node.arguments[0]);
+      if (callee.kind === SyntaxKind.ImportKeyword || isModuleLoader(callee, parents)
+        || (isPropertyAccessExpression(callee) && callee.name.text === 'resolve' && isModuleLoader(callee.expression, parents))) {
+        spec = node.arguments[0];
+      }
     }
-    ts.forEachChild(node, visit);
+    if (spec && isStringLiteralLike(spec)) specs.push(spec.text);
+    parents.push(node);
+    forEachChild(node, visit);
+    parents.pop();
   };
   visit(file);
   return specs;
 }
 
-// These assertions inspect the same immutable checkout. Keep only extracted strings, not ASTs,
-// so the bare-import checks and relative-import check do not parse each shipped file three times.
-const sourceImports = new Map<string, string[]>();
-function sourceSpecifiers(file: string): string[] {
-  let specs = sourceImports.get(file);
-  if (specs === undefined) {
-    specs = moduleSpecifiers(file, readFileSync(file, 'utf8'));
-    sourceImports.set(file, specs);
-  }
-  return specs;
-}
-
-/** 随包运行的源码（electron-builder `files`：electron/** 与 host/**，去掉测试与构建脚本）中的裸包导入。 */
-const ELECTRON_BUILTINS = new Set(['electron', 'original-fs']);
-
-function shippedBareImports(): Map<string, string> {
-  const builtins = new Set(builtinModules);
-  const found = new Map<string, string>();
-  const walk = (dir: string): void => {
+/** 两种检查共用一次遍历。裸包按源码目录筛选，相对导入单独按实际打包规则筛选。 */
+function scanImports(root: string, patterns: readonly string[]) {
+  const builtins = new Set([...builtinModules, 'electron', 'original-fs']);
+  const bare = new Map<string, string>();
+  const relativeImports = new Map<string, string[]>();
+  const ships = builderFilter(patterns);
+  const posix = (file: string) => relative(root, file).split(sep).join('/');
+  const walk = (dir: string, scanBare: boolean): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const file = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(file);
+        if (entry.name !== 'node_modules') walk(file, scanBare && !SKIP_BARE_DIRS.has(entry.name));
         continue;
       }
-      if (!/\.(ts|mts|cts|mjs|cjs|js)$/.test(entry.name) || /\.test\.|\.d\.ts$|\.config\.cjs$/.test(entry.name)) continue;
-      for (const spec of sourceSpecifiers(file)) {
+      if (!/\.(ts|mts|cts|mjs|cjs|js)$/.test(entry.name) || entry.name.endsWith('.d.ts')) continue;
+      const checkBare = scanBare && !/\.test\.|\.config\.cjs$/.test(entry.name);
+      const shipped = ships(posix(file));
+      if (!checkBare && !shipped) continue;
+      const specs = moduleSpecifiers(file, readFileSync(file, 'utf8'));
+      if (shipped) relativeImports.set(file, specs.filter(spec => spec.startsWith('.')));
+      if (!checkBare) continue;
+      for (const spec of specs) {
         if (spec === '' || /^(\.|\/|node:|#)/.test(spec)) continue;
         const name = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]!;
-        if (builtins.has(name) || ELECTRON_BUILTINS.has(name) || found.has(name)) continue;
-        found.set(name, relative(repoRoot, file));
+        if (!builtins.has(name) && !bare.has(name)) bare.set(name, relative(root, file));
       }
     }
   };
-  walk(join(repoRoot, 'electron'));
-  walk(join(repoRoot, 'host'));
-  return found;
+  walk(join(root, 'electron'), true);
+  walk(join(root, 'host'), true);
+  return { bare, relativeImports, ships, posix };
 }
 
 describe('module specifier scan', () => {
@@ -303,53 +319,65 @@ describe('module specifier scan', () => {
     expect(specs).not.toContain('emitting');
     expect(specs).not.toContain('subscribing');
   });
+
+  it('tracks require.resolve inside nested arguments without leaking a sibling scope', () => {
+    expect(moduleSpecifiers('scopes.cjs', [
+      "function child(require) { return run(() => require.resolve('shadowed')); }",
+      "for (const require of loaders) require.resolve('local');",
+      "run(value, () => require.resolve('global'));",
+    ].join('\n'))).toEqual(['global']);
+  });
+
+  it('checks bare and relative imports independently even when their file selections differ', () => {
+    const root = tempRoot();
+    const bareFile = join('host', 'entry.ts');
+    const relativeFile = join(root, 'electron', 'scripts', 'nested', 'shipped.js');
+    mkdirSync(dirname(relativeFile), { recursive: true });
+    mkdirSync(join(root, 'host'));
+    writeFileSync(join(root, bareFile), "import 'pkg'; import './excluded';");
+    writeFileSync(relativeFile, "require('build-only'); require('./included');");
+    const { bare, relativeImports } = scanImports(root, ['electron/**/*']);
+    expect([...bare]).toEqual([['pkg', bareFile]]);
+    expect([...relativeImports]).toEqual([[relativeFile, ['./included']]]);
+  });
 });
 
 describe('packaged runtime imports', () => {
+  let snapshot: ReturnType<typeof scanImports>;
+  const shippedImports = () => snapshot ??= scanImports(repoRoot, builderConfig.files);
+
   it('every bare package imported by shipped code is declared in package.json dependencies and lands in the packaged closure', () => {
     const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
     const target = { platform: process.platform, arch: process.arch };
     const closure = collectProductionClosure(repoRoot, target);
-    const imports = [...shippedBareImports()];
+    const imports = [...shippedImports().bare];
     // 只靠别的依赖传递、碰巧被提升才能解析的包，换掉上游依赖后会在打包产物里静默消失。
     expect(imports.filter(([name]) => !(name in manifest.dependencies)).map(([name, file]) => `${name} (${file})`)).toEqual([]);
     expect(imports.filter(([name]) => !closure.has(name)).map(([name, file]) => `${name} (${file})`)).toEqual([]);
   });
 
   it('the scan sees createRequire and require.resolve loads (argon2, pptxgenjs, tiktoken, pdfium wasm, backend Sentry)', () => {
-    const imports = shippedBareImports();
+    const imports = shippedImports().bare;
     for (const name of ['@node-rs/argon2', 'pptxgenjs', 'tiktoken', '@embedpdf/pdfium', '@sentry/node']) expect(imports.has(name), name).toBe(true);
   });
 
   it('every relative import in a shipped source file resolves to a file the electron-builder files patterns also ship', () => {
-    const ships = builderFilter(builderConfig.files);
-    const posix = (file: string) => relative(repoRoot, file).split(sep).join('/');
-    // ESM（含类型剥离的 .ts）只认写全的路径；CommonJS 的 require 另试扩展名与 index。
-    const resolveRelative = (from: string, spec: string): string | null => {
-      const base = resolve(dirname(from), spec);
-      return [base, `${base}.js`, `${base}.json`, `${base}.cjs`, join(base, 'index.js')].find((candidate) => statSync(candidate, { throwIfNoEntry: false })?.isFile()) ?? null;
-    };
-    const shipped: string[] = [];
-    const walk = (dir: string): void => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const file = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name !== 'node_modules') walk(file);
-        } else if (/\.(ts|mts|cts|mjs|cjs|js)$/.test(entry.name) && !entry.name.endsWith('.d.ts') && ships(posix(file))) {
-          shipped.push(file);
-        }
-      }
-    };
-    walk(join(repoRoot, 'electron'));
-    walk(join(repoRoot, 'host'));
+    const { relativeImports, ships, posix } = shippedImports();
+    const shipped = [...relativeImports.keys()];
     expect(shipped).toContain(join(repoRoot, 'host', 'kernel', 'manifest.ts'));
     const missing: string[] = [];
-    for (const file of shipped) {
-      for (const spec of sourceSpecifiers(file)) {
-        if (!spec.startsWith('.')) continue;
-        const target = resolveRelative(file, spec);
-        if (target === null) missing.push(`${posix(file)} -> ${spec} (no such file)`);
+    const verified = new Set<string>();
+    for (const [file, specs] of relativeImports) {
+      for (const spec of specs) {
+        const base = resolve(dirname(file), spec);
+        // 同一目标只验证一次，失败时仍逐一报告所有导入方。
+        if (verified.has(base)) continue;
+        // ESM（含类型剥离的 .ts）只认写全的路径；CommonJS 的 require 另试扩展名与 index。
+        const target = [base, `${base}.js`, `${base}.json`, `${base}.cjs`, join(base, 'index.js')]
+          .find(candidate => statSync(candidate, { throwIfNoEntry: false })?.isFile());
+        if (target === undefined) missing.push(`${posix(file)} -> ${spec} (no such file)`);
         else if (!ships(posix(target))) missing.push(`${posix(file)} -> ${posix(target)} (not in files)`);
+        else verified.add(base);
       }
     }
     expect(missing).toEqual([]);
