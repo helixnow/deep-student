@@ -37,6 +37,7 @@ import { localizeEssayTitle } from '@/essay-grading/modeI18n';
 import type { AppMenuFinderTab } from '@/ui-sdk';
 import type { ResolvedAppMenuRow } from '@/ui-plugins/official/menu/appMenu';
 import { officialTabBarMenuEntries } from '@/ui-plugins/official/menu/tabBarMenu';
+import { ResourceName } from './ResourceName';
 import { useFinderMenuRows } from './appMenuHost';
 import {
   NoteIcon,
@@ -265,6 +266,7 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
     setCtxMenuPos({ x: Math.max(8, x), y: Math.max(8, y) });
   }, [ctxMenu]);
 
+  const title = (tab.type === 'essay' && tab.title ? localizeEssayTitle(tab.title, t) : tab.title) || t('common:untitled');
   return (
     <>
       <div
@@ -276,6 +278,7 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
         // roving tabindex：Tab 键只落在活跃标签，左右方向键在标签间移动（见 tablist onKeyDown）
         tabIndex={isActive ? 0 : -1}
         aria-selected={isActive}
+        aria-label={title}
         onClick={onSwitch}
         onAuxClick={handleAuxClick}
         onKeyDown={handleKeyDown}
@@ -283,13 +286,15 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
         title={tab.dstuPath}
         className={cn(
           // Tahoe Finder tab strip: one continuous row with a single active capsule.
-          // 触屏 pr-[76px]：为常显的「更多（36px） + 关闭」两个入口留出充足空间，互不重叠
-          'group/tab relative flex items-center gap-1.5 pl-2.5 pr-7 h-[30px] [@media(pointer:coarse)]:h-[38px] [@media(pointer:coarse)]:pr-[76px] rounded-lg cursor-default select-none my-[3px]',
+          // Reserve the same two touch targets at every font scale.
+          'group/tab relative flex items-center gap-1.5 pl-2.5 pr-7 h-[30px] [@media(pointer:coarse)]:h-[38px] [@media(pointer:coarse)]:pr-[calc(2*var(--touch-target-size))] rounded-lg cursor-default select-none my-[3px]',
+          // Size both actions from the same reservation. Close is flush right, More sits one target before it.
+          isTouchPrimary && '[&>[role=button]]:size-[var(--touch-target-size)] [&>[role=button]:not(:last-child)]:right-[var(--touch-target-size)]',
           // 触屏热区补足 44px：上下各伸出 3px（吃掉 my-[3px]）；用上下两条伪元素而非整面
           // after:-inset-y；「更多/关闭」按钮以 z-[1] 在各自列内压过这两条切换热区
           '[@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:inset-x-0 [@media(pointer:coarse)]:before:bottom-full [@media(pointer:coarse)]:before:h-[3px] [@media(pointer:coarse)]:before:content-[""]',
           '[@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:top-full [@media(pointer:coarse)]:after:h-[3px] [@media(pointer:coarse)]:after:content-[""]',
-          'text-[13px] leading-none whitespace-nowrap min-w-0 max-w-[200px] shrink-0 border-r border-border/40 last:border-r-0',
+          'text-[13px] leading-none whitespace-nowrap min-w-0 max-w-[200px] [@media(pointer:coarse)]:max-w-[min(224px,100%)] shrink-0 border-r border-border/40 last:border-r-0',
           'transition-[background-color,color,opacity] duration-150',
           isActive
             ? 'text-[var(--foreground)] font-medium bg-[var(--interactive-selected)] border-r-transparent'
@@ -304,9 +309,7 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
           : <Icon size={14} className={cn("shrink-0", isSplitRight && !isActive ? "opacity-100" : "opacity-80")} />}
         
         {/* 标题 */}
-        <span className="min-w-0 truncate">
-          {(tab.type === 'essay' && tab.title ? localizeEssayTitle(tab.title, t) : tab.title) || t('common:untitled')}
-        </span>
+        <ResourceName name={title} title={title} />
         
         {/* ★ 固定指示图标 */}
         {tab.isPinned && (
@@ -340,21 +343,18 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
           </span>
         )}
 
-        {/* 关闭按钮脱离标题排版；伪元素扩大点击热区，视觉尺寸不变（触屏热区更大） */}
+        {/* 触屏时与「更多」占据相邻的两个完整热区。 */}
         <span
           role="button"
           tabIndex={-1}
           aria-hidden="true"
           onClick={handleClose}
           className={cn(
-            'absolute right-1 top-1/2 -translate-y-1/2 rounded-md bg-inherit p-[3px] transition-opacity duration-100',
+            'absolute right-1 top-1/2 -translate-y-1/2 inline-flex items-center justify-center rounded-md p-[3px] transition-opacity duration-100',
             'opacity-0 group-hover/tab:opacity-100 [@media(pointer:coarse)]:opacity-60',
             'hover:bg-[var(--foreground)]/10 active:bg-[var(--foreground)]/15',
-            // 触屏热区高度补足 44px（视觉 18px + 上下各 13px）；只向右/上/下扩展，
-            // 左侧到自身边缘为止，避免与「更多」按钮热区重叠；
-            // z-[1] 让上下 3px 条带处压过标签自身的 before/after 切换热区
             'before:absolute before:-inset-[5px] before:content-[""]',
-            '[@media(pointer:coarse)]:z-[1] [@media(pointer:coarse)]:before:-inset-y-[13px] [@media(pointer:coarse)]:before:-right-[10px] [@media(pointer:coarse)]:before:left-0',
+            '[@media(pointer:coarse)]:z-[1] [@media(pointer:coarse)]:right-0 [@media(pointer:coarse)]:before:hidden',
           )}
         >
           <X size={12} />
@@ -454,9 +454,6 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   const sensors = useTouchFriendlyDndSensors({ mouseDistance: 5 });
 
-  // 标签页变化后重新检查溢出
-  useEffect(() => { update(); }, [tabs.length, update]);
-
   const scroll = useCallback((dir: 'left' | 'right') => {
     const el = scrollRef.current;
     if (!el) return;
@@ -494,22 +491,24 @@ export const TabBar: React.FC<TabBarProps> = ({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [hasTabs]);
 
-  // 自动滚动到活跃标签页
-  // ★ 用 getBoundingClientRect 计算（offsetLeft 相对的是外层定位祖先，
-  // 左滚动按钮出现/消失时会引入偏差）
-  useEffect(() => {
-    if (!activeTabId || !scrollRef.current) return;
+  // Arrows overlay the edges so their appearance never shrinks the viewport.
+  // A rename or pin can move the active tab without changing the tab count.
+  useLayoutEffect(() => {
+    update();
     const container = scrollRef.current;
-    const activeEl = container.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (!activeEl) return;
-    const containerRect = container.getBoundingClientRect();
-    const elRect = activeEl.getBoundingClientRect();
-    if (elRect.left < containerRect.left) {
-      container.scrollBy({ left: elRect.left - containerRect.left - 8, behavior: preferredScrollBehavior() });
-    } else if (elRect.right > containerRect.right) {
-      container.scrollBy({ left: elRect.right - containerRect.right + 8, behavior: preferredScrollBehavior() });
+    if (!activeTabId || !container || container.scrollWidth <= container.clientWidth) return;
+    const active = container.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!active) return;
+    const viewport = container.getBoundingClientRect();
+    const tab = active.getBoundingClientRect();
+    const edge = parseFloat(getComputedStyle(container).scrollPaddingLeft) || 0;
+    const padding = Math.min(edge, Math.max(0, (viewport.width - tab.width) / 2));
+    const left = tab.left - viewport.left - padding;
+    const right = tab.right - viewport.right + padding;
+    if (left < 0 || right > 0) {
+      container.scrollBy({ left: left < 0 ? left : right, behavior: preferredScrollBehavior() });
     }
-  }, [activeTabId]);
+  }, [activeTabId, tabs, splitView?.rightTabId, update]);
 
   // ★ tablist 键盘导航（WAI-ARIA tabs 模式）：←/→ 在标签间切换，Home/End 跳到首尾
   const handleTablistKeyDown = useCallback((e: React.KeyboardEvent) => {
@@ -529,14 +528,14 @@ export const TabBar: React.FC<TabBarProps> = ({
     onSwitch(next.tabId);
     // 切换后把焦点移到新的活跃标签（roving tabindex）
     requestAnimationFrame(() => {
-      scrollRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
+      scrollRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
     });
   }, [tabs, activeTabId, onSwitch]);
 
   if (tabs.length === 0) return null;
 
   return (
-    <div className={cn(tabs.length === 1 && tabs[0].type === 'note' && 'max-md:hidden', "notes-tabbar-host flex-shrink-0 relative flex items-stretch h-[38px] [@media(pointer:coarse)]:h-[44px] bg-[color:var(--shell-toolbar-surface,var(--background))] z-10", embedded && "!h-full !bg-transparent")}
+    <div className={cn(tabs.length === 1 && tabs[0].type === 'note' && 'max-md:hidden', "notes-tabbar-host [--tab-edge:2rem] [@media(pointer:coarse)]:[--tab-edge:var(--touch-target-size)] flex-shrink-0 relative flex items-stretch h-[38px] [@media(pointer:coarse)]:h-[44px] bg-[color:var(--shell-toolbar-surface,var(--background))] z-10", embedded && "!h-full !bg-transparent")}
          data-no-screen-swipe
          style={embedded ? undefined : { borderBottom: '1px solid color-mix(in srgb, var(--foreground) 8%, transparent)' }}>
       {/* 左滚动按钮 */}
@@ -546,7 +545,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           tabIndex={-1}
           aria-hidden="true"
           onClick={() => scroll('left')}
-          className="sticky left-0 z-10 flex w-8 [@media(pointer:coarse)]:w-11 shrink-0 items-center justify-center bg-[color:var(--shell-toolbar-surface,var(--background))] transition-colors hover:bg-[var(--interactive-hover)]"
+          className="sticky left-0 z-10 flex w-[var(--tab-edge)] -mr-[var(--tab-edge)] shrink-0 items-center justify-center bg-[color:var(--shell-toolbar-surface,var(--background))] transition-colors hover:bg-[var(--interactive-hover)]"
           style={{ borderRight: '1px solid color-mix(in srgb, var(--foreground) 6%, transparent)' }}
         >
           <CaretLeft size={16} className="opacity-45" />
@@ -570,7 +569,12 @@ export const TabBar: React.FC<TabBarProps> = ({
             role="tablist"
             aria-orientation="horizontal"
             onKeyDown={handleTablistKeyDown}
-            className="flex min-w-0 flex-1 items-center gap-0 overflow-x-auto px-2 scrollbar-none"
+            className={cn(
+              'flex min-w-0 flex-1 items-center overflow-x-auto px-2 scrollbar-none scroll-px-[calc(var(--tab-edge)+0.5rem)]',
+              '[mask-image:linear-gradient(to_right,transparent,black_var(--fade-left,0px),black_calc(100%-var(--fade-right,0px)),transparent)]',
+              canScrollLeft && '[--fade-left:calc(var(--tab-edge)+0.5rem)]',
+              canScrollRight && '[--fade-right:calc(var(--tab-edge)+0.5rem)]',
+            )}
           >
             {tabs.map((tab, index) => (
               <TabItem
@@ -600,7 +604,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           tabIndex={-1}
           aria-hidden="true"
           onClick={() => scroll('right')}
-          className="sticky right-0 z-10 flex w-8 [@media(pointer:coarse)]:w-11 shrink-0 items-center justify-center bg-[color:var(--shell-toolbar-surface,var(--background))] transition-colors hover:bg-[var(--interactive-hover)]"
+          className="sticky right-0 z-10 flex w-[var(--tab-edge)] -ml-[var(--tab-edge)] shrink-0 items-center justify-center bg-[color:var(--shell-toolbar-surface,var(--background))] transition-colors hover:bg-[var(--interactive-hover)]"
           style={{ borderLeft: '1px solid color-mix(in srgb, var(--foreground) 6%, transparent)' }}
         >
           <CaretRight size={16} className="opacity-45" />

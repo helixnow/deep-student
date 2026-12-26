@@ -4,7 +4,7 @@
  * 每个可选目标（包括「根目录」及所有可移动文件夹）均为可交互 `<button>`，
  * 带有 `aria-selected`、高亮状态与当前目标提示，避免非交互节点导致键盘或辅助技术无法选中。
  */
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Folder,
@@ -17,10 +17,14 @@ import {
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogFooter } from '@/components/ui/DsDialog';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
+import { touchTargetCoarseClassName } from '@/components/ui/TouchTarget';
 import type { FolderTreeNode } from '@/dstu/types/folder';
 import { useFolderPicker } from '../hooks/useFolderPicker';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { ResourceName } from '../components/ResourceName';
+import { BACK_PRIORITY, hasOpenRadixOverlayBesides, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useMobileSubviewChrome } from '@/components/layout';
 import { isInternalMemoryVfsName } from '../memoryFolderLabels';
@@ -37,14 +41,60 @@ export interface FinderMoveFolderDialogProps {
   confirmLabel?: string;
 }
 
-function collectFolderTitles(
-  nodes: FolderTreeNode[],
-  map: Map<string, string>,
-): void {
-  for (const node of nodes) {
-    map.set(node.folder.id, node.folder.title);
-    if (node.children?.length) collectFolderTitles(node.children, map);
+/** Keep the path only for the selected folder, even in a deeply nested tree. */
+function findFolderPath(
+  nodes: FolderTreeNode[], id: string, excluded: ReadonlySet<string>, path: string[] = [],
+): string[] | undefined {
+  for (const { folder, children } of nodes) {
+    // A source can become excluded while the move dialog is open, including an ancestor.
+    if (excluded.has(folder.id)) continue;
+    path.push(folder.title);
+    if (folder.id === id || (children?.length && findFolderPath(children, id, excluded, path))) return path;
+    path.pop();
   }
+  return undefined;
+}
+
+function DestinationPath({ path }: { path: string[] }) {
+  const name = path[path.length - 1];
+  const parent = path[path.length - 2];
+  const fullPath = path.join('/');
+  return (
+    <details className="group min-w-0 flex-1">
+      <summary
+        tabIndex={0}
+        aria-label={fullPath}
+        className={cn(
+          'flex min-w-0 cursor-pointer items-center rounded-sm focus-visible:ring-2 focus-visible:ring-ring',
+          touchTargetCoarseClassName,
+        )}
+      >
+        <span className="flex min-w-0 flex-1 items-baseline">
+          {path.length > 2 && (
+            <>
+              <span className="min-w-[1em] max-w-max flex-1 truncate">{path.slice(0, -2).join('/')}</span>
+              <span className="shrink-0">/</span>
+            </>
+          )}
+          {parent && (
+            <>
+              <ResourceName name={parent} />
+              <span className="shrink-0">/</span>
+            </>
+          )}
+          <ResourceName name={name} className={cn('font-medium text-foreground', parent && 'max-w-[55%] shrink-0')} />
+        </span>
+        <CaretRight size={14} aria-hidden className="ml-1 shrink-0 group-open:rotate-90" />
+      </summary>
+      <ScrollArea
+        className="flex max-h-[20dvh] flex-col"
+        viewportClassName="max-h-[inherit] overscroll-contain"
+        viewportProps={{ tabIndex: 0 }}
+      >
+        <div className="py-1 pr-4 text-foreground [overflow-wrap:anywhere]" data-selectable="true">{fullPath}</div>
+      </ScrollArea>
+    </details>
+  );
 }
 
 interface FolderNodeRowProps {
@@ -78,12 +128,15 @@ const FolderNodeRow: React.FC<FolderNodeRowProps> = ({
     <div role="none">
       <div
         className="flex items-center gap-1"
-        style={{ paddingLeft: `${level * 18}px` }}
+        style={{ paddingInlineStart: `min(25%, ${level * 18}px)` }}
       >
         {hasChildren ? (
           <button
             type="button"
-            className="w-7 h-7 shrink-0 inline-flex items-center justify-center rounded hover:bg-[var(--interactive-hover)] transition-colors"
+            className={cn(
+              'w-7 h-7 shrink-0 inline-flex items-center justify-center rounded hover:bg-[var(--interactive-hover)] transition-colors',
+              touchTargetCoarseClassName,
+            )}
             onClick={() => onToggleExpand(node.folder.id)}
             aria-expanded={isExpanded}
             aria-label={isExpanded ? t('finder.folderPicker.collapseFolder') : t('finder.folderPicker.expandFolder')}
@@ -97,12 +150,13 @@ const FolderNodeRow: React.FC<FolderNodeRowProps> = ({
             />
           </button>
         ) : (
-          <span className="w-7 shrink-0" aria-hidden="true" />
+          <span className={cn("w-7 shrink-0", touchTargetCoarseClassName)} aria-hidden="true" />
         )}
 
         <button
           type="button"
           disabled={isExcluded}
+          aria-label={node.folder.title}
           aria-selected={isSelected}
           aria-pressed={isSelected}
           data-selected={isSelected ? 'true' : undefined}
@@ -112,6 +166,7 @@ const FolderNodeRow: React.FC<FolderNodeRowProps> = ({
           }}
           className={cn(
             'flex-1 min-w-0 flex items-center justify-start gap-2 py-2 px-2.5 rounded-md text-left',
+            touchTargetCoarseClassName,
             'transition-all duration-150 ease-out active:scale-[0.99]',
             'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
             isExcluded && 'opacity-40 cursor-not-allowed',
@@ -126,7 +181,7 @@ const FolderNodeRow: React.FC<FolderNodeRowProps> = ({
               isSelected ? 'text-primary' : 'text-warning',
             )}
           />
-          <span className="text-sm truncate">{node.folder.title}</span>
+          <ResourceName name={node.folder.title} title={node.folder.title} className="text-sm" />
         </button>
       </div>
 
@@ -169,25 +224,12 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
   const excludeSet = useMemo(() => new Set(excludeFolderIds), [excludeFolderIds]);
   const rootLabel = t('learningHub:folder.root');
 
-  const folderTitleMap = useMemo(() => {
-    const map = new Map<string, string>();
-    collectFolderTitles(tree, map);
-    return map;
-  }, [tree]);
+  const selectedPath = useMemo(
+    () => selectedId === null ? undefined : findFolderPath(tree, selectedId, excludeSet),
+    [tree, selectedId, excludeSet],
+  );
 
-  const selectedDestinationLabel = selectedId === null
-    ? rootLabel
-    : (folderTitleMap.get(selectedId) ?? rootLabel);
-
-  useEffect(() => {
-    if (!open || !inline) return;
-    return registerBackHandler(() => {
-      onOpenChange(false);
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [open, inline, onOpenChange]);
-
-  const canConfirm = open && !isLoading && !error && (selectedId === null || folderTitleMap.has(selectedId));
+  const canConfirm = open && !isLoading && !error && (selectedId === null || Boolean(selectedPath));
   const handleConfirm = () => {
     if (!canConfirm) return;
     onConfirm(selectedId);
@@ -229,6 +271,7 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
         onClick={() => setSelectedId(null)}
         className={cn(
           'w-full flex items-center justify-start gap-2 py-2 px-3 rounded-md text-left',
+          touchTargetCoarseClassName,
           'transition-all duration-150 ease-out active:scale-[0.99]',
           'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
           selectedId === null
@@ -272,13 +315,19 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
   const destinationSummary = (
     <div
       className={cn(
-        'text-xs text-muted-foreground flex items-center gap-1.5 truncate',
-        inline ? 'px-4 py-1.5 border-t border-border/50 bg-muted/20' : 'px-5 pb-2',
+        'flex min-w-0 shrink-0 items-baseline gap-1.5 text-caption text-muted-foreground',
+        inline ? 'px-4 py-1.5' : 'px-5 pb-2',
       )}
       data-testid="finder-move-selected-destination"
     >
-      <span>{t('dstu:finder.selectedTarget', { defaultValue: '当前目标：' })}</span>
-      <span className="font-medium text-foreground truncate">{selectedDestinationLabel}</span>
+      <span className="shrink-0">{t('dstu:finder.selectedTarget', { defaultValue: '当前目标：' })}</span>
+      {selectedId === null ? (
+        <span className="font-medium text-foreground">{rootLabel}</span>
+      ) : selectedPath ? (
+        <DestinationPath key={selectedId} path={selectedPath} />
+      ) : (
+        <span role="status">{t('learningHub:finder.folderPicker.title')}</span>
+      )}
     </div>
   );
 
@@ -287,12 +336,37 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
     enter: 'transition',
   });
 
+  const inlineActive = inline && open && inlinePresence.mounted;
+  const inlineRoot = useFocusTrap<HTMLDivElement>(inlineActive);
+  const onOpenChangeRef = useRef(onOpenChange);
+  React.useLayoutEffect(() => { onOpenChangeRef.current = onOpenChange; }, [onOpenChange]);
+
+  // Keep our original stack position when the selection or host callback changes.
+  useEffect(() => {
+    if (!inlineActive) return;
+    return registerVisibilityGuardedBackHandler(inlineRoot, () => {
+      if (hasOpenRadixOverlayBesides(inlineRoot.current)) return false;
+      onOpenChangeRef.current(false);
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [inlineActive, inlineRoot]);
+
   if (inline) {
     if (!inlinePresence.mounted) return null;
     return (
       <div
         className="absolute inset-0 z-40 flex min-h-0 flex-col overflow-hidden bg-background finder-fade-in"
-        data-state={inlinePresence.exiting ? 'closed' : 'open'}
+        ref={inlineRoot}
+        tabIndex={-1}
+        data-state={inlinePresence.exiting ? 'closed' : undefined}
+        onKeyDown={event => {
+          // Keep the shell's Back shortcut. Isolate Finder shortcuts while preserving native browser actions.
+          if (event.altKey && event.key === 'ArrowLeft') return;
+          event.stopPropagation();
+          if (event.key !== 'Escape' || event.defaultPrevented || isComposingKeyEvent(event) || event.repeat) return;
+          event.preventDefault();
+          if (open) onOpenChange(false);
+        }}
         role="dialog"
         aria-modal="true"
         aria-label={resolvedTitle}
@@ -315,9 +389,9 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
           </div>
         )}
 
-        <CustomScrollArea className="flex-1 min-h-0" fullHeight>
+        <ScrollArea className="flex-1">
           {treeBody}
-        </CustomScrollArea>
+        </ScrollArea>
 
         {destinationSummary}
 
@@ -348,9 +422,9 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
       </DsDialogHeader>
 
       <div className="h-[320px] overflow-hidden mb-3">
-        <CustomScrollArea className="h-full" fullHeight>
+        <ScrollArea className="h-full">
           {treeBody}
-        </CustomScrollArea>
+        </ScrollArea>
       </div>
 
       {destinationSummary}

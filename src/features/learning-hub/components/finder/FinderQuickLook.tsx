@@ -13,7 +13,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { ResourceName } from '../ResourceName';
 import { searchLocations } from '@/dstu/searchLocations';
 import { FinderSearchExcerpts } from './FinderSearchExcerpts';
 import { isEssaySession } from '../../essayQuickLook';
@@ -86,7 +87,7 @@ export function FinderQuickLook({
   const opening = useRef(false);
   const cardRef = useFocusTrap<HTMLDivElement>(true, { restoreFocus: () => !opening.current });
 
-  const title = splitFilenameForMiddleEllipsis(item.name || item.id);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const locations = useMemo(() => searchLocations(item), [item]);
   const current = locations[locationIndex] ? locationIndex : 0;
   const hasHits = locations.length > 0;
@@ -100,7 +101,10 @@ export function FinderQuickLook({
   useLayoutEffect(() => {
     const changed = previousId.current !== item.id;
     previousId.current = item.id;
-    if (!changed || !focusWasExcerpt.current) return;
+    if (!changed) return;
+    // A new resource starts at the top. A selected hit then scrolls itself into view.
+    if (viewportRef.current) viewportRef.current.scrollTop = 0;
+    if (!focusWasExcerpt.current) return;
     const card = cardRef.current;
     const next = card?.querySelector<HTMLElement>('[data-location-index][aria-pressed="true"]');
     (next ?? card?.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
@@ -230,22 +234,9 @@ export function FinderQuickLook({
   const essaySession = isEssaySession(item);
   const summaryBytes = item.metadata?.essaySummaryBytes;
   const updated = item.updatedAt ? new Date(item.updatedAt).toLocaleString(i18n.language || undefined) : '';
-  const metaRows: Array<{ label: string; value: string }> = [
-    ...(essaySession ? [] : [{
-      label: t('learningHub:finder.quickLook.sizeLabel'),
-      value: item.type === 'folder'
-        ? t('learningHub:finder.childCount', { count: item.childCount ?? 0 })
-        : formatSize(item.size),
-    },
-    {
-      label: t('learningHub:finder.quickLook.updatedLabel'),
-      value: updated || '--',
-    }]),
-    {
-      label: t('learningHub:finder.quickLook.pathLabel'),
-      value: item.path || `/${item.id}`,
-    },
-  ];
+  const size = item.type === 'folder'
+    ? t('learningHub:finder.childCount', { count: item.childCount ?? 0 })
+    : formatSize(item.size);
 
   return createPortal(
     <div
@@ -273,14 +264,7 @@ export function FinderQuickLook({
       >
         {/* 标题栏 */}
         <div className="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-2">
-          <span className="flex min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>
-            {title ? (
-              <>
-                <span className="min-w-0 truncate">{title.head}</span>
-                <span className="shrink-0 whitespace-pre">{title.tail}</span>
-              </>
-            ) : <span className="truncate">{item.name || item.id}</span>}
-          </span>
+          <ResourceName name={item.name || item.id} title={item.name || item.id} className="flex-1 text-sm font-medium" />
           <DsButton
             variant="ghost"
             size="icon"
@@ -300,79 +284,100 @@ export function FinderQuickLook({
         </div>
 
         {/* 主体 */}
-        <div className="flex min-h-0 flex-col items-center gap-3 overflow-y-auto px-5 py-5">
-          {hasHits ? (
-            <FinderSearchExcerpts
-              locations={locations}
-              current={current}
-              more={item.metadata?.moreLocations === true}
-              onSelect={index => onLocationChange?.(index)}
-            />
-          ) : indexOnly ? (
-            <span className="text-sm text-muted-foreground">{t('learningHub:finder.indexOnly')}</span>
-          ) : showVisual ? (
-            visualLoading ? (
-              /* 加载骨架：与预览图同占位，避免布局跳动 */
-              <div
-                className="h-44 w-full max-w-[320px] shrink-0 animate-pulse rounded-lg bg-muted/60"
-                data-testid="quick-look-visual-loading"
-                aria-hidden
+        <ScrollArea
+          className="flex flex-col"
+          viewportRef={viewportRef}
+          viewportClassName="overscroll-contain focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          viewportProps={{ tabIndex: 0, role: 'region', 'aria-label': t('learningHub:finder.quickLook.title') }}
+        >
+          <div className="@container/preview flex flex-col items-center gap-3 p-4">
+            {hasHits ? (
+              <FinderSearchExcerpts
+                locations={locations}
+                current={current}
+                more={item.metadata?.moreLocations === true}
+                onSelect={index => onLocationChange?.(index)}
+              />
+            ) : indexOnly ? (
+              <span className="text-sm text-muted-foreground">{t('learningHub:finder.indexOnly')}</span>
+            ) : showVisual ? (
+              visualLoading ? (
+                /* 加载骨架：与预览图同占位，避免布局跳动 */
+                <div
+                  className="h-44 w-full max-w-[320px] shrink-0 animate-pulse rounded-lg bg-muted/60"
+                  data-testid="quick-look-visual-loading"
+                  aria-hidden
+                />
+              ) : (
+                <div className="flex w-full shrink-0 flex-col items-center gap-1.5">
+                  <img
+                    src={visual!.url}
+                    alt={item.name}
+                    data-testid="quick-look-visual"
+                    data-visual-kind={visual!.kind}
+                    className="max-h-[260px] w-auto max-w-full rounded-lg border border-border/40 bg-muted/20 object-contain shadow-sm"
+                    draggable={false}
+                    onError={() => setVisualFailed(true)}
+                  />
+                  {visual!.kind === 'pdf' && (
+                    <span className="text-2xs text-muted-foreground/70">
+                      {t('learningHub:finder.quickLook.pdfFirstPage')}
+                    </span>
+                  )}
+                </div>
+              )
+            ) : proceduralCoverUrl ? (
+              <img
+                src={proceduralCoverUrl}
+                alt={item.name}
+                data-testid="quick-look-procedural-cover"
+                className="aspect-video w-full max-w-[340px] shrink-0 rounded-lg border border-border/35 object-cover shadow-sm"
+                draggable={false}
               />
             ) : (
-              <div className="flex w-full shrink-0 flex-col items-center gap-1.5">
-                <img
-                  src={visual!.url}
-                  alt={item.name}
-                  data-testid="quick-look-visual"
-                  data-visual-kind={visual!.kind}
-                  className="max-h-[260px] w-auto max-w-full rounded-lg border border-border/40 bg-muted/20 object-contain shadow-sm"
-                  draggable={false}
-                  onError={() => setVisualFailed(true)}
-                />
-                {visual!.kind === 'pdf' && (
-                  <span className="text-2xs text-muted-foreground/70">
-                    {t('learningHub:finder.quickLook.pdfFirstPage')}
-                  </span>
-                )}
-              </div>
-            )
-          ) : proceduralCoverUrl ? (
-            <img
-              src={proceduralCoverUrl}
-              alt={item.name}
-              data-testid="quick-look-procedural-cover"
-              className="aspect-video w-full max-w-[340px] shrink-0 rounded-lg border border-border/35 object-cover shadow-sm"
-              draggable={false}
-            />
-          ) : (
-            <Icon size={96} />
-          )}
-          {!hasHits && !indexOnly && <span className="text-xs text-muted-foreground">{typeLabel}</span>}
-
-          {!hasHits && contentPreview && (
-            <p className="w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-muted/40 px-3 py-2 text-xs leading-relaxed text-foreground/80 line-clamp-6">
-              {contentPreview}
-            </p>
-          )}
-
-          <dl className="w-full space-y-1 text-xs">
-            {essaySession && (
-              <EssaySessionDetails
-                item={item}
-                summarySize={typeof summaryBytes === 'number' ? formatSize(summaryBytes) : undefined}
-                updated={updated}
-              />
+              <Icon size={96} />
             )}
-            {metaRows.filter(row => row.value !== '--').map((row) => (
-              <div key={row.label} className="flex items-baseline gap-2">
-                <dt className="w-16 shrink-0 text-muted-foreground">{row.label}</dt>
-                <dd className="min-w-0 flex-1 truncate text-foreground/80" title={row.value}>
-                  {row.value}
-                </dd>
+            {!hasHits && !indexOnly && <span className="text-xs text-muted-foreground">{typeLabel}</span>}
+
+            {!hasHits && contentPreview && (
+              <p className="w-full whitespace-pre-wrap text-sm leading-relaxed text-foreground/80 line-clamp-6 [overflow-wrap:anywhere]">
+                {contentPreview}
+              </p>
+            )}
+
+            <dl
+              className="grid w-full min-w-0 grid-cols-1 gap-x-4 gap-y-2 text-caption text-foreground/80 [overflow-wrap:anywhere] @[320px]/preview:grid-cols-2 [&_dt]:text-muted-foreground"
+              data-selectable="true"
+            >
+              {essaySession ? (
+                <EssaySessionDetails
+                  item={item}
+                  summarySize={typeof summaryBytes === 'number' ? formatSize(summaryBytes) : undefined}
+                  updated={updated}
+                />
+              ) : (
+                <>
+                  {size !== '--' && (
+                    <div>
+                      <dt>{t('learningHub:finder.quickLook.sizeLabel')}</dt>
+                      <dd>{size}</dd>
+                    </div>
+                  )}
+                  {updated && (
+                    <div>
+                      <dt>{t('learningHub:finder.quickLook.updatedLabel')}</dt>
+                      <dd>{updated}</dd>
+                    </div>
+                  )}
+                </>
+              )}
+              <div className="col-span-full min-w-0">
+                <dt>{t('learningHub:finder.quickLook.pathLabel')}</dt>
+                <dd>{item.path || `/${item.id}`}</dd>
               </div>
-            ))}
-          </dl>
-        </div>
+            </dl>
+          </div>
+        </ScrollArea>
 
         {/* 底部：打开 + 关闭提示 */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/40 px-3 py-2">

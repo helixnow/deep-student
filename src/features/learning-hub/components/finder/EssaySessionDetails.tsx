@@ -48,9 +48,9 @@ export function EssaySessionDetails({ item, summarySize, updated }: EssaySession
   return (
     <>
       {rows.map(([label, value]) => (
-        <div key={label} className="flex items-baseline gap-2">
-          <dt className="w-16 shrink-0 text-muted-foreground">{label}</dt>
-          <dd className="min-w-0 flex-1 text-foreground/80">{value}</dd>
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
         </div>
       ))}
     </>
