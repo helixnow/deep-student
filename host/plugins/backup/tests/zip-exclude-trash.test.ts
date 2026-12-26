@@ -709,7 +709,7 @@ it('keeps live search results while purging deleted notes, insight revisions and
       expect(cleaned.pluck('PRAGMA freelist_count')).toBe(0);
     } finally { cleaned.close(); }
     expect(readFileSync(join(dir, 'chat_v2.db')).includes('DeletedSessionBody')).toBe(true);
-    expect(readFileSync(join(dir, 'vfs.db'))).toEqual(original);
+    expect(readFileSync(join(dir, 'vfs.db')).equals(original), 'original VFS snapshot is unchanged').toBe(true);
   } finally {
     await worker.close();
     storage.dispose();
