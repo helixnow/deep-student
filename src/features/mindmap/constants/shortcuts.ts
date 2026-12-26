@@ -352,6 +352,11 @@ export function detectShortcutPlatform(): ShortcutPlatform {
 // 事件匹配（运行时 hook 消费）
 // ============================================================================
 
+/** 触屏操作栏内联在画布中，按钮和滚动区自行接收按键。标题编辑条是独立的 group。 */
+export function isMobileToolbarTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('.mm-mobile-node-toolbar[role="toolbar"]'));
+}
+
 /**
  * 判断键盘事件是否命中组合键串（严格匹配修饰符：多按/少按修饰符都不命中）。
  * `mod` 同时接受 metaKey 与 ctrlKey（跨平台），单字符主键大小写不敏感。

@@ -19,7 +19,7 @@ import {
   getMindMapPreferences,
 } from '../utils/mindmapPreferences';
 import { filterOutdentableNodeIds } from '../views/outline/outlineStructureActions';
-import { eventMatchesShortcut } from '../constants/shortcuts';
+import { eventMatchesShortcut, isMobileToolbarTarget } from '../constants/shortcuts';
 
 // ============================================================================
 // Type-to-Edit 一次性同步队列（消除 rAF 吞字与误写 document.activeElement）
@@ -171,18 +171,32 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       if (prev.editingNodeId && !state.editingNodeId) {
         clearPendingTypeToEditChar();
       }
-      if (state.focusedNodeId === prev.focusedNodeId && state.editingNodeId === prev.editingNodeId &&
-          state.editingNoteNodeId === prev.editingNoteNodeId) return;
+      const nodeChanged = state.focusedNodeId !== prev.focusedNodeId || state.editingNodeId !== prev.editingNodeId ||
+        state.editingNoteNodeId !== prev.editingNoteNodeId;
+      const actionsChanged = state.touchMultiSelectMode !== prev.touchMultiSelectMode ||
+        state.touchMoveTargetPending !== prev.touchMoveTargetPending;
+      if (!nodeChanged && !actionsChanged) return;
       pendingFocus?.disconnect();
       const canvas = containerRefRef.current?.current;
       const id = state.focusedNodeId;
-      if (!canvas || !id || state.editingNodeId || state.editingNoteNodeId || state.mindmapId !== prev.mindmapId) return;
+      if (!canvas || state.editingNodeId || state.editingNoteNodeId || state.mindmapId !== prev.mindmapId) return;
+      // 进入多选或切换移动目标会替换持焦按钮。只跟随本次替换，归焦末尾的退出或取消按钮。
+      const previous = actionsChanged && state.touchMultiSelectMode ? canvas.ownerDocument.activeElement : null;
+      const followToolbar = previous && canvas.contains(previous) && isMobileToolbarTarget(previous);
+      const selector = followToolbar
+        ? '.mm-mobile-selection-toolbar button:last-of-type'
+        : nodeChanged && id ? `${canvasNodeSelector(id)} [role="treeitem"]` : null;
+      if (!selector) return;
       const restoreFocus = () => {
-        const active = document.activeElement as HTMLElement | null;
+        const active = canvas.ownerDocument.activeElement as HTMLElement | null;
+        if (followToolbar) {
+          if (active === previous) return false;
+          if (previous.isConnected || active !== canvas.ownerDocument.body) return true;
+        }
         if (active && active !== document.body && active !== canvas && active !== canvas.closest('.mindmap-container') &&
             !(canvas.contains(active) && active.matches('.react-flow__node, [role="treeitem"]'))) return true;
         if (isBlockedByGlobalOverlay(active)) return true;
-        const item = canvas.querySelector<HTMLElement>(`${canvasNodeSelector(id)} [role="treeitem"]`);
+        const item = canvas.querySelector<HTMLElement>(selector);
         if (!item) return false;
         if (active !== item) item.focus({ preventScroll: true });
         return true;
@@ -229,6 +243,8 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       if (isBlockedByGlobalOverlay(target)) {
         return;
       }
+      // 触屏底栏和可滚动面板在画布内。保留文档级命令与 Escape，其他键交还控件。
+      const mobileToolbar = isMobileToolbarTarget(target);
       const isTextInputContext =
         tagName === 'INPUT' || tagName === 'TEXTAREA' || Boolean(target?.isContentEditable);
 
@@ -256,6 +272,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           !editingNoteNodeId &&
           !reciteMode &&
           !isTextInputContext &&
+          !mobileToolbar &&
           !isMod &&
           !e.altKey
         ) {
@@ -318,6 +335,9 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
         if (!hasEscapeTarget) return;
         e.preventDefault();
         handled();
+        if (mobileToolbar && !storeState.touchMoveTargetPending && target === canvas?.ownerDocument.activeElement) {
+          canvas?.closest<HTMLElement>('.mindmap-container')?.focus({ preventScroll: true });
+        }
         if (reciteMode) {
           storeState.setReciteMode(false);
         } else if (storeState.touchMoveTargetPending) {
@@ -330,6 +350,8 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
         }
         return;
       }
+
+      if (mobileToolbar) return;
 
       // Type-to-Edit 快打保护：编辑态刚激活但 textarea 尚未消费首字符时，把紧随字符并入队列，避免吞字
       if (

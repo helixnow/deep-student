@@ -5,7 +5,7 @@ import {
   BACK_PRIORITY,
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
-import { eventMatchesShortcut } from '../../../constants/shortcuts';
+import { eventMatchesShortcut, isMobileToolbarTarget } from '../../../constants/shortcuts';
 import type { MindMapStoreApi } from '../../../store';
 import type { MindMapAssociation } from '../../../types';
 import type { AssociationEdgeData } from '../edges';
@@ -290,6 +290,20 @@ export function useCanvasAssociationMode({
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
 
+      if (isMobileToolbarTarget(target)) {
+        const canvas = canvasContainerRef.current;
+        if (e.key === 'Escape' && !e.defaultPrevented && selectedAssociationId &&
+            !editingAssociationId && canvas?.contains(target)) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (canvas.ownerDocument.activeElement === target) {
+            canvas.closest<HTMLElement>('.mindmap-container')?.focus({ preventScroll: true });
+          }
+          setSelectedAssociationId(null);
+        }
+        return;
+      }
+
       if (e.key === 'Escape' && associatingFromId) {
         e.preventDefault();
         e.stopPropagation();
@@ -346,6 +360,7 @@ export function useCanvasAssociationMode({
     return () => window.document.removeEventListener('keydown', handleKeyDown, true);
   }, [
     isCanvasActive,
+    canvasContainerRef,
     associatingFromId,
     clearAssociationMode,
     handleStartAssociation,
