@@ -620,16 +620,17 @@ export function nextRepeatOccurrence(
   let from = parseLocalDate(fromDate);
   const current = parseLocalDate(today);
   if (!from || !current) return null;
-  // 过期补齐跨过二月时保留原月内日，和宿主的滚动逻辑一致。
-  if (rule.freq === 'monthly' && !rule.byMonthDay?.length && from.getDate() > 28) {
-    rule = { ...rule, byMonthDay: [from.getDate()] };
-  }
   // 跳过今天之前的整周期，保留锚定星期与月内日。日期差按自然日算，不受夏令时影响。
   const interval = Math.max(1, rule.interval || 1);
-  if (from < current && rule.freq === 'monthly') {
+  if (from < current && (rule.freq === 'monthly' || rule.freq === 'yearly')) {
+    // 补齐时按原到期日锚定，跨过平年二月也不把闰日永久改为 28 日。
+    const stride = rule.freq === 'yearly' ? interval * 12 : interval;
+    if (rule.freq === 'yearly' || !rule.byMonthDay?.length) {
+      rule = { ...rule, freq: 'monthly', interval: stride, byMonthDay: [from.getDate()] };
+    }
     const months = (current.getFullYear() - from.getFullYear()) * 12 + current.getMonth() - from.getMonth();
-    if (months > interval) from = addMonthsClamped(from, Math.floor((months - 1) / interval) * interval);
-  } else if (from < current && rule.freq !== 'yearly') {
+    if (months > stride) from = addMonthsClamped(from, Math.floor((months - 1) / stride) * stride);
+  } else if (from < current) {
     const stride = rule.freq === 'weekdays' ? 1 : rule.freq === 'weekly' ? interval * 7 : interval;
     const days = (Date.parse(today) - Date.parse(fromDate)) / 86_400_000;
     from = addDays(from, Math.floor((days - 1) / stride) * stride);

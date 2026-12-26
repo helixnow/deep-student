@@ -265,15 +265,22 @@ export function stepDueDate(from: LocalDate, rule: TodoRepeatRule): LocalDate | 
 }
 
 export function computeNextDueDate(rule: TodoRepeatRule, from: LocalDate, today: LocalDate): LocalDate | null {
-  // Skip whole cycles before today without losing the weekday phase or month-end anchor.
-  const interval = Math.max(1, rule.interval);
   const days = diffDays(today, from);
-  if (days > 0 && rule.freq === 'monthly') {
-    const months = (today.year - from.year) * 12 + today.month - from.month;
-    if (months > interval) from = addMonths(from, Math.floor((months - 1) / interval) * interval) ?? from;
-  } else if (days > 0 && rule.freq !== 'yearly') {
-    const stride = rule.freq === 'weekdays' ? 1 : rule.freq === 'weekly' ? interval * 7 : interval;
-    from = addDays(from, Math.floor((days - 1) / stride) * stride) ?? from;
+  if (days > 0) {
+    // Treat anniversaries as monthly cycles anchored to the original due day.
+    let interval = Math.max(1, rule.interval);
+    if (rule.freq === 'yearly') {
+      interval *= 12;
+      rule = { ...rule, freq: 'monthly', interval, byMonthDay: [from.day] };
+    }
+    if (rule.freq === 'monthly') {
+      if (!rule.byMonthDay?.length) rule = { ...rule, byMonthDay: [from.day] };
+      const months = (today.year - from.year) * 12 + today.month - from.month;
+      if (months > interval) from = addMonths(from, Math.floor((months - 1) / interval) * interval) ?? from;
+    } else {
+      const stride = rule.freq === 'weekdays' ? 1 : rule.freq === 'weekly' ? interval * 7 : interval;
+      from = addDays(from, Math.floor((days - 1) / stride) * stride) ?? from;
+    }
   }
   let next = stepDueDate(from, rule);
   while (next !== null && diffDays(next, today) < 0) {
@@ -281,8 +288,8 @@ export function computeNextDueDate(rule: TodoRepeatRule, from: LocalDate, today:
     from = next;
     next = stepDueDate(from, rule);
   }
-  if (next && next.year > 9999) return null;
-  if (next && rule.until && formatDate(next) > rule.until) return null;
+  if (!next || next.year > 9999) return null;
+  if (rule.until && formatDate(next) > rule.until) return null;
   return next;
 }
 
