@@ -7,7 +7,7 @@ import { assertDataSpaceRoot, DataSpace, dirHasData, existingCoreFiles, hasNonem
 import { shouldPurgeOnStart } from './startup-cleanup.ts';
 import { atomicWriteBytes, atomicWriteJson, errorText, isDirectory, isFile, movePathPreserving, pathsEqual, readJson, removeFileIfExists, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
-import { isValidSqliteDatabase } from './repository/data-space.ts';
+import { checkSqliteDatabase, type DatabaseCheck } from './repository/data-space.ts';
 import { rfc3339FromDate } from './time.ts';
 
 const LOG_TARGET = 'dstu_storage::data_space';
@@ -165,7 +165,12 @@ function quarantineLegacyEntries(base: string, incident: StartupRecoveryIncident
   atomicWriteJson(manifestPath(base, incident.incident_id), incident);
 }
 function inspectStartupCandidates(base: string, id: string): StartupRecoveryCandidate[] {
-  const candidates = [inspectCandidate('legacy', path.join(incidentDir(base, id), 'legacy-root')), inspectCandidate('slotA', path.join(base, 'slots/slotA')), inspectCandidate('slotB', path.join(base, 'slots/slotB'))];
+  const preview = { previewDir: path.join(base, 'recovery') };
+  const candidates = [
+    inspectCandidate('legacy', path.join(incidentDir(base, id), 'legacy-root'), preview),
+    inspectCandidate('slotA', path.join(base, 'slots/slotA'), preview),
+    inspectCandidate('slotB', path.join(base, 'slots/slotB'), preview),
+  ];
   const active = new DataSpace(base).persistedState()?.active;
   let recommended = candidates.find(c => c.id === active && c.selectable);
   let reason = 'state.json 中记录的活动插槽有效';
@@ -176,7 +181,7 @@ function inspectStartupCandidates(base: string, id: string): StartupRecoveryCand
   }
   return candidates;
 }
-function inspectCandidate(id: string, root: string): StartupRecoveryCandidate {
+function inspectCandidate(id: string, root: string, policy: DatabaseCheck): StartupRecoveryCandidate {
   let size = 0, latest: number | null = null; const databases: string[] = [];
   function walk(dir: string) {
     for (const name of fs.readdirSync(dir)) {
@@ -188,7 +193,7 @@ function inspectCandidate(id: string, root: string): StartupRecoveryCandidate {
   if (isDirectory(root)) walk(root); databases.sort();
   const core = existingCoreFiles(root).map(file => path.relative(root, file)).sort();
   // Old layouts may predate some core databases. Every one that is present must be usable.
-  const valid = core.filter(name => isValidSqliteDatabase(path.join(root, name)));
+  const valid = core.filter(name => checkSqliteDatabase(path.join(root, name), policy));
   const selectable = valid.length > 0 && valid.length === core.length;
   return { id, exists: fs.existsSync(root), has_data: dirHasData(root), has_database: databases.length > 0, size_bytes: size,
     latest_modified: latest === null ? null : rfc3339FromDate(new Date(latest)), database_filenames: databases,
@@ -206,12 +211,10 @@ function resolveIncident(base: string, incident: StartupRecoveryIncident, candid
   if (!['legacy', 'slotA', 'slotB'].includes(candidateId)) throw new Error('候选 id 必须是 legacy、slotA 或 slotB');
   if (incident.selected_candidate != null && incident.selected_candidate !== candidateId) throw new Error(`恢复事件已开始选择 ${incident.selected_candidate}，不能改选 ${candidateId}`);
   delete incident.recovery_error; delete incident.failed_operation; incident.retry_requires_restart = false;
-  if (incident.selected_candidate == null || candidateId !== 'legacy') {
+  if (incident.selected_candidate == null) {
     incident.candidates = inspectStartupCandidates(base, incident.incident_id);
     const selected = incident.candidates.find(c => c.id === candidateId);
     if (!selected?.selectable) throw new Error(`无法激活 ${candidateId}：${selected?.selection_block_reason ?? '恢复候选不存在'}`);
-  }
-  if (incident.selected_candidate == null) {
     incident.selected_candidate = candidateId; atomicWriteJson(manifestPath(base, incident.incident_id), incident);
   }
   fs.mkdirSync(space.slotsDir, { recursive: true });
@@ -227,9 +230,13 @@ function resolveIncident(base: string, incident: StartupRecoveryIncident, candid
       movePathPreserving(path.join(directory, 'legacy-root', name), path.join(slotA, name));
       j.restored_to_slot_a.push(name); j.restored_to_slot_a.sort(); atomicWriteJson(file, j);
     }
-    if (!inspectCandidate('slotA', slotA).selectable) throw new Error('旧版核心数据库未能完整恢复到 slotA，请检查后重试');
   }
-  space.writeState({ active: candidateId === 'legacy' ? 'slotA' : candidateId, pending: null }); finishLegacyMigration(base);
+  // The choice is durable and every legacy sidecar has reached its destination.
+  const active = candidateId === 'slotB' ? 'slotB' : 'slotA';
+  if (!inspectCandidate(active, space.slotDir(active), 'activate').selectable) {
+    throw new Error(`无法激活 ${active}：核心数据库未通过检查，请检查后重试`);
+  }
+  space.writeState({ active, pending: null }); finishLegacyMigration(base);
   atomicWriteJson(manifestPath(base, incident.incident_id), { ...incident, resolved: true, resolved_at: utcNow() });
   // The persisted resolution is authoritative. A leftover pointer is removed on next preflight.
   try { removeFileIfExists(pointerPath(base)); syncDirectory(path.join(base, 'recovery')); }
