@@ -287,6 +287,26 @@ describe('useQuestionBankSession purge/delete watch (v3: immediatePractice A3/A4
     });
   });
 
+  it('tracks the newest update for this exam without reloading questions or leaking it across banks', async () => {
+    const { result, rerender } = renderHook(({ examId }) => useQuestionBankSession({ examId }), {
+      initialProps: { examId: 'exam_A' },
+    });
+    await waitFor(() => expect(result.current.questions).toHaveLength(1));
+    const questions = result.current.questions;
+    const renamed = { ...makeDstuExamNode('exam_A'), name: 'Geometry', updatedAt: 3 };
+    act(() => {
+      emitDstuWatch({ type: 'updated', path: renamed.path, node: renamed });
+      emitDstuWatch({ type: 'updated', path: renamed.path, node: makeDstuExamNode('exam_A') });
+      emitDstuWatch({ type: 'updated', path: '/exam_B', node: { ...makeDstuExamNode('exam_B'), updatedAt: 4 } });
+    });
+    expect(result.current.examUpdate).toMatchObject({ name: 'Geometry', updatedAt: 3 });
+    expect(result.current.questions).toBe(questions);
+    expect(listQuestionsCalls).toEqual(['exam_A']);
+    rerender({ examId: 'exam_B' });
+    await waitFor(() => expect(result.current.questions).toHaveLength(2));
+    expect(result.current.examUpdate).toBeNull();
+  });
+
   it('produces 0 qbank_refresh_stats errors when workbench driver triggers 7 refresh waves after delete/purge (B12/27 HOLD #1)', async () => {
     const hookA = renderHook(() => useQuestionBankSession({ examId: 'exam_A' }));
     const hookLive = renderHook(() => useQuestionBankSession({ examId: 'exam_Live' }));

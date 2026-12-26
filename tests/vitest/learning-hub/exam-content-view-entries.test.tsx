@@ -20,6 +20,7 @@ const storeState = vi.hoisted(() => ({
 }));
 
 const hookState = vi.hoisted(() => ({
+  examUpdate: null as { id: string; name: string; updatedAt: number } | null,
   practiceSessionOwner: {
     examId: 'exam-1',
     viewInstanceId: 'entries-test-view',
@@ -210,12 +211,16 @@ vi.mock('@/components/practice/PracticeRecords', () => ({
 }));
 
 vi.mock('@/components/practice/BatchPracticeWorkspace', () => ({
-  default: ({ request, practiceId }: { request?: { mode: string; start_question_id?: string; question_ids: string[] }; practiceId?: string }) => (
+  default: ({ request, practiceId }: { request?: { title: string; mode: string; start_question_id?: string; question_ids: string[] }; practiceId?: string }) => (
     <div data-testid="batch-practice-workspace" data-practice-id={practiceId} data-mode={request?.mode} data-start={request?.start_question_id}
-      data-questions={request?.question_ids.join(',')} />
+      data-title={request?.title} data-questions={request?.question_ids.join(',')} />
   ),
 }));
-vi.mock('@/components/practice/PaperLibrary', () => ({ default: () => <div data-testid="paper-library" /> }));
+vi.mock('@/components/practice/PaperLibrary', () => ({
+  default: ({ onStartPaper }: { onStartPaper: (paper: { id: string; title: string }) => void }) => (
+    <button type="button" onClick={() => onStartPaper({ id: 'paper_1', title: 'Midterm' })}>start named paper</button>
+  ),
+}));
 
 vi.mock('@/components/QuestionBankStatsView', () => ({
   default: () => <div data-testid="question-bank-stats-view" />,
@@ -274,6 +279,7 @@ const openSecondaryMenuItem = async (patterns: RegExp[]) => {
 
 describe('ExamContentView secondary entry points', () => {
   beforeEach(() => {
+    hookState.examUpdate = null;
     storeState.focusMode = false;
     storeState.practiceSessions = {};
     hookState.practiceMode = 'sequential';
@@ -300,7 +306,7 @@ describe('ExamContentView secondary entry points', () => {
     hookState.refreshQuestion.mockReset();
 
     mockGetExamSheetSessionDetail.mockResolvedValue({
-      summary: { status: 'ready', exam_name: 'Exam 1' },
+      summary: { id: 'exam_1', status: 'ready', exam_name: 'Exam 1', updated_at: new Date(1000).toISOString() },
       preview: { pages: [] },
     });
   });
@@ -446,11 +452,56 @@ describe('ExamContentView secondary entry points', () => {
       const workspace = await screen.findByTestId('batch-practice-workspace');
       expect(workspace).toHaveAttribute('data-start', 'q_1');
       expect(workspace).toHaveAttribute('data-questions', ids.join(','));
+      expect(workspace).toHaveAttribute('data-title', 'Exam 1');
       expect(workspace).not.toHaveAttribute('data-practice-id');
     } finally {
       hookState.questions = original;
       hookState.currentIndex = 0;
     }
+  });
+
+  it.each([
+    ['practice filtered row', 'group', 'q_2,q_3', 'q_3'],
+    ['practice first question', 'sequential', 'q_1,q_2,q_3', 'q_1'],
+  ])('uses a committed rename at launch and freezes the title thereafter (%s)', async (entry, mode, ids, start) => {
+    const original = hookState.questions;
+    hookState.questions = ['q_1', 'q_2', 'q_3'].map(id => ({ ...original[0]!, id }));
+    const node = { id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1', createdAt: 1, updatedAt: 1000 } as const;
+    try {
+      const { rerender } = render(<ExamContentView node={node} />);
+      await screen.findByRole('button', { name: entry });
+      hookState.examUpdate = { id: node.id, name: 'Geometry', updatedAt: 2000 };
+      rerender(<ExamContentView node={node} />);
+      fireEvent.click(screen.getByRole('button', { name: entry }));
+      const practice = await screen.findByTestId('batch-practice-workspace');
+      expect(practice).toHaveAttribute('data-title', 'Geometry');
+      expect(practice).toHaveAttribute('data-mode', mode);
+      expect(practice).toHaveAttribute('data-questions', ids);
+      expect(practice).toHaveAttribute('data-start', start);
+
+      hookState.examUpdate = { id: node.id, name: 'Algebra', updatedAt: 3000 };
+      rerender(<ExamContentView node={node} />);
+      expect(screen.getByTestId('batch-practice-workspace')).toBe(practice);
+      expect(practice).toHaveAttribute('data-title', 'Geometry');
+      expect(mockGetExamSheetSessionDetail).toHaveBeenCalledTimes(1);
+    } finally {
+      hookState.questions = original;
+    }
+  });
+
+  it('prefers a newer session detail over an earlier exam event', async () => {
+    hookState.examUpdate = { id: 'exam_1', name: 'Earlier', updatedAt: 500 };
+    render(<ExamContentView node={{ id: 'exam_1', name: 'Earlier', type: 'exam', path: '/exam_1', createdAt: 1, updatedAt: 500 }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'practice first question' }));
+    expect(await screen.findByTestId('batch-practice-workspace')).toHaveAttribute('data-title', 'Exam 1');
+  });
+
+  it('keeps the paper title when its bank has been renamed', async () => {
+    hookState.examUpdate = { id: 'exam_1', name: 'Geometry', updatedAt: 2000 };
+    render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1', createdAt: 1, updatedAt: 1000 }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'practice:batch.papers' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'start named paper' }));
+    expect(await screen.findByTestId('batch-practice-workspace')).toHaveAttribute('data-title', 'Midterm');
   });
 
   it('continues the saved paper by id without overriding its position', async () => {
@@ -459,6 +510,7 @@ describe('ExamContentView secondary entry points', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'resume paper' }));
     const workspace = await screen.findByTestId('batch-practice-workspace');
     expect(workspace).toHaveAttribute('data-practice-id', 'saved');
+    expect(workspace).not.toHaveAttribute('data-title');
     expect(workspace).not.toHaveAttribute('data-start');
     expect(hookState.navigate).not.toHaveBeenCalled();
   });
