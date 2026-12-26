@@ -2,15 +2,10 @@ import { expect, it } from 'vitest';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import JSZip from 'jszip';
-import { createTestHost } from '../../../kernel/testing.ts';
-import { createPaths } from '../../paths/index.ts';
-import log from '../index.ts';
+import { withDiagnosticsHost } from './__fixtures__/diagnostics-host.ts';
 
 it('export_diagnostics_bundle redacts credentials and user content, excludes detailed logs by default', async () => {
-  const host = await createTestHost();
-  try {
-    host.ctx.reflect.provide('paths', createPaths({ dataDir: host.app.dataDir, platform: host.app.platform, env: { HOME: host.app.dataDir, USERPROFILE: host.app.dataDir, APPDATA: host.app.dataDir, LOCALAPPDATA: host.app.dataDir } }));
-    await host.install(log);
+  await withDiagnosticsHost(async host => {
     const root = host.ctx.log.logDir;
     await writeFile(join(root, 'sample.json'), JSON.stringify({ content: '中文内容', token: 'private-secret', url: 'https://example.com/path?private=1' }));
     await mkdir(join(root, 'debug-logs'), { recursive: true });
@@ -30,9 +25,10 @@ it('export_diagnostics_bundle redacts credentials and user content, excludes det
     const bytes = await readFile(destination);
     expect(result.sizeBytes).toBe(bytes.length);
     const zip = await JSZip.loadAsync(bytes);
-    const incidentFile = Object.keys(zip.files).find(name => name.endsWith('_diagnostic.log'))!;
-    const incidents = (await zip.file(incidentFile)!.async('string')).trim().split('\n')
-      .map(line => JSON.parse(line)).filter(row => row.data.id === faultId);
+    // UTC day rollover can split the pair. A single record is pretty-printed, multiple records use JSONL.
+    const logs = await Promise.all(zip.file(/_diagnostic\.log$/).map(entry => entry.async('string')));
+    const incidents = logs.flatMap(text => text.trim().split(/\n(?=\{)/))
+      .map(row => JSON.parse(row)).filter(row => row.data.id === faultId);
     expect(incidents.map(row => row.data.source).sort()).toEqual(['frontend', 'host']);
     const sample = await zip.file('current/sample.json')!.async('string');
     expect(sample).toContain('[CONTENT REDACTED: 4 chars]');
@@ -64,5 +60,5 @@ it('export_diagnostics_bundle redacts credentials and user content, excludes det
     expect(JSON.parse(await feZip.file('manifest.json')!.async('string')).file_count).toBe(feResult.fileCount);
 
     await expect(host.invoke('export_diagnostics_bundle', { options: { destination: 'relative.zip' } })).rejects.toBe('诊断包保存路径必须是绝对路径');
-  } finally { await host.dispose(); }
+  });
 });
