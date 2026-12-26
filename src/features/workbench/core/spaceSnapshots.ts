@@ -603,6 +603,7 @@ export function handleStudySpaceChanged(
     workbenchLayoutPreset: detail.workbenchLayoutPreset,
   });
   const generation = ++spaceSwitchGeneration;
+  const isSpaceCurrent = () => generation === spaceSwitchGeneration && !options?.isDisposed?.();
   spaceSwitchPending = true;
   setSnapshotPersistencePaused(true);
 
@@ -610,10 +611,10 @@ export function handleStudySpaceChanged(
     try {
       await Promise.resolve();
       await outgoingSavePromise;
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+      if (!isSpaceCurrent()) return;
 
       const targetEntry = await loadSpaceWorkbenchEntry(nextSpaceKey);
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+      if (!isSpaceCurrent()) return;
 
       cancelPendingSnapshotSave();
       invalidateSnapshotDedupeCache();
@@ -622,7 +623,7 @@ export function handleStudySpaceChanged(
         const prunedWindows = options?.pruneWindows
           ? await options.pruneWindows(targetEntry.snapshot.windows)
           : targetEntry.snapshot.windows;
-        if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+        if (!isSpaceCurrent()) return;
 
         const liveWindows = useWindowStore.getState().windows;
         const { windows: hydratedWindows, tilingRatios: hydratedTilingRatios } =
@@ -640,30 +641,28 @@ export function handleStudySpaceChanged(
           .hydrate([...hydratedWindows, ...dirtySurvivors], hydratedTilingRatios);
         setStagePresetState(targetEntry.activeStagePreset, targetEntry.sidecarMode ?? null);
         options?.setDockPinned?.(targetEntry.snapshot.dockPinned);
-        spaceSwitchPending = false;
-        setSnapshotPersistencePaused(false);
-        saveSnapshot('layout');
-        options?.onApplied?.({ restoredFromSnapshot: true, spaceKey: nextSpaceKey });
-        return;
+      } else {
+        // A new space starts clean, except for unsaved windows which stay mounted.
+        const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows);
+        setPendingRestoreDesktopSize(null);
+        useWindowStore.getState().hydrate(dirtySurvivors, {});
+
+        const mappedStage = mapStudySpacePresetToStagePreset(detail.workbenchLayoutPreset);
+        await applyStudyFlowStagePreset(mappedStage, {
+          spaceId: detail.spaceId,
+          rootFolderId: detail.rootFolderId,
+          defaultDeckId: detail.defaultDeckId,
+          closeUnmatched: true,
+          // The preset must check before opening windows or queuing chat navigation.
+          isSpaceCurrent,
+        });
+        if (!isSpaceCurrent()) return;
       }
 
-      // A new space starts clean, except for unsaved windows which stay mounted.
-      const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows);
-      setPendingRestoreDesktopSize(null);
-      useWindowStore.getState().hydrate(dirtySurvivors, {});
-
-      const mappedStage = mapStudySpacePresetToStagePreset(detail.workbenchLayoutPreset);
-      await applyStudyFlowStagePreset(mappedStage, {
-        spaceId: detail.spaceId,
-        rootFolderId: detail.rootFolderId,
-        defaultDeckId: detail.defaultDeckId,
-        closeUnmatched: true,
-      });
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
       spaceSwitchPending = false;
       setSnapshotPersistencePaused(false);
       saveSnapshot('layout');
-      options?.onApplied?.({ restoredFromSnapshot: false, spaceKey: nextSpaceKey });
+      options?.onApplied?.({ restoredFromSnapshot: !!targetEntry, spaceKey: nextSpaceKey });
     } finally {
       if (generation === spaceSwitchGeneration) {
         spaceSwitchPending = false;
