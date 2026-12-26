@@ -29,6 +29,30 @@ import {
   validateNoteTitle,
 } from '@/features/notes/noteInputLimits';
 
+export function ResourceGlyph({ type, id, size = 15 }: {
+  type: NotesWorkspaceTreeItem['kind'];
+  id: string;
+  size?: number;
+}) {
+  if (type === 'folder') return <FolderSimple size={size} weight="fill" aria-hidden />;
+  if (type === 'mindmap') return <TreeStructure size={size} aria-hidden />;
+  return <NoteGlyph noteId={id} size={size} fallback={<FileText size={size} aria-hidden />} />;
+}
+
+/** Folder creation and rename share code-point limits, including pasted text. */
+export function treeNameField(value: string, onValueChange: (next: string) => void) {
+  const count = countNoteInputChars(value);
+  return {
+    input: {
+      value,
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => onValueChange(sanitizeNoteTitleInput(event.target.value)),
+    },
+    counter: count > NOTE_TITLE_COUNT_WARN_THRESHOLD
+      ? { defaultValue: '{{count}} / {{max}}', count, max: NOTE_TITLE_MAX_CHARS }
+      : null,
+  };
+}
+
 export interface TreeRowProps {
   item: NotesWorkspaceTreeItem;
   depth: number;
@@ -127,21 +151,19 @@ export const TreeRow = React.memo(function TreeRow({
   const renameViolation = renaming && trimmedEditValue
     ? validateNoteTitle(trimmedEditValue)
     : null;
-  const renameInvalid = renameViolation === 'too_long' || renameViolation === 'control_chars';
-  const editCharCount = countNoteInputChars(editValue);
-  const showRenameCounter = renaming && editCharCount > NOTE_TITLE_COUNT_WARN_THRESHOLD;
+  const renameInvalid = renameViolation !== null;
+  const rename = renaming ? treeNameField(editValue, setEditValue) : null;
 
   const commitRename = (options?: { cancelOnInvalid?: boolean }) => {
-    const next = editValue.trim();
-    if (!next || next === item.name) {
+    if (!trimmedEditValue || trimmedEditValue === item.name) {
       onRenameCancel();
       return;
     }
-    if (validateNoteTitle(next)) {
+    if (renameViolation) {
       if (options?.cancelOnInvalid) onRenameCancel();
       return;
     }
-    onRenameCommit(item.id, next);
+    onRenameCommit(item.id, trimmedEditValue);
   };
 
   // The touch drag sensor starts before the menu delay. Only the file icon
@@ -238,24 +260,17 @@ export const TreeRow = React.memo(function TreeRow({
         onTouchStart={startTouchDrag ? (event) => startTouchDrag(event) : undefined}
         aria-hidden
       >
-        {folder ? (
-          <FolderSimple size={15} weight="fill" />
-        ) : item.kind === 'mindmap' ? (
-          <TreeStructure size={15} />
-        ) : (
-          <NoteGlyph noteId={item.id} size={15} fallback={<FileText size={15} />} />
-        )}
+        <ResourceGlyph type={item.kind} id={item.id} />
       </span>
-      {renaming ? (
+      {rename ? (
         <span className="nwt-rename-wrap">
           <input
             ref={inputRef}
             className="nwt-rename-input"
-            value={editValue}
+            {...rename.input}
             aria-label={t('workbench:notesWorkspace.tree.renameInput')}
             aria-invalid={renameInvalid || undefined}
-            aria-describedby={renameInvalid || showRenameCounter ? renameHintId : undefined}
-            onChange={(event) => setEditValue(sanitizeNoteTitleInput(event.target.value))}
+            aria-describedby={renameInvalid || rename.counter ? renameHintId : undefined}
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
               event.stopPropagation();
@@ -277,7 +292,7 @@ export const TreeRow = React.memo(function TreeRow({
               commitRename({ cancelOnInvalid: true });
             }}
           />
-          {(renameInvalid || showRenameCounter) && (
+          {(renameInvalid || rename.counter) && (
             <span
               id={renameHintId}
               className="nwt-rename-hint"
@@ -292,11 +307,7 @@ export const TreeRow = React.memo(function TreeRow({
                     max: NOTE_TITLE_MAX_CHARS,
                   })
                   : t('workbench:notesWorkspace.validation.nameInvalidChars', 'Names can\'t contain line breaks or control characters'))
-                : t('workbench:notesWorkspace.validation.charCount', {
-                  defaultValue: '{{count}} / {{max}}',
-                  count: editCharCount,
-                  max: NOTE_TITLE_MAX_CHARS,
-                })}
+                : t('workbench:notesWorkspace.validation.charCount', rename.counter)}
             </span>
           )}
         </span>
