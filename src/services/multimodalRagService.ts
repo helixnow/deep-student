@@ -31,6 +31,7 @@ import {
   type VfsRetrievalHitProvenance,
   type VfsMultimodalIndexResourceOutput,
 } from '@/api/vfsRagApi';
+import { addTypedEventListener } from '@/events/registry';
 import i18n from '@/i18n';
 import { getOfficialResourceTypeUi } from '@/shared/resource-types/lookup';
 
@@ -317,6 +318,7 @@ const capabilityListeners = new Set<(status: MultimodalCapabilityStatus) => void
  */
 export function invalidateCapabilityCache(): void {
   capabilityCache = null;
+  capabilityInflight = null;
 }
 
 /**
@@ -352,8 +354,10 @@ export async function getCapabilityStatusCached(
     return capabilityInflight;
   }
 
-  capabilityInflight = getCapabilityStatus()
+  const task = getCapabilityStatus()
     .then((status) => {
+      // 探测期间模型已变更。旧调用方也复用新配置的探测，不发布过期快照。
+      if (capabilityInflight !== task) return getCapabilityStatusCached();
       // 只缓存成功探测的结果；probe_failed 是临时故障，不应粘滞 30s
       if (status.probed) {
         capabilityCache = { status, expiresAt: Date.now() + CAPABILITY_CACHE_TTL_MS };
@@ -368,17 +372,17 @@ export async function getCapabilityStatusCached(
       return status;
     })
     .finally(() => {
-      capabilityInflight = null;
+      if (capabilityInflight === task) capabilityInflight = null;
     });
 
-  return capabilityInflight;
+  capabilityInflight = task;
+  return task;
 }
 
 // 模型分配变更（autoAssignModel.broadcastModelAssignmentsChange / 设置页）后
 // 能力快照必然过期，自动失效缓存。
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('model_assignments_changed', invalidateCapabilityCache);
-}
+const stopListening = addTypedEventListener('model_assignments_changed', invalidateCapabilityCache);
+import.meta.hot?.dispose(stopListening);
 
 // ============================================================================
 // 便捷函数
