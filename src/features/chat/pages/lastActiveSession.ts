@@ -1,4 +1,6 @@
 import type { ChatSession } from '../types/session';
+import type { ChatStore } from '../core/types';
+import { INBOX_SPACE_ID, type ActiveSpaceSelection } from '@/shared/study-space/types';
 import { isSubagentSession, isSuperAgentSession, isVisibleHistorySession } from '@/shared/chat/sessionVisibility';
 import {
   isHiddenDraftSessionId,
@@ -56,6 +58,41 @@ export function isResumableSession<
   });
 }
 
+/** Inbox is a space too. History rows omit groupId while cached stores use null. */
+function isSessionInSpace(session: { groupId?: string | null }, spaceId: ActiveSpaceSelection): boolean {
+  return (session.groupId ?? null) === spaceId;
+}
+
+type CachedDraft = Pick<
+  ChatStore,
+  'sessionId' | 'groupId' | 'sessionMetadata' | 'pendingContextRefs' | 'attachments' | 'inputValue' | 'messageOrder'
+>;
+
+/** An external reference can prepare a draft before startup finishes loading the list. */
+export function pickPendingDraftSessionId(draft: CachedDraft | undefined, spaceId: ActiveSpaceSelection): string | null {
+  if (!draft || !isSessionInSpace(draft, spaceId)) return null;
+  if (!isHiddenDraftSessionMetadata(draft.sessionMetadata) && !isHiddenDraftSessionId(draft.sessionId)) return null;
+  return draft.pendingContextRefs.length || draft.attachments.length || draft.inputValue.trim() || draft.messageOrder.length
+    ? draft.sessionId
+    : null;
+}
+
+export function pickStartupHistorySessionId(
+  sessions: readonly ChatSession[],
+  stored: ChatSession | undefined,
+  initialSpaceId: ActiveSpaceSelection,
+  activeSpaceId: ActiveSpaceSelection,
+): string | null {
+  // A cold start in Inbox can restore the last conversation from any space.
+  // Switching into Inbox during startup instead requests its own history.
+  if (initialSpaceId === INBOX_SPACE_ID && activeSpaceId === INBOX_SPACE_ID) {
+    return stored?.id ?? null;
+  }
+  return stored && isSessionInSpace(stored, activeSpaceId)
+    ? stored.id
+    : pickFallbackResumableSessionId(sessions, activeSpaceId);
+}
+
 /** Stay in the selected Study Space when a conversation disappears or a draft cannot load. */
 export function pickFallbackResumableSessionId(
   sessions: readonly ChatSession[],
@@ -64,8 +101,7 @@ export function pickFallbackResumableSessionId(
 ): string | null {
   return sessions.find(session =>
     !pendingRemoval?.has(session.id)
-    // Inbox is a specific space too. IPC omits groupId for its rows.
-    && (session.groupId ?? null) === activeSpaceId
+    && isSessionInSpace(session, activeSpaceId)
     && !isSuperAgentSession(session)
     && isResumableSession(session)
   )?.id ?? null;
