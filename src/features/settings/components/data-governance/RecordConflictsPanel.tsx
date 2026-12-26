@@ -27,6 +27,8 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { GroupTitle } from '../settingsTabPrimitives';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { dispatchTypedEvent } from '@/events/registry';
+import { notifyLocalDataChange } from '@/events/dataGovernance';
 import { notifyLearningSync, onLearningSync } from '@/events/learningSync';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { isWebUiShell } from '@/utils/platform';
@@ -1120,7 +1122,7 @@ export const RecordConflictsPanel: React.FC<{
           }));
         }
         emitSelfLearningSync(p.databaseName);
-        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        notifyLocalDataChange();
         refreshAll();
         // Neither retaining a trashed note nor purging it publishes a new
         // editor body. Dispatching the old preview here could repopulate a tab.
@@ -1154,9 +1156,7 @@ export const RecordConflictsPanel: React.FC<{
               : extractStringField(winningObj, ['content_md', 'content', 'data', 'body'], true) ?? previewCtx?.content;
           }
           if (noteId && typeof resolvedContent === 'string') {
-            window.dispatchEvent(new CustomEvent('notes:external-updated', {
-              detail: { noteId, content: resolvedContent },
-            }));
+            dispatchTypedEvent('notes:external-updated', { noteId, content: resolvedContent });
           }
         }
       } catch (e: unknown) {
@@ -1164,7 +1164,7 @@ export const RecordConflictsPanel: React.FC<{
           retire([p]);
           if (mergeEditing === key) closeMerge();
           emitSelfLearningSync(p.databaseName);
-          window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+          notifyLocalDataChange();
           showGlobalNotification('warning', formatConflictError(e, t));
           refreshAll();
           return;
@@ -1179,7 +1179,7 @@ export const RecordConflictsPanel: React.FC<{
         setResolvingKey(null);
       }
     },
-    [closeMerge, conflictPreviews, decisionsDisabled, i18n?.language, mergeConflictIds, mergeEditing, mergeLocalData, refresh, refreshAll, retire, siblingContextMap.notesByResourceId, t],
+    [closeMerge, conflictPreviews, decisionsDisabled, emitSelfLearningSync, i18n?.language, mergeConflictIds, mergeEditing, mergeLocalData, refresh, refreshAll, retire, siblingContextMap.notesByResourceId, t],
   );
 
   const loadMergeBaseline = useCallback(async (p: ConflictPair, keepDraft = false) => {
@@ -1299,14 +1299,14 @@ export const RecordConflictsPanel: React.FC<{
       }
       if (resolved) {
         emitSelfLearningSync();
-        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        notifyLocalDataChange();
       }
       refreshAll();
     } finally {
       operationInFlight.current = null;
       setResolvingKey(null);
     }
-  }, [decisionsDisabled, mergeEditing, refreshAll, retire, t]);
+  }, [decisionsDisabled, emitSelfLearningSync, mergeEditing, refreshAll, retire, t]);
 
   useRefreshOnReturn(refreshAll);
 
@@ -1341,9 +1341,9 @@ export const RecordConflictsPanel: React.FC<{
       setRollingBackBatch(null);
     }
     setSnapshotBatches(current => current.filter(item => snapshotKey(item) !== snapshotKey(batch)));
-    window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+    notifyLocalDataChange();
     refreshAll();
-  }, [refreshAll, snapshotError, snapshotLoading, t]);
+  }, [emitSelfLearningSync, refreshAll, snapshotError, snapshotLoading, t]);
 
   const snapshotReasonLabel = useCallback((reason: string): string => {
     switch (reason) {
