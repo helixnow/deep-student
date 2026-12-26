@@ -14,7 +14,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { ImmediatePractice } from '@/api/practiceApi';
 import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
 import i18n from '@/i18n';
-import { dstu, type DstuWatchEvent } from '@/dstu';
+import { dstu, type DstuNode, type DstuWatchEvent } from '@/dstu';
 import { VfsErrorCode } from '@/shared/result';
 import { onLearningSync } from '@/events/learningSync';
 import {
@@ -185,7 +185,10 @@ interface UseQuestionBankSessionOptions {
   immediatePractice?: ImmediatePractice | null;
 }
 
+type ExamUpdate = Pick<DstuNode, 'id' | 'name' | 'updatedAt'>;
+
 interface UseQuestionBankSessionReturn {
+  examUpdate: ExamUpdate | null;
   /** 本 hook 实例的稳定归属键；同一 examId 的两个保活实例也不会共享进度。 */
   practiceSessionOwner: PracticeSessionOwner | null;
   questionMap: ReadonlyMap<string, StoreQuestion>;
@@ -300,6 +303,7 @@ export function useQuestionBankSession({
   activeOwner.current = practiceSessionOwner;
 
   // ========== ★ 完全本地化状态 ==========
+  const [examUpdate, setExamUpdate] = useState<ExamUpdate | null>(null);
   const [localQuestions, setLocalQuestions] = useState<Map<string, StoreQuestion>>(new Map());
   const [localOrder, setLocalOrder] = useState<string[]>([]);
   const [localStats, setLocalStats] = useState<StoreStats | null>(null);
@@ -470,6 +474,7 @@ export function useQuestionBankSession({
     lastSubmissionIdsRef.current.clear();
     setIsLoading(false);
     setError(null);
+    setExamUpdate(null);
     setLocalQuestions(new Map());
     setLocalOrder([]);
     setLocalStats(null);
@@ -639,6 +644,14 @@ export function useQuestionBankSession({
     const unwatch = typeof dstu?.watch === 'function'
       ? dstu.watch('*', (event) => {
           if (disposed) return;
+          // The committed node carries the bank name. A rename must not reload questions or reset a round.
+          const { node } = event;
+          if ((event.type === 'updated' || event.type === 'restored') && node?.type === 'exam' && node.id === examId) {
+            const { id, name, updatedAt } = node;
+            setExamUpdate(previous => previous?.id === id && previous.updatedAt > updatedAt
+              ? previous
+              : { id, name, updatedAt });
+          }
           if (event.type === 'purged' && event.path === '/_trash') {
             verifyExamAfterEmptyTrash(() => disposed);
             return;
@@ -694,6 +707,7 @@ export function useQuestionBankSession({
     removedExamIdRef.current = null;
     removedRoundProgressRef.current = null;
     lastSubmissionIdsRef.current.clear();
+    setExamUpdate(null);
     syncRefreshPending.current = false;
     drillDraftDirty.current = false;
     submitInFlightRef.current = false;
@@ -1008,6 +1022,7 @@ export function useQuestionBankSession({
   const isMigrated = questions.length > 0;
 
   return {
+    examUpdate: examUpdate?.id === examId ? examUpdate : null,
     practiceSessionOwner,
     questionMap: localQuestions,
     questions,

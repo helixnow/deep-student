@@ -9,6 +9,7 @@
  * 保持只读，不修改原节点的 `path` 对外部「打开」语义的影响（调用方需保留原始节点用于 onOpen）。
  */
 import { dstu, folderApi, pathApi, type DstuNode } from '@/dstu';
+import { isEssaySession } from '../essayQuickLook';
 import type { FinderPath } from '../stores/finderStore';
 import type { SidebarT } from './sidebarConstants';
 
@@ -140,10 +141,14 @@ export async function enrichQuickLookNode(
   const freshNode = detailRes && detailRes.ok && detailRes.value ? detailRes.value : node;
   let size = freshNode.size ?? node.size;
   let contentPreview = existingPreview;
+  let essaySummaryBytes: number | undefined;
 
   if (contentRes && contentRes.ok && typeof contentRes.value === 'string') {
     const rawContent = contentRes.value;
-    if (size === undefined || (node.type !== 'file' && node.type !== 'textbook' && size === 0)) {
+    // A session's list size may describe a previous round. Measure only the returned summary.
+    if (isEssaySession(node)) {
+      essaySummaryBytes = new TextEncoder().encode(rawContent).byteLength;
+    } else if (size === undefined || (node.type !== 'file' && node.type !== 'textbook' && size === 0)) {
       size = new TextEncoder().encode(rawContent).byteLength;
     }
     const parsedPreview = extractReadablePreview(rawContent, freshNode);
@@ -154,6 +159,7 @@ export async function enrichQuickLookNode(
 
   const nextMetadata: Record<string, unknown> = {
     ...(freshNode.metadata ?? node.metadata ?? {}),
+    ...(isEssaySession(node) && { essaySummaryBytes }),
     ...(hasSearchPreview && {
       snippet: node.metadata?.snippet,
       snippetQuery: node.metadata?.snippetQuery,

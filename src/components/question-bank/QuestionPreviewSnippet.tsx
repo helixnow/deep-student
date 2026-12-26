@@ -52,6 +52,40 @@ export function renderQuestionPreviewHtml(text: string): string | null {
   return html + tail;
 }
 
+// Leave ordinary stems alone. A long imported prompt can include the entire
+// reading, with no separate material field or standard heading syntax.
+// Two full lines of prose at roughly 80 characters per line.
+const PREVIEW_LENGTH = 160;
+
+function questionExcerpt(text: string): string {
+  if (text.length <= PREVIEW_LENGTH) return text;
+  const end = text.trimEnd();
+  // Only focus a standalone final question. Keep question-first prompts,
+  // multiple questions and unstructured prose in their original order.
+  if (end.search(/[?？؟]/) !== end.length - 1) return text;
+  let start = 0;
+  for (const gap of end.matchAll(/\r?\n[ \t]*\r?\n/g)) {
+    start = gap.index + gap[0].length;
+  }
+  if (start < PREVIEW_LENGTH) return text;
+  return end.slice(start).trimStart();
+}
+
+function previewMatches(text: string, excerpt: string, query: string) {
+  const pattern = new RegExp(`(${escapeRegExp(query)})`, 'i');
+  // Search the focused question first, but still surface passage-only hits.
+  for (const source of excerpt === text ? [text] : [excerpt, text]) {
+    const clean = stripPreviewMarkdownBold(source);
+    const index = clean.search(pattern);
+    if (index < 0) continue;
+    const visible = text.length > PREVIEW_LENGTH && index > 0
+      ? `…${clean.slice(index)}`
+      : clean;
+    return visible.split(pattern);
+  }
+  return null;
+}
+
 export interface QuestionPreviewSnippetProps {
   text: string;
   query?: string;
@@ -68,11 +102,13 @@ export const QuestionPreviewSnippet: React.FC<QuestionPreviewSnippetProps> = ({
   className,
 }) => {
   const trimmedQuery = query?.trim();
-  const html = useMemo(
-    () => (trimmedQuery ? null : renderQuestionPreviewHtml(text)),
-    [text, trimmedQuery],
+  const excerpt = useMemo(() => questionExcerpt(text), [text]);
+  const parts = useMemo(
+    () => (trimmedQuery ? previewMatches(text, excerpt, trimmedQuery) : null),
+    [text, excerpt, trimmedQuery],
   );
-  const hasMath = Boolean(html && text.includes('$'));
+  const html = useMemo(() => (parts ? null : renderQuestionPreviewHtml(excerpt)), [parts, excerpt]);
+  const hasMath = Boolean(html && excerpt.includes('$'));
 
   useEffect(() => {
     if (hasMath) ensureKatexStyles();
@@ -80,41 +116,29 @@ export const QuestionPreviewSnippet: React.FC<QuestionPreviewSnippetProps> = ({
 
   const inlineMathGuardClass = cn(
     '[&_.katex]:[font-size:1em] [&_.katex]:leading-normal [&_.katex-html]:align-baseline',
+    // A label may occupy the whole first line of a narrow list row.
+    excerpt !== text && 'line-clamp-2 whitespace-normal',
     className,
   );
 
-  if (trimmedQuery) {
-    const cleanText = stripPreviewMarkdownBold(text);
-    const parts = cleanText.split(new RegExp(`(${escapeRegExp(trimmedQuery)})`, 'ig'));
-    if (parts.length > 1) {
-      return (
-        <span className={inlineMathGuardClass}>
-          {parts.map((part, i) =>
-            part.toLowerCase() === trimmedQuery.toLowerCase() ? (
-              <mark key={i} className="rounded-[2px] bg-warning/30 px-0 text-inherit">
-                {part}
-              </mark>
-            ) : (
-              <React.Fragment key={i}>{part}</React.Fragment>
-            ),
-          )}
-        </span>
-      );
-    }
-    const fallbackHtml = renderQuestionPreviewHtml(text);
-    if (fallbackHtml) {
-      return (
-        <span
-          className={inlineMathGuardClass}
-          dangerouslySetInnerHTML={{ __html: fallbackHtml }}
-        />
-      );
-    }
-    return <span className={className}>{cleanText}</span>;
+  if (parts) {
+    return (
+      <span className={inlineMathGuardClass}>
+        {parts.map((part, i) =>
+          i % 2 === 1 ? (
+            <mark key={i} className="rounded-[2px] bg-warning/30 px-0 text-inherit">
+              {part}
+            </mark>
+          ) : (
+            <React.Fragment key={i}>{part}</React.Fragment>
+          ),
+        )}
+      </span>
+    );
   }
 
   if (!html) {
-    return <span className={className}>{text}</span>;
+    return <span className={inlineMathGuardClass}>{excerpt}</span>;
   }
 
   return <span className={inlineMathGuardClass} dangerouslySetInnerHTML={{ __html: html }} />;

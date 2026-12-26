@@ -38,7 +38,6 @@ import {
   SelectionInverse,
   ListChecks,
   PencilSimple,
-  Eye,
   Warning,
   Image as ImageIcon,
   Plus,
@@ -59,6 +58,7 @@ import {
 import { QuestionInlineEditor } from './QuestionInlineEditor';
 import { QuestionMaterialView, buildDisplayGroups, type QuestionDisplayGroup } from './QuestionMaterialView';
 import { QuestionStructureManager } from './QuestionStructureManager';
+import { QuestionEntry, QuestionEntryGuide } from './question-bank/QuestionEntry';
 import { QuestionPreviewSnippet } from './question-bank/QuestionPreviewSnippet';
 import { UnifiedDragDropZone } from '@/components/shared/UnifiedDragDropZone';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
@@ -241,8 +241,10 @@ export interface QuestionBankListViewProps {
   questions: Question[];
   stats?: QuestionBankStats;
   onQuestionClick?: (index: number) => void;
-  /** 只读查看答案/解析（行 hover 快捷操作，index 为全量题目下标） */
+  /** 只读查看答案/解析（独立于开练入口，index 为全量题目下标） */
   onViewAnswer?: (index: number) => void;
+  /** 只读预览模式：隐藏计时/保存进度开练提示 */
+  readOnly?: boolean;
   /** 后端筛选回调（如果提供，则使用后端筛选而不是本地过滤） */
   onFilterChange?: (filters: QuestionListFilters) => void;
   /** 是否正在加载（后端筛选时使用） */
@@ -334,19 +336,18 @@ const staggerStyle = (index: number): React.CSSProperties => ({
   animationDelay: `${Math.min(index, 16) * 24}ms`,
 });
 
-/** 行 hover 浮现的快捷操作（收藏 / 查看答案 / 编辑 / 删除二段式确认），桌面 hover 显示、触屏常显 */
+/** 行 hover 浮现的快捷操作（收藏 / 编辑 / 删除二段式确认），桌面 hover 显示、触屏常显 */
 const RowHoverActions: React.FC<{
   question: Question;
   /** true = 网格卡片（更小的按钮尺寸） */
   dense?: boolean;
-  onViewAnswer?: () => void;
   onEdit?: () => void;
   onToggleFavorite?: () => void;
   favoriteLoading?: boolean;
   onDeleteAction?: () => void;
   deleteArmed?: boolean;
   deleteLoading?: boolean;
-}> = ({ question, dense, onViewAnswer, onEdit, onToggleFavorite, favoriteLoading, onDeleteAction, deleteArmed, deleteLoading }) => {
+}> = ({ question, dense, onEdit, onToggleFavorite, favoriteLoading, onDeleteAction, deleteArmed, deleteLoading }) => {
   const { t } = useTranslation(['practice', 'exam_sheet', 'learningHub', 'common']);
   const iconSize = dense ? 12 : 14;
   const buttonClass = cn(
@@ -369,17 +370,6 @@ const RowHoverActions: React.FC<{
           {favoriteLoading
             ? <CircleNotch size={iconSize} className="animate-spin" />
             : <Star size={iconSize} weight={question.isFavorite ? 'fill' : 'regular'} className={question.isFavorite ? 'text-warning' : undefined} />}
-        </DsButton>
-      )}
-      {onViewAnswer && (
-        <DsButton
-          variant="ghost" size="icon" iconOnly
-          onClick={(e) => { e.stopPropagation(); onViewAnswer(); }}
-          className={buttonClass}
-          title={t('learningHub:exam.library.viewAnswer')}
-          aria-label={t('learningHub:exam.library.viewAnswer')}
-        >
-          <Eye size={iconSize} />
         </DsButton>
       )}
       {onEdit && (
@@ -423,7 +413,6 @@ const RowHoverActions: React.FC<{
 };
 
 interface RowActionProps {
-  onViewAnswer?: () => void;
   onEdit?: () => void;
   onToggleFavorite?: () => void;
   favoriteLoading?: boolean;
@@ -455,18 +444,38 @@ function LatestAnswerBadge({ question }: { question: Question }) {
   );
 }
 
-const QuestionGridCard: React.FC<{
+interface QuestionItemProps extends RowActionProps {
   question: Question;
   index: number;
   /** 在筛选结果中的位置（用于 stagger 入场） */
   listIndex: number;
   /** 搜索命中高亮词 */
   highlight?: string;
+  practiceHintId?: string;
   onClick: () => void;
   isEditMode?: boolean;
   isSelected?: boolean;
   onSelect?: (selected: boolean, shiftKey: boolean) => void;
-} & RowActionProps> = ({ question, index, listIndex, highlight, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
+}
+
+function questionActivation({ onClick, isEditMode, isSelected, onSelect }: Pick<
+  QuestionItemProps, 'onClick' | 'isEditMode' | 'isSelected' | 'onSelect'
+>) {
+  const activate = (shiftKey: boolean) => {
+    if (isEditMode) onSelect?.(!isSelected, shiftKey);
+    else onClick();
+  };
+  return {
+    onClick: (event: React.MouseEvent) => activate(event.shiftKey),
+    onKeyDown: (event: React.KeyboardEvent) => {
+      if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+      event.preventDefault();
+      activate(event.shiftKey);
+    },
+  };
+}
+
+const QuestionGridCard: React.FC<QuestionItemProps> = ({ question, index, listIndex, highlight, practiceHintId, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
   const { t } = useTranslation(['practice', 'learningHub']);
   const status = question.status || 'new';
   const typeMeta = getQuestionTypeMeta(question.questionType);
@@ -475,12 +484,12 @@ const QuestionGridCard: React.FC<{
     <div
       role="button"
       tabIndex={0}
+      aria-describedby={practiceHintId}
       data-agent-entity={`exam:${question.id}`}
-      onClick={(e) => { if (isEditMode) { onSelect?.(!isSelected, e.shiftKey); } else { onClick(); } }}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (isEditMode) { onSelect?.(!isSelected, e.shiftKey); } else { onClick(); } } }}
+      {...questionActivation({ onClick, isEditMode, isSelected, onSelect })}
       style={staggerStyle(listIndex)}
       className={cn(
-        'ui-rise-in ui-press group relative flex flex-col p-4 rounded-xl text-left cursor-pointer',
+        'ui-rise-in ui-press group relative flex flex-1 flex-col p-4 rounded-xl text-left cursor-pointer',
         // 长列表渲染优化：视口外卡片跳过渲染（记忆上次尺寸避免滚动条跳动）
         '[content-visibility:auto] [contain-intrinsic-size:auto_150px]',
         'transition-[background-color,border-color,box-shadow,transform] duration-150 motion-reduce:transition-none motion-reduce:animate-none',
@@ -545,18 +554,7 @@ const QuestionGridCard: React.FC<{
   );
 };
 
-const QuestionListRow: React.FC<{
-  question: Question;
-  index: number;
-  /** 在筛选结果中的位置（用于 stagger 入场） */
-  listIndex: number;
-  /** 搜索命中高亮词 */
-  highlight?: string;
-  onClick: () => void;
-  isEditMode?: boolean;
-  isSelected?: boolean;
-  onSelect?: (selected: boolean, shiftKey: boolean) => void;
-} & RowActionProps> = ({ question, index, listIndex, highlight, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
+const QuestionListRow: React.FC<QuestionItemProps> = ({ question, index, listIndex, highlight, practiceHintId, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
   const { t } = useTranslation(['practice', 'learningHub']);
   const typeMeta = getQuestionTypeMeta(question.questionType);
   
@@ -564,15 +562,9 @@ const QuestionListRow: React.FC<{
     <div
       role="button"
       tabIndex={0}
+      aria-describedby={practiceHintId}
       data-agent-entity={`exam:${question.id}`}
-      onClick={(e) => { if (isEditMode) { onSelect?.(!isSelected, e.shiftKey); } else { onClick(); } }}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          if (isEditMode) { onSelect?.(!isSelected, e.shiftKey); } else { onClick(); }
-        }
-      }}
+      {...questionActivation({ onClick, isEditMode, isSelected, onSelect })}
       style={staggerStyle(listIndex)}
       className={cn(
         'ui-rise-in group flex w-full min-w-0 cursor-pointer items-center justify-start gap-2 @[460px]/qbank-list:gap-3.5 rounded-lg px-2.5 @[460px]/qbank-list:px-3 py-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:animate-none',
@@ -624,15 +616,13 @@ const QuestionListRow: React.FC<{
           />
         )}
         <LatestAnswerBadge question={question} />
-        {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（窄容器隐藏行内 4 按钮，避免挤占题干可读宽度） */}
+        {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（窄容器隐藏次要按钮，避免挤占题干可读宽度） */}
         {!isEditMode && (
           <div className="hidden @[500px]/qbank-list:contents">
             <RowHoverActions question={question} onEdit={onEdit} {...actionProps} />
           </div>
         )}
       </div>
-      
-      <CaretRight size={14} className="text-muted-foreground/0 group-hover:text-muted-foreground/50 transition-colors flex-shrink-0" />
     </div>
   );
 };
@@ -666,6 +656,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   stats,
   onQuestionClick,
   onViewAnswer,
+  readOnly = false,
   onFilterChange,
   isLoading = false,
   onDelete,
@@ -1264,6 +1255,10 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   }, [requestInlineEditorDiscard, viewType]);
   
   const practiceFiltered = !!onStartGroupPractice && filteredQuestions.length < questions.length;
+  const entryHintId = React.useId();
+  const practiceHintId = !isEditMode && !readOnly && onViewAnswer && (onQuestionClick || practiceFiltered)
+    ? entryHintId : undefined;
+  const QuestionItem = viewType === 'grid' ? QuestionGridCard : QuestionListRow;
   const handleQuestionClick = useCallback((index: number) => {
     // ★ 边界修复：筛选结果为空（或索引越界）时「开始做题」不再抛 TypeError
     const target = paginatedQuestions[index];
@@ -2393,81 +2388,58 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               </DsButton>
             )}
           </div>
-        ) : viewType === 'grid' ? (
-          // key=viewType：切换视图时整体重挂载，触发 stagger 淡入形成平滑过渡
-          <div key="grid" className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,220px),1fr))] gap-2">
-            {paginatedQuestions.map((q, idx) => (
-              <React.Fragment key={q.id}>
-                {displayGroupByStartIndex.get(idx) && (
-                  <div className="col-span-full">
-                    {renderGroupHeader(displayGroupByStartIndex.get(idx)!, idx)}
-                  </div>
-                )}
-                <QuestionGridCard
-                  question={q}
-                  index={questionIndexMap.get(q.id) ?? 0}
-                  listIndex={idx}
-                  highlight={debouncedSearch}
-                  onClick={() => handleQuestionClick(idx)}
-                  onViewAnswer={onViewAnswer ? () => onViewAnswer(questionIndexMap.get(q.id) ?? idx) : undefined}
-                  onEdit={onUpdateQuestion ? () => handleEditQuestion(q) : undefined}
-                  onToggleFavorite={onToggleFavorite ? () => void handleRowToggleFavorite(q.id) : undefined}
-                  favoriteLoading={rowActionLoading === `favorite:${q.id}`}
-                  onDeleteAction={onDelete ? () => void handleRowDeleteAction(q.id) : undefined}
-                  deleteArmed={armedDeleteId === q.id}
-                  deleteLoading={rowActionLoading === `delete:${q.id}`}
-                  isEditMode={isEditMode}
-                  isSelected={selectedIds.has(q.id)}
-                  onSelect={(selected, shiftKey) => toggleSelect(q.id, selected, shiftKey, idx)}
-/>
-                {expandedEditId === q.id && (
-                  <div className="col-span-full ui-rise-in">
-                    <QuestionInlineEditor
-                      question={q}
-                      onSave={handleSaveQuestion}
-                      onCancel={closeInlineEditor}
-                      onDirtyChange={setInlineEditorDirty}
-/>
-                  </div>
-                )}
-              </React.Fragment>
-            ))}
-          </div>
         ) : (
-          <div key="list" className="@container/qbank-list space-y-0.5">
-            {paginatedQuestions.map((q, idx) => (
-              <React.Fragment key={q.id}>
-                {displayGroupByStartIndex.get(idx) && renderGroupHeader(displayGroupByStartIndex.get(idx)!, idx)}
-                <QuestionListRow
-                  question={q}
-                  index={questionIndexMap.get(q.id) ?? 0}
-                  listIndex={idx}
-                  highlight={debouncedSearch}
-                  onClick={() => handleQuestionClick(idx)}
-                  onViewAnswer={onViewAnswer ? () => onViewAnswer(questionIndexMap.get(q.id) ?? idx) : undefined}
-                  onEdit={onUpdateQuestion ? () => handleEditQuestion(q) : undefined}
-                  onToggleFavorite={onToggleFavorite ? () => void handleRowToggleFavorite(q.id) : undefined}
-                  favoriteLoading={rowActionLoading === `favorite:${q.id}`}
-                  onDeleteAction={onDelete ? () => void handleRowDeleteAction(q.id) : undefined}
-                  deleteArmed={armedDeleteId === q.id}
-                  deleteLoading={rowActionLoading === `delete:${q.id}`}
-                  isEditMode={isEditMode}
-                  isSelected={selectedIds.has(q.id)}
-                  onSelect={(selected, shiftKey) => toggleSelect(q.id, selected, shiftKey, idx)}
-/>
-                {expandedEditId === q.id && (
-                  <div className="ui-rise-in">
-                    <QuestionInlineEditor
-                      question={q}
-                      onSave={handleSaveQuestion}
-                      onCancel={closeInlineEditor}
-                      onDirtyChange={setInlineEditorDirty}
-/>
-                  </div>
-                )}
-              </React.Fragment>
-            ))}
-          </div>
+          <>
+            {practiceHintId && (
+              <QuestionEntryGuide id={practiceHintId} count={filteredQuestions.length} filtered={practiceFiltered} />
+            )}
+            <div key={viewType} className={viewType === 'grid'
+              ? 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,220px),1fr))] gap-2'
+              : '@container/qbank-list space-y-0.5'}
+            >
+              {paginatedQuestions.map((q, idx) => {
+                const group = displayGroupByStartIndex.get(idx);
+                const originalIndex = questionIndexMap.get(q.id) ?? idx;
+                return (
+                  <React.Fragment key={q.id}>
+                    {group && <div className="col-span-full">{renderGroupHeader(group, idx)}</div>}
+                    <QuestionEntry
+                      layout={viewType}
+                      onViewAnswer={!isEditMode && onViewAnswer ? () => onViewAnswer(originalIndex) : undefined}
+                    >
+                      <QuestionItem
+                        question={q}
+                        index={originalIndex}
+                        listIndex={idx}
+                        highlight={debouncedSearch}
+                        practiceHintId={practiceHintId}
+                        onClick={() => handleQuestionClick(idx)}
+                        onEdit={onUpdateQuestion ? () => handleEditQuestion(q) : undefined}
+                        onToggleFavorite={onToggleFavorite ? () => void handleRowToggleFavorite(q.id) : undefined}
+                        favoriteLoading={rowActionLoading === `favorite:${q.id}`}
+                        onDeleteAction={onDelete ? () => void handleRowDeleteAction(q.id) : undefined}
+                        deleteArmed={armedDeleteId === q.id}
+                        deleteLoading={rowActionLoading === `delete:${q.id}`}
+                        isEditMode={isEditMode}
+                        isSelected={selectedIds.has(q.id)}
+                        onSelect={(selected, shiftKey) => toggleSelect(q.id, selected, shiftKey, idx)}
+                      />
+                    </QuestionEntry>
+                    {expandedEditId === q.id && (
+                      <div className="col-span-full ui-rise-in">
+                        <QuestionInlineEditor
+                          question={q}
+                          onSave={handleSaveQuestion}
+                          onCancel={closeInlineEditor}
+                          onDirtyChange={setInlineEditorDirty}
+                        />
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </>
         )}
       </ScrollArea>
 

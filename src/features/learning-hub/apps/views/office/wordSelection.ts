@@ -17,6 +17,7 @@ function mathTex(node: Element): string | undefined {
     // TeX ignores bare spaces in math mode, turning the Word text “1 2” into 12.
     return value.replaceAll(' ', '\\text{ }').replaceAll('μ', '\\mu ').replaceAll('\u2009', '\\,');
   }
+  if (['mover', 'munder', 'munderover'].includes(node.localName)) return stackedMathTex(node);
   const parts: string[] = [];
   for (const child of Array.from(node.children)) {
     const tex = mathTex(child);
@@ -39,6 +40,34 @@ function mathTex(node: Element): string | undefined {
     case 'msubsup': return parts.length === 3 ? scriptBase + '_{' + second + '}^{' + third + '}' : undefined;
     default: return;
   }
+}
+
+// Word uses stacked MathML both for bars and for operator limits. Preserve
+// their roles only when the viewer produced an unambiguous operator node.
+function stackedMathTex(node: Element): string | undefined {
+  const kind = node.localName;
+  const both = kind === 'munderover';
+  if (node.children.length !== (both ? 3 : 2)) return;
+  const [base, script, upper] = Array.from(node.children);
+  const operator = (part: Element) => part.namespaceURI === MATHML && part.localName === 'mo'
+    && !part.hasAttribute('data-office-unsupported') && !part.children.length ? part.textContent : null;
+
+  if (!both && operator(script) === '¯') {
+    const body = mathTex(base);
+    if (!body) return;
+    return (kind === 'mover' ? '\\overline{' : '\\underline{') + body + '}';
+  }
+
+  const symbol = operator(base);
+  if (symbol !== '∑' && symbol !== '∫') return;
+  const command = symbol === '∑' ? '\\sum\\limits' : '\\int\\limits';
+  const limit = mathTex(script);
+  if (!limit) return;
+  if (kind === 'mover') return command + '^{' + limit + '}';
+  const lower = command + '_{' + limit + '}';
+  if (!both) return lower;
+  const top = mathTex(upper);
+  return top ? lower + '^{' + top + '}' : undefined;
 }
 
 function parentElement(node: Node) {

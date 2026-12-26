@@ -127,6 +127,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   // 2026-01 改造：使用 useQuestionBankSession Hook 管理题目状态
   const [immediatePractice, setImmediatePractice] = useState<ImmediatePractice | null>(null);
   const {
+    examUpdate,
     practiceSessionOwner,
     questionMap: reviewQuestionMap,
     questions,
@@ -594,7 +595,12 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     requestDraftNavigation(proceed)
   ), [requestDraftNavigation]);
 
-  const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
+  // Both timestamps come from the same exam row. An older detail response can arrive after a rename.
+  const summary = sessionDetail?.summary;
+  const examName = examUpdate && examUpdate.updatedAt >= (Date.parse(summary?.updated_at ?? '') || 0)
+    ? examUpdate.name
+    : summary?.exam_name;
+  const examTitle = examName?.trim() || node.name?.trim();
   const startDrill = useCallback((mode: PracticeMode, tag?: string, saved?: PracticeDraft) => {
     let ids = saved?.questions.map(q => q.id);
     if (!ids) {
@@ -1805,7 +1811,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               /* CSV 导入 — 内嵌整页流程（非模态） */
               <CsvImportPanel
                 examId={sessionId}
-                examName={sessionDetail?.summary?.exam_name || node.name}
+                examName={examName || node.name}
                 onClose={() => switchViewMode('list')}
                 onImportComplete={handleImportComplete}
                 onImportingChange={(importing) => { csvImportingRef.current = importing; }}
@@ -1813,7 +1819,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
             ) : viewMode === 'upload' && !readOnly ? (
               <ExamSheetUploader
                 sessionId={sessionId}
-                sessionName={sessionDetail?.summary?.exam_name || node.name}
+                sessionName={examName || node.name}
                 initialFiles={pendingUploadFiles}
                 initialDraft={resumedImportDraft}
                 onInitialFilesConsumed={() => setPendingUploadFiles(null)}
@@ -1932,7 +1938,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               if (!nextOpen) setAiGenerationTarget(null);
             }}
             examId={sessionId}
-            examName={sessionDetail?.summary?.exam_name || node.name}
+            examName={examName || node.name}
             onImportComplete={handleListChanged}
             availableTags={availableTagsForAiGeneration}
             initialTaskId={aiGenerationTarget?.taskId ?? null}
@@ -1947,7 +1953,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
           open={showExportDialog}
           onOpenChange={setShowExportDialog}
           questions={questions}
-          examName={sessionDetail?.summary?.exam_name || node.name}
+          examName={examName || node.name}
           examId={sessionId}
           inline={isSmallContainer}
           isActive={isActive}

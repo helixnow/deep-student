@@ -745,7 +745,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       mediaTitle: interop.mediaTitle,
     });
     const basePayload = buildMediaExcerptPayload({ text, anchor, mediaTitle: interop.mediaTitle });
-    return enrichMediaExcerptWithKeyframe(basePayload, interop.getVideoElement?.());
+    return enrichMediaExcerptWithKeyframe(basePayload, interop.getVideoElement?.(), { cues });
   }, [interop]);
 
   const emitAutoExcerpt = useCallback((cues: readonly TranscriptSegment[], text: string) => {

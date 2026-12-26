@@ -60,6 +60,62 @@ describe('QuestionBankListView group materials', () => {
     expect(onStartGroupPractice).toHaveBeenLastCalledWith(['q_1', 'q_2', 'q_3']);
   });
 
+  it.each(['列表视图', '卡片视图'])('keeps answer browsing independent of row activation in %s', (layout) => {
+    const onViewAnswer = vi.fn();
+    const onQuestionClick = vi.fn();
+    const onStartGroupPractice = vi.fn();
+    const questions = [question('q_1', 0), question('q_2', 1), question('q_3', 2)];
+    questions[0]!.difficulty = 'medium';
+    render(<QuestionBankListView
+      questions={questions}
+      onViewAnswer={onViewAnswer}
+      onQuestionClick={onQuestionClick}
+      onStartGroupPractice={onStartGroupPractice}
+    />);
+    fireEvent.click(screen.getByRole('button', { name: layout }));
+    const answer = screen.getAllByRole('button', { name: '查看答案' })[2]!;
+    expect(answer.closest('[data-agent-entity]')).toBeNull();
+    expect(screen.getByText(/点题干练习全部 3 题/)).toHaveTextContent('计时并保存进度');
+    fireEvent.keyDown(answer, { key: 'Enter' });
+    fireEvent.click(answer);
+    expect(onViewAnswer).toHaveBeenCalledWith(2);
+    expect(onQuestionClick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '简' }));
+    expect(screen.getByText(/点题干练习筛选的 2 题/)).toBeVisible();
+    fireEvent.click(screen.getAllByRole('button', { name: '查看答案' })[1]!);
+    expect(onViewAnswer).toHaveBeenNthCalledWith(2, 2);
+    expect(onStartGroupPractice).not.toHaveBeenCalled();
+    expect(onQuestionClick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('子题 3'));
+    expect(onStartGroupPractice).toHaveBeenCalledExactlyOnceWith(['q_2', 'q_3'], 'q_3');
+    expect(onViewAnswer).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps keyboard practice and batch selection separate from browsing', () => {
+    const onQuestionClick = vi.fn();
+    const onViewAnswer = vi.fn();
+    render(<QuestionBankListView
+      questions={[question('q_1', 0), question('q_2', 1)]}
+      onQuestionClick={onQuestionClick}
+      onViewAnswer={onViewAnswer}
+      onToggleFavorite={vi.fn()}
+      onResetProgress={vi.fn()}
+    />);
+    fireEvent.click(screen.getByRole('button', { name: '卡片视图' }));
+    const entry = screen.getByText('子题 2').closest('[data-agent-entity]')!;
+    expect(entry).toHaveAccessibleDescription(/计时并保存进度/);
+    fireEvent.keyDown(entry.querySelector('button')!, { key: 'Enter' });
+    expect(onQuestionClick).not.toHaveBeenCalled();
+    fireEvent.keyDown(entry, { key: ' ' });
+    expect(onQuestionClick).toHaveBeenCalledExactlyOnceWith(1);
+    fireEvent.click(screen.getByRole('button', { name: '管理' }));
+    expect(screen.queryByRole('button', { name: '查看答案' })).toBeNull();
+    expect(screen.queryByText(/计时并保存进度/)).toBeNull();
+    fireEvent.click(screen.getByText('子题 1'));
+    expect(onQuestionClick).toHaveBeenCalledTimes(1);
+    expect(onViewAnswer).not.toHaveBeenCalled();
+  });
+
   it('shows the current partial verdict rather than an incorrect or historical correct badge', () => {
     render(<QuestionBankListView questions={[{
       ...question('q_partial', 0), attemptCount: 2, correctCount: 1, isCorrect: false, lastPracticeStatus: 'partial',
