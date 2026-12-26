@@ -34,35 +34,39 @@ function isEventStream(response: Response): boolean {
 export async function readCodexResponseBodyLimited(
   response: Response, limit: number, context: string, logger?: PluginLogger,
 ): Promise<Uint8Array> {
-  const declared = response.headers.get('content-length');
-  if (declared !== null) {
-    const length = Number(declared);
-    if (Number.isFinite(length) && length > limit) {
+  const readFailure = () => AppError.llm(`读取 OpenAI Codex ${context}失败`);
+  // Releasing a reader does not make a consumed response reusable.
+  if (response.bodyUsed || response.body?.locked) throw readFailure();
+  const reader = response.body?.getReader();
+  const checkSize = (size: number): void => {
+    if (size > limit) {
+      void reader?.cancel().catch(() => undefined);
       throw AppError.llm(`OpenAI Codex ${context}超过大小限制`);
     }
-  }
-  if (response.body === null) return new Uint8Array();
-  const reader = response.body.getReader();
+  };
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    let next: ReadableStreamReadResult<Uint8Array>;
-    try {
-      next = await reader.read();
-    } catch (error) {
-      logger?.warn(
-        `[OpenAI Codex OAuth] failed to read ${context}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      throw AppError.llm(`读取 OpenAI Codex ${context}失败`);
+  try {
+    const declared = Number(response.headers.get('content-length'));
+    if (Number.isFinite(declared)) checkSize(declared);
+    if (!reader) return new Uint8Array();
+    for (;;) {
+      let next: ReadableStreamReadResult<Uint8Array>;
+      try {
+        next = await reader.read();
+      } catch (error) {
+        logger?.warn(
+          `[OpenAI Codex OAuth] failed to read ${context}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        throw readFailure();
+      }
+      if (next.done) break;
+      total += next.value.byteLength;
+      checkSize(total);
+      chunks.push(next.value);
     }
-    if (next.done) break;
-    const value = next.value;
-    total += value.byteLength;
-    if (total > limit) {
-      void reader.cancel().catch(() => undefined);
-      throw AppError.llm(`OpenAI Codex ${context}超过大小限制`);
-    }
-    chunks.push(value);
+  } finally {
+    reader?.releaseLock();
   }
   const body = new Uint8Array(total);
   let offset = 0;
