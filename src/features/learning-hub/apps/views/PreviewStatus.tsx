@@ -165,6 +165,7 @@ export const PreviewStatus: React.FC<PreviewStatusProps> = ({
           {actions.map((action) => (
             <DsButton
               key={action.id}
+              data-preview-action={action.id}
               variant={action.variant ?? (action.id === 'retry' ? 'ghost' : 'default')}
               size="sm"
               onClick={action.onClick}
