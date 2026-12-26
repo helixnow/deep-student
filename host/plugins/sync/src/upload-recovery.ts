@@ -273,7 +273,8 @@ async function closeUnusedSequence(
 /** Confirm interrupted publications before applying peer edits. Leaving a
  * fully published change in the local outbox would manufacture a conflict. */
 export async function resumeRecordUpload(
-  storage: CloudStorage, rows: readonly EngineChange[], options: SyncPassOptions & { uploadOnly?: boolean }, publishedThrough?: bigint,
+  storage: CloudStorage, rows: readonly EngineChange[], options: SyncPassOptions & { uploadOnly?: boolean },
+  observe?: (latestReceipt: bigint) => Promise<bigint>,
 ) {
   const { deviceId, localStorage: local } = options;
   const receipts = uploadReceiptStore(local, deviceId);
@@ -282,8 +283,10 @@ export async function resumeRecordUpload(
 
   const instance = await readRemoteInstanceId(storage);
   const saved = checkedIntents(receipts, deviceId, instance);
-  // A download cannot finish a partially published batch or retry a PUT.
-  if (publishedThrough !== undefined && saved.some(({ seq }) => seq > publishedThrough)) return { recovery, rows };
+  // A pull can verify the observed prefix even when the final PUT failed.
+  const through = await observe?.(saved.reduce((last, { seq }) => seq > last ? seq : last, 0n));
+  const covered = through === undefined ? saved : saved.filter(({ seq }) => seq <= through);
+  if (!covered.length) return { recovery, rows };
   if (!instance) cannotResume('无法识别原云目录');
   recovery.instanceId = await ensureRemoteInstanceId(storage, options, options.openState, instance);
   const state = options.openState();
@@ -297,10 +300,10 @@ export async function resumeRecordUpload(
   const confirmed = new Set<string>();
   const publishedKeys = new Set<string>();
   const reviewClocks = new Map<string, DbJson>();
-  for (const { intent, seq, raw } of saved) {
+  for (const { intent, seq, raw } of covered) {
     options.assertLeaseHealthy?.();
     const remote = await storage.getBounded(intent.key, Math.max(intent.size, intent.empty?.size ?? 0));
-    if (publishedThrough === undefined && remote === null && !keys.has(seq) && state.publishedMaxSeq(instance, deviceId) < seq
+    if (!observe && remote === null && !keys.has(seq) && state.publishedMaxSeq(instance, deviceId) < seq
       && !recovery.retry && await storage.stat(intent.key) === null) {
       // There can only be one interrupted PUT at the tail. It must be
       // reconstructed under its original key, never rebased onto a new HLC.
@@ -326,7 +329,9 @@ export async function resumeRecordUpload(
       && payload.changes.every((row, index) => row.database_name === 'vfs' && row.change_log_id != null
         && sourceDigest(row) === intent.source[index])
       && new Set(payload.changes.map(uploadLogKey)).size === payload.changes.length;
-    receipts.verified(raw, payload.changes, exactSources);
+    // Keep the original receipts until the whole batch is covered. Earlier
+    // shards carry clock inputs needed to replay the tail after a restart.
+    if (covered.length === saved.length) receipts.verified(raw, payload.changes, exactSources);
     rememberNextInserts(recovery, intent);
     if (empty) continue;
     const names = [...new Set(payload.changes.map(row => row.database_name ?? 'vfs'))];

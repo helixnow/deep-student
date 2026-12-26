@@ -7,7 +7,6 @@ import { join } from '../../../../platform/util/path.ts';
 import { syncGovernance } from '../../../backup/api.ts';
 import {
   acquireSyncTargetLease,
-  deviceIdShortHash,
   providerKey,
   type AcquireLeaseOptions,
   type CloudStorage,
@@ -46,7 +45,7 @@ import {
 import type { SyncExecutionResult } from '../execute-download.ts';
 import { fs } from '../local-runtime.ts';
 import { checkedUploadManifests } from '../manifest-upload.ts';
-import { deviceManifestKey } from '../remote-manifest.ts';
+import { observedUploadLimit } from './observed-uploads.ts';
 import { hasUploadReceipts, resumeRecordUpload } from '../upload-recovery.ts';
 import type { MergeStrategy, SyncManifest } from '../merge.ts';
 import { assertSupplementTarget, confirmedMissingRecords, takeSupplementPreview } from '../missing-records.ts';
@@ -253,26 +252,6 @@ async function applyWithReviewConflicts(
   return { ...applied, total_conflicts: applied.total_conflicts + conflicts };
 }
 
-/** A peer can consume a verified shard before its writer publishes a
- * manifest. The cursor only permits recovery to recheck the original
- * shard and local receipt. It never acknowledges a journal entry itself. */
-function observedUploadSequence(manifests: ReadonlyMap<string, SyncManifest>, deviceId: string): bigint | null {
-  const own = manifests.get(deviceManifestKey(deviceId));
-  if (own && (own.device_id !== deviceId || own.status !== 'Complete' || own.superseded_by != null)) return null;
-  let observed = BigInt(own?.published_max_seq ?? 0);
-  const ids = [deviceId, deviceIdShortHash(deviceId)];
-  for (const [key, peer] of manifests) {
-    if (!peer.device_id || peer.device_id === deviceId || peer.status !== 'Complete'
-        || peer.superseded_by != null || key !== deviceManifestKey(peer.device_id)) continue;
-    for (const id of ids) {
-      if (!Object.hasOwn(peer.cursors, id)) continue;
-      const seq = BigInt(peer.cursors[id]!);
-      if (seq > observed) observed = seq;
-    }
-  }
-  return observed;
-}
-
 /** Called only while the target lease is held. Initializing an empty record
  * repository is a distinct foreground action, never inferred from a reset
  * baseline or the absence of locally pending changes. */
@@ -281,7 +260,7 @@ async function collectOutgoing(
   direction: FileSyncDirection, initialize: boolean, checkTarget: () => void,
   retirements: PendingRetirement[], heldKeys: Set<string>,
 ) {
-  let manifests;
+  let manifests: Map<string, SyncManifest>;
   try { manifests = await checkedUploadManifests(storage, local, options); }
   catch (error) { throw new Error(`同步 schema 预检失败: ${message(error)}`); }
   const plan = direction === 'Download' ? { retirements } : { retirements, heldKeys };
@@ -291,22 +270,14 @@ async function collectOutgoing(
   }
   if (direction === 'Download') {
     if (!pending.length || !hasUploadReceipts(options.localStorage, options.deviceId)) return pending;
-    // LIST can briefly omit the peer that consumed this shard. Recheck
-    // once if the first inventory did not cover all outstanding receipts.
-    let checked = 0n;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt) manifests = await checkedUploadManifests(storage, local, options);
-      const observed = observedUploadSequence(manifests, options.deviceId);
-      if (observed === null) return pending;
-      if (observed <= checked) continue;
-      checked = observed;
+    const { recovery, rows } = await resumeRecordUpload(storage, pending, options, async latest => {
+      const through = await observedUploadLimit(options.deviceId, latest, manifests,
+        () => checkedUploadManifests(storage, local, options));
       checkTarget();
-      const resumed = await resumeRecordUpload(storage, pending, options, observed);
-      if (!resumed.recovery.instanceId) continue;
-      resumed.recovery.receipts.finish();
-      return resumed.rows;
-    }
-    return pending;
+      return through;
+    });
+    recovery.receipts.finish();
+    return rows;
   }
   if (initialize || await inspectRecordRoot(storage, options, manifests) === 'empty') {
     const excludedPending: EngineChange[] = [];
