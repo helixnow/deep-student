@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrepeEditorApi } from '@/components/crepe/types';
+import { getNoteEditorsInWindow, type NotePaneAccess } from '../noteEditorRegistry';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import {
   __resetContentDirtyRegistry,
@@ -96,6 +97,97 @@ describe('shared content & notes registries', () => {
     unregisterNoteEditor('note_shared_1', mockEditor);
     expect(getNoteEditor('note_shared_1')).toBeUndefined();
     unsub();
+  });
+
+  it.each(['main', 'mirror'])('keeps the other live draft when the %s editor closes first', (first) => {
+    const id = 'note_split';
+    const main = { getMarkdown: () => 'main draft' } as CrepeEditorApi;
+    const mirror = { getMarkdown: () => 'mirror draft' } as CrepeEditorApi;
+    const other = { getMarkdown: () => 'other window' } as CrepeEditorApi;
+    const ready = vi.fn();
+    const unsubscribe = subscribeNoteEditorReady(id, ready, 'workspace');
+    try {
+      registerNoteEditor(id, other, 'other');
+      expect(ready).not.toHaveBeenCalled();
+      // The content view and the editor host publish the same API.
+      for (const editor of [main, mirror]) {
+        registerNoteEditor(id, editor, 'workspace');
+        registerNoteEditor(id, editor, 'workspace');
+      }
+      expect(ready).toHaveBeenCalledExactlyOnceWith(main);
+      expect(getNoteEditor(id, 'workspace')).toBe(mirror);
+      const [closing, survivor] = first === 'main' ? [main, mirror] : [mirror, main];
+      unregisterNoteEditor(id, closing, 'workspace');
+      unregisterNoteEditor(id, closing, 'workspace');
+      expect(getNoteEditor(id, 'workspace')).toBe(survivor);
+      const current = vi.fn();
+      subscribeNoteEditorReady(id, current, 'workspace')();
+      expect(current).toHaveBeenCalledExactlyOnceWith(survivor);
+      unregisterNoteEditor(id, survivor, 'workspace');
+      expect(getNoteEditor(id, 'workspace')).toBeUndefined();
+      expect(getNoteEditor(id, 'other')).toBe(other);
+    } finally {
+      unsubscribe();
+      unregisterNoteEditor(id);
+    }
+  });
+
+  it('ignores late cleanup from a replaced editor and preserves the unscoped fallback', () => {
+    const id = 'note_replaced';
+    const legacy = { getMarkdown: () => 'legacy' } as CrepeEditorApi;
+    const previous = { getMarkdown: () => 'previous' } as CrepeEditorApi;
+    const current = { getMarkdown: () => 'current' } as CrepeEditorApi;
+    try {
+      registerNoteEditor(id, legacy);
+      registerNoteEditor(id, previous, 'workspace');
+      registerNoteEditor(id, current, 'workspace');
+      unregisterNoteEditor(id, previous, 'workspace');
+      expect(getNoteEditor(id, 'workspace')).toBe(current);
+      unregisterNoteEditor(id, current, 'workspace');
+      expect(getNoteEditor(id, 'workspace')).toBe(legacy);
+      unregisterNoteEditor(id, legacy);
+      expect(getNoteEditor(id)).toBeUndefined();
+    } finally {
+      unregisterNoteEditor(id);
+    }
+  });
+
+  it('takes an exact-window snapshot for pane actions without borrowing a legacy or remote editor', () => {
+    const id = 'note_windows';
+    const legacy = { getMarkdown: () => 'legacy' } as CrepeEditorApi;
+    let pane: 'main' | 'right' = 'main';
+    const notePane: NotePaneAccess = {
+      pane: () => pane, dirty: () => false, revision: () => '1', save: async current => current(),
+    };
+    const main = Object.assign({ getMarkdown: () => 'main' } as CrepeEditorApi, { notePane });
+    const right = { getMarkdown: () => 'right' } as CrepeEditorApi;
+    const other = { getMarkdown: () => 'other' } as CrepeEditorApi;
+    try {
+      registerNoteEditor(id, legacy);
+      registerNoteEditor(id, other, 'other');
+      registerNoteEditor(id, main, 'workspace');
+      registerNoteEditor(id, right, 'workspace');
+      unregisterNoteEditor(id, right, 'workspace');
+      expect(getNoteEditor(id, 'workspace')).toBe(main);
+      registerNoteEditor(id, right, 'workspace');
+      registerNoteEditor(id, main, 'workspace');
+      const snapshot = getNoteEditorsInWindow(id, 'workspace');
+      expect(snapshot).toEqual([right, main]);
+      expect(snapshot[0].notePane).toBeUndefined();
+      expect(snapshot[1]).toBe(main);
+      expect(snapshot[1].notePane?.pane()).toBe('main');
+      pane = 'right';
+      expect(snapshot[1].notePane?.pane()).toBe('right');
+      unregisterNoteEditor(id, main, 'workspace');
+      expect(snapshot).toEqual([right, main]);
+      expect(getNoteEditorsInWindow(id, 'workspace')).toEqual([right]);
+      unregisterNoteEditor(id, right, 'workspace');
+      expect(getNoteEditorsInWindow(id, 'workspace')).toEqual([]);
+      expect(getNoteEditorsInWindow(id, 'other')).toEqual([other]);
+      expect(getNoteEditor(id, 'workspace')).toBe(legacy);
+    } finally {
+      unregisterNoteEditor(id);
+    }
   });
 
   it('enforces 80ms post-compositionend guard window accurately', () => {

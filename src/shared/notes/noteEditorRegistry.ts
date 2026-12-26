@@ -24,7 +24,9 @@ export function registerNoteEditor(
   windowId?: string,
 ): void {
   const current = editors.get(resourceId) ?? [];
-  const next = current.filter((entry) => entry.windowId !== windowId && entry.api !== api);
+  // The host and the content view register the same API. A split pane in
+  // that window owns a different API and stays live until its own cleanup.
+  const next = current.filter((entry) => entry.api !== api);
   next.push({ api, windowId });
   editors.set(resourceId, next);
   const listeners = editorReadyListeners.get(resourceId);
@@ -52,6 +54,22 @@ export function unregisterNoteEditor(
   });
   if (next.length > 0) editors.set(resourceId, next);
   else editors.delete(resourceId);
+}
+
+/** Optional on a live note host. The same editor can move between panes. */
+export interface NotePaneAccess {
+  pane(): 'main' | 'right' | undefined;
+  dirty(): boolean;
+  revision(): string;
+  save(stillCurrent: () => boolean): Promise<boolean>;
+}
+
+/** Pane actions require an exact window. Never borrow an unscoped editor. */
+export function getNoteEditorsInWindow(
+  resourceId: string,
+  windowId: string,
+): readonly (CrepeEditorApi & { readonly notePane?: NotePaneAccess })[] {
+  return (editors.get(resourceId) ?? []).filter(entry => entry.windowId === windowId).map(entry => entry.api);
 }
 
 export function getNoteEditor(resourceId: string, windowId?: string): CrepeEditorApi | undefined {
