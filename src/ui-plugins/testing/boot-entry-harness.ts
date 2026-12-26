@@ -5,7 +5,9 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { lazy } from 'react';
 import { ImagePreviewContext } from '../../dstu/editors/imagePreviewContext';
-import { UiKernel } from '../../ui-kernel/kernel';
+import type { UiKernel } from '../../ui-kernel/kernel';
+import { createHostUiKernel } from '../../ui-kernel/bootstrap';
+import * as appKernel from '../../ui-kernel/app-kernel';
 import { installOfficialUiPlugins } from '../official/install';
 
 export interface BootCase {
@@ -151,14 +153,15 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
   }).outputText;
   const requireModule = (id: string) => {
-    if (/\/ui-kernel\/bootstrap$/.test(id)) {
+    if (id === './app/createAppUiKernel') {
       // Execute the real production assembly with inert registry/IPC boundaries.
       const exports: any = {};
-      const bootstrap = ts.transpileModule(fs.readFileSync(path.resolve('src/ui-kernel/bootstrap.ts'), 'utf8'), {
+      const bootstrap = ts.transpileModule(fs.readFileSync(path.resolve('src/app/createAppUiKernel.ts'), 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
       }).outputText;
       const dependencies: Record<string, any> = {
-        './kernel': { UiKernel },
+        '../ui-kernel/bootstrap': { createHostUiKernel },
+        '../ui-kernel/app-kernel': appKernel,
         '../ui-plugins/official/install': { installOfficialUiPlugins },
         '../i18n': { default: i18n },
         '../command-palette/registry/commandRegistry': { commandRegistry: { register: () => () => {}, getById: () => undefined } },
@@ -168,9 +171,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
           modeRegistry: { register: () => () => {} },
         },
         '../features/workbench/core/appRegistry': { appRegistry: { get: () => undefined } },
-        '@tauri-apps/api/core': modules['@tauri-apps/api/core'],
-        '@/events/registry': { dispatchTypedEvent() {} },
-        '../app/pluginWorkshop': {},
+        './pluginWorkshop': {},
         '../features/plugin-manager/production': {},
       };
       vm.runInNewContext(bootstrap, { exports, require: (key: string) => dependencies[key] ?? {} });

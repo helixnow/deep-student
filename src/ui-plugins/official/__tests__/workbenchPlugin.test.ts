@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => null), conver
 import { CHAT_APP_TYPE_ID } from '@/features/workbench/apps/chat/register';
 import { appRegistry } from '@/features/workbench/core/appRegistry';
 import { workbenchAppContributions } from '@/features/workbench/core/appContributions';
-import { createAppUiKernel } from '@/ui-kernel/bootstrap';
+import { createAppUiKernel } from '@/app/createAppUiKernel';
 import { defineUiPlugin, type UiKernel } from '@/ui-kernel/kernel';
 import { createLazyContributionPoint } from '@/ui-kernel/lazy';
 

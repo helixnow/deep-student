@@ -373,7 +373,7 @@ const IS_LIGHTWEIGHT_WINDOW = IS_POMODORO_MINI_WINDOW || IS_QUICK_ASSISTANT_WIND
 let uiKernelPromise: Promise<UiKernel> | undefined;
 const getUiKernel = () => {
   if (!uiKernelPromise) {
-    uiKernelPromise = import('./ui-kernel/bootstrap').then(({ createAppUiKernel }) => createAppUiKernel());
+    uiKernelPromise = import('./app/createAppUiKernel').then(({ createAppUiKernel }) => createAppUiKernel());
     registerCleanup(() => {
       void uiKernelPromise.then((kernel) => kernel.dispose()).catch((error) => console.warn('[ui-plugins] cleanup failed', error));
     });

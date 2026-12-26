@@ -40,11 +40,11 @@ const nm = (pkg: string) => `/app/node_modules/${pkg}/index.js`;
  * (vendor-i18n) both import void-elements, a package without a vendor group (W18 r2: white demo shell).
  */
 const kernelGraph: Record<string, string> = {
-  '/app/src/main.tsx': `import { createElement } from '${nm('react')}'; createElement(); import('/app/src/ui-kernel/bootstrap.ts'); import('/app/src/pages/Lazy.tsx');`,
+  '/app/src/main.tsx': `import { createElement } from '${nm('react')}'; createElement(); import('/app/src/app/createAppUiKernel.ts'); import('/app/src/pages/Lazy.tsx');`,
   [nm('react')]: `export const createElement = () => 'react';`,
   [nm('react-i18next')]: `import voids from '${nm('void-elements')}'; import { createElement } from '${nm('react')}'; export const useT = () => [voids, createElement()];`,
   [nm('void-elements')]: `export default ['br', 'hr'];`,
-  '/app/src/ui-kernel/bootstrap.ts': `import { icon } from '/app/src/ui-kernel/icons.ts'; icon(); import('/app/src/ui-plugins/official/install.ts');`,
+  '/app/src/app/createAppUiKernel.ts': `import { icon } from '/app/src/ui-kernel/icons.ts'; icon(); import('/app/src/ui-plugins/official/install.ts');`,
   '/app/src/ui-kernel/icons.ts': `import { useT } from '${nm('react-i18next')}'; export const icon = () => useT();`,
   '/app/src/ui-plugins/official/install.ts': `import voids from '${nm('void-elements')}'; import { icon } from '/app/src/ui-kernel/icons.ts'; export default [voids, icon()];`,
   '/app/src/pages/Lazy.tsx': `import { icon } from '/app/src/ui-kernel/icons.ts'; export default icon;`,

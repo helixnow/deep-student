@@ -12,8 +12,11 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UiKernel } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
+import { currentAppUiKernel } from '@/ui-kernel/app-kernel';
 import { serializeDom } from '@/ui-plugins/testing/dom-snapshot';
 import { expectGolden } from '@/ui-plugins/testing/__tests__/evidence/harness';
+import { TodayCommandCenter } from '@/app/components/dashboard/TodayCommandCenter';
+import { SOTADashboard } from '@/app/components/dashboard/SOTADashboardLite';
 
 const h = vi.hoisted(() => {
   const loaded = {
@@ -78,17 +81,16 @@ vi.mock('@/components/custom-scroll-area', () => ({
 
 const GOLDEN_DIR = 'src/components/dashboard/__tests__/__golden__';
 
-let kernel: UiKernel | undefined;
+let kernelReady: Promise<UiKernel> | undefined;
 
 /** Assembly: how the app mounts the dashboard surfaces. */
 async function renderDashboard(ui: React.ReactElement, withKernel = true) {
-  if (withKernel && !kernel) {
-    const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
-    kernel = await createAppUiKernel();
-  }
+  const kernel = withKernel ? await kernelReady : undefined;
+  if (withKernel && !kernel) throw new Error('Dashboard kernel fixture is missing');
+  expect(currentAppUiKernel()).toBe(kernel);
   let result!: ReturnType<typeof render>;
   await act(async () => {
-    result = render(kernel && withKernel ? <UiKernelProvider kernel={kernel}>{ui}</UiKernelProvider> : ui);
+    result = render(kernel ? <UiKernelProvider kernel={kernel}>{ui}</UiKernelProvider> : ui);
   });
   return result;
 }
@@ -141,26 +143,14 @@ async function settle() {
   });
 }
 
-let TodayCommandCenter: typeof import('@/app/components/dashboard/TodayCommandCenter').TodayCommandCenter;
-let SOTADashboard: typeof import('@/app/components/dashboard/SOTADashboardLite').SOTADashboard;
-
-beforeAll(async () => {
-  ({ TodayCommandCenter } = await import('@/app/components/dashboard/TodayCommandCenter'));
-  ({ SOTADashboard } = await import('@/app/components/dashboard/SOTADashboardLite'));
-  await import('@/ui-kernel/bootstrap');
-}, 30_000);
-
-afterAll(async () => {
-  await kernel?.dispose();
-});
-
-beforeEach(() => {
+function resetDashboardState() {
   h.log.length = 0;
   h.counts = { cards: 3, mistakes: 0, notes: 2, todo: 1, jobs: 1 };
   h.smallScreen = false;
   h.data = { enhanced: h.loaded };
-});
+}
 
+beforeEach(resetDashboardState);
 afterEach(() => cleanup());
 
 describe('dashboard DOM (FE-B8)', () => {
@@ -187,6 +177,41 @@ describe('dashboard DOM (FE-B8)', () => {
     const { container } = await renderDashboard(<SOTADashboard onNavigate={onNavigate} />, false);
     await settle();
     expectDashboardDom('overview.backend-reply.txt', container);
+  });
+
+  describe('with kernel', dashboardWithKernel);
+});
+
+function dashboardWithKernel() {
+  let create: typeof import('@/app/createAppUiKernel').createAppUiKernel;
+
+  beforeAll(async () => {
+    // Load definitions only after the standalone cases have finished.
+    resetDashboardState();
+    const [app] = await Promise.all([
+      import('@/app/createAppUiKernel'),
+      import('@/ui-plugins/official/install'),
+    ]);
+    create = app.createAppUiKernel;
+  }, 30_000);
+
+  beforeAll(async () => {
+    expect(create).toBeTypeOf('function');
+    expect(currentAppUiKernel()).toBeUndefined();
+    kernelReady = create();
+    try {
+      await kernelReady;
+    } catch (error) {
+      kernelReady = undefined;
+      throw error;
+    }
+  });
+
+  afterAll(async () => {
+    // A timed-out beforeAll can still finish installing the official plugins.
+    const kernel = await kernelReady;
+    kernelReady = undefined;
+    await kernel?.dispose();
   });
 
   it('renders the today command center with due work', async () => {
@@ -250,4 +275,4 @@ describe('dashboard DOM (FE-B8)', () => {
     const current = await chartAreas(() => <SOTADashboard embedded={embedded} onNavigate={onNavigate} />);
     expect(current).toBe(readFileSync(`${GOLDEN_DIR}/overview.charts.txt`, 'utf8'));
   });
-});
+}

@@ -37,11 +37,11 @@ const community = defineUiPlugin({
   },
 });
 
-let createAppUiKernel: typeof import('@/ui-kernel/bootstrap').createAppUiKernel;
+let createAppUiKernel: typeof import('@/app/createAppUiKernel').createAppUiKernel;
 
 beforeAll(async () => {
   for (const panel of official) debugPanelContributions.announce(panel);
-  ({ createAppUiKernel } = await import('@/ui-kernel/bootstrap'));
+  ({ createAppUiKernel } = await import('@/app/createAppUiKernel'));
 }, 60_000);
 
 afterEach(() => {

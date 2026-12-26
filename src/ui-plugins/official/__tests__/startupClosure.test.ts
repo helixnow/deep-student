@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { relative, staticClosure } from './importGraph';
 
-const startup = new Set(relative(staticClosure(['src/main.tsx', 'src/ui-kernel/bootstrap.ts', 'src/ui-plugins/official/install.ts'])));
+const startup = new Set(relative(staticClosure(['src/main.tsx', 'src/app/createAppUiKernel.ts', 'src/ui-plugins/official/install.ts'])));
 
 describe('startup closure (FE-B6)', () => {
   it('keeps MarkdownRenderer, its pipeline and the generative UI renderer and blocks lazy', () => {

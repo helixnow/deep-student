@@ -15,11 +15,8 @@ const update = process.env.DS_SLOT_SNAPSHOT === 'update';
 const moves: OwnerMove[] = fs.existsSync(path.join(goldenDir, 'owner-moves.json'))
   ? JSON.parse(fs.readFileSync(path.join(goldenDir, 'owner-moves.json'), 'utf8'))
   : [];
-const appKernelModule = Object.values(import.meta.glob('../../ui-kernel/app-kernel.ts'))[0];
-
 async function settle(): Promise<void> {
-  // The app hands its kernel to late-loading plugin halves through a dynamic import; let that chain finish.
-  await appKernelModule?.();
+  // Let late plugin contributions and editor imports settle before capturing the registries.
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
@@ -29,7 +26,7 @@ async function capture(): Promise<SlotSnapshot> {
   const [{ blockRegistry, eventRegistry, modeRegistry }, , { createAppUiKernel }, studyIcons] = await Promise.all([
     import('@/features/chat/registry'),
     import('@/features/chat/plugins'),
-    import('../../ui-kernel/bootstrap'),
+    import('../../app/createAppUiKernel'),
     import('@/components/icons/StudySidebarIcons'),
   ]);
   const componentNames = new Map<unknown, string>(Object.entries(studyIcons).map(([name, value]) => [value, name]));
