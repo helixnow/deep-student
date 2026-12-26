@@ -1,5 +1,5 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
+import { McpServerRuntime as ServerRuntime } from './mcpServerRuntime';
 import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 
 type McpClientSdkModule = typeof import('./mcpClientSdk');
@@ -254,22 +254,6 @@ export interface DriftedToolEntry {
 export interface PromptInfo { name: string; description?: string; arguments?: any }
 export interface ResourceInfo { uri: string; name?: string; description?: string; mime_type?: string }
 
-interface ServerRuntime {
-  cfg: McpServerConfig;
-  client?: Client;
-  transport?: any; // 保存当前 transport 引用，重连前用于清理旧资源
-  connectPromise?: Promise<void>;
-  connected: boolean;
-  error?: string;
-  retryTimer?: any;
-  retryAttempts?: number;
-  lastEventId?: string;
-  keepaliveTimer?: any; // 周期性 ping 定时器
-  keepaliveFailCount?: number; // 连续 ping 失败次数，容忍瞬态网络抖动
-  reconnectingFromKeepalive?: boolean; // keepalive 主动触发重连时置 true，防止 onclose 双重重连
-  serverCapabilities?: ServerCapabilities; // 服务器声明的 capabilities（通过 SDK 公开 API 获取）
-}
-
 type Listener = (s: McpStatusInfo) => void;
 
 const BOOTSTRAP_COOLDOWN_MS = 15_000;
@@ -418,8 +402,6 @@ class McpServiceImpl {
   private rateLimitTimestamps: number[] = [];
   // 防止错误状态日志刷屏：记录上一次的错误摘要签名
   private lastErrorSummaryKey: string | null = null;
-  // 标记是否正在销毁，防止 dispose() 触发的 onclose 引发重连
-  private _disposing = false;
   // 安全模式下暂停自动连接外部自定义 MCP 服务器（手动检测/测试仍可用）
   private _mcpPausedForSafeMode = false;
 
@@ -530,7 +512,6 @@ class McpServiceImpl {
 
   init(cfg: McpConfig) {
     this.dispose();
-    this._disposing = false; // 重置销毁标记，开始新生命周期
     this.cfg = { ...cfg, cacheTtlMs: cfg.cacheTtlMs ?? 300_000 };
     this.toolCacheByServer.clear();
     this.promptCacheByServer.clear();
@@ -539,7 +520,7 @@ class McpServiceImpl {
     this.driftedTools.clear();
     this.rateLimitTimestamps = [];
     for (const s of cfg.servers) {
-      this.servers.set(s.id, { cfg: s, connected: false });
+      this.servers.set(s.id, new ServerRuntime(s, rt => this.connectServer(rt)));
     }
     // 初始化时加载持久化缓存
     this.loadCacheFromStorage();
@@ -555,12 +536,7 @@ class McpServiceImpl {
   }
 
   async connectAll() {
-    const tasks: Promise<void>[] = [];
-    for (const rt of this.servers.values()) {
-      if (!rt.connectPromise) rt.connectPromise = this.connectServer(rt);
-      tasks.push(rt.connectPromise);
-    }
-    await Promise.allSettled(tasks);
+    await Promise.allSettled(Array.from(this.servers.values(), rt => rt.connect()));
     // 不强制刷新缓存：仅在无缓存时或TTL内按需使用（设置页“缓存详情”不应被隐式刷新）
     await Promise.all([
       this.refreshTools(false),
@@ -569,30 +545,14 @@ class McpServiceImpl {
     ]);
   }
 
-  private isCurrentServer(rt: ServerRuntime): boolean {
-    return !this._disposing && this.servers.get(rt.cfg.id) === rt;
-  }
-
-  private scheduleReconnect(rt: ServerRuntime, delay: number) {
-    if (rt.retryTimer) clearTimeout(rt.retryTimer);
-    rt.retryTimer = setTimeout(() => {
-      rt.retryTimer = undefined;
-      if (!this.isCurrentServer(rt) || rt.connected) return;
-      // Manual connections and tool calls must join this attempt, too.
-      const attempt = this.connectServer(rt).catch(err => {
-        debugLog.error('[MCP] Reconnect failed:', err);
-      }).finally(() => {
-        // A failed scheduled attempt must not block a later manual retry.
-        if (!rt.connected && rt.connectPromise === attempt) rt.connectPromise = undefined;
-      });
-      rt.connectPromise = attempt;
-    }, delay);
+  private scheduleReconnect(rt: ServerRuntime, event: 'mcp-connect-retry' | 'mcp-reconnect-scheduled') {
+    const retry = rt.scheduleRetry();
+    const server = { serverId: rt.cfg.id, transport: rt.cfg.type };
+    if (retry) emitMcpDebugEvent(event, { ...server, ...retry });
+    else emitMcpDebugEvent('mcp-connect-failed', { ...server, error: rt.error, attempts: rt.retryAttempts });
   }
 
   private async connectServer(rt: ServerRuntime) {
-    if (!this.isCurrentServer(rt)) return;
-    // An on-demand connection takes the place of any scheduled retry.
-    if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
     // 触发连接开始事件
     emitMcpDebugEvent('mcp-connect-start', {
       serverId: rt.cfg.id,
@@ -600,24 +560,6 @@ class McpServiceImpl {
     });
 
     try {
-      // 🔧 业界最佳实践：重连时清理旧 transport 资源 + 创建新 Client 实例
-      // 旧 Client/Protocol 内部可能有陈旧状态（pending requests、stale session ID），
-      // 复用会导致 listTools() 返回空或挂起。
-
-      // ★ 关键：先清除旧 Client 的回调，防止关闭 transport 时触发 onclose 引发级联重连
-      if (rt.client) {
-        rt.client.onclose = undefined;
-        rt.client.onerror = undefined;
-      }
-
-      if (rt.transport) {
-        try { await rt.transport.close?.(); } catch { /* best-effort cleanup */ }
-        rt.transport = undefined;
-      }
-      if (rt.keepaliveTimer) {
-        clearInterval(rt.keepaliveTimer);
-        rt.keepaliveTimer = undefined;
-      }
       const {
         Client,
         EmptyResultSchema,
@@ -626,7 +568,6 @@ class McpServiceImpl {
         StreamableHTTPClientTransport,
         createCspSafeJsonSchemaValidator,
       } = await loadMcpClientSdk();
-      if (!this.isCurrentServer(rt)) return;
       // 每次连接都创建新 Client，确保 Protocol 状态干净
       // MCP SDK v2: 启用 listChanged autoRefresh，当服务器发送 notifications/tools/list_changed 等通知时自动刷新
       // onChanged 回调均为箭头函数，直接沿用词法 this，无需 self 别名
@@ -688,7 +629,6 @@ class McpServiceImpl {
           },
         },
       );
-      rt.client = client;
 
       const { cfg } = rt;
       // 认证优先级：apiKey / 已有 Authorization > OAuth Bearer
@@ -836,16 +776,7 @@ class McpServiceImpl {
           throw new Error(i18next.t('mcp:service.unsupported_transport_type', { type: cfg.type }));
       }
 
-      if (!this.isCurrentServer(rt)) return;
-      await client.connect(transport);
-      if (!this.isCurrentServer(rt)) {
-        await client.close();
-        return;
-      }
-      // 保存 transport 引用，重连时用于清理旧资源
-      rt.transport = transport;
-      // 通过 SDK 公开 API 获取服务器 capabilities
-      rt.serverCapabilities = client.getServerCapabilities();
+      if (!await rt.establish(client, transport)) return;
       if (cfg.type === 'sse') {
         const sseTransport = transport as SSEClientTransport;
         const eventSource: any = (sseTransport as any)?._eventSource;
@@ -858,128 +789,15 @@ class McpServiceImpl {
           });
         }
       }
-      rt.connected = true;
-      rt.error = undefined;
-      // Reset backoff on success
-      if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
-      rt.retryAttempts = 0;
-      
-      // 触发连接成功事件
-      emitMcpDebugEvent('mcp-connect-success', {
-        serverId: cfg.id,
-        transport: cfg.type,
-      });
-
-      // 🔧 业界最佳实践：周期性 keepalive ping 检测半开连接
-      // SDK 的 onclose 只能检测传输层断开，无法检测服务器已终止会话但 TCP 仍存活的情况
-      // 注意：必须容忍瞬态网络抖动，连续多次失败后才判定连接已死
-      const KEEPALIVE_INTERVAL_MS = 90_000; // 90秒（远程服务器需要更长间隔）
-      const KEEPALIVE_MAX_FAILURES = 3; // 连续3次失败才触发重连
-      rt.keepaliveFailCount = 0;
-      rt.keepaliveTimer = setInterval(async () => {
-        if (!rt.connected || !rt.client || this._disposing) {
-          if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
-          return;
-        }
-        try {
-          // 必须传合法 zod schema：`{} as any` 会让 SDK 的 safeParse 抛
-          // TypeError（safeParse is not a function），导致支持 ping 的标准
-          // MCP server 每次 ping 都被误判失败、每 ~4.5 分钟无谓重连一次
-          await rt.client.request({ method: 'ping' }, EmptyResultSchema);
-          // ping 成功，重置失败计数
-          rt.keepaliveFailCount = 0;
-        } catch (pingErr: unknown) {
-          // Method not found (-32601) 表示服务器不支持 ping 但连接仍然正常
-          if (isMethodNotFoundError(pingErr)) {
-            rt.keepaliveFailCount = 0;
-            return;
-          }
-          rt.keepaliveFailCount = (rt.keepaliveFailCount || 0) + 1;
-          if (rt.keepaliveFailCount < KEEPALIVE_MAX_FAILURES) {
-            debugLog.warn(`[MCP] Keepalive ping failed for ${cfg.id} (${rt.keepaliveFailCount}/${KEEPALIVE_MAX_FAILURES}), will retry`);
-            return; // 还没到阈值，等下一次再检查
-          }
-          debugLog.warn(`[MCP] Keepalive ping failed ${KEEPALIVE_MAX_FAILURES} times for ${cfg.id}, triggering reconnect`);
-          rt.keepaliveFailCount = 0;
-          // 设置标志位，防止 onclose 回调再次触发重连（避免双重重连）
-          rt.reconnectingFromKeepalive = true;
-          // 连续失败达到阈值，判定连接已死，主动触发 close 后直接重连
-          try { await rt.client?.close(); } catch { /* ignore */ }
-          // keepalive 自行发起重连
-          rt.connected = false;
-          rt.connectPromise = undefined;
-          this.emitStatus();
-          rt.connectPromise = this.connectServer(rt).then(() => {
-            // 重连成功后必须补一次工具刷新：connectServer 本身不拉取 tools/list，
-            // 若缓存恰好过期，工具会长期缺失（聊天侧看不到该服务器）
-            return this.refreshTools(false).catch(() => undefined);
-          }).catch((err) => {
-            debugLog.error('[MCP] Reconnect from keepalive failed:', err);
-          }).finally(() => {
-            rt.reconnectingFromKeepalive = false;
-          });
-        }
-      }, KEEPALIVE_INTERVAL_MS);
-
-      // ── 被动断开检测 ──────────────────────────────────────────────
-      // MCP SDK 的 Protocol.connect() 会接管 transport 的回调，
-      // 因此在 client（Protocol 子类）上注册 onclose/onerror 即可
-      // 覆盖所有传输类型（SSE / WebSocket / StreamableHTTP / stdio）。
-
       client.onclose = () => {
-        // dispose() 主动关闭时不触发重连
-        if (this._disposing) return;
-
-        // keepalive 主动触发的 close：重连已由 keepalive 处理，此处仅做清理
-        if (rt.reconnectingFromKeepalive) {
-          if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
-          return;
-        }
-
-        // 清理 keepalive 定时器
-        if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
-
-        const wasConnected = rt.connected;
-        rt.connected = false;
-        rt.connectPromise = undefined;
+        if (!rt.release(client)) return;
         rt.error = i18next.t('mcp:service.connection_lost');
-
-        if (wasConnected) {
-          debugLog.warn(`[MCP] Passive disconnect detected for ${cfg.id} (${cfg.type})`);
-          emitMcpDebugEvent('mcp-passive-disconnect', {
-            serverId: cfg.id,
-            transport: cfg.type,
-          });
-        }
+        emitMcpDebugEvent('mcp-passive-disconnect', { serverId: cfg.id, transport: cfg.type });
+        this.scheduleReconnect(rt, 'mcp-reconnect-scheduled');
         this.emitStatus();
-
-        // 使用指数退避自动重连
-        const MAX_RECONNECT_ATTEMPTS = 5;
-        const attempts = rt.retryAttempts || 0;
-        if (attempts >= MAX_RECONNECT_ATTEMPTS) {
-          debugLog.warn('[MCP] Max reconnect attempts reached after passive disconnect:', {
-            id: cfg.id,
-            attempts,
-          });
-          return;
-        }
-        // 首次重连快速恢复(500ms)，后续指数退避
-        const delay = attempts === 0 ? 500 : Math.min(60_000, 2_000 * Math.pow(2, attempts - 1));
-        rt.retryAttempts = attempts + 1;
-        this.scheduleReconnect(rt, delay);
-
-        emitMcpDebugEvent('mcp-reconnect-scheduled', {
-          serverId: cfg.id,
-          transport: cfg.type,
-          attempt: attempts + 1,
-          delay,
-        });
       };
 
       client.onerror = (error: Error) => {
-        // dispose() 期间忽略错误
-        if (this._disposing) return;
-
         debugLog.warn(`[MCP] Transport error for ${cfg.id} (${cfg.type}):`, {
           error: getErrorMessage(error),
         });
@@ -991,9 +809,21 @@ class McpServiceImpl {
         // 注意：onerror 不一定是致命的（SDK 文档说明），
         // 真正断开时 onclose 会被调用，因此这里只记录不触发重连。
       };
-    } catch (e: any) {
-      if (!this.isCurrentServer(rt)) return;
-      rt.connected = false;
+      rt.monitor(client, async () => {
+        try {
+          await client.request({ method: 'ping' }, EmptyResultSchema);
+        } catch (error) {
+          // A method-not-found response still confirms a live connection.
+          if (!isMethodNotFoundError(error)) throw error;
+        }
+      }, async () => {
+        this.emitStatus();
+        await rt.connect();
+        if (rt.client) await this.refreshTools(false).catch(() => undefined);
+      });
+      emitMcpDebugEvent('mcp-connect-success', { serverId: cfg.id, transport: cfg.type });
+    } catch (e: unknown) {
+      if (!rt.active) return;
       const rawError = formatMcpConnectionError(e);
       
       // 检测认证错误 (401/403)
@@ -1029,7 +859,7 @@ class McpServiceImpl {
       rt.error = rawError;
       
       // 仅在首次失败时输出完整日志，重试失败时静默处理
-      const isFirstAttempt = (rt.retryAttempts || 0) === 0;
+      const isFirstAttempt = rt.retryAttempts === 0;
       if (isFirstAttempt) {
         debugLog.warn(`[MCP] Connection failed for ${rt.cfg.id} (${rt.cfg.type}):`, {
           error: rt.error,
@@ -1043,55 +873,11 @@ class McpServiceImpl {
         });
       }
       
-      // 针对明显不可恢复的错误（如 404 Not Found 的无效会话 ID），不再重试，避免控制台刷屏
-      try {
-        const msg = String(e?.message || e || '').toLowerCase();
-        const isNotFound = msg.includes('404') || msg.includes('not found');
-        const isGone410 = msg.includes('410') || msg.includes('gone');
-        const transport = String(rt.cfg.type || '').toLowerCase();
-        const shouldRetry = isGone410 || (!isNotFound && transport !== 'stdio');
-        
-        const MAX_RETRY_ATTEMPTS = 5; // 最大重试次数
-        if (shouldRetry) {
-          const attempts = (rt.retryAttempts || 0);
-          // 超过最大重试次数后停止重试
-          if (attempts >= MAX_RETRY_ATTEMPTS) {
-            debugLog.warn('[MCP] Max retry attempts reached, stopping reconnection:', {
-              id: rt.cfg.id,
-              transport: rt.cfg.type,
-              attempts,
-              error: rt.error,
-            });
-            emitMcpDebugEvent('mcp-connect-failed', {
-              serverId: rt.cfg.id,
-              transport: rt.cfg.type,
-              error: rt.error,
-              attempts,
-            });
-          } else {
-            // 首次重连快速恢复(500ms)，后续指数退避
-            const delay = attempts === 0 ? 500 : Math.min(60_000, 2_000 * Math.pow(2, attempts - 1));
-            rt.retryAttempts = attempts + 1;
-            this.scheduleReconnect(rt, delay);
-
-            // 仅触发重试事件，不再打印日志（避免控制台刷屏）
-            emitMcpDebugEvent('mcp-connect-retry', {
-              serverId: rt.cfg.id,
-              transport: rt.cfg.type,
-              attempt: attempts + 1,
-              delay,
-            });
-          }
-        } else {
-          // 不重试：保留错误状态并提示
-          debugLog.warn('[MCP] Not retrying connection due to non-retryable error:', {
-            id: rt.cfg.id,
-            transport: rt.cfg.type,
-            error: rt.error,
-          });
-        }
-      } catch (retryErr: unknown) {
-        console.warn('[MCP] Error while scheduling retry logic:', retryErr);
+      const msg = getErrorMessage(e).toLowerCase();
+      const isNotFound = msg.includes('404') || msg.includes('not found');
+      const isGone410 = msg.includes('410') || msg.includes('gone');
+      if (isGone410 || (!isNotFound && rt.cfg.type !== 'stdio')) {
+        this.scheduleReconnect(rt, 'mcp-connect-retry');
       }
     } finally {
       this.emitStatus();
@@ -1113,7 +899,7 @@ class McpServiceImpl {
       }
       // 返回 namespace（去掉末尾冒号）作为显示名称
       const namespace = rt.cfg.namespace?.replace(/:$/, '') || '';
-      return { id: rt.cfg.id, connected: rt.connected, error: rt.error, namespace };
+      return { id: rt.cfg.id, connected: Boolean(rt.client), error: rt.error, namespace };
     });
     const status: McpStatusInfo = {
       available: this.servers.size > 0,
@@ -1154,9 +940,7 @@ class McpServiceImpl {
   async connectServerById(id: string) {
     const rt = this.getServer(id);
     if (!rt) throw new Error(i18next.t('mcp:service.server_not_found', { id }));
-    if (rt.connected) return;
-    if (!rt.connectPromise) rt.connectPromise = this.connectServer(rt);
-    await rt.connectPromise;
+    await rt.connect();
   }
 
   private withNamespace(name: string, ns?: string) {
@@ -1319,7 +1103,7 @@ class McpServiceImpl {
         aggregated.push(...(cache?.tools || []));
         continue;
       }
-      if (!rt.connected || !rt.client) {
+      if (!rt.client) {
         // 断开时保留旧缓存（与 refreshPrompts/refreshResources 行为一致）
         if (cache && cache.tools?.length) aggregated.push(...cache.tools);
         continue;
@@ -1384,7 +1168,7 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for tools fetch:', err); });
-    if (!rt.connected || !rt.client) return [];
+    if (!rt.client) return [];
     const client = rt.client;
     try {
       const allTools: any[] = [];
@@ -1488,7 +1272,7 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for prompts fetch:', err); });
-    if (!rt.connected || !rt.client) return [];
+    if (!rt.client) return [];
     const client = rt.client;
     try {
       const allPrompts: any[] = [];
@@ -1511,7 +1295,7 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for resources fetch:', err); });
-    if (!rt.connected || !rt.client) return [];
+    if (!rt.client) return [];
     const client = rt.client;
     try {
       const allResources: any[] = [];
@@ -1550,7 +1334,7 @@ class McpServiceImpl {
         aggregated.push(...(cache?.prompts || []));
         continue;
       }
-      if (!rt.connected || !rt.client) {
+      if (!rt.client) {
         if (cache && cache.prompts?.length) aggregated.push(...cache.prompts);
         continue;
       }
@@ -1612,7 +1396,7 @@ class McpServiceImpl {
         aggregated.push(...(cache?.resources || []));
         continue;
       }
-      if (!rt.connected || !rt.client) {
+      if (!rt.client) {
         if (cache && cache.resources?.length) aggregated.push(...cache.resources);
         continue;
       }
@@ -1668,7 +1452,7 @@ class McpServiceImpl {
 
   async readResource(uri: string): Promise<{ mime_type?: string; text?: string; base64?: string }> {
     for (const rt of this.servers.values()) {
-      if (!rt.connected || !rt.client) continue;
+      if (!rt.client) continue;
       try {
         if (typeof (rt.client as any).readResource === 'function') {
           const res = await (rt.client as any).readResource(uri);
@@ -1679,49 +1463,6 @@ class McpServiceImpl {
       }
     }
     throw new Error(i18next.t('mcp:service.resource_not_found', { uri }));
-  }
-
-  /**
-   * 确保服务器已连接，未连接时尝试快速重连（最多等待 reconnectTimeoutMs）
-   */
-  private async ensureConnected(rt: ServerRuntime, reconnectTimeoutMs = 8000): Promise<boolean> {
-    if (!this.isCurrentServer(rt)) return false;
-    if (rt.connected && rt.client) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      rt.connectPromise ??= this.connectServer(rt);
-      await Promise.race([
-        rt.connectPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs);
-        }),
-      ]);
-      return this.isCurrentServer(rt) && Boolean(rt.connected && rt.client);
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * mcp.performance.rate_limit_per_second：滑动窗口限流，超限时等待令牌而非报错。
-   */
-  private async acquireRateLimitSlot(): Promise<void> {
-    const limit = this.cfg.rateLimitPerSecond ?? MCP_DEFAULT_RATE_LIMIT_PER_SECOND;
-    if (!Number.isFinite(limit) || limit <= 0) return;
-    for (;;) {
-      const now = Date.now();
-      while (this.rateLimitTimestamps.length > 0 && now - this.rateLimitTimestamps[0] >= 1000) {
-        this.rateLimitTimestamps.shift();
-      }
-      if (this.rateLimitTimestamps.length < limit) {
-        this.rateLimitTimestamps.push(now);
-        return;
-      }
-      const waitMs = Math.max(1, this.rateLimitTimestamps[0] + 1000 - now);
-      await new Promise(resolve => setTimeout(resolve, waitMs));
-    }
   }
 
   /**
@@ -1779,16 +1520,10 @@ class McpServiceImpl {
       }
     }
 
-    // 连接预检：未连接时先尝试重连
-    if (!rt.connected || !rt.client) {
-      const reconnected = await this.ensureConnected(rt);
-      if (!reconnected || !rt.client) {
-        // 标记 [MCP_SERVER_DISCONNECTED] 便于后端 pipeline 识别连接断开类错误
-        // 后端可据此告知 LLM 该工具暂时不可用，避免反复重试
-        return { ok: false, error: `[MCP_SERVER_DISCONNECTED] ${i18next.t('mcp:service.connection_lost')} (server: ${rt.cfg.id})` };
-      }
-    }
-
+    const unavailable = () => ({
+      ok: false,
+      error: `[MCP_SERVER_DISCONNECTED] ${i18next.t('mcp:service.connection_lost')} (server: ${rt.cfg.id})`,
+    });
     const rawName = resolution.rawName;
     const callId = uuidv4();
     const buildUsage = (elapsed: number) =>
@@ -1807,21 +1542,17 @@ class McpServiceImpl {
     // 无需手动发送（手动发送会使用错误的 ID 导致服务端无法匹配）。
 
     // 内部执行函数，支持重试
-    const executeCall = async (): Promise<{ ok: boolean; data?: any; error?: string; usage?: any }> => {
-      if (!rt.client) {
-        throw new Error(i18next.t('mcp:service.connection_lost'));
-      }
+    const executeCall = async (client: Client): Promise<{ ok: boolean; data?: any; error?: string; usage?: any }> => {
       const controller = new AbortController();
       const to = setTimeout(() => {
         controller.abort('timeout');
       }, effectiveTimeoutMs);
       try {
-        const result = await rt.client.callTool(
+        const result = await client.callTool(
           { name: rawName, arguments: args ?? {} },
           undefined,
           { signal: controller.signal }
         );
-        clearTimeout(to);
         const elapsed = Date.now() - started;
 
         // MCP 协议规范：错误信息在 content 数组的 text 字段中
@@ -1862,56 +1593,42 @@ class McpServiceImpl {
             usage: buildUsage(elapsed)
           };
         }
-      } catch (e: any) {
+      } finally {
         clearTimeout(to);
-        throw e; // 由外层处理
       }
     };
 
-    // mcp.performance.rate_limit_per_second：超限时等待令牌
-    await this.acquireRateLimitSlot();
+    const tryCall = async (client: Client) => {
+      try {
+        return await executeCall(client);
+      } catch (firstError) {
+        const elapsed = Date.now() - started;
 
-    // 首次尝试
-    const firstClient = rt.client;
-    try {
-      return await executeCall();
-    } catch (firstError: any) {
-      const elapsed = Date.now() - started;
-
-      // 认证错误不重试
-      if (isAuthError(firstError)) {
-        const errorMsg = getErrorMessage(firstError);
-        const finalError = i18next.t('mcp:service.auth_failed_for_server', { serverId: rt.cfg.id, error: errorMsg });
-        emitMcpDebugEvent('mcp-tool-call-error', {
-          serverId: rt.cfg.id, toolName, error: finalError, duration: elapsed, callId, isAuthError: true,
-        });
-        rt.error = i18next.t('mcp:service.auth_failed_check_key');
-        this.emitStatus();
-        return { ok: false, error: finalError, usage: buildUsage(elapsed) };
-      }
-
-      // 连接断开错误：自动重连并重试一次
-      if (isConnectionError(firstError)) {
-        debugLog.warn(`[MCP] Tool call failed due to connection error for ${rt.cfg.id}, attempting reconnect and retry`, {
-          toolName, error: getErrorMessage(firstError),
-        });
-        emitMcpDebugEvent('mcp-tool-call-retry', {
-          serverId: rt.cfg.id, toolName, callId, reason: 'connection_error',
-        });
-
-        // A sibling call may already be reconnecting or using a replacement client.
-        if (rt.connected && rt.client === firstClient) {
-          rt.connected = false;
-          rt.connectPromise = undefined;
+        // 认证错误不重试
+        if (isAuthError(firstError)) {
+          const errorMsg = getErrorMessage(firstError);
+          const finalError = i18next.t('mcp:service.auth_failed_for_server', { serverId: rt.cfg.id, error: errorMsg });
+          emitMcpDebugEvent('mcp-tool-call-error', {
+            serverId: rt.cfg.id, toolName, error: finalError, duration: elapsed, callId, isAuthError: true,
+          });
+          rt.error = i18next.t('mcp:service.auth_failed_check_key');
           this.emitStatus();
+          return { ok: false, error: finalError, usage: buildUsage(elapsed) };
         }
 
-        const reconnected = await this.ensureConnected(rt);
-        if (reconnected) {
-          // 重试一次
+        // 连接断开错误：自动重连并重试一次
+        if (isConnectionError(firstError)) {
+          debugLog.warn(`[MCP] Tool call failed due to connection error for ${rt.cfg.id}, attempting reconnect and retry`, {
+            toolName, error: getErrorMessage(firstError),
+          });
+          emitMcpDebugEvent('mcp-tool-call-retry', {
+            serverId: rt.cfg.id, toolName, callId, reason: 'connection_error',
+          });
+
+          if (rt.release(client)) this.emitStatus();
           try {
-            return await executeCall();
-          } catch (retryError: any) {
+            return await rt.dispatch(executeCall, unavailable);
+          } catch (retryError) {
             const retryElapsed = Date.now() - started;
             const retryMsg = getErrorMessage(retryError);
             emitMcpDebugEvent('mcp-tool-call-error', {
@@ -1920,15 +1637,20 @@ class McpServiceImpl {
             return { ok: false, error: retryMsg, usage: buildUsage(retryElapsed) };
           }
         }
-      }
 
-      // 其他错误直接返回
-      const errorMsg = getErrorMessage(firstError);
-      emitMcpDebugEvent('mcp-tool-call-error', {
-        serverId: rt.cfg.id, toolName, error: errorMsg, duration: elapsed, callId,
-      });
-      return { ok: false, error: errorMsg, usage: buildUsage(elapsed) };
-    }
+        // 其他错误直接返回
+        const errorMsg = getErrorMessage(firstError);
+        emitMcpDebugEvent('mcp-tool-call-error', {
+          serverId: rt.cfg.id, toolName, error: errorMsg, duration: elapsed, callId,
+        });
+        return { ok: false, error: errorMsg, usage: buildUsage(elapsed) };
+      }
+    };
+
+    return rt.dispatch(tryCall, unavailable, {
+      timestamps: this.rateLimitTimestamps,
+      limit: this.cfg.rateLimitPerSecond ?? MCP_DEFAULT_RATE_LIMIT_PER_SECOND,
+    });
   }
 
   private resolveServerForTool(
@@ -2102,40 +1824,12 @@ class McpServiceImpl {
   }
 
   dispose() {
-    // 标记正在销毁，阻止 onclose 回调触发重连
-    this._disposing = true;
-
-    // 保存缓存到持久化存储后再清理
     this.saveCacheToStorage();
-
     for (const rt of this.servers.values()) {
-      try {
-        if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
-        if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
-        // 清除被动断开检测回调，避免 close() 触发重连逻辑；
-        // client.close() 内部会关闭其绑定的 transport，避免重复关闭导致陈旧资源取消告警。
-        if (rt.client) {
-          rt.client.onclose = undefined;
-          rt.client.onerror = undefined;
-          void Promise.resolve(rt.client.close()).catch(() => undefined);
-          rt.transport = undefined;
-        } else if (rt.transport) {
-          void Promise.resolve(rt.transport.close?.()).catch(() => undefined);
-          rt.transport = undefined;
-        }
-        
-        // 触发断开连接事件
-        emitMcpDebugEvent('mcp-disconnect', {
-          serverId: rt.cfg.id,
-        });
-      } catch {
-        // Expected: client.close() may throw if connection was never established or already closed
-      } 
+      rt.dispose();
+      emitMcpDebugEvent('mcp-disconnect', { serverId: rt.cfg.id });
     }
     this.servers.clear();
-    
-    // 注意：不清空缓存，以便下次启动时可以使用
-    // this.toolCache = null;
   }
 }
 
