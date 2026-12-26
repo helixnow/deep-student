@@ -1,9 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { setupMigratedStorage, type TestStorage } from './support/migrated-storage.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
 // boundary-allow cross-plugin-impl: real table-owner repositories exercised through the production service
@@ -15,31 +12,11 @@ import { pathsServiceDouble } from './support/paths-service.ts';
 
 interface UnitBuilderService { syncResourceUnits(input: UnitBuildInput): VfsIndexUnit[] }
 
-type TestStorage = ReturnType<typeof createStorageService>;
-
-let templateDir = '';
-const roots: string[] = [];
-const storages: TestStorage[] = [];
+const migratedStorage = setupMigratedStorage('vfs-unit-sync-');
 const hosts: TestHost[] = [];
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-unit-sync-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  try {
-    const report = await storage.migrations.runAll();
-    if (!report.success) throw new Error(report.error ?? 'vfs migration failed');
-  } finally {
-    storage.dispose();
-  }
-}, 180_000);
 
 afterEach(async () => {
   while (hosts.length > 0) await hosts.pop()!.dispose();
-  while (storages.length > 0) storages.pop()!.dispose();
-  while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
 interface Harness {
@@ -52,11 +29,7 @@ interface Harness {
 }
 
 async function harness(): Promise<Harness> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-unit-sync-'));
-  roots.push(root);
-  fs.cpSync(templateDir, root, { recursive: true });
-  const storage = createStorageService({ baseDir: root, dataLocalDir: path.join(root, 'local') });
-  storages.push(storage);
+  const storage = migratedStorage();
   const host = await createTestHost({
     plugins: [reposPlugin, plugin],
     provide: { storage, paths: pathsServiceDouble() },

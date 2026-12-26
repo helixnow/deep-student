@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { setupMigratedStorage, type TestStorage } from './support/migrated-storage.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
@@ -14,8 +12,6 @@ import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { UnitBuilderService } from '../api.ts';
 import { pathsServiceDouble } from './support/paths-service.ts';
 
-type TestStorage = ReturnType<typeof createStorageService>;
-
 interface Harness {
   host: TestHost;
   db: DatabaseHandle;
@@ -25,37 +21,16 @@ interface Harness {
   unitBuilder: UnitBuilderService;
 }
 
-let templateDir = '';
-const roots: string[] = [];
-const storages: TestStorage[] = [];
+const migratedStorage = setupMigratedStorage('vfs-unit-source-');
 const hosts: TestHost[] = [];
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-unit-source-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  try {
-    const report = await storage.migrations.runAll();
-    if (!report.success) throw new Error(report.error ?? 'vfs migration failed');
-  } finally {
-    storage.dispose();
-  }
-}, 180_000);
 
 afterEach(async () => {
   while (hosts.length > 0) await hosts.pop()!.dispose();
-  while (storages.length > 0) storages.pop()!.dispose();
-  while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
 async function harness(pdfium: NativePdfium): Promise<Harness> {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-unit-source-'));
-  roots.push(base);
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  storages.push(storage);
+  const storage = migratedStorage();
+  const base = storage.locations.baseDir;
   const host = await createTestHost({
     plugins: [reposPlugin, plugin],
     provide: { storage, nativePdfium: pdfium, paths: pathsServiceDouble(),
