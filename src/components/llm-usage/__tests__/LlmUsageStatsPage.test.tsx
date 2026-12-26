@@ -1,7 +1,12 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
+import en from '../../../locales/en-US/llm_usage.json';
+import zh from '../../../locales/zh-CN/llm_usage.json';
+import { LlmUsageApi } from '../../../api/llmUsageApi';
 
+import { DataChartsPanel } from '../../stats/DataChartsPanel';
 import { LlmUsageStatsPage } from '../LlmUsageStatsPage';
 
 const {
@@ -17,7 +22,7 @@ const {
   getByModelMock: vi.fn(),
   getByCallerMock: vi.fn(),
   getRecentMock: vi.fn(),
-  translateMock: vi.fn((key: string) => {
+  translateMock: vi.fn((key: string, _options?: { percent?: number }) => {
     const dictionary: Record<string, string> = {
       title: 'LLM Usage',
       description: 'Usage analytics',
@@ -43,6 +48,8 @@ const {
       'recent.unknownProvider': 'Unknown',
       'empty.description': 'No data',
       'callerTypes.voice_input': 'Voice Input',
+      'callerTypes.essay': 'Essay Grading',
+      'callerTypes.other': 'Other',
     };
     return dictionary[key] ?? key;
   }),
@@ -55,19 +62,14 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-vi.mock('../../../api/llmUsageApi', () => ({
-  LlmUsageApi: {
-    getSummary: getSummaryMock,
-    getTrends: getTrendsMock,
-    getByModel: getByModelMock,
-    getByCaller: getByCallerMock,
-    getRecent: getRecentMock,
-  },
+vi.mock('@/components/LearningHeatmap', () => ({ LearningHeatmap: () => null }));
+vi.mock('@/hooks/useChatV2Stats', () => ({
+  useChatV2Stats: () => ({ loading: false, error: 'unavailable', refresh: vi.fn() }),
 }));
 
 vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  AreaChart: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  AreaChart: ({ children }: { children: React.ReactNode }) => <svg>{children}</svg>,
   Area: () => null,
   PieChart: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   Pie: ({
@@ -86,6 +88,125 @@ vi.mock('recharts', () => ({
 describe('LlmUsageStatsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    setCtInvokeHandlers({
+      llm_usage_summary: getSummaryMock,
+      llm_usage_get_trends: getTrendsMock,
+      llm_usage_by_model: getByModelMock,
+      llm_usage_by_caller: getByCallerMock,
+      llm_usage_recent: getRecentMock,
+    });
+  });
+  afterEach(resetCtInvokeHandlers);
+
+  it.each(['essay', 'essay_grading'])('shows %s callers in recent calls, charts and summaries', async (source) => {
+    const essay = { callerType: { other: source }, displayName: '其他', requestCount: 2, totalTokens: 80 };
+    getSummaryMock.mockResolvedValue({
+      totalRequests: 3, successRequests: 3, totalTokens: 120, byCallerType: [essay],
+    });
+    getTrendsMock.mockResolvedValue([]);
+    getByModelMock.mockResolvedValue([]);
+    getByCallerMock.mockResolvedValue([essay]);
+    getRecentMock.mockResolvedValue([essay.callerType, `other:${source}`, { other: 'custom' }].map((callerType, id) => ({
+      id: String(id), callerType, modelId: 'model', totalTokens: 40, success: true,
+    })));
+
+    render(<LlmUsageStatsPage embedded />);
+
+    expect(await screen.findAllByText('Essay Grading')).toHaveLength(2);
+    expect(screen.getByText('Other')).toBeInTheDocument();
+    expect(screen.getByTestId('pie-data')).toHaveTextContent('"name":"Essay Grading"');
+    expect((await LlmUsageApi.getSummary()).byCallerType?.[0].callerType).toBe('essay');
+  });
+
+  it.each([en, zh])('combines grading aliases and unnamed extensions in $callerTypes.essay charts', async ({ callerTypes, summary }) => {
+    const other = { displayName: '其他', requestCount: 1, totalTokens: 72 };
+    const rows = [
+      {
+        ...other, callerType: { other: 'essay' }, requestCount: 2, totalTokens: 52,
+        promptTokens: 41, cachedTokens: 16, cacheWriteTokens: 10,
+      },
+      { ...other, callerType: { other: '题目解析(test-model)' }, promptTokens: 67, cachedTokens: 0 },
+      {
+        ...other, callerType: { other: 'essay_grading' }, requestCount: 3, totalTokens: 36,
+        promptTokens: 34, cachedTokens: 0, cacheWriteTokens: 0,
+      },
+      { ...other, callerType: 'other:custom', cachedTokens: 10 },
+      {
+        ...other, callerType: 'other:reader', displayName: 'Reader', totalTokens: 105,
+        promptTokens: 100, cachedTokens: 800, cacheWriteTokens: 100,
+      },
+      {
+        ...other, callerType: 'other:reader_alt', displayName: 'Reader', totalTokens: 1005,
+        promptTokens: 1000, cachedTokens: 0, cacheWriteTokens: 0,
+      },
+    ];
+    getSummaryMock.mockResolvedValue({ totalRequests: 9, successRequests: 9, totalTokens: 1342, byCallerType: rows });
+    getTrendsMock.mockResolvedValue([]);
+    getByModelMock.mockResolvedValue([]);
+    getByCallerMock.mockResolvedValue(rows);
+    getRecentMock.mockResolvedValue(rows.slice(0, 4).map(({ callerType }, id) => ({
+      id: String(id), callerType, modelId: 'model', totalTokens: 12, success: true,
+    })));
+
+    const previous = translateMock.getMockImplementation()!;
+    translateMock.mockImplementation((key, options) => {
+      if (key === 'llm_usage:summary.cacheRateInline') {
+        return summary.cacheRateInline.replace('{{percent}}', String(options?.percent));
+      }
+      if (key.endsWith('callerTypes.essay')) return callerTypes.essay;
+      if (key.endsWith('callerTypes.other')) return callerTypes.other;
+      return previous(key);
+    });
+    try {
+      render(<DataChartsPanel inSettings />);
+      const grading = await screen.findByTitle(callerTypes.essay);
+      expect(grading).toHaveTextContent('55.6%');
+      expect(grading).toHaveTextContent(summary.cacheRateInline.replace('{{percent}}', '21'));
+      const unnamed = screen.getByTitle(callerTypes.other);
+      expect(unnamed).toHaveTextContent('22.2%');
+      expect(unnamed).not.toHaveTextContent(summary.cacheRateInline.split(' ')[0]);
+      // The first reader reports prompt tokens exclusive of cache reads and writes.
+      expect(screen.getByTitle('Reader')).toHaveTextContent(summary.cacheRateInline.replace('{{percent}}', '40'));
+
+      const page = render(<LlmUsageStatsPage embedded />);
+      const pie = await screen.findByTestId('pie-data');
+      expect(JSON.parse(pie.textContent ?? '[]')).toEqual([
+        expect.objectContaining({ name: callerTypes.essay, value: 5 }),
+        expect.objectContaining({ name: callerTypes.other, value: 2 }),
+        expect.objectContaining({ name: 'Reader', value: 2 }),
+      ]);
+      expect(within(page.container).getAllByText(callerTypes.essay)).toHaveLength(2);
+      expect(within(page.container).getAllByText(callerTypes.other)).toHaveLength(2);
+    } finally {
+      translateMock.mockImplementation(previous);
+    }
+
+    const byCaller = await LlmUsageApi.getByCaller('2026-05-01', '2026-05-08');
+    expect(byCaller[0]).toMatchObject({
+      callerType: 'essay', requestCount: 5, totalTokens: 88, promptTokens: 75, cachedTokens: 16, cacheWriteTokens: 10,
+    });
+    expect(byCaller[0].estimatedCostUsd).toBeUndefined();
+    expect(byCaller[0].completionTokens).toBeUndefined();
+    expect(byCaller[1]).toMatchObject({ promptTokens: 67, cachedTokens: 10 });
+    expect(byCaller[2]).toMatchObject({ promptTokens: 1100, cachedTokens: 800, cacheWriteTokens: 100 });
+    expect((await LlmUsageApi.getSummary()).byCallerType).toEqual(byCaller);
+    expect((await LlmUsageApi.getRecent()).map(row => row.id)).toEqual(['0', '1', '2', '3']);
+  });
+
+  it('sums reported usage without inventing missing counts or carrying over a percentage', async () => {
+    const row = { displayName: '其他', requestCount: 1, totalTokens: 7, cachedTokens: null, cacheWriteTokens: 0 };
+    getByCallerMock.mockResolvedValue([
+      { ...row, callerType: 'essay_grading', completionTokens: 2, estimatedCostUsd: 0.25, percentage: 40 },
+      { ...row, callerType: 'other:essay', completionTokens: 1, estimatedCostUsd: 0.5 },
+      { ...row, callerType: 'other:x', promptTokens: 0, estimatedCostUsd: 0 },
+      { ...row, callerType: 'other:y', estimatedCostUsd: null },
+    ]);
+    const [essay, other] = await LlmUsageApi.getByCaller('2026-05-01', '2026-05-08');
+    expect(essay).toMatchObject({ completionTokens: 3, estimatedCostUsd: 0.75, cacheWriteTokens: 0 });
+    expect(essay.promptTokens).toBeUndefined();
+    expect(essay.cachedTokens).toBeNull();
+    expect(essay.percentage).toBeUndefined();
+    expect(other).toMatchObject({ callerType: 'other', promptTokens: 0, estimatedCostUsd: 0, requestCount: 2 });
   });
 
   it('uses request counts for voice-capable distribution charts and shows duration in recent calls', async () => {

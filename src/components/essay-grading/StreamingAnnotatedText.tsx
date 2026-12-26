@@ -746,11 +746,12 @@ interface ParagraphBlock {
   isHanBody: boolean;
 }
 
-function buildParagraphs(markers: StreamingMarker[]): ParagraphBlock[] {
+export function buildParagraphs(markers: StreamingMarker[]): ParagraphBlock[] {
   const blocks: ParagraphBlock[] = [];
   let current: RenderItem[] = [];
   const flush = () => {
-    if (current.length > 0) {
+    // 整行仅有空白时不编号。保留批注前的缩进、标记间的空格和单独成行的批注。
+    if (current.some(({ marker }) => isAnnotated(marker.type) || /\S/u.test(marker.content))) {
       // 只对中文为主的长段落做两端对齐。取样上限避免流式输出时反复扫描全文。
       let sample = '';
       for (const { marker } of current) {
@@ -760,12 +761,12 @@ function buildParagraphs(markers: StreamingMarker[]): ParagraphBlock[] {
       const han = sample.match(/\p{Script=Han}/gu)?.length ?? 0;
       const isHanBody = han >= 15 && han > sample.length / 2;
       blocks.push({ key: `p-${blocks.length}`, items: current, isHanBody });
-      current = [];
     }
+    current = [];
   };
   markers.forEach((marker, index) => {
     if (marker.type === 'text' || marker.type === 'pending') {
-      const parts = marker.content.split(/\n+/);
+      const parts = marker.content.split(/(?:\r?\n)+/);
       parts.forEach((part, segIdx) => {
         if (segIdx > 0) flush();
         if (!part) return;

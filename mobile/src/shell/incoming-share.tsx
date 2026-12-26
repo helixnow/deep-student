@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { incomingShareNoteId } from '../../../contracts/incoming-share';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +20,7 @@ import { openOrCreateDailyNote } from '@/shared/notes';
 import { VfsErrorCode } from '@/shared/result';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { abortStagedUpload } from '@/utils/stagedUpload';
+import { useIncomingShareQueue } from './incoming-share-queue';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { useVfsContextInject } from '@/features/learning-hub/hooks/useVfsContextInject';
@@ -27,7 +28,6 @@ import { opfsExists, opfsRemove } from './opfs';
 import {
   stageIncomingFile,
   retryIncomingShare,
-  listenAndroidShares,
   finishIncomingShare,
   type IncomingShare,
   type ShareFile,
@@ -219,17 +219,25 @@ async function updateNoteWithOccRetry(
   }
 }
 
-export function ShareDialog({
-  share,
-  onRetry,
-  onDone,
-}: {
+// Once deferred, ignore a simultaneous Back or Escape until this sheet unmounts.
+function deferReceipt(busy: { current: boolean }, onLater: () => void) {
+  if (busy.current) return;
+  busy.current = true;
+  onLater();
+}
+
+interface ShareProps {
   share: IncomingShare;
   onRetry: (share: IncomingShare) => void;
   onDone: () => void;
-}) {
+  onClaim?: () => void;
+  onLater?: () => void;
+}
+
+export function ShareDialog({ share, onRetry, onDone, onClaim, onLater }: ShareProps) {
   const { t } = useTranslation('common');
   const working = useRef(false);
+  const [receiptFailed, setReceiptFailed] = useState(false);
   const [stage, setStage] = useState('');
   const busy = Boolean(stage);
   const [error, setError] = useState('');
@@ -271,7 +279,12 @@ export function ShareDialog({
   }
 
   async function complete() {
-    await finishIncomingShare(share.id);
+    try {
+      await finishIncomingShare(share.id);
+    } catch (error) {
+      setReceiptFailed(true);
+      throw error;
+    }
     localStorage.removeItem(progressKey);
     onDone();
   }
@@ -456,6 +469,7 @@ export function ShareDialog({
   async function perform(action: ShareAction, restoreId?: string) {
     if (working.current) return;
     working.current = true;
+    onClaim?.();
     setStage(t(action === 'cancel' || action === 'keep' ? 'incomingShare.closing' : 'incomingShare.preparing'));
     setError('');
     setTrashedFile(null);
@@ -641,6 +655,11 @@ export function ShareDialog({
                 </DsButton>
               </>
             )}
+            {receiptFailed && onLater && (
+              <DsButton variant="ghost" disabled={busy} onClick={() => deferReceipt(working, onLater)}>
+                {t('actions.later')}
+              </DsButton>
+            )}
             {cleanupFailed && (
               <DsButton variant="ghost" disabled={busy} onClick={() => void perform('keep')}>
                 {t('incomingShare.keepAndClose')}
@@ -658,25 +677,49 @@ export function ShareDialog({
 
 function IncomingShareErrorFallback({
   shareId,
+  onClaim,
+  onLater,
+  onRetry,
   errorMessage,
   onDismiss,
 }: {
-  shareId: string;
+  shareId?: string;
+  onClaim?: () => void;
+  onLater?: () => void;
+  onRetry?: () => void;
   errorMessage: string;
   onDismiss: () => void;
 }) {
   const { t } = useTranslation('common');
-  const handleClose = () => {
-    void finishIncomingShare(shareId).catch(() => {});
+  const finishing = useRef(false);
+  const [closing, setClosing] = useState(false);
+  const [receiptError, setReceiptError] = useState('');
+  const handleClose = async () => {
+    if (finishing.current) return;
+    if (shareId) {
+      finishing.current = true;
+      onClaim?.();
+      setClosing(true);
+      try {
+        await finishIncomingShare(shareId);
+      } catch (error) {
+        setReceiptError(getErrorMessage(error));
+        finishing.current = false;
+        setClosing(false);
+        return;
+      }
+    }
     onDismiss();
   };
   return (
     <DsDialog
       open
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) handleClose();
+        if (!nextOpen) void handleClose();
       }}
       maxWidth="max-w-sm"
+      showClose={!closing}
+      closeOnOverlay={!closing}
       aria-labelledby="incoming-share-error-title"
     >
       <DsDialogHeader>
@@ -686,10 +729,16 @@ function IncomingShareErrorFallback({
       </DsDialogHeader>
       <DsDialogBody className="space-y-3 pb-5 pt-3">
         <p role="alert" className="break-words text-xs text-destructive">
-          {errorMessage || t('incomingShare.unreadable')}
+          {receiptError || errorMessage || t('incomingShare.unreadable')}
         </p>
-        <div className="flex justify-end">
-          <DsButton variant="ghost" onClick={handleClose}>
+        <div className="flex justify-end gap-2">
+          {receiptError && onLater && (
+            <DsButton disabled={closing} onClick={() => deferReceipt(finishing, onLater)}>
+              {t('actions.later')}
+            </DsButton>
+          )}
+          {onRetry && <DsButton onClick={onRetry}>{t('actions.retry')}</DsButton>}
+          <DsButton variant="ghost" disabled={closing} onClick={() => void handleClose()}>
             {t('incomingShare.close')}
           </DsButton>
         </div>
@@ -698,15 +747,7 @@ function IncomingShareErrorFallback({
   );
 }
 
-export function IncomingShareSheet({
-  share,
-  onRetry,
-  onDone,
-}: {
-  share: IncomingShare;
-  onRetry: (share: IncomingShare) => void;
-  onDone: () => void;
-}) {
+export function IncomingShareSheet(props: ShareProps) {
   const [renderError, setRenderError] = useState<string | null>(null);
   return (
     <ErrorBoundary
@@ -714,42 +755,27 @@ export function IncomingShareSheet({
       onError={(err) => setRenderError(getErrorMessage(err))}
       fallback={
         <IncomingShareErrorFallback
-          shareId={share.id}
+          shareId={props.share.id}
+          onClaim={props.onClaim}
+          onLater={props.onLater}
           errorMessage={renderError ?? ''}
-          onDismiss={onDone}
+          onDismiss={props.onDone}
         />
       }
     >
-      <ShareDialog share={share} onRetry={onRetry} onDone={onDone} />
+      <ShareDialog {...props} />
     </ErrorBoundary>
   );
 }
 
 function IncomingShares() {
-  const [queue, setQueue] = useState<IncomingShare[]>([]);
-  useEffect(() => {
-    let active = true;
-    const listener = listenAndroidShares((share) => {
-      if (active) {
-        setQueue((items) =>
-          items.some((item) => item.id === share.id)
-            ? items
-            : [...items, share].sort((a, b) => a.receivedAt - b.receivedAt),
-        );
-      }
-    });
-    return () => {
-      active = false;
-      void listener.then((handle) => handle.remove());
-    };
-  }, []);
-  const share = queue[0];
-  return share ? (
-    <IncomingShareSheet
-      key={share.id}
-      share={share}
-      onRetry={(updated) => setQueue((items) => items.map((item) => (item.id === updated.id ? updated : item)))}
-      onDone={() => setQueue((items) => items.filter((item) => item.id !== share.id))}
+  const { sheet, failure } = useIncomingShareQueue();
+  if (sheet) return <IncomingShareSheet key={sheet.share.id} {...sheet} />;
+  return failure ? (
+    <IncomingShareErrorFallback
+      errorMessage={getErrorMessage(failure.error)}
+      onRetry={failure.onRetry}
+      onDismiss={failure.onDismiss}
     />
   ) : null;
 }

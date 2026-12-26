@@ -628,7 +628,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   const showDetailsFilterBar = headerInTabs && activeTab === 'details' && filterCounts.all > 0;
 
   return (
-    <div className="essay-result-pane essay-stream-root flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 overflow-hidden transition-all duration-200 motion-reduce:transition-none">
+    <div className="essay-result-pane essay-stream-root flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 overflow-x-hidden overflow-y-auto transition-all duration-200 motion-reduce:transition-none">
       {!headerInTabs ? (
         !compactMobileChrome ? (
           <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/35 px-3 sm:px-4">
@@ -776,7 +776,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           className="mx-3 mt-2.5 mb-1.5 sm:mx-4 shrink-0 rounded-lg border border-warning/45 bg-warning/10 px-3.5 py-2.5 shadow-sm"
         >
           <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex min-w-0 flex-1 items-start gap-2">
+            <div className="flex min-w-0 grow basis-64 items-start gap-2">
               <WarningCircle
                 size={16}
                 weight="fill"
@@ -795,7 +795,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                 data-testid="essay-regrade-with-selected-rubric"
                 onClick={handleStaleRegrade}
                 disabled={!canRegradeWithSelectedRubric || isGrading}
-                className="shrink-0 gap-1.5 px-3 text-xs font-medium shadow-sm"
+                className="max-w-full !h-auto !whitespace-normal gap-1.5 px-3 py-2 text-xs font-medium shadow-sm"
               >
                 <ArrowClockwise size={13} className="shrink-0" />
                 {t('essay_grading:stale_rubric.regrade_cta', { defaultValue: '按新标准重新批改' })}
@@ -818,8 +818,9 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
               hidden
             />
           ))}
+        {/* 评分提示和保存反馈会换行。给批注保留阅读空间，放不下时由整个结果区滚动。 */}
         <div
-          className="flex-1 min-h-0 flex flex-col relative"
+          className="flex-1 min-h-[min(50%,12rem)] flex flex-col relative"
           aria-busy={isGrading}
           ref={ref}
           {...(headerInTabs && tabs.length > 1
@@ -892,7 +893,9 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           ) : activeTab === 'details' ? (
             <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
               {headerInTabs && banners}
+              {/* 从总览跳到逐句时，首帧就需要可滚动的视口来定位已选批注。 */}
               <ScrollArea
+                nativeScrollbars
                 className="flex-1 min-h-0"
                 viewportClassName="h-full px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
                 applyDefaultViewportClassName={false}
@@ -1011,7 +1014,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                 </span>
               )}
             </div>
-            <div className="ml-auto flex items-center gap-2">
+            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
               {onSaveMistakes && (
                 <DsButton
                   variant="secondary"
