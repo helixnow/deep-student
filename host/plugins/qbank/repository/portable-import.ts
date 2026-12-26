@@ -8,6 +8,7 @@ import { validateDocument } from '../src/document.ts';
 import { nodeToValue } from '../src/raw-json-number.ts';
 import { questionDocument } from './authoring-decode.ts';
 import { ExportNotFound, ExportValidation, PORTABLE_LIMIT_BYTES, collectHashes } from './portable-shared.ts';
+import { portableImageFormat } from './portable-assets.ts';
 import { readPortableEntries, type PathFlavor } from './portable-zip.ts';
 
 export interface ImportedPortable { document: QuestionDocument; metadata: Record<string, unknown> }
@@ -32,22 +33,6 @@ function fieldsOf(value: unknown): Record<string, unknown> {
 /** Entries come from `readPortableEntries`, which never hands out SharedArrayBuffer-backed views. */
 async function sha256Hex(data: Uint8Array): Promise<string> {
   return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
-}
-
-function startsWith(bytes: Uint8Array, signature: readonly number[]): boolean {
-  return bytes.length >= signature.length && signature.every((byte, index) => bytes[index] === byte);
-}
-
-/** authoring.rs:258-263：`image::guess_format`（image 0.24.9 MAGIC_BYTES，WebP 只认 `RIFF` 前缀）。 */
-function guessImageMime(bytes: Uint8Array): string {
-  if (startsWith(bytes, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) return 'image/png';
-  if (startsWith(bytes, [0xFF, 0xD8, 0xFF])) return 'image/jpeg';
-  if (startsWith(bytes, [0x52, 0x49, 0x46, 0x46])) return 'image/webp';
-  return 'application/octet-stream';
-}
-
-function imageExtension(mime: string): string {
-  return mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp';
 }
 
 export async function importPortable(db: DatabaseHandle, blobsDir: string, repos: PortableAssetRepos,
@@ -85,11 +70,12 @@ export async function importPortable(db: DatabaseHandle, blobsDir: string, repos
   const images = new Map<string, Record<string, unknown>>();
   for (const hash of verified) {
     const data = entries.get(`assets/${hash}`)!;
-    const mime = guessImageMime(data);
+    const format = portableImageFormat(data);
+    const mime = format?.mime ?? 'application/octet-stream';
     // authoring.rs:265-285: VfsBlobRepo::store_blob(.., Some(mime), None) then VfsFileRepo::create_file.
     const blob = repos.blobs.storeBlob(db, blobsDir, data, mime, null);
-    if (mime.startsWith('image/')) {
-      const name = `figure_${hash}.${imageExtension(mime)}`;
+    if (format) {
+      const name = `figure_${hash}.${format.extension}`;
       const file = repos.files.createFile(db, blob.hash, name, data.length, 'image', mime, blob.hash, null);
       images.set(hash, { id: file.id, name, mime, hash: blob.hash });
     }
