@@ -387,12 +387,11 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
   const startPhys = useWin32PhysicalDrag
     ? resolveWin32WindowStartPhysical(win, initialBounds, startX, startY)
     : null;
-  let observedPhysicalButtonDown =
-    useWin32PhysicalDrag && (getWin32IsPrimaryMouseDown()?.() === true);
+  // 原生按键状态独立于移动方式，降级到 setBounds 时也要处理窗口外松键。
+  const readPrimaryMouseDown = platform === 'win32' ? getWin32IsPrimaryMouseDown() : null;
+  let observedPhysicalButtonDown = readPrimaryMouseDown?.() === true;
   let lastCursorX = origin.x;
   let lastCursorY = origin.y;
-  let lastCursorPhysX = originPhys ? originPhys.x : 0;
-  let lastCursorPhysY = originPhys ? originPhys.y : 0;
   let lastX = Math.round(startX);
   let lastY = Math.round(startY);
   let lastPhysX = startPhys ? Math.round(startPhys.x) : 0;
@@ -403,8 +402,8 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
       stopWindowDrag(sw.label);
       return;
     }
-    if (useWin32PhysicalDrag) {
-      const mouseDown = getWin32IsPrimaryMouseDown()?.() ?? null;
+    if (readPrimaryMouseDown) {
+      const mouseDown = readPrimaryMouseDown();
       if (mouseDown === true) {
         observedPhysicalButtonDown = true;
       } else if (mouseDown === false && observedPhysicalButtonDown) {
@@ -413,21 +412,8 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
       }
     }
     if (useWin32PhysicalDrag && originPhys && startPhys) {
-      // 优先通过 Win32 GetCursorPos 直读连续物理像素平面，消除异构 DPI 跨屏缝隙处 DIP 往返量化误差
-      const nativeCursorPhys = readNativePhysicalCursor();
-      let cursorPhys: { x: number; y: number };
-      if (nativeCursorPhys !== null) {
-        if (nativeCursorPhys.x === lastCursorPhysX && nativeCursorPhys.y === lastCursorPhysY) return;
-        lastCursorPhysX = nativeCursorPhys.x;
-        lastCursorPhysY = nativeCursorPhys.y;
-        cursorPhys = nativeCursorPhys;
-      } else {
-        const p = screen.getCursorScreenPoint();
-        if (p.x === lastCursorX && p.y === lastCursorY) return;
-        lastCursorX = p.x;
-        lastCursorY = p.y;
-        cursorPhys = screen.dipToScreenPoint(p);
-      }
+      // GetCursorPos 暂不可用时由 DIP 换算。两种来源按同一物理目标去重，避免切换时漏掉回移。
+      const cursorPhys = readNativePhysicalCursor() ?? screen.dipToScreenPoint(screen.getCursorScreenPoint());
       const nextPhysX = Math.round(startPhys.x + cursorPhys.x - originPhys.x);
       const nextPhysY = Math.round(startPhys.y + cursorPhys.y - originPhys.y);
       if (nextPhysX === lastPhysX && nextPhysY === lastPhysY) return;
