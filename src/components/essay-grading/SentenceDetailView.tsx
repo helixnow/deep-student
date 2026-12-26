@@ -14,7 +14,7 @@ import type { StreamingMarker } from '@/essay-grading/streamingMarkerParser';
 import { buildSuggestionChange, type SuggestionChange } from '@/essay-grading/suggestionAnchors';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { isSuggestionErr } from './StreamingAnnotatedText';
+import { buildParagraphs, isSuggestionErr } from './StreamingAnnotatedText';
 import { EssayExcerpt, useEssaySelectionGuard } from './EssayText';
 import {
   Warning,
@@ -227,39 +227,24 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
 
   // 保留原始下标作为身份（跨代理契约），同时计算全篇段落号与阅读顺序号，过滤空标记
   const grouped = useMemo(() => {
-    let currentParagraph = 1;
-    let hasPrecedingContentInParagraph = false;
-    let seq = 0;
+    const paragraphs = buildParagraphs(markers);
     const indexed: IndexedMarker[] = [];
-
-    markers.forEach((marker, originalIndex) => {
-      if (marker.type === 'text' || marker.type === 'pending') {
-        const parts = marker.content.split(/\n+/);
-        parts.forEach((part, segIdx) => {
-          if (segIdx > 0 && hasPrecedingContentInParagraph) {
-            currentParagraph += 1;
-            hasPrecedingContentInParagraph = false;
-          }
-          if (part.length > 0) {
-            hasPrecedingContentInParagraph = true;
-          }
+    for (const [paragraphIndex, { items }] of paragraphs.entries()) {
+      for (const { marker, index } of items) {
+        if (marker.type === 'text' || marker.type === 'pending') continue;
+        const hasBody =
+          marker.type === 'replace'
+            ? Boolean(marker.oldText?.trim() || marker.newText?.trim())
+            : Boolean(marker.content?.trim());
+        if (!hasBody) continue;
+        indexed.push({
+          marker,
+          originalIndex: index,
+          globalNumber: indexed.length + 1,
+          paragraphNumber: paragraphIndex + 1,
         });
-        return;
       }
-      hasPrecedingContentInParagraph = true;
-      const hasBody =
-        marker.type === 'replace'
-          ? Boolean(marker.oldText?.trim() || marker.newText?.trim())
-          : Boolean(marker.content?.trim());
-      if (!hasBody) return;
-      seq += 1;
-      indexed.push({
-        marker,
-        originalIndex,
-        globalNumber: seq,
-        paragraphNumber: currentParagraph,
-      });
-    });
+    }
 
     const byGroup = new Map<GroupId, IndexedMarker[]>();
     for (const item of indexed) {
@@ -269,7 +254,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
       list.push(item);
       byGroup.set(group, list);
     }
-    return { indexed, byGroup, totalParagraphs: currentParagraph };
+    return { indexed, byGroup, totalParagraphs: paragraphs.length };
   }, [markers]);
 
   // 选中项变化时滚动到可见区域

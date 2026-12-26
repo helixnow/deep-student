@@ -55,6 +55,31 @@ describe('作文展示排版及批注定位', () => {
     expect(card.getAttribute('aria-hidden')).toBe('true');
   });
 
+  it.each([
+    ['CRLF', '\r\n\r\n'],
+    ['空格', '\n \n'],
+    ['制表符与全角空格', '\n\t　\n'],
+  ])('%s 空行不占用段号，行内详情和逐句卡片都指向原文第四段', (_, separator) => {
+    const lines = ['Harbor map', '  The first boat.', '\tAnother boat.', '　　It were quiet.'];
+    const originalText = lines.join(separator);
+    const gradingResult = originalText
+      .replace('first', '<good>first</good>')
+      .replace('It were', '<err type="grammar" fix="It was">It were</err>');
+    const { container, getAllByRole, getByText } = render(
+      <ResultPanel gradingResult={gradingResult} originalText={originalText} isGrading={false}
+        charCount={gradingResult.length} currentRound={2} onCopyResult={() => true} onExportResult={() => {}} />,
+    );
+    const readings = [...container.querySelectorAll('.essay-reading')];
+    expect(readings.map(node => node.textContent)).toEqual(lines);
+    const marker = getByText('It were');
+    expect(marker.closest('[data-essay-paragraph]')).toHaveAttribute('data-essay-paragraph', '4');
+    fireEvent.click(marker);
+    fireEvent.click(getByText('#2 · ¶4'));
+    expect(marker).toHaveFocus();
+    fireEvent.click(getAllByRole('tab')[1]);
+    expect(container.querySelector('[role="button"][aria-pressed="true"]')).toHaveTextContent('#2 · ¶4');
+  });
+
   it('筛选切换保留学生原文，逐句详情使用相同的编号和断行规则', () => {
     const { container, rerender } = render(<StreamingAnnotatedText text={content} isStreaming={false} markerFilter="highlights" />);
     expect(container.querySelector('[data-essay-paragraph="2"] .essay-reading')?.textContent).toBe('我说只有15瓦，照亮了小巷。六十多分');
