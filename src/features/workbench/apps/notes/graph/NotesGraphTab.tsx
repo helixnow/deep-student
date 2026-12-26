@@ -101,6 +101,17 @@ function projectEdgesFromOutgoingMap(
   return edges;
 }
 
+interface GlobalOutgoingCache {
+  links: Map<string, OutgoingTargetEntry[]>;
+  dirty: Set<string>;
+}
+
+interface GlobalGraphResult {
+  edges: GlobalGraphEdgeInput[];
+  error: string | null;
+  fatal: boolean;
+}
+
 interface GlobalOutgoingPopulationResult {
   outgoingBySource: Map<string, OutgoingTargetEntry[]>;
   source: 'backend' | 'client';
@@ -110,91 +121,38 @@ interface GlobalOutgoingPopulationResult {
 
 async function populateGlobalOutgoingMap(
   workspaceNotes: readonly DstuNode[],
-  existingCache: Map<string, OutgoingTargetEntry[]> | null,
-  dirtySourceIds: ReadonlySet<string> | null,
-): Promise<GlobalOutgoingPopulationResult> {
-  const validIds = new Set(workspaceNotes.map((node) => node.id));
-  if (existingCache && dirtySourceIds && dirtySourceIds.size > 0) {
-    const nextCache = new Map<string, OutgoingTargetEntry[]>();
-    for (const [sourceId, entries] of existingCache.entries()) {
-      if (validIds.has(sourceId)) {
-        nextCache.set(sourceId, entries);
-      }
-    }
-    const nodesToRefresh = workspaceNotes.filter(
-      (node) => dirtySourceIds.has(node.id) || !nextCache.has(node.id),
-    );
-    if (nodesToRefresh.length === 0) {
-      return {
-        outgoingBySource: nextCache,
-        source: 'backend',
-        backendError: null,
-        clientAllFailed: false,
-      };
-    }
-    try {
-      const limit = pLimit(12);
-      const refreshed = await Promise.all(
-        nodesToRefresh.map((node) =>
-          limit(async () => {
-            const rows = await fetchOutgoingLinksFromBackend(node.id);
-            return {
-              sourceId: node.id,
-              entries: rows
-                .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
-                .map((row) => ({
-                  targetId: row.targetId,
-                  kind: (row.linkType === 'noteref' ? 'noteref' : 'wikilink') as 'wikilink' | 'noteref',
-                })),
-            };
-          }),
-        ),
-      );
-      for (const { sourceId, entries } of refreshed) {
-        nextCache.set(sourceId, entries);
-      }
-      return {
-        outgoingBySource: nextCache,
-        source: 'backend',
-        backendError: null,
-        clientAllFailed: false,
-      };
-    } catch {
-      // Fall through to full rebuild / client fallback if backend became unavailable
-    }
-  }
-
+  cache: GlobalOutgoingCache | null,
+  signal: AbortSignal,
+): Promise<GlobalOutgoingPopulationResult | null> {
   const nextCache = new Map<string, OutgoingTargetEntry[]>();
-  if (workspaceNotes.length <= 1) {
-    return {
-      outgoingBySource: nextCache,
-      source: 'backend',
-      backendError: null,
-      clientAllFailed: false,
-    };
-  }
-
+  const incremental = cache?.dirty.size ? cache : null;
+  const limit = pLimit(12);
+  const pending: Promise<void>[] = [];
+  let failed = false;
   try {
-    const limit = pLimit(12);
-    const results = await Promise.all(
-      workspaceNotes.map((node) =>
-        limit(async () => ({
-          sourceId: node.id,
-          rows: await fetchOutgoingLinksFromBackend(node.id),
-        })),
-      ),
-    );
-    for (const { sourceId, rows } of results) {
-      nextCache.set(
-        sourceId,
-        rows
+    for (const { id } of workspaceNotes) {
+      const cached = incremental?.links.get(id);
+      if (cached && !incremental.dirty.has(id)) {
+        nextCache.set(id, cached);
+        continue;
+      }
+      pending.push(limit(async () => {
+        if (signal.aborted || failed) return;
+        // Stop the queue before the limiter releases this slot to another source.
+        const rows = await fetchOutgoingLinksFromBackend(id).catch((error) => {
+          failed = true;
+          throw error;
+        });
+        nextCache.set(id, rows
           .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
           .map((row) => ({
             targetId: row.targetId,
             kind: row.linkType === 'noteref' ? 'noteref' : 'wikilink',
           })),
-      );
+        );
+      }));
     }
+    await Promise.all(pending);
     return {
       outgoingBySource: nextCache,
       source: 'backend',
@@ -202,16 +160,21 @@ async function populateGlobalOutgoingMap(
       clientAllFailed: false,
     };
   } catch (backendError) {
+    if (signal.aborted) return null;
+    // Retry a failed incremental read as a full rebuild before scanning note bodies.
+    if (incremental) return populateGlobalOutgoingMap(workspaceNotes, null, signal);
+    const clientLinks = new Map<string, OutgoingTargetEntry[]>();
     // 后端链接图不可用时降级为有界并发扫描客户端正文双链；若正文读取也全部失败则显式进入错误态
     const index = createWikiLinkIndex(
       workspaceNotes.map((node) => ({ id: node.id, title: node.name, path: node.path, metadata: node.metadata })),
     );
-    const limit = pLimit(8);
+    const scan = pLimit(8);
     const candidateNotes = workspaceNotes.slice(0, MAX_GLOBAL_CLIENT_SCAN_NOTES);
     let readableCount = 0;
     const scanned = await Promise.all(
       candidateNotes.map((node) =>
-        limit(async () => {
+        scan(async () => {
+          if (signal.aborted) return { sourceId: node.id, content: '' };
           try {
             const res = await dstu.getContent(node.path);
             if (!res.ok) return { sourceId: node.id, content: '' };
@@ -224,6 +187,7 @@ async function populateGlobalOutgoingMap(
         }),
       ),
     );
+    if (signal.aborted) return null;
     for (const { sourceId, content } of scanned) {
       if (!content) continue;
       const entries: OutgoingTargetEntry[] = [];
@@ -234,10 +198,10 @@ async function populateGlobalOutgoingMap(
           entries.push({ targetId: resolved.noteId, kind: isNoteref ? 'noteref' : 'wikilink' });
         }
       }
-      nextCache.set(sourceId, entries);
+      clientLinks.set(sourceId, entries);
     }
     return {
-      outgoingBySource: nextCache,
+      outgoingBySource: clientLinks,
       source: 'client',
       backendError,
       clientAllFailed: candidateNotes.length > 0 && readableCount === 0,
@@ -289,8 +253,10 @@ async function buildClientFallbackGraph(
   activeNote: DstuNode,
   notes: readonly DstuNode[],
   depth: LocalGraphDepth,
+  signal: AbortSignal,
 ): Promise<LocalGraphData> {
   const contentResult = await dstu.getContent(activeNote.path);
+  signal.throwIfAborted();
   if (!contentResult.ok) throw contentResult.error;
   const activeContent = typeof contentResult.value === 'string'
     ? contentResult.value
@@ -303,13 +269,17 @@ async function buildClientFallbackGraph(
   const limit = pLimit(6);
   const fetchedEntries = await Promise.all(
     workspaceNotes.map((node) =>
-      limit(async () => [node.id, {
-        title: node.name, path: node.path, metadata: node.metadata,
-        content: await readNoteTextSafe(node.path).catch(() => ''),
-      }] as const),
+      limit(async () => {
+        signal.throwIfAborted();
+        return [node.id, {
+          title: node.name, path: node.path, metadata: node.metadata,
+          content: await readNoteTextSafe(node.path).catch(() => ''),
+        }] as const;
+      }),
     ),
   );
 
+  signal.throwIfAborted();
   const noteEntries = new Map([
     [activeNote.id, { title: activeNote.name, path: activeNote.path, metadata: activeNote.metadata, content: activeContent }] as const,
     ...fetchedEntries,
@@ -436,18 +406,13 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   const [graphScope, setGraphScope] = useState<GraphScopeMode>('local');
   const [depth, setDepth] = useState<LocalGraphDepth>(readInitialDepth);
   const [loadState, setLoadState] = useState<GraphLoadState>({ status: 'idle' });
-  const [globalEdges, setGlobalEdges] = useState<GlobalGraphEdgeInput[]>([]);
-  const [globalLoadStatus, setGlobalLoadStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
-  const [globalBackendError, setGlobalBackendError] = useState<string | null>(null);
+  const [globalResult, setGlobalResult] = useState<GlobalGraphResult | null>(null);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [openError, setOpenError] = useState<string | null>(null);
-  const loadSequenceRef = useRef(0);
-  const globalSequenceRef = useRef(0);
-  const hasLoadedGlobalOnceRef = useRef(false);
+  const activeReadRef = useRef<AbortController | null>(null);
   const appliedScopeRequestIdRef = useRef<number | null>(null);
   const watchTimerRef = useRef<number | null>(null);
-  const globalOutgoingCacheRef = useRef<Map<string, OutgoingTargetEntry[]> | null>(null);
-  const dirtyGlobalNoteIdsRef = useRef<Set<string>>(new Set());
+  const globalCacheRef = useRef<GlobalOutgoingCache | null>(null);
   const globalNodeMemoByIdRef = useRef<Map<string, GlobalGraphNodeInput>>(new Map());
   const prevGlobalNodesArrayRef = useRef<GlobalGraphNodeInput[]>([]);
   const notesRef = useRef(notes);
@@ -457,6 +422,8 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
 
   const activeNote = activeResource?.type === 'note' ? activeResource : null;
   const activeNoteId = activeNote?.id ?? null;
+  // The global subscription belongs to the whole library, independent of tab focus.
+  const localNoteId = graphScope === 'local' ? activeNoteId : null;
 
   useEffect(() => {
     if (!requestedScope || appliedScopeRequestIdRef.current === requestedScope.requestId) return;
@@ -474,20 +441,18 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   }, []);
 
   const refresh = useCallback(() => {
-    globalOutgoingCacheRef.current = null;
-    dirtyGlobalNoteIdsRef.current.clear();
+    globalCacheRef.current = null;
     setRefreshVersion((value) => value + 1);
   }, []);
 
   const scheduleWatchRefresh = useCallback(
     (changedNoteId?: string) => {
       // A read overtaken by this event must not commit or clear dirty IDs.
-      ++loadSequenceRef.current;
-      ++globalSequenceRef.current;
-      if (typeof changedNoteId === 'string' && changedNoteId) {
-        dirtyGlobalNoteIdsRef.current.add(changedNoteId);
+      activeReadRef.current?.abort();
+      if (changedNoteId) {
+        globalCacheRef.current?.dirty.add(changedNoteId);
       } else {
-        globalOutgoingCacheRef.current = null;
+        globalCacheRef.current = null;
       }
       if (watchTimerRef.current !== null) window.clearTimeout(watchTimerRef.current);
       const debounceMs =
@@ -502,7 +467,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
 
   // 图谱可见期间监听笔记更新：保存/改名/幽灵节点创建后延迟刷新（全库模式仅增量拉取变更笔记出链）
   useEffect(() => {
-    if (!open || (!activeNoteId && graphScope === 'local')) return undefined;
+    if (!open || (!localNoteId && graphScope === 'local')) return undefined;
     const unwatchFolder = watchNoteFolderChanges(scheduleWatchRefresh);
     const unwatch = dstu.watch('*', (event) => {
       const node = event.node;
@@ -522,17 +487,19 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     return () => {
       unwatchFolder();
       unwatch();
+      // A gap in observation makes even a partially dirty snapshot unsafe to reuse.
+      globalCacheRef.current = null;
       if (watchTimerRef.current !== null) {
         window.clearTimeout(watchTimerRef.current);
         watchTimerRef.current = null;
       }
     };
-  }, [activeNoteId, graphScope, open, scheduleWatchRefresh]);
+  }, [localNoteId, graphScope, open, scheduleWatchRefresh]);
 
   useEventRegistry(
     open
       ? [
-        ...(activeNoteId || graphScope === 'global'
+        ...(localNoteId || graphScope === 'global'
           ? [{
               target: 'window' as const,
               type: 'notes:created',
@@ -542,7 +509,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         { target: 'window' as const, type: 'notes:open-global-graph', listener: switchToGlobalGraph },
       ]
       : [],
-    [activeNoteId, graphScope, open, scheduleWatchRefresh, switchToGlobalGraph],
+    [localNoteId, graphScope, open, scheduleWatchRefresh, switchToGlobalGraph],
   );
 
   const globalNodes = useMemo<GlobalGraphNodeInput[]>(() => {
@@ -597,61 +564,34 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   }, [graphScope, notes, open]);
 
   useEffect(() => {
-    if (!open || graphScope !== 'global') return undefined;
-    const seq = ++globalSequenceRef.current;
-    let disposed = false;
+    if (globalNodes.length <= 1) {
+      globalCacheRef.current = null;
+      setGlobalResult(null);
+      return;
+    }
+    const read = new AbortController();
+    activeReadRef.current = read;
     const workspaceNotes = notesRef.current.filter(
       (node) => node.type === 'note' && !node.path.startsWith('/_trash'),
     );
-    const dirtySnapshot =
-      dirtyGlobalNoteIdsRef.current.size > 0 ? new Set(dirtyGlobalNoteIdsRef.current) : null;
-    if (workspaceNotes.length <= 1) {
-      globalOutgoingCacheRef.current = null;
-      dirtyGlobalNoteIdsRef.current.clear();
-      hasLoadedGlobalOnceRef.current = true;
-      setGlobalEdges([]);
-      setGlobalBackendError(null);
-      setGlobalLoadStatus('ready');
-      return undefined;
-    }
-
-    if (!hasLoadedGlobalOnceRef.current || !globalOutgoingCacheRef.current) {
-      setGlobalLoadStatus('loading');
-    }
-
-    void populateGlobalOutgoingMap(
-      workspaceNotes,
-      globalOutgoingCacheRef.current,
-      dirtySnapshot,
-    ).then((result) => {
-      if (disposed || seq !== globalSequenceRef.current) return;
-      // Partial client results must never seed a successful incremental load.
-      globalOutgoingCacheRef.current = result.source === 'backend' ? result.outgoingBySource : null;
-      dirtyGlobalNoteIdsRef.current.clear();
-      setGlobalEdges(projectEdgesFromOutgoingMap(workspaceNotes, result.outgoingBySource));
-      if (result.backendError) {
-        const msg = getErrorMessage(
+    void populateGlobalOutgoingMap(workspaceNotes, globalCacheRef.current, read.signal).then((result) => {
+      if (read.signal.aborted || !result) return;
+      // Only a complete backend snapshot may seed subsequent incremental reads.
+      globalCacheRef.current = result.source === 'backend'
+        ? { links: result.outgoingBySource, dirty: new Set() } : null;
+      setGlobalResult({
+        edges: projectEdgesFromOutgoingMap(workspaceNotes, result.outgoingBySource),
+        error: result.source === 'client' ? getErrorMessage(
           result.backendError,
           tRef.current('notesWorkspace.graph.loadFailed', { defaultValue: '无法加载局部图谱。' }),
-        );
-        setGlobalBackendError(msg);
-        if (result.clientAllFailed) {
-          setGlobalLoadStatus('error');
-          return;
-        }
-      } else {
-        setGlobalBackendError(null);
-      }
-      hasLoadedGlobalOnceRef.current = true;
-      setGlobalLoadStatus('ready');
+        ) : null,
+        fatal: result.clientAllFailed,
+      });
     });
-    return () => {
-      disposed = true;
-    };
-  }, [globalNodes, graphScope, open, refreshVersion]);
+    return () => read.abort();
+  }, [globalNodes, refreshVersion]);
 
   useEffect(() => {
-    const sequence = ++loadSequenceRef.current;
     if (!open || graphScope !== 'local' || !activeNote) {
       if (graphScope === 'local') {
         setLoadState({ status: 'idle' });
@@ -659,8 +599,8 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
       setOpenError(null);
       return undefined;
     }
-    let disposed = false;
-    const isCurrent = () => !disposed && sequence === loadSequenceRef.current;
+    const read = new AbortController();
+    activeReadRef.current = read;
     setLoadState({ status: 'loading' });
     setOpenError(null);
 
@@ -673,6 +613,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
             { id: activeNote.id, title: activeNote.name },
             depth,
             async (noteId) => {
+              read.signal.throwIfAborted();
               const [backlinks, outgoing] = await Promise.all([
                 fetchBacklinksFromBackend(noteId),
                 fetchOutgoingLinksFromBackend(noteId),
@@ -683,15 +624,15 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         } catch {
           data = null;
         }
-        if (!isCurrent()) return;
+        if (read.signal.aborted) return;
         if (!data) {
           source = 'client';
-          data = await buildClientFallbackGraph(activeNote, notesRef.current, depth);
+          data = await buildClientFallbackGraph(activeNote, notesRef.current, depth, read.signal);
         }
-        if (!isCurrent()) return;
+        if (read.signal.aborted) return;
         setLoadState({ status: 'ready', data, source });
       } catch (error) {
-        if (!isCurrent()) return;
+        if (read.signal.aborted) return;
         setLoadState({
           status: 'error',
           message: getErrorMessage(
@@ -702,9 +643,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
       }
     })();
 
-    return () => {
-      disposed = true;
-    };
+    return () => read.abort();
     // activeNote 对象在纯内容保存时不会被替换，且严禁将 5k 规模 notes 数组放入依赖以免无关变动引发重拉
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeNoteId, activeNote?.name, depth, graphScope, open, refreshVersion]);
@@ -750,13 +689,9 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     && !isEmptyGraph
     && Boolean(loadState.data.hasCycle);
 
-  const isGlobalInitialLoading =
-    graphScope === 'global'
-    && globalNodes.length > 1
-    && (globalLoadStatus === 'loading' || globalLoadStatus === 'idle')
-    && !hasLoadedGlobalOnceRef.current;
-  const isGlobalFatalError =
-    graphScope === 'global' && globalLoadStatus === 'error' && Boolean(globalBackendError);
+  const globalBackendError = globalResult?.error;
+  const isGlobalInitialLoading = graphScope === 'global' && globalNodes.length > 1 && !globalResult;
+  const isGlobalFatalError = graphScope === 'global' && globalResult?.fatal;
   const hasLocalCanvas = graphScope === 'local' && Boolean(activeNote) && loadState.status === 'ready' && !isEmptyGraph;
   const hasGlobalCanvas =
     graphScope === 'global'
@@ -911,7 +846,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
             >
               <NotesGlobalGraphCanvas
                 nodes={globalNodes}
-                edges={globalEdges}
+                edges={globalResult?.edges ?? []}
                 activeNoteId={activeNoteId}
                 onOpenNode={(node) => void openGraphNode({ id: node.id, title: node.title }, true)}
                 ariaLabel={t('notesWorkspace.graph.globalCanvasAria', {
