@@ -1,29 +1,39 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
-import { createStorageService, type StorageService } from '../../../platform/storage/service.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import {
-  claimScheduledRun, completeRun, insertAutomation, listAutomationRuns,
+  cancelAutomationRun, claimScheduledRun, completeRun, insertAutomation, listAutomationRuns, loadAutomations,
   setRunDeliveryMarker, type AutomationDefinition,
 } from '../repository/automations.ts';
 import {
-  AutomationSchedulerState, type AutomationDispatchPort, type AutomationLog, runAutomationNow, tickAutomations,
+  AutomationSchedulerState, type AutomationDispatchPort, type AutomationLog,
+  cancelActiveAutomationRunsForEmergencyStop, runAutomationNow, tickAutomations,
 } from '../src/automation-runtime.ts';
+import { automationRunHasLiveExecutor } from '../src/automation-run-guard.ts';
 import { formatTimestampMillis, type AutomationSchedule } from '../src/automation-schedule.ts';
 
 let cleanup: (() => Promise<void>) | null = null;
 let scheduler = new AutomationSchedulerState();
 
-async function fixture(): Promise<{ db: DatabaseHandle; storage: StorageService }> {
+async function fixture(): Promise<{ db: DatabaseHandle; reopen(): DatabaseHandle }> {
   const host = await createTestHost();
-  const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
+  const options = { baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir };
+  let storage = createStorageService(options);
   const db = storage.database('mistakes');
   for (const name of ['V20260714__automation_scheduler.sql', 'V20260715__harden_automation_runtime.sql', 'V20260721__trusted_automation_profile.sql']) {
     db.exec(readFileSync(new URL(`../../../../resources/app/migrations/mistakes/${name}`, import.meta.url), 'utf8'));
   }
   cleanup = async () => { storage.dispose(); await host.dispose(); };
-  return { db, storage };
+  return {
+    db,
+    reopen() {
+      storage.dispose();
+      storage = createStorageService(options);
+      return storage.database('mistakes');
+    },
+  };
 }
 
 afterEach(async () => {
@@ -353,5 +363,297 @@ describe('automations.rs scheduler tick and run_now', () => {
     expect(dispatched).toBe(0);
     expect(() => runAutomationNow(deps, 'auto_test', 1))
       .toThrow('Automation dispatch is paused (AgentKillSwitch / scheduler pause). Resume agents and automations first.');
+  });
+});
+
+function dueAutomation(id: string, overrides: Partial<AutomationDefinition> = {}): AutomationDefinition {
+  return sampleDaily('09:00', {
+    id, prompt: id, max_retries: 1, next_run_at: formatTimestampMillis(Date.now() - 60_000),
+    schedule: schedule('interval', '', { interval_minutes: 1440 }), ...overrides,
+  });
+}
+
+function gate() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => { release = resolve; });
+  return { ready, release };
+}
+
+describe('automation attempt ownership', () => {
+  it.each(['notification', 'todo'])('reopens the database and retries only the failed %s step', async (failed) => {
+    const { db, reopen } = await fixture();
+    insertAutomation(db, dueAutomation('reminder'));
+    const calls: string[] = [];
+    function delivery(current: DatabaseHandle) {
+      const record = (channel: string, id: string, attempt: number) => {
+        calls.push(`${attempt}:${channel}`);
+        if (channel === failed && attempt === 1) throw new Error('temporarily unavailable');
+        setRunDeliveryMarker(current, id, attempt, 'running', channel, true);
+      };
+      return port({
+        sendRunNotification: async ({ runId, attempt }) => {
+          record('notification', runId, attempt);
+          return { handled: true, deliveredOs: true };
+        },
+        deliverNotify: async ({ run_id, attempt }) => {
+          record('todo', run_id, attempt);
+          return { delivered: ['todo'] };
+        },
+        emitChanged: (action) => {
+          const run = listAutomationRuns(current, 'reminder', 1)[0]!;
+          calls.push(`${action}:${run.attempt}:${run.status}`);
+        },
+      });
+    }
+
+    await tickAutomations({ db, scheduler, dispatch: delivery(db), log: silentLog, now: Date.now });
+    const first = listAutomationRuns(db, 'reminder', 1)[0]!;
+    expect(first).toMatchObject({
+      status: 'retrying', attempt: 1, delivered: [failed === 'todo' ? 'notification' : 'todo'],
+    });
+    const restarted = reopen();
+    const deps = {
+      db: restarted, scheduler: new AutomationSchedulerState(), dispatch: delivery(restarted),
+      log: silentLog, now: () => Date.now() + 120_000,
+    };
+    await tickAutomations(deps);
+    await tickAutomations(deps);
+    expect(listAutomationRuns(restarted, 'reminder', 10)).toEqual([expect.objectContaining({
+      id: first.id, status: 'success', attempt: 2, delivered: expect.arrayContaining(['notification', 'todo']),
+    })]);
+    expect(calls).toEqual([
+      '1:notification', '1:todo', 'run_completed:1:retrying', `2:${failed}`, 'run_completed:2:success',
+    ]);
+  });
+
+  it('stops a manual reminder cancelled before dispatch', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, sampleDaily('09:00'));
+    const dispatch = port({
+      sendRunNotification: async () => {
+        dispatch.events.push('notification');
+        return { handled: true, deliveredOs: true };
+      },
+      deliverNotify: async () => { dispatch.events.push('todo'); return { delivered: ['todo'] }; },
+    });
+    const run = runAutomationNow({ db, scheduler, dispatch, log: silentLog, now: Date.now }, 'auto_test', 1);
+    cancelAutomationRun(db, String(run.runId));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(listAutomationRuns(db, 'auto_test', 1)[0]?.status).toBe('cancelled');
+    expect(dispatch.events).toEqual(['run_now:auto_test']);
+  });
+
+  it('keeps the receipt but stops before creating a todo when cancelled during notification', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('reminder'));
+    const dispatch = port({
+      sendRunNotification: async ({ runId, attempt }) => {
+        setRunDeliveryMarker(db, runId, attempt, 'running', 'notification', true);
+        cancelAutomationRun(db, runId);
+        return { handled: true, deliveredOs: true };
+      },
+      deliverNotify: async () => { dispatch.events.push('todo'); return { delivered: ['todo'] }; },
+    });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    expect(listAutomationRuns(db, 'reminder', 1)[0]).toMatchObject({
+      status: 'cancelled', delivered: ['notification'],
+    });
+    expect(dispatch.events).toEqual([]);
+  });
+
+  it('does not consume due slots if shutdown starts during pending delivery', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('later'));
+    const dispatch = port({ deliverPendingNotifications: async () => { scheduler.markAppExiting(); return 0; } });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    expect(listAutomationRuns(db, 'later', 10)).toEqual([]);
+    expect(dispatch.events).toEqual([]);
+  });
+
+  it('does not launch a turn after cancellation during an asynchronous heartbeat precheck', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('heartbeat', { action_type: 'agent_turn', heartbeat: true }));
+    const check = gate();
+    const dispatch = port({
+      heartbeatIdlePrecheck: async () => { await check.ready; return false; },
+      runHeadlessTurn: async () => { dispatch.events.push('turn'); throw new Error('unexpected turn'); },
+    });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const run = listAutomationRuns(db, 'heartbeat', 1)[0]!;
+    cancelAutomationRun(db, run.id);
+    check.release();
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(db, 'heartbeat', 1)[0]?.status).toBe('cancelled');
+    expect(dispatch.events).toEqual([]);
+  });
+
+  it('discards a late named result without disturbing the parallel peer or its completion order', async () => {
+    const { db } = await fixture();
+    const tasks = new Map([['stopped', gate()], ['peer', gate()]]);
+    const calls: string[] = [];
+    for (const id of tasks.keys()) {
+      insertAutomation(db, dueAutomation(id, {
+        action_type: 'agent_turn', session_mode: 'named', agent_session_id: 'original',
+      }));
+    }
+    const dispatch = port({
+      runHeadlessTurn: async ({ prompt, cancellationToken }) => {
+        cancellationToken?.addEventListener('abort', () => { calls.push(`abort:${prompt}`); }, { once: true });
+        await tasks.get(prompt)!.ready;
+        return {
+          sessionId: prompt, assistantMessageId: 'reply', status: 'completed', summary: prompt, durationMs: 1,
+        };
+      },
+      sendRunNotification: async ({ runId }) => {
+        calls.push(`notify:${runId}`);
+        return { handled: true, deliveredOs: true };
+      },
+      emitRunCompleted: ({ automationId, status, osNotificationDelivered }) => {
+        const saved = listAutomationRuns(db, automationId, 1)[0]!;
+        calls.push(`complete:${automationId}:${status}:${saved.status}:${osNotificationDelivered}`);
+      },
+      emitChanged: (action, id) => { calls.push(`${action}:${id}`); },
+    });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const stopped = listAutomationRuns(db, 'stopped', 1)[0]!;
+    const peer = listAutomationRuns(db, 'peer', 1)[0]!;
+    expect([stopped.status, peer.status]).toEqual(['running', 'running']);
+    cancelAutomationRun(db, stopped.id);
+    tasks.get('peer')!.release();
+    await waitFor(() => !automationRunHasLiveExecutor(peer.id));
+    tasks.get('stopped')!.release();
+    await waitFor(() => !automationRunHasLiveExecutor(stopped.id));
+
+    const sessions = Object.fromEntries(loadAutomations(db).map((item) => [item.id, item.agent_session_id]));
+    expect(sessions).toEqual({ stopped: 'original', peer: 'peer' });
+    expect(listAutomationRuns(db, 'stopped', 1)[0]?.status).toBe('cancelled');
+    expect(calls).toEqual([
+      'abort:stopped', `notify:${peer.id}`, 'complete:peer:success:success:true', 'run_completed:peer',
+    ]);
+  });
+
+  it('does not retry a tool error returned after emergency stop', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('stopped', { action_type: 'agent_turn' }));
+    const tool = gate();
+    const dispatch = port({ runHeadlessTurn: async () => { await tool.ready; throw new Error('tool interrupted'); } });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const run = listAutomationRuns(db, 'stopped', 1)[0]!;
+    expect(cancelActiveAutomationRunsForEmergencyStop()).toBe(1);
+    tool.release();
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(db, 'stopped', 1)[0]).toMatchObject({ status: 'cancelled', next_attempt_at: null });
+    expect(dispatch.events).toEqual([`completed:cancelled:${run.id}`, 'run_completed:stopped']);
+  });
+
+  it('recovers a shutdown-interrupted turn on restart and publishes only the accepted attempt', async () => {
+    const { db, reopen } = await fixture();
+    insertAutomation(db, dueAutomation('restart', { action_type: 'agent_turn', session_mode: 'named' }));
+    const tool = gate();
+    const dispatch = port({
+      runHeadlessTurn: async () => {
+        await tool.ready;
+        return { sessionId: 'late', assistantMessageId: 'reply', status: 'completed', summary: 'late', durationMs: 1 };
+      },
+    });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const run = listAutomationRuns(db, 'restart', 1)[0]!;
+    scheduler.markAppExiting();
+    tool.release();
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(db, 'restart', 1)[0]?.status).toBe('running');
+    expect(loadAutomations(db)[0]?.agent_session_id).toBeNull();
+    expect(dispatch.events).toEqual([]);
+
+    const restarted = reopen();
+    const resumed = port();
+    await tickAutomations({
+      db: restarted, scheduler: new AutomationSchedulerState(), dispatch: resumed,
+      log: silentLog, now: () => Date.now() + 3_600_000,
+    });
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(restarted, 'restart', 10)).toEqual([expect.objectContaining({
+      id: run.id, attempt: 2, status: 'success', session_id: 'sess_test',
+    })]);
+    expect(resumed.events).toEqual([`completed:success:${run.id}`, 'run_completed:restart']);
+  });
+
+  it('rejects the previous callback while the same run has a new running attempt', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('overlap'));
+    const first = gate();
+    const second = gate();
+    const firstEntered = gate();
+    const secondEntered = gate();
+    const calls: string[] = [];
+    const dispatch = port({
+      sendRunNotification: async ({ runId, attempt }) => {
+        calls.push(`notify:${attempt}`);
+        setRunDeliveryMarker(db, runId, attempt, 'running', 'notification', true);
+        if (attempt === 1) {
+          firstEntered.release();
+          await first.ready;
+        }
+        return { handled: true, deliveredOs: true };
+      },
+      deliverNotify: async ({ run_id, attempt }) => {
+        calls.push(`todo:${attempt}`);
+        if (attempt === 2) {
+          secondEntered.release();
+          await second.ready;
+        }
+        setRunDeliveryMarker(db, run_id, attempt, 'running', 'todo', true);
+        return { delivered: ['todo'] };
+      },
+      emitChanged: (action) => { calls.push(action); },
+    });
+    const original = tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    await firstEntered.ready;
+    const run = listAutomationRuns(db, 'overlap', 1)[0]!;
+    const recovered = tickAutomations({
+      db, scheduler: new AutomationSchedulerState(), dispatch, log: silentLog, now: () => Date.now() + 3_600_000,
+    });
+    await secondEntered.ready;
+    first.release();
+    await original;
+    const during = listAutomationRuns(db, 'overlap', 1)[0]!;
+    second.release();
+    await recovered;
+
+    expect(during).toMatchObject({ id: run.id, status: 'running', attempt: 2, delivered: ['notification'] });
+    expect(listAutomationRuns(db, 'overlap', 1)[0]).toMatchObject({ id: run.id, status: 'success', attempt: 2 });
+    expect(calls).toEqual(['notify:1', 'todo:2', 'run_completed']);
+  });
+
+  it('preserves named tool progress across a transient error and only notifies on success', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('resume', { action_type: 'agent_turn', session_mode: 'named' }));
+    const calls: string[] = [];
+    const dispatch = port({
+      runHeadlessTurn: async ({ namedSessionId }) => {
+        calls.push(`tool:${namedSessionId}`);
+        const reply = { sessionId: 'draft', assistantMessageId: 'answer', durationMs: 1 };
+        return namedSessionId === null
+          ? { ...reply, status: 'error', summary: '', error: 'temporary tool error' }
+          : { ...reply, status: 'completed', summary: 'saved' };
+      },
+      sendRunNotification: async ({ attempt }) => {
+        calls.push(`notify:${attempt}`);
+        return { handled: true, deliveredOs: true };
+      },
+      emitRunCompleted: ({ status, attempt }) => { calls.push(`completed:${attempt}:${status}`); },
+    });
+    const deps = { db, scheduler, dispatch, log: silentLog, now: Date.now };
+    await tickAutomations(deps);
+    const run = listAutomationRuns(db, 'resume', 1)[0]!;
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    await tickAutomations(deps);
+    expect(listAutomationRuns(db, 'resume', 1)[0]).toMatchObject({
+      status: 'retrying', attempt: 1, session_id: 'draft', error: 'temporary tool error',
+    });
+    await tickAutomations({ ...deps, now: () => Date.now() + 120_000 });
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(db, 'resume', 1)[0]).toMatchObject({ id: run.id, status: 'success', attempt: 2 });
+    expect(calls).toEqual(['tool:null', 'completed:1:retrying', 'tool:draft', 'notify:2', 'completed:2:success']);
   });
 });

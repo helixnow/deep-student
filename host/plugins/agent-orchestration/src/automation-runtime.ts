@@ -126,8 +126,7 @@ export interface AutomationDispatchPort {
    */
   runHeadlessTurn(request: HeadlessTurnRequest): Promise<HeadlessTurnResult>;
   /**
-   * 派发 notify：投递 OS 通知 + 创建待办，并写入 `notification` / `todo`
-   * 投递回执（automations.rs:3086–3219、2508–2612）。返回实际成功投递的渠道。
+   * 创建待办并写入 todo 回执。调度器单独调用 sendRunNotification 发送到点提醒。
    */
   deliverNotify(claimed: ClaimedAutomationRun, nowMs: number): Promise<{ delivered: string[] }>;
   /** 投递一条 run 相关通知（at-most-once + 策略/窗口抑制）。 */
@@ -176,6 +175,7 @@ export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<void
     deps.log.warn(`[AutomationScheduler] pending notification delivery failed this tick: ${errorMessage(error)}`);
   }
 
+  if (!deps.scheduler.dispatchAllowed()) return;
   const nowMs = deps.now();
   for (const runId of dueRetryIds(deps.db, nowMs)) {
     let claimed: ClaimedAutomationRun | null;
@@ -186,9 +186,11 @@ export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<void
       continue;
     }
     if (claimed !== null) await processDueAutomation(deps, claimed, nowMs);
+    if (!deps.scheduler.dispatchAllowed()) return;
   }
 
   for (const automation of loadAutomations(deps.db)) {
+    if (!deps.scheduler.dispatchAllowed()) return;
     if (!automation.enabled) continue;
     // 单个自动化的调度错误只记录并跳过，不能打断整个 tick。
     try {
@@ -227,39 +229,72 @@ async function tickAutomation(deps: AutomationRuntimeDeps, automation: Automatio
     } else {
       await processDueAutomation(deps, claimed, nowMs);
     }
-    if (advancedNext === null) break;
+    if (advancedNext === null || !deps.scheduler.dispatchAllowed()) break;
     expectedNextRunAt = advancedNext;
   }
 }
 
 // ------------------------------------------------------------------ 单次派发
 
+// 进程退出时保留租约交给下次启动。每次异步操作后，旧执行都必须重新取得
+// 当前尝试仍在运行的证据，不能凭先前的 claim 或端口返回值继续产生副作用。
+function ownsAttempt(deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun): boolean {
+  if (deps.scheduler.isExiting()) return false;
+  try {
+    return automationRunIsRunning(deps.db, claimed.run_id, claimed.attempt);
+  } catch (error) {
+    deps.log.warn(`[AutomationScheduler] cannot verify run '${claimed.run_id}', deferring to lease recovery: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
+type AttemptResult = { status: string; sessionId: string | null } & (
+  | { retry: true; error: string; notifyOnTerminal: boolean }
+  | { retry: false; error: string | null; summary: string | null; delivered: string[] }
+);
+
+/** 只有仓储接受本次结果后，调用方才能回存会话、收尾一次性任务和发布完成事件。 */
+function settleAttempt(
+  deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, result: AttemptResult,
+): RunFinalizeOutcome {
+  if (!ownsAttempt(deps, claimed)) return 'superseded';
+  const { run_id: runId, attempt, automation } = claimed;
+  try {
+    if (result.retry) {
+      return retryOrFinishRun(deps.db, runId, attempt, automation, result.status,
+        result.sessionId, result.error, result.notifyOnTerminal);
+    }
+    return completeRun(deps.db, runId, attempt, result.status,
+      result.delivered, result.sessionId, result.summary, result.error) ? 'finished' : 'superseded';
+  } catch (error) {
+    deps.log.error(`[AutomationScheduler] failed to persist ${result.status} for run '${runId}': ${errorMessage(error)}`);
+    return 'superseded';
+  }
+}
+
 /** automations.rs:3343–3560。 */
 export async function processDueAutomation(
   deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, nowMs: number,
 ): Promise<void> {
   const automation = claimed.automation;
-  let killSwitchError: string | null = null;
-  if (!deps.scheduler.dispatchAllowed()) {
-    killSwitchError = 'Skipped: AgentKillSwitch / automation scheduler paused';
-  } else {
+  if (deps.scheduler.isExiting()) return;
+  let allowed = deps.scheduler.dispatchAllowed();
+  if (allowed) {
     try {
       deps.dispatch.ensureKillSwitchAllowed();
-    } catch (error) {
-      killSwitchError = errorMessage(error);
+    } catch {
+      allowed = false;
     }
   }
-  if (killSwitchError !== null) {
-    deps.log.info(`[AutomationScheduler] skip dispatch for run=${claimed.run_id} (scheduler paused / kill switch)`);
-    try {
-      if (completeRun(deps.db, claimed.run_id, claimed.attempt, 'cancelled', [], null,
-        'Skipped: AgentKillSwitch / automation scheduler paused', null)) {
-        finalizeOnce(deps, claimed.automation);
-      }
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to cancel claimed run '${claimed.run_id}' during pause: ${errorMessage(error)}`);
+  if (!allowed) {
+    const outcome = settleAttempt(deps, claimed, {
+      status: 'cancelled', retry: false, delivered: [], sessionId: null, error: null,
+      summary: 'Skipped: AgentKillSwitch / automation scheduler paused',
+    });
+    if (outcome === 'finished') {
+      finalizeOnce(deps, automation);
+      deps.dispatch.emitChanged('run_cancelled', automation.id);
     }
-    deps.dispatch.emitChanged('run_cancelled', automation.id);
     return;
   }
 
@@ -311,124 +346,102 @@ async function handleSpawnError(
   const automation = claimed.automation;
   deps.log.warn(`[AutomationScheduler] agent_turn automation '${automation.name}' failed to start: ${error}`);
   const permanent = isPermanentHeadlessFailure(error, undefined, 'spawn_error');
-  let outcome: RunFinalizeOutcome = 'finished';
-  try {
-    if (permanent) {
-      const deliveries = !automation.heartbeat ? ['notification_pending'] : [];
-      outcome = completeRun(deps.db, claimed.run_id, claimed.attempt, 'spawn_error',
-        deliveries, null, null, error) ? 'finished' : 'superseded';
-    } else {
-      outcome = retryOrFinishRun(deps.db, claimed.run_id, claimed.attempt, automation,
-        'spawn_error', null, error, !automation.heartbeat);
-    }
-  } catch (persistError) {
-    deps.log.error(`[AutomationScheduler] failed to persist spawn_error for run '${claimed.run_id}': ${errorMessage(persistError)}`);
-    outcome = 'finished';
-  }
-  if (outcome === 'superseded') {
-    deps.dispatch.emitChanged('run_superseded', automation.id);
-    return;
-  }
-  const summary = truncateForNotification(error, 160);
-  if (outcome !== 'finished') {
+  const outcome = settleAttempt(deps, claimed, permanent
+    ? { status: 'spawn_error', retry: false, sessionId: null, error, summary: null,
+      delivered: automation.heartbeat ? [] : ['notification_pending'] }
+    : { status: 'spawn_error', retry: true, sessionId: null, error, notifyOnTerminal: !automation.heartbeat });
+  if (outcome === 'superseded') return;
+  if (outcome === 'retry_scheduled') {
     deps.dispatch.emitChanged('run_completed', automation.id);
     return;
   }
   finalizeOnce(deps, automation);
-  let osNotificationDelivered = false;
-  if (!automation.heartbeat) {
-    // spawn_error 终态：通知用户失败原因，不做窗口活跃抑制（automations.rs:3395–3420）。
-    try {
-      const lang = deps.dispatch.notificationLanguage();
-      osNotificationDelivered = (await deps.dispatch.sendRunNotification({
-        runId: claimed.run_id, attempt: claimed.attempt, status: 'spawn_error',
-        title: notificationTitleFailed(lang, automation.name),
-        body: truncateForNotification(error, 120), suppressIfWindowActive: false,
-      })).deliveredOs;
-    } catch (notifyError) {
-      deps.log.warn(`[AutomationScheduler] failed to deliver spawn_error notification for '${claimed.run_id}': ${errorMessage(notifyError)}`);
-    }
+  // spawn_error 终态不做窗口活跃抑制（automations.rs:3395–3420）。
+  const delivered = !automation.heartbeat && await sendAgentNotice(deps, claimed, 'spawn_error', () => ({
+    title: notificationTitleFailed(deps.dispatch.notificationLanguage(), automation.name),
+    body: truncateForNotification(error, 120), suppressIfWindowActive: false,
+  }));
+  publishAgentResult(deps, claimed, 'spawn_error', null, truncateForNotification(error, 160), delivered);
+}
+
+async function sendAgentNotice(
+  deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, status: string,
+  content: () => Pick<RunNotificationRequest, 'title' | 'body' | 'suppressIfWindowActive'>,
+): Promise<boolean> {
+  try {
+    return (await deps.dispatch.sendRunNotification({
+      runId: claimed.run_id, attempt: claimed.attempt, status, ...content(),
+    })).deliveredOs;
+  } catch (error) {
+    deps.log.warn(`[AutomationScheduler] ${status} notification failed for run '${claimed.run_id}': ${errorMessage(error)}`);
+    return false;
   }
+}
+
+function publishAgentResult(
+  deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, status: string,
+  sessionId: string | null, summary: string, osNotificationDelivered: boolean,
+): void {
+  const { automation, run_id: runId, attempt } = claimed;
   try {
     deps.dispatch.emitRunCompleted({
-      automationId: automation.id,
-      automationName: automation.name,
-      sessionId: null,
-      runId: claimed.run_id,
-      attempt: claimed.attempt,
-      status: 'spawn_error',
-      summary,
-      heartbeat: automation.heartbeat,
-      osNotificationDelivered,
+      automationId: automation.id, automationName: automation.name, sessionId, runId, attempt,
+      status, summary, heartbeat: automation.heartbeat, osNotificationDelivered,
     });
-  } catch (emitError) {
-    deps.log.warn(`[AutomationScheduler] failed to emit run_completed for spawn_error '${claimed.run_id}': ${errorMessage(emitError)}`);
+  } catch (error) {
+    deps.log.warn(`[AutomationScheduler] failed to emit run_completed for run '${runId}': ${errorMessage(error)}`);
   }
   deps.dispatch.emitChanged('run_completed', automation.id);
 }
 
-async function dispatchNotify(deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, nowMs: number): Promise<void> {
-  const automation = claimed.automation;
-  const lang = deps.dispatch.notificationLanguage();
-  // notify 类型的到点提醒是交付物本身（前端无对应 toast），永不抑制。
+function currentDeliveries(deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun): string[] | null {
+  if (!ownsAttempt(deps, claimed)) return null;
   try {
-    await deps.dispatch.sendRunNotification({
-      runId: claimed.run_id, attempt: claimed.attempt, status: 'running',
-      title: notificationTitleRunning(lang, automation.name),
-      body: truncatePromptForNotification(automation.prompt, lang),
-      suppressIfWindowActive: false,
-    });
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] running notification failed for run '${claimed.run_id}': ${errorMessage(error)}`);
-  }
-  let delivered: string[] = [];
-  try {
-    delivered = (await deps.dispatch.deliverNotify(claimed, nowMs)).delivered;
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] notify delivery failed for run '${claimed.run_id}': ${errorMessage(error)}`);
-  }
-  let persisted = delivered;
-  // 回执以数据库为准：投递端口可能只写回了部分渠道。
-  try {
-    persisted = loadRunDeliveries(deps.db, claimed.run_id);
+    return loadRunDeliveries(deps.db, claimed.run_id);
   } catch (error) {
     deps.log.warn(`[AutomationScheduler] failed to load deliveries for run '${claimed.run_id}': ${errorMessage(error)}`);
+    return null;
   }
-  const notificationDelivered = persisted.includes('notification');
-  const todoDelivered = persisted.includes('todo');
-  const errorMessageText = !notificationDelivered && !todoDelivered
-    ? 'Notification and todo delivery both failed'
-    : !notificationDelivered
-      ? 'Notification delivery failed'
-      : !todoDelivered
-        ? 'Todo delivery failed'
-        : '';
+}
 
-  let outcome: RunFinalizeOutcome;
-  if (errorMessageText === '') {
+const REMINDER_CHANNELS = ['notification', 'todo'] as const;
+
+async function dispatchNotify(deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, nowMs: number): Promise<void> {
+  const { automation, run_id: runId, attempt } = claimed;
+  // 跨重试和重启复用逐渠道回执。端口抛错也可能已经落库，下一步必须重新读取。
+  let delivered = currentDeliveries(deps, claimed);
+  if (delivered === null) return;
+  for (const channel of REMINDER_CHANNELS) {
+    if (delivered.includes(channel)) continue;
     try {
-      outcome = completeRun(deps.db, claimed.run_id, claimed.attempt, 'success', persisted, null,
-        automation.prompt, null) ? 'finished' : 'superseded';
+      if (channel === 'notification') {
+        const lang = deps.dispatch.notificationLanguage();
+        await deps.dispatch.sendRunNotification({
+          runId, attempt, status: 'running', title: notificationTitleRunning(lang, automation.name),
+          body: truncatePromptForNotification(automation.prompt, lang), suppressIfWindowActive: false,
+        });
+      } else {
+        await deps.dispatch.deliverNotify(claimed, nowMs);
+      }
     } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to finish run '${claimed.run_id}' for '${automation.id}': ${errorMessage(error)}`);
-      outcome = 'superseded';
+      deps.log.warn(`[AutomationScheduler] ${channel} delivery failed for run '${runId}': ${errorMessage(error)}`);
     }
-  } else {
-    try {
-      outcome = retryOrFinishRun(deps.db, claimed.run_id, claimed.attempt, automation,
-        'error', null, errorMessageText, false);
-    } catch (error) {
-      deps.log.error(`[AutomationScheduler] failed to persist notify delivery outcome for run '${claimed.run_id}': ${errorMessage(error)}`);
-      outcome = 'superseded';
-    }
+    delivered = currentDeliveries(deps, claimed);
+    if (delivered === null) return;
   }
+
+  const receipts = delivered;
+  const missing = REMINDER_CHANNELS.filter((channel) => !receipts.includes(channel));
+  const outcome = settleAttempt(deps, claimed, missing.length === 0
+    ? { status: 'success', retry: false, delivered, sessionId: null, summary: automation.prompt, error: null }
+    : {
+      status: 'error', retry: true, sessionId: null, notifyOnTerminal: false,
+      error: missing.length === 2 ? 'Notification and todo delivery both failed'
+        : missing[0] === 'notification' ? 'Notification delivery failed' : 'Todo delivery failed',
+    });
+  if (outcome === 'superseded') return;
   if (outcome === 'finished') finalizeOnce(deps, automation);
-
-  const status = outcome === 'finished'
-    ? (errorMessageText === '' ? 'success' : 'error')
-    : outcome === 'retry_scheduled' ? 'retrying' : 'superseded';
   deps.dispatch.emitChanged('run_completed', automation.id);
-  deps.log.info(`[AutomationScheduler] notify run '${claimed.run_id}' finalized: ${status}`);
 }
 
 // ------------------------------------------------------------------ agent_turn 执行与终态
@@ -438,14 +451,7 @@ async function executeAgentTurnAutomation(
   deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, cancellationToken: AbortSignal,
 ): Promise<void> {
   const automation = claimed.automation;
-  let running: boolean;
-  try {
-    running = automationRunIsRunning(deps.db, claimed.run_id, claimed.attempt);
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] failed to verify run '${claimed.run_id}' before executing; deferring to lease recovery: ${errorMessage(error)}`);
-    return;
-  }
-  if (!running) return;
+  if (!ownsAttempt(deps, claimed)) return;
 
   if (automation.heartbeat && claimed.trigger_type !== 'manual') {
     let idle = false;
@@ -458,9 +464,14 @@ async function executeAgentTurnAutomation(
         idle = false;
       }
     }
+    if (!ownsAttempt(deps, claimed)) return;
+    if (cancellationToken.aborted) {
+      finishSilentTurn(deps, claimed, 'cancelled');
+      return;
+    }
     if (idle) {
       deps.log.info(`[AutomationScheduler] heartbeat '${automation.name}' idle precheck found no due reviews or todos; skipping LLM call for run=${claimed.run_id}`);
-      finalizeHeartbeatIdleSkip(deps, automation, claimed.run_id, claimed.attempt);
+      finishSilentTurn(deps, claimed, 'heartbeat_ok');
       return;
     }
   }
@@ -488,14 +499,9 @@ async function executeAgentTurnAutomation(
     thrown = error;
   }
 
-  if (sessionMode === 'named' && result !== null) {
-    if (automation.agent_session_id !== result.sessionId) {
-      try {
-        updateAutomationAgentSessionId(deps.db, automation.id, automation.version, result.sessionId);
-      } catch (error) {
-        deps.log.warn(`[AutomationScheduler] failed to persist named session id for '${automation.id}': ${errorMessage(error)}`);
-      }
-    }
+  if (cancellationToken.aborted) {
+    finishSilentTurn(deps, claimed, 'cancelled');
+    return;
   }
 
   let status: string;
@@ -527,133 +533,59 @@ async function executeAgentTurnAutomation(
     deps.log.warn(`[AutomationScheduler] agent_turn automation '${automation.name}' failed: ${rawError}`);
   }
 
-  if (status === 'cancelled' && deps.scheduler.isExiting()) {
-    deps.log.info(`[AutomationScheduler] leaving run '${claimed.run_id}' recoverable during shutdown`);
-    return;
-  }
-
   const successful = status === 'success' || status === 'heartbeat_ok';
   const permanentFailure = !successful && status !== 'cancelled' && status !== 'timeout'
     && isPermanentHeadlessFailure(rawError ?? summary, thrown, result?.status);
   if (permanentFailure) {
     status = 'spawn_error';
   }
-  const completionDeliveries = status === 'success' && !automation.heartbeat
-    ? ['notification_pending'] : [];
-  let outcome: RunFinalizeOutcome;
-  if (successful) {
-    try {
-      outcome = completeRun(deps.db, claimed.run_id, claimed.attempt, status,
-        completionDeliveries, sessionId, summary, null) ? 'finished' : 'superseded';
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to complete run: ${errorMessage(error)}`);
-      outcome = 'superseded';
+  const terminal = successful || permanentFailure || status === 'cancelled';
+  const notifyOnTerminal = !automation.heartbeat && (status === 'success' || permanentFailure);
+  const outcome = settleAttempt(deps, claimed, terminal
+    ? {
+      status, retry: false, delivered: notifyOnTerminal ? ['notification_pending'] : [],
+      sessionId, summary: permanentFailure ? null : summary, error: successful ? null : summary,
     }
-  } else if (status === 'cancelled') {
-    try {
-      outcome = completeRun(deps.db, claimed.run_id, claimed.attempt, 'cancelled',
-        [], sessionId, summary, summary) ? 'finished' : 'superseded';
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to persist cancellation: ${errorMessage(error)}`);
-      outcome = 'superseded';
-    }
-  } else if (permanentFailure) {
-    // Permanent config/infrastructure failures (missing runner, unconfigured model,
-    // invalid credentials, validation errors) will never recover on automatic backoff;
-    // finalize immediately as terminal spawn_error so the UI surfaces the real error
-    // instead of silently spinning in "Waiting to retry" with 0 AI turns.
-    const terminalDeliveries = !automation.heartbeat ? ['notification_pending'] : [];
-    try {
-      outcome = completeRun(deps.db, claimed.run_id, claimed.attempt, 'spawn_error',
-        terminalDeliveries, sessionId, null, summary) ? 'finished' : 'superseded';
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to persist permanent spawn_error: ${errorMessage(error)}`);
-      outcome = 'superseded';
-    }
-  } else {
-    try {
-      outcome = retryOrFinishRun(deps.db, claimed.run_id, claimed.attempt, automation,
-        status, sessionId, summary, !automation.heartbeat);
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failed to persist retry: ${errorMessage(error)}`);
-      outcome = 'superseded';
-    }
-  }
+    : { status, retry: true, sessionId, error: summary, notifyOnTerminal: !automation.heartbeat });
+  if (outcome === 'superseded') return;
 
-  if (outcome === 'superseded') {
-    deps.dispatch.emitChanged('run_superseded', automation.id);
-    return;
+  if (sessionMode === 'named' && sessionId !== null && status !== 'cancelled' && automation.agent_session_id !== sessionId) {
+    try {
+      updateAutomationAgentSessionId(deps.db, automation.id, automation.version, sessionId);
+    } catch (error) {
+      deps.log.warn(`[AutomationScheduler] failed to persist named session id for '${automation.id}': ${errorMessage(error)}`);
+    }
   }
   const retryScheduled = outcome === 'retry_scheduled';
   if (outcome === 'finished') finalizeOnce(deps, automation);
 
   let osNotificationDelivered = false;
-  if (successful && status === 'success') {
-    try {
-      osNotificationDelivered = (await deps.dispatch.sendRunNotification({
-        runId: claimed.run_id, attempt: claimed.attempt, status: 'success',
-        title: notificationTitleSuccess(lang, automation.name),
-        body: notificationSuccessBody(lang, summary, sessionId),
-        suppressIfWindowActive: true,
-      })).deliveredOs;
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] success notification failed for run '${claimed.run_id}': ${errorMessage(error)}`);
-    }
+  if (status === 'success') {
+    osNotificationDelivered = await sendAgentNotice(deps, claimed, status, () => ({
+      title: notificationTitleSuccess(lang, automation.name),
+      body: notificationSuccessBody(lang, summary, sessionId), suppressIfWindowActive: true,
+    }));
   } else if (!successful && !retryScheduled && status !== 'cancelled' && !automation.heartbeat) {
-    try {
-      osNotificationDelivered = (await deps.dispatch.sendRunNotification({
-        runId: claimed.run_id, attempt: claimed.attempt, status,
-        title: notificationTitleFailed(lang, automation.name),
-        body: summary, suppressIfWindowActive: true,
-      })).deliveredOs;
-    } catch (error) {
-      deps.log.warn(`[AutomationScheduler] failure notification failed for run '${claimed.run_id}': ${errorMessage(error)}`);
-    }
+    osNotificationDelivered = await sendAgentNotice(deps, claimed, status, () => ({
+      title: notificationTitleFailed(lang, automation.name), body: summary, suppressIfWindowActive: true,
+    }));
   }
 
-  try {
-    deps.dispatch.emitRunCompleted({
-      automationId: automation.id,
-      automationName: automation.name,
-      sessionId,
-      runId: claimed.run_id,
-      attempt: claimed.attempt,
-      status: retryScheduled ? 'retrying' : status,
-      summary,
-      heartbeat: automation.heartbeat,
-      osNotificationDelivered,
-    });
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] failed to emit run_completed for run '${claimed.run_id}': ${errorMessage(error)}`);
-  }
-  deps.dispatch.emitChanged('run_completed', automation.id);
+  publishAgentResult(deps, claimed, retryScheduled ? 'retrying' : status, sessionId, summary, osNotificationDelivered);
 }
 
-/** automations.rs:4185–4225：空转心跳的 heartbeat_ok 收尾。 */
-function finalizeHeartbeatIdleSkip(
-  deps: AutomationRuntimeDeps, automation: AutomationDefinition, runId: string, attempt: number,
+// 已显式取消或正在退出时，settleAttempt 不会再写入。仅令牌被中止的紧急停止在此收尾。
+function finishSilentTurn(
+  deps: AutomationRuntimeDeps, claimed: ClaimedAutomationRun, status: 'cancelled' | 'heartbeat_ok',
 ): void {
-  let finished = false;
-  try {
-    finished = completeRun(deps.db, runId, attempt, 'heartbeat_ok', [], null, 'HEARTBEAT_OK', null);
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] failed to complete idle heartbeat run '${runId}': ${errorMessage(error)}`);
-  }
-  if (!finished) {
-    deps.dispatch.emitChanged('run_superseded', automation.id);
-    return;
-  }
-  finalizeOnce(deps, automation);
-  try {
-    deps.dispatch.emitRunCompleted({
-      automationId: automation.id, automationName: automation.name, sessionId: null,
-      runId, attempt, status: 'heartbeat_ok', summary: 'HEARTBEAT_OK',
-      heartbeat: automation.heartbeat, osNotificationDelivered: false,
-    });
-  } catch (error) {
-    deps.log.warn(`[AutomationScheduler] failed to emit run_completed for idle heartbeat run '${runId}': ${errorMessage(error)}`);
-  }
-  deps.dispatch.emitChanged('run_completed', automation.id);
+  const summary = status === 'cancelled' ? 'Automation run cancelled' : 'HEARTBEAT_OK';
+  const outcome = settleAttempt(deps, claimed, {
+    status, retry: false, delivered: [], sessionId: null, summary,
+    error: status === 'cancelled' ? summary : null,
+  });
+  if (outcome !== 'finished') return;
+  finalizeOnce(deps, claimed.automation);
+  publishAgentResult(deps, claimed, status, null, summary, false);
 }
 
 function isCancellationError(error: unknown): boolean {
