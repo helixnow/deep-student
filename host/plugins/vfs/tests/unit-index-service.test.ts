@@ -12,7 +12,7 @@ import pathsPlugin from '../../../platform/paths/index.ts';
 import notesPlugin from '../../notes/index.ts';
 // boundary-allow cross-plugin-impl: real repository owner plugins used by the production service
 import reposPlugin from '../../vfs-repos/index.ts';
-import type { VfsUnitIndexService } from '../api.ts';
+import type { DstuNode, VfsUnitIndexService } from '../api.ts';
 
 let template: string, root: string, host: TestHost, storage: ReturnType<typeof createStorageService>;
 let db: DatabaseHandle, service: VfsUnitIndexService;
@@ -82,4 +82,80 @@ it('full cleanup removes SQLite units before calling both Lance modalities witho
   expect(result).toEqual({ resourceId: 'res_unit', deletedUnitCount: 1, lanceRowIds: [] });
   expect(calls).toEqual(['text', 'multimodal']);
   expect(db.pluck('SELECT index_state FROM resources WHERE id = ?', ['res_unit'])).toBe('indexed');
+});
+
+function seedPartialPdfIndex() {
+  const { embeddingUnits, embeddingSegments, indexStates } = host.ctx.vfsRepo;
+  const file = host.ctx.vfsRepo.files.createFile(db, 'hash_partial', 'lecture.pdf', 1024, 'document', 'application/pdf');
+  const resourceId = file.resourceId!;
+  const page = (unitIndex: number, textContent: string) => {
+    const unit = embeddingUnits.create(db, {
+      resourceId, unitIndex, textContent, textSource: 'ocr',
+      imageBlobHash: 'page_' + unitIndex, imageMimeType: 'image/png',
+    });
+    embeddingUnits.setTextIndexed(db, unit.id, 1, 128);
+    return {
+      unitId: unit.id, segmentIndex: 0, modality: 'text', embeddingDim: 128,
+      lanceRowId: 'text_' + unitIndex, contentText: textContent, contentHash: null,
+      startPos: null, endPos: null, metadataJson: null,
+    };
+  };
+  const firstPage = page(0, 'first paragraph');
+  // The existing note is fully indexed and should never be claimed with the PDF.
+  embeddingSegments.create(db, {
+    ...firstPage, unitId: 'unit_test', lanceRowId: 'note_text', contentText: 'text',
+  });
+  const first = embeddingSegments.create(db, firstPage);
+  const missing = page(1, 'second paragraph');
+  const image = embeddingSegments.create(db, {
+    ...missing, modality: 'multimodal', lanceRowId: 'image_1', contentText: null,
+  });
+  indexStates.markIndexed(db, resourceId, 'hash_partial');
+  return { resourceId, fileId: file.id, first, missing, image };
+}
+
+it('retries a partial PDF index and restores search on the missing page only', async () => {
+  const { indexStates, embeddingSegments } = host.ctx.vfsRepo;
+  const { resourceId, fileId, first, missing, image } = seedPartialPdfIndex();
+  const search = () => host.invoke<DstuNode[]>('dstu_search', { query: 'paragraph' });
+  expect(await search()).toMatchObject([{ metadata: { searchLocations: [{ page: 1 }] } }]);
+
+  const claim = () => indexStates.claimPendingResources(db, 10, 3);
+  expect(claim()).toEqual([resourceId]);
+  expect(claim()).toEqual([]);
+  indexStates.markFailed(db, resourceId, 'temporary failure');
+  expect(claim()).toEqual([]);
+  db.run('UPDATE resources SET index_next_retry_at = 0 WHERE id = ?1', [resourceId]);
+  expect(indexStates.claimPendingResources(db, 10, 1)).toEqual([]);
+  expect(claim()).toEqual([resourceId]);
+
+  embeddingSegments.create(db, missing);
+  indexStates.markIndexed(db, resourceId, 'hash_partial');
+  expect(claim()).toEqual([]);
+  expect(embeddingSegments.getById(db, first.id)).toEqual(first);
+  expect(embeddingSegments.getById(db, image.id)).toEqual(image);
+  expect(await search()).toMatchObject([{ id: fileId, metadata: {
+    searchLocations: [{ page: 1, snippet: 'first paragraph' }, { page: 2, snippet: 'second paragraph' }],
+  } }]);
+});
+
+it('rolls back a partial PDF index reset and retries without invalidating healthy pages', () => {
+  const { maintenance, embeddingUnits, embeddingSegments, indexStates } = host.ctx.vfsRepo;
+  const { resourceId, first, missing, image } = seedPartialPdfIndex();
+  const units = () => embeddingUnits.getByResource(db, resourceId);
+  const before = units();
+  db.exec(`CREATE TRIGGER reject_reset BEFORE UPDATE OF index_state ON resources
+    BEGIN SELECT RAISE(ABORT, 'reset rejected'); END`);
+  expect(() => maintenance.resetIndexedWithoutEmbeddings(db)).toThrow('reset rejected');
+  expect(units()).toEqual(before);
+  expect(indexStates.getIndexState(db, resourceId)?.state).toBe('indexed');
+
+  db.exec('DROP TRIGGER reject_reset');
+  expect(maintenance.resetIndexedWithoutEmbeddings(db)).toBe(1);
+  expect(indexStates.getIndexState(db, resourceId)?.state).toBe('pending');
+  expect(units()).toEqual([before[0], { ...before[1], textState: 'pending' }]);
+  expect(embeddingUnits.listPendingText(db, 10).map(unit => unit.id)).toEqual([missing.unitId]);
+  expect(embeddingSegments.getById(db, first.id)).toEqual(first);
+  expect(embeddingSegments.getById(db, image.id)).toEqual(image);
+  expect(maintenance.resetIndexedWithoutEmbeddings(db)).toBe(0);
 });

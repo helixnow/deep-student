@@ -28,6 +28,7 @@ import {
 } from '../api.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseResult } from './errors.ts';
+import { listIncompleteTextIndexes, MISSING_TEXT_INDEX_SQL } from './index-artifacts.ts';
 import { logDebug, logError, logInfo, logWarn } from './logger.ts';
 import { utcTimestamp } from './timestamps.ts';
 import { withSavepoint } from './todo-utils.ts';
@@ -485,16 +486,7 @@ export class MaintenanceRepo implements MaintenanceRepository {
     const updated = databaseResult(() => {
       conn.exec('BEGIN');
       try {
-        const resourceIds = conn.all<{ id: string }>(
-          `SELECT id FROM resources
-           WHERE index_state = 'indexed'
-             AND NOT EXISTS (
-               SELECT 1 FROM vfs_index_units u
-               JOIN vfs_index_segments s ON s.unit_id = u.id
-               WHERE u.resource_id = resources.id
-                 AND s.modality = 'text'
-             )`,
-        ).map((row) => row.id);
+        const resourceIds = listIncompleteTextIndexes(conn);
         if (resourceIds.length === 0) {
           conn.exec('COMMIT');
           return 0;
@@ -505,11 +497,10 @@ export class MaintenanceRepo implements MaintenanceRepository {
             const chunk = resourceIds.slice(start, start + 500);
             const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(',');
             conn.run(
-              `UPDATE vfs_index_units
+              `UPDATE vfs_index_units AS u
                  SET text_state = 'pending', text_error = NULL
-               WHERE resource_id IN (${placeholders})
-                 AND text_required = 1
-                 AND text_state = 'indexed'`,
+               WHERE u.resource_id IN (${placeholders})
+                 AND ${MISSING_TEXT_INDEX_SQL}`,
               chunk,
             );
             changes += conn.run(

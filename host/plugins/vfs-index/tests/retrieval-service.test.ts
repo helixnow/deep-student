@@ -346,6 +346,53 @@ describe('Rust vfs/unified_retriever.rs runtime service', () => {
     expect(snapshot.textEmbedding.circuitOpen).toBe(true);
   });
 
+  it.each(['empty scope', 'vector miss', 'vector hit'])('tracks profile failures across searches (%s)', async outcome => {
+    const { db, blobsDir } = freshDb();
+    insertLexicalUnit(db);
+    const model = config();
+    insertActiveProfile(db, model);
+    const embed = vi.fn(async () => [new Array<number>(64).fill(0.25)]);
+    const store = lanceRows();
+    const retriever = new VfsUnifiedRetriever({
+      db, blobsDir, lanceStore: store,
+      runtime: runtime({ getApiConfigs: async () => [model], callEmbeddingApi: embed }),
+    });
+    const query = textRequest('quantum');
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      // Two dimension mismatches put the profile one failure away from opening.
+      for (let i = 0; i < 2; i++) {
+        expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      }
+      if (outcome === 'empty scope') {
+        expect((await retriever.search({ ...query, resourceIds: [] })).result.failures).toEqual([]);
+        expect(embed).toHaveBeenCalledTimes(2);
+      } else {
+        embed.mockResolvedValueOnce([new Array<number>(128).fill(0.25)]);
+        if (outcome === 'vector miss') vi.spyOn(store, 'vectorSearchProfileFull').mockResolvedValueOnce([]);
+        const { result } = await retriever.search(query);
+        expect(result.failures).toEqual([]);
+        expect(result.hits.some(h => h.provenance.some(p => p.routeKind === 'text_embedding')))
+          .toBe(outcome === 'vector hit');
+      }
+
+      expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      const calls = embed.mock.calls.length;
+      const next = await retriever.search(query);
+      expect(next.capabilitySnapshot.textEmbedding.circuitOpen).toBe(outcome !== 'vector hit');
+      expect(embed).toHaveBeenCalledTimes(outcome === 'vector hit' ? calls + 1 : calls);
+      if (outcome === 'vector hit') return;
+      expect(next.result.failures[0]?.error).toContain('profile circuit open');
+      expect(next.result.hits.map(h => h.hit.identity.resourceId)).toEqual(['res_note_1']);
+
+      // An empty probe after cooldown releases the half-open slot without clearing failures.
+      clock.mockReturnValue(31_000);
+      expect((await retriever.search({ ...query, resourceIds: [] })).result.failures).toEqual([]);
+      expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      expect((await retriever.inspectCapabilities()).textEmbedding.circuitOpen).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+
   it('search_uses_multimodal_observation_as_image_fallback', async () => {
     const { db, blobsDir } = freshDb();
     insertLexicalUnit(db);

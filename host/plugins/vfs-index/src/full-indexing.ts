@@ -307,6 +307,10 @@ export class VfsFullIndexingService {
             this.logger?.info(`[VfsFullIndexingService] Auto-OCR returned no content for ${resourceId}`);
           }
         } catch (ocrError) {
+          if (ocrError instanceof SupersededTextIndex) {
+            if (vectorAvailable && getIndexState(db, resourceId)?.state === INDEX_STATE_INDEXING) markPending(db, resourceId);
+            throw ocrError;
+          }
           this.logger?.warn(`[VfsFullIndexingService] Auto-OCR failed for ${resourceId}: ${messageOf(ocrError)}`);
         }
       }

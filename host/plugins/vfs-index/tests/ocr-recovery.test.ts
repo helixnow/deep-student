@@ -139,8 +139,10 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
       db, readBytes, blobsDir: '/unused', repositories: () => repositories(db), events: { emit },
       provider: { available: async () => true, recognize },
     });
-    expect(await recovery.recover(resource(), () => undefined)).toBeNull();
+    const progress: string[] = [];
+    expect(await recovery.recover(resource(), event => progress.push(String(event.type)))).toBeNull();
     expect(recognize).toHaveBeenCalled();
+    expect(progress).toEqual(mode === 'image' ? [] : ['auto_ocr_started']);
     expect(emit).not.toHaveBeenCalled();
     expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id='file_ocr'")).toBeNull();
     expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_ocr'")).toBeNull();

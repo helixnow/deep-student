@@ -11,6 +11,7 @@ import { VfsFullIndexingService } from '../src/index-service.ts';
 import { VfsOcrRecovery } from '../src/ocr-recovery.ts';
 import { VfsUnitIndexService } from '../src/unit-sync-service.ts';
 import { syncUnitsAfterPreviewExpansion } from '../src/runtime-adapter.ts';
+import { getFullResource } from '../repository/index-units.ts';
 import { listPdfIdsMissingPreview } from '../repository/pdf.ts';
 import { getIndexState } from '../repository/index-state.ts';
 import { bindRealOwner } from './support/real-owner.ts';
@@ -96,24 +97,128 @@ function createFakeLanceStore(db: DatabaseHandle) {
   return { store, rows, deletedResources };
 }
 
+async function createScannedPdf(totalPages: number) {
+  const { db, storage } = freshDb();
+  const owner = bindRealOwner(db);
+  const blobsDir = path.join(storage.locations.activeDir, 'vfs_blobs');
+  const bytes = new Uint8Array([1, 2, 3]);
+  const persisted = await owner.blobs.persistBlob(db, blobsDir, bytes, 'jpg');
+  const blobHash = owner.blobs.storeBlob(db, blobsDir, bytes, 'image/jpeg', 'jpg', persisted).hash;
+  const preview = JSON.stringify({
+    pages: Array.from({ length: totalPages }, (_, pageIndex) => ({ pageIndex, blobHash, width: 12, height: 12, mimeType: 'image/jpeg' })),
+    totalPages, renderedAt: 'now', renderDpi: 150,
+  });
+  const file = owner.files.createFileWithDocDataInFolder(
+    db, 'scan-test', 'scan.pdf', 128, 'file', 'application/pdf', null, null, null, preview, null, totalPages,
+  );
+  const unitIndex = new VfsUnitIndexService({ database: db, repositories: () => owner });
+  const { runtime, embeddedTexts } = createEmbeddingTracker();
+  const { store } = createFakeLanceStore(db);
+  return { db, owner, blobsDir, blobHash, bytes, file, unitIndex, runtime, embeddedTexts, store };
+}
+
 describe('Issue #629: full PDF preview expansion, textbook unit sync, incremental OCR, and index consistency', () => {
-  it('respects current PDF OCR settings on later indexing passes and reuses completed pages', async () => {
-    const { db, storage } = freshDb();
-    const owner = bindRealOwner(db);
-    const blobsDir = path.join(storage.locations.activeDir, 'vfs_blobs');
-    const bytes = new Uint8Array([1, 2, 3]);
-    const persisted = await owner.blobs.persistBlob(db, blobsDir, bytes, 'jpg');
-    const blobHash = owner.blobs.storeBlob(db, blobsDir, bytes, 'image/jpeg', 'jpg', persisted).hash;
-    const preview = JSON.stringify({
-      pages: [{ pageIndex: 0, blobHash, width: 12, height: 12, mimeType: 'image/jpeg' }],
-      totalPages: 1, renderedAt: 'now', renderDpi: 150,
+  it.each(['file trashed', 'resource trashed', 'file replaced'])(
+    'stops PDF recovery before dispatch if the source changes during a preview read (%s)', async change => {
+      const { db, owner, blobsDir, blobHash, bytes, file } = await createScannedPdf(2);
+      const resource = getFullResource(db, file.resourceId!)!;
+      const files = createNodeFiles({ roots: [{ name: 'appData', path: blobsDir }] });
+      const reads: Uint8Array[] = [];
+      const progress: string[] = [];
+      let calls = 0;
+      const recovery = new VfsOcrRecovery({
+        db, blobsDir, repositories: () => owner,
+        readBytes: async pagePath => {
+          const page = await files.readBytes(pagePath);
+          reads.push(page);
+          if (reads.length === 1) {
+            if (change === 'file trashed') owner.files.deleteFile(db, file.id);
+            else if (change === 'resource trashed') db.run('UPDATE resources SET deleted_at = 1 WHERE id = ?1', [resource.id]);
+            else db.run('UPDATE files SET blob_hash = ?1 WHERE id = ?2', [blobHash, file.id]);
+          }
+          return page;
+        },
+        provider: { available: async () => true, recognize: async () => { calls++; return 'obsolete'; } },
+      });
+      expect(await recovery.recover(resource, event => progress.push(String(event.type)))).toBeNull();
+      expect(reads).toEqual([bytes, bytes]);
+      expect(calls).toBe(0);
+      expect(progress).toEqual(['auto_ocr_started']);
+      expect(db.pluck('SELECT ocr_pages_json FROM files WHERE id = ?1', [file.id])).toBeNull();
+      expect(db.pluck('SELECT ocr_text FROM resources WHERE id = ?1', [resource.id])).toBeNull();
+    },
+  );
+
+  it.each([
+    { phase: 'read', disabled: false },
+    { phase: 'recognize', disabled: false },
+    { phase: 'reject', disabled: false },
+    { phase: 'recognize', disabled: true },
+  ])('discards an interrupted OCR batch after restore during $phase (disabled=$disabled)', async ({ phase, disabled }) => {
+    const { db, owner, blobsDir, bytes, file, unitIndex, runtime, embeddedTexts, store } = await createScannedPdf(2);
+    const resourceId = file.resourceId!;
+    const progress: unknown[] = [];
+    let arrivals = 0;
+    const interrupt = async () => {
+      const page = ++arrivals;
+      if (page === 1) {
+        // Let both workers enter the same operation before the first result arrives.
+        await Promise.resolve();
+        owner.files.deleteFile(db, file.id);
+      } else if (page === 2) {
+        // Drain the first result while trashed, then deliver the second after restore.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        owner.files.restoreFile(db, file.id);
+        if (disabled) owner.indexStates.markDisabled(db, resourceId);
+      }
+    };
+    let calls = 0;
+    const ocrRecovery = new VfsOcrRecovery({
+      db, blobsDir, repositories: () => owner,
+      readBytes: async () => {
+        if (phase === 'read') await interrupt();
+        return bytes;
+      },
+      provider: {
+        available: async () => true,
+        recognize: async () => {
+          const call = ++calls;
+          if (phase !== 'read') await interrupt();
+          if (phase === 'reject' && call === 1) throw new Error('offline');
+          return `第 ${call} 次识别返回的扫描文档内容足够长以生成分块`;
+        },
+      },
     });
-    const file = owner.files.createFileWithDocDataInFolder(
-      db, 'scan-test', 'scan.pdf', 128, 'file', 'application/pdf', null, null, null, preview, null, 1,
-    );
-    const unitIndex = new VfsUnitIndexService({ database: db, repositories: () => owner });
-    const { runtime } = createEmbeddingTracker();
-    const { store } = createFakeLanceStore(db);
+    const indexing = new VfsFullIndexingService({
+      db, pipeline: new VfsEmbeddingPipeline(runtime, store), lanceStore: store, ocrRecovery,
+      unitSync: { syncResourceUnits: id => unitIndex.syncResourceUnitsForResource(id).length },
+      events: { emit: (_, payload) => progress.push(payload) },
+    });
+
+    expect(await indexing.processPendingBatch(1)).toEqual([0, 1]);
+    const pages = () => db.pluck<string>('SELECT ocr_pages_json FROM files WHERE id = ?1', [file.id]);
+    const segments = () => Number(db.pluck('SELECT COUNT(*) FROM vfs_index_segments'));
+    expect(getIndexState(db, resourceId)).toMatchObject({ state: disabled ? 'disabled' : 'pending', retry_count: 0 });
+    expect(progress).toEqual([expect.objectContaining({ type: 'auto_ocr_started' })]);
+    expect(calls).toBe(phase === 'read' ? 0 : 2);
+    expect(pages()).toBeNull();
+    expect(db.pluck('SELECT ocr_text FROM resources WHERE id = ?1', [resourceId])).toBeNull();
+    expect(segments()).toBe(0);
+    expect(embeddedTexts).toEqual([]);
+
+    if (disabled) {
+      expect(await indexing.processPendingBatch(1)).toEqual([0, 0]);
+      return;
+    }
+    expect(await indexing.processPendingBatch(1)).toEqual([1, 0]);
+    expect(getIndexState(db, resourceId)?.state).toBe('indexed');
+    expect(segments()).toBe(2);
+    expect(JSON.parse(pages()!)).toMatchObject({ covered_pages: 2, pages: [{ page_index: 0 }, { page_index: 1 }] });
+    expect(progress.at(-1)).toMatchObject({ type: 'auto_ocr_completed', totalPages: 2, successCount: 2, failCount: 0 });
+  });
+
+  it('respects current PDF OCR settings on later indexing passes and reuses completed pages', async () => {
+    const { db, owner, blobsDir, bytes, file, unitIndex, runtime, store } = await createScannedPdf(1);
     const config = { enabled: false, ocrScannedPdf: true, ocrImages: false, pdfTextThreshold: 100 };
     let calls = 0;
     const recovery = new VfsOcrRecovery({
