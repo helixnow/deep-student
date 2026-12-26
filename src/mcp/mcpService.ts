@@ -569,7 +569,30 @@ class McpServiceImpl {
     ]);
   }
 
+  private isCurrentServer(rt: ServerRuntime): boolean {
+    return !this._disposing && this.servers.get(rt.cfg.id) === rt;
+  }
+
+  private scheduleReconnect(rt: ServerRuntime, delay: number) {
+    if (rt.retryTimer) clearTimeout(rt.retryTimer);
+    rt.retryTimer = setTimeout(() => {
+      rt.retryTimer = undefined;
+      if (!this.isCurrentServer(rt) || rt.connected) return;
+      // Manual connections and tool calls must join this attempt, too.
+      const attempt = this.connectServer(rt).catch(err => {
+        debugLog.error('[MCP] Reconnect failed:', err);
+      }).finally(() => {
+        // A failed scheduled attempt must not block a later manual retry.
+        if (!rt.connected && rt.connectPromise === attempt) rt.connectPromise = undefined;
+      });
+      rt.connectPromise = attempt;
+    }, delay);
+  }
+
   private async connectServer(rt: ServerRuntime) {
+    if (!this.isCurrentServer(rt)) return;
+    // An on-demand connection takes the place of any scheduled retry.
+    if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
     // 触发连接开始事件
     emitMcpDebugEvent('mcp-connect-start', {
       serverId: rt.cfg.id,
@@ -603,6 +626,7 @@ class McpServiceImpl {
         StreamableHTTPClientTransport,
         createCspSafeJsonSchemaValidator,
       } = await loadMcpClientSdk();
+      if (!this.isCurrentServer(rt)) return;
       // 每次连接都创建新 Client，确保 Protocol 状态干净
       // MCP SDK v2: 启用 listChanged autoRefresh，当服务器发送 notifications/tools/list_changed 等通知时自动刷新
       // onChanged 回调均为箭头函数，直接沿用词法 this，无需 self 别名
@@ -812,7 +836,12 @@ class McpServiceImpl {
           throw new Error(i18next.t('mcp:service.unsupported_transport_type', { type: cfg.type }));
       }
 
+      if (!this.isCurrentServer(rt)) return;
       await client.connect(transport);
+      if (!this.isCurrentServer(rt)) {
+        await client.close();
+        return;
+      }
       // 保存 transport 引用，重连时用于清理旧资源
       rt.transport = transport;
       // 通过 SDK 公开 API 获取服务器 capabilities
@@ -937,13 +966,7 @@ class McpServiceImpl {
         // 首次重连快速恢复(500ms)，后续指数退避
         const delay = attempts === 0 ? 500 : Math.min(60_000, 2_000 * Math.pow(2, attempts - 1));
         rt.retryAttempts = attempts + 1;
-        if (rt.retryTimer) clearTimeout(rt.retryTimer);
-        rt.retryTimer = setTimeout(() => {
-          rt.connectPromise = undefined;
-          this.connectServer(rt).catch((err) => {
-            debugLog.error('[MCP] Reconnect after passive disconnect failed:', err);
-          });
-        }, delay);
+        this.scheduleReconnect(rt, delay);
 
         emitMcpDebugEvent('mcp-reconnect-scheduled', {
           serverId: cfg.id,
@@ -969,6 +992,7 @@ class McpServiceImpl {
         // 真正断开时 onclose 会被调用，因此这里只记录不触发重连。
       };
     } catch (e: any) {
+      if (!this.isCurrentServer(rt)) return;
       rt.connected = false;
       const rawError = formatMcpConnectionError(e);
       
@@ -1048,11 +1072,7 @@ class McpServiceImpl {
             // 首次重连快速恢复(500ms)，后续指数退避
             const delay = attempts === 0 ? 500 : Math.min(60_000, 2_000 * Math.pow(2, attempts - 1));
             rt.retryAttempts = attempts + 1;
-            if (rt.retryTimer) clearTimeout(rt.retryTimer);
-            rt.retryTimer = setTimeout(() => {
-              rt.connectPromise = undefined; // allow new attempt
-              this.connectServer(rt).catch((err) => { debugLog.error('[MCP] Retry connection failed:', err); });
-            }, delay);
+            this.scheduleReconnect(rt, delay);
 
             // 仅触发重试事件，不再打印日志（避免控制台刷屏）
             emitMcpDebugEvent('mcp-connect-retry', {
@@ -1665,30 +1685,22 @@ class McpServiceImpl {
    * 确保服务器已连接，未连接时尝试快速重连（最多等待 reconnectTimeoutMs）
    */
   private async ensureConnected(rt: ServerRuntime, reconnectTimeoutMs = 8000): Promise<boolean> {
+    if (!this.isCurrentServer(rt)) return false;
     if (rt.connected && rt.client) return true;
-    // 如果已有正在进行的连接尝试，等待它完成
-    if (rt.connectPromise) {
-      try {
-        await Promise.race([
-          rt.connectPromise,
-          new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
-        ]);
-        return Boolean(rt.connected && rt.client);
-      } catch {
-        return false;
-      }
-    }
-    // 主动发起快速重连
-    debugLog.log(`[MCP] ensureConnected: server ${rt.cfg.id} not connected, attempting reconnect`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      rt.connectPromise = this.connectServer(rt);
+      rt.connectPromise ??= this.connectServer(rt);
       await Promise.race([
         rt.connectPromise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs);
+        }),
       ]);
-      return Boolean(rt.connected && rt.client);
+      return this.isCurrentServer(rt) && Boolean(rt.connected && rt.client);
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1860,6 +1872,7 @@ class McpServiceImpl {
     await this.acquireRateLimitSlot();
 
     // 首次尝试
+    const firstClient = rt.client;
     try {
       return await executeCall();
     } catch (firstError: any) {
@@ -1886,10 +1899,12 @@ class McpServiceImpl {
           serverId: rt.cfg.id, toolName, callId, reason: 'connection_error',
         });
 
-        // 标记为断开并尝试重连
-        rt.connected = false;
-        rt.connectPromise = undefined;
-        this.emitStatus();
+        // A sibling call may already be reconnecting or using a replacement client.
+        if (rt.connected && rt.client === firstClient) {
+          rt.connected = false;
+          rt.connectPromise = undefined;
+          this.emitStatus();
+        }
 
         const reconnected = await this.ensureConnected(rt);
         if (reconnected) {
