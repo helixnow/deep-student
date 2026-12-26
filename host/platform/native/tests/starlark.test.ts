@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { getEventListeners } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
 import type { StarlarkEvaluateOptions, StarlarkJson } from '../starlark/api.ts';
 import { StarlarkToolFailure } from '../starlark/api.ts';
 import { starlark } from '../starlark/index.ts';
@@ -152,6 +153,67 @@ f(0)
     await expect(evaluate('for i in range(100000):\n  x = i\n', {
       limits: { ...limits, max_tick_count: 1000 },
     })).rejects.toThrow(/Execution duration limit of 1000 ticks has been exceeded/);
+  });
+
+  it.each([
+    ['call', 'call("waiting", {})'],
+    ['objectRead', 'object_read({"root_id":"r","relative_path":"a.txt"})'],
+    ['objectWrite', 'object_write({"root_id":"r","relative_path":"b.txt"}, "text")'],
+  ] as const)('honours the script deadline while %s is pending', async (callback, script) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const controller = new AbortController();
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const blocked = vi.fn(() => {
+      started();
+      return new Promise<null>(() => {});
+    });
+    const rejected = vi.fn();
+    const run = evaluate(script, {
+      signal: controller.signal, deadlineMs: Date.now() + 30_000, [callback]: blocked,
+    }).catch(rejected);
+    try {
+      // Time spent reaching the bridge counts against the same absolute deadline.
+      vi.advanceTimersByTime(10_000);
+      await Promise.race([entered, run]);
+      expect(blocked).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(rejected).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rejected).toHaveBeenCalledWith(new Error('ptc_run script error: Evaluation cancelled'));
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      controller.abort();
+      await run;
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not start a host call if the deadline expires while the guest runs', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const call = vi.fn(async () => null);
+      const deadlineMs = Date.now() + 30_000;
+      const run = evaluate('call("waiting", {})', { deadlineMs, call });
+      vi.setSystemTime(deadlineMs);
+      await expect(run).rejects.toThrow('ptc_run script error: Evaluation cancelled');
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the deadline timer and abort listener when a host call completes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const signal = new AbortController().signal;
+      expect(await evaluate('call("done", {})', { signal })).toEqual({ ok: true, output: null });
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('cancellation_interrupts_blocked_call: reports deadline cancellation with the interpreter error text', async () => {

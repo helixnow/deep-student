@@ -1,7 +1,8 @@
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PTC_ALLOWED_TOOLS, PTC_WRITE_TOOLS, PtcBrokerState, argsFingerprint,
   isPtcAllowedTool, isPtcWritableTool, normalizePtcToolName, runPtcScript,
@@ -264,6 +265,29 @@ res["error"]
     expect(broker.trace[0]!.ok).toBe(true);
     expect(broker.trace[0]!.tool).toBe('builtin-memory_list');
     expect(broker.trace[0]!.result_bytes).toBeGreaterThan(0);
+  });
+
+  it.each(['abort', 'deadline'])('records a blocked dispatch on %s before the executor snapshots its trace', async (reason) => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let finish!: (value: PtcDispatchEnvelope) => void;
+      const pending = new Promise<PtcDispatchEnvelope>((resolve) => { finish = resolve; });
+      const broker = brokerForTest(10, null, () => pending, controller.signal);
+      vi.advanceTimersByTime(1);
+      const call = broker.call('builtin-rag_search', {});
+      if (reason === 'abort') controller.abort();
+      else vi.advanceTimersByTime(broker.deadlineMs - Date.now());
+      const trace = [...broker.trace];
+      finish({ ok: true, output: 'late result' });
+      await expect(call).rejects.toThrow('cancelled or timed out');
+      expect(trace).toEqual([expect.objectContaining({ seq: 0, tool: 'builtin-rag_search', ok: false })]);
+      expect(broker.trace).toEqual(trace);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('cancellation_interrupts_blocked_call', async () => {

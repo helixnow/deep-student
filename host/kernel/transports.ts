@@ -34,11 +34,16 @@ function detachPortListener(
  * `{ data, ports }`，Node `MessagePort` 的事件就是数据本身。
  */
 export function messagePortTransport(port: PortLike, unwrap: (event: unknown) => unknown = (event) => event): HostTransport {
+  return bindMessagePort(port, unwrap);
+}
+
+function bindMessagePort(port: PortLike, unwrap: (event: unknown) => unknown, initial?: unknown): HostTransport {
   let closed = false;
   const messageListeners: Array<(event: unknown) => void> = [];
   const closeListeners: Array<() => void> = [];
 
   const unbindAll = (): void => {
+    initial = undefined;
     for (const listener of messageListeners.splice(0)) {
       detachPortListener(port, 'message', listener);
     }
@@ -53,6 +58,12 @@ export function messagePortTransport(port: PortLike, unwrap: (event: unknown) =>
     },
     onMessage(listener) {
       if (closed) return;
+      if (initial !== undefined) {
+        const message = initial;
+        initial = undefined;
+        listener(message);
+        if (closed) return;
+      }
       const wrapped = (event: unknown): void => {
         if (!closed) listener(unwrap(event));
       };
@@ -138,8 +149,7 @@ export function electronParentPortTransport(parentPort: ParentPortLike): Promise
       const data = event.data as { kind?: unknown } | null;
       const initial = data && typeof data === 'object' && typeof data.kind === 'string' && data.kind !== 'connect' ? event.data : undefined;
       if (port) {
-        const transport = messagePortTransport(port, (e) => (e as { data: unknown }).data);
-        resolve(withInitial(transport, initial));
+        resolve(bindMessagePort(port, (e) => (e as { data: unknown }).data, initial));
         return;
       }
       let closed = false;
@@ -157,8 +167,14 @@ export function electronParentPortTransport(parentPort: ParentPortLike): Promise
         },
         onMessage(l) {
           if (closed) return;
-          listener = l;
-          for (const message of pending.splice(0)) l(message);
+          // Keep the live queue until replay ends. Reentrant arrivals append in order,
+          // and close() empties the same queue to stop delivery immediately.
+          try {
+            for (const message of pending) l(message);
+          } finally {
+            pending.length = 0;
+            if (!closed) listener = l;
+          }
         },
         onClose() {
           // parentPort 不会单独关闭；父进程退出时本进程被终止。
@@ -174,17 +190,6 @@ export function electronParentPortTransport(parentPort: ParentPortLike): Promise
     };
     parentPort.on('message', first);
   });
-}
-
-function withInitial(transport: HostTransport, initial: unknown): HostTransport {
-  if (initial === undefined) return transport;
-  return {
-    ...transport,
-    onMessage(listener) {
-      listener(initial);
-      transport.onMessage(listener);
-    },
-  };
 }
 
 /** `child_process.fork(..., { serialization: 'advanced' })` 的 IPC 通道（测试与 headless 运行）。 */

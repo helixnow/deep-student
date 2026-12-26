@@ -209,6 +209,45 @@ describe('command registry', () => {
 });
 
 describe('lifecycle', () => {
+  it.each([
+    { debug: true, unitFirst: false },
+    { debug: false, unitFirst: false },
+    { debug: true, unitFirst: true },
+  ])('rejects sibling commands from an unload abort listener (debug=$debug, unitFirst=$unitFirst)', async ({ debug, unitFirst }) => {
+    const host = await createTestHost({ contracts: contracts(), app: { debug } });
+    let retry: Promise<unknown> | undefined;
+    let calls = 0;
+    const plugin = definePlugin({
+      meta: { id: 'fixture.lifecycle', commands: ['fixture_slow', 'fixture_unit'] },
+      apply(ctx) {
+        const registerUnit = () => ctx.commands.register('fixture_unit', () => { calls++; });
+        if (unitFirst) registerUnit();
+        ctx.commands.register('fixture_slow', (_args, call) => new Promise<string>((resolve) => {
+          call.signal.addEventListener('abort', () => {
+            retry = host.invoke('fixture_unit').catch((error: unknown) => error);
+            resolve('stopped');
+          }, { once: true });
+        }));
+        if (!unitFirst) registerUnit();
+      },
+    });
+    try {
+      await host.install(plugin);
+      const pending = host.invoke('fixture_slow', { ms: 1 });
+      await host.unload('fixture.lifecycle');
+      await expect(pending).resolves.toBe('stopped');
+      await expect(retry).resolves.toBe(debug
+        ? 'fixture_unit not allowed. Command not found'
+        : 'Command fixture_unit not allowed by ACL');
+      expect(calls).toBe(0);
+      await host.install(plugin);
+      await expect(host.invoke('fixture_unit')).resolves.toBeNull();
+      expect(calls).toBe(1);
+    } finally {
+      await host.dispose();
+    }
+  });
+
   it('aborts and awaits in-flight calls before revoking on unload', async () => {
     const order: string[] = [];
     const plugin = definePlugin({

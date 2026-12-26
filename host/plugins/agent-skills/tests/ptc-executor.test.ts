@@ -1,7 +1,8 @@
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { starlark } from '../../../platform/native/starlark/index.ts';
 import type { AgentToolCall, AgentToolResultInfo } from '../../../kernel/agent-api.ts';
 import {
@@ -277,6 +278,52 @@ res = call("builtin-rag_search", {})
     expect(warnings).toContain('[Ptc] Failed to save rejected sub-tool result: disk full');
   });
 
+  it.each([600, 999, 1000])('checks the absolute deadline when a 1s timer wakes after %i wall-clock ms', async (elapsed) => {
+    // The WASI guest uses real time. Keep its deadline ahead while controlling
+    // the host's wall clock independently of the host timer queue.
+    const start = Date.now() + 60_000;
+    vi.useFakeTimers({ now: start, toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const parent = new AbortController();
+    let dispatch!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>(resolve => { dispatch = resolve; });
+    let reply!: () => void;
+    const pending = new Promise<void>(resolve => { reply = resolve; });
+    const executor = new PtcExecutor({ nativeStarlark: starlark });
+    const run = executor.execute(ptcCall('call("builtin-rag_search", {})', { timeout_secs: 1 }), {
+      ...testContext(), cancel: parent.signal,
+      dispatcher: {
+        async dispatchWithAdmission(call, ctx) {
+          dispatch(ctx.cancel);
+          await pending;
+          return { toolCallId: call.id, toolName: call.name, input: call.arguments,
+            output: { reply: 'received' }, success: true, durationMs: elapsed };
+        },
+      },
+    });
+    try {
+      const child = await started;
+      vi.setSystemTime(start + elapsed - 1000);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(Date.now()).toBe(start + elapsed);
+      reply();
+      const result = await run;
+      const expired = elapsed === 1000;
+      expect(result.success).toBe(!expired);
+      expect(result.output).toMatchObject({ status: expired ? 'timeout' : 'ok', calls_used: 1, duration_ms: elapsed });
+      if (expired) expect(result.error).toContain('timed out after 1s');
+      else expect(result.output).toMatchObject({ result: { ok: true, output: { reply: 'received' } } });
+      expect(traceOf(result)).toEqual([expect.objectContaining({ ok: !expired, duration_ms: elapsed })]);
+      expect(child.aborted).toBe(expired);
+      expect(getEventListeners(child, 'abort')).toHaveLength(0);
+      expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      reply();
+      parent.abort();
+      vi.useRealTimers();
+    }
+  });
+
   it('execute_wall_clock_timeout_interrupts', async () => {
     const executor = new PtcExecutor({ nativeStarlark: starlark });
     const started = Date.now();
@@ -288,7 +335,7 @@ res = call("builtin-rag_search", {})
     expect(failureError(result)).toContain('timed out after 1s');
     expect((result.output as Record<string, unknown>).status).toBe('timeout');
     expect(elapsed).toBeLessThan(8000);
-    // The script thread recorded the cancellation entry while polling.
+    // The timeout must include the interrupted dispatch in the trace.
     const trace = traceOf(result);
     expect(trace).toHaveLength(1);
     expect(trace[0]!.ok).toBe(false);

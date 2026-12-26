@@ -29,7 +29,6 @@ export const MAX_TICK_COUNT = 10_000_000;
 export const INLINE_RESULT_MAX_CHARS = 4 * 1024;
 export const RESULT_PREVIEW_CHARS = 2048;
 export const OBJECT_READ_DEFAULT_LIMIT = 8 * 1024;
-const CALL_RECV_POLL_MS = 100;
 const TRACE_ERROR_MAX_CHARS = 300;
 
 /** Read-only surface (G01-e registry oracle, 36 names). */
@@ -395,12 +394,7 @@ export class PtcBrokerState {
     const seq = this.nextSeq('call');
     const argsHash = argsFingerprint(args);
     const started = Date.now();
-    let envelope: PtcDispatchEnvelope;
-    try {
-      envelope = await this.waitForDispatch(seq, normalized, args, argsHash, started, isWrite);
-    } catch (error) {
-      throw error;
-    }
+    const envelope = await this.waitForDispatch(seq, normalized, args, argsHash, started, isWrite);
     const duration = Date.now() - started;
     if (envelope.ok) {
       this.record({
@@ -428,7 +422,7 @@ export class PtcBrokerState {
     throw new StarlarkToolFailure(message);
   }
 
-  private async waitForDispatch(
+  private waitForDispatch(
     seq: number,
     tool: string,
     args: unknown,
@@ -436,41 +430,43 @@ export class PtcBrokerState {
     started: number,
     isWrite: boolean,
   ): Promise<PtcDispatchEnvelope> {
-    const dispatch = this.dispatch(seq, tool, args);
     return new Promise<PtcDispatchEnvelope>((resolve, reject) => {
-      let settled = false;
-      const timer = setInterval(() => {
-        if (settled) return;
-        if (this.isCancelled()) {
-          settled = true;
-          clearInterval(timer);
-          this.record({
-            seq,
-            tool,
-            args_hash: argsHash,
-            duration_ms: Date.now() - started,
-            result_bytes: 0,
-            ok: false,
-            ...(isWrite ? { side_effect: true } : {}),
-            error: 'cancelled or timed out while awaiting dispatch',
-          });
-          reject(new Error(`ptc_run: call to '${tool}' cancelled or timed out`));
-        }
-      }, CALL_RECV_POLL_MS);
-      dispatch.then(
-        (value) => {
-          if (settled) return;
-          settled = true;
-          clearInterval(timer);
-          resolve(value);
-        },
-        (error) => {
-          if (settled) return;
-          settled = true;
-          clearInterval(timer);
-          reject(error);
-        },
-      );
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.signal.removeEventListener('abort', cancel);
+      };
+      const cancel = () => {
+        cleanup();
+        // The executor snapshots this trace as soon as the script stops.
+        this.record({
+          seq,
+          tool,
+          args_hash: argsHash,
+          duration_ms: Date.now() - started,
+          result_bytes: 0,
+          ok: false,
+          ...(isWrite ? { side_effect: true } : {}),
+          error: 'cancelled or timed out while awaiting dispatch',
+        });
+        reject(new Error(`ptc_run: call to '${tool}' cancelled or timed out`));
+      };
+      // Timer delays are relative, but the script and WASI share a wall-clock deadline.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const checkDeadline = () => {
+        const left = this.deadlineMs - Date.now();
+        if (left <= 0) cancel();
+        else timer = setTimeout(checkDeadline, Math.min(left, 2_147_483_647));
+      };
+      if (this.signal.aborted) return cancel();
+      checkDeadline();
+      if (timer === undefined) return;
+      this.signal.addEventListener('abort', cancel, { once: true });
+      const fail = (error: unknown) => { cleanup(); reject(error); };
+      try {
+        this.dispatch(seq, tool, args).then((value) => { cleanup(); resolve(value); }, fail);
+      } catch (error) {
+        fail(error);
+      }
     });
   }
 

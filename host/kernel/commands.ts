@@ -313,6 +313,8 @@ export class CommandService extends Service implements CommandRegistry {
   /** 关闭 `root` fiber 子树拥有的全部命令（插件停止的前半段）。 */
   async _closeOwnedBy(root: Fiber): Promise<void> {
     const owned = [...this._registrations.values()].filter((r) => isWithin(r.fiber, root));
+    // abort 监听器会同步执行，必须在中止首个调用前拒绝整棵子树的新调用。
+    for (const registration of owned) registration.closed = true;
     await Promise.all(owned.map((r) => this._close(r)));
   }
 

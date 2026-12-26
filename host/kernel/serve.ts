@@ -11,7 +11,7 @@ import { thrownMessage } from './commands.ts';
 import type { ContractSet } from './contract-set.ts';
 import { describeError, writeHostStderr } from './kernel.ts';
 import { loadImportedProfile } from './profile-install.ts';
-import { HOST_PROTOCOL_VERSION, type Handshake, type HostToMain, type InvokeRequest, type InvokeResponse, type MainToHostMessage } from './protocol.ts';
+import { HOST_PROTOCOL_VERSION, type Handshake, type HostFatal, type HostToMain, type InvokeRequest, type InvokeResponse, type MainToHostMessage } from './protocol.ts';
 import { HostRuntime, type HostCallCallerMode, type PluginInstall } from './runtime.ts';
 import type { CapabilityAcl } from './acl.ts';
 
@@ -66,60 +66,70 @@ export interface HostSession {
  */
 export function serveImportedHost(transport: HostTransport, options: ServeImportedOptions): HostSession {
   const { installs, platform, ...session } = options;
-  return serveHostCore(transport, {
-    ...session,
-    load: async (runtime) => {
-      const entries = await installs();
-      runtime.startup.mark('modules imported');
-      await loadImportedProfile(runtime, entries, platform ? { platform } : {});
-      runtime.commands._registerKernel(PLUGIN_MANAGER_LIST_COMMAND, () => ({
-        revision: 'mobile-static',
-        safeMode: runtime.safeMode,
-        plugins: entries
-          .filter((entry) => entry.plugin.meta.id !== 'dstu.mobile.shell')
-          .map((entry) => {
-            const meta = entry.plugin.meta;
-            const id = meta.id;
-            const installed = runtime.get(id);
-            return {
-              id,
-              origin: 'builtin' as const,
-              source: 'builtin' as const,
-              trust: 'full' as const,
-              displayName:
-                meta.displayName ??
-                id
-                  .replace(/^dstu\./, '')
-                  .split(/[.-]/)
-                  .map((part) => (part[0] ? part[0].toUpperCase() + part.slice(1) : ''))
-                  .join(' '),
-              icon: meta.icon ?? 'Package',
-              author: meta.author ?? 'Deep Student',
-              description: meta.description ?? (meta.provides ?? []).join(', '),
-              category: meta.category ?? (id.startsWith('dstu.platform.') ? 'platform' : meta.lane ?? 'application'),
-              homepage: meta.homepage ?? 'https://github.com/helixnow/deep-student',
-              ...(meta.displayNameKey ? { displayNameKey: meta.displayNameKey } : {}),
-              ...(meta.descriptionKey ? { descriptionKey: meta.descriptionKey } : {}),
-              platforms: [...(meta.platforms ?? ['desktop', 'mobile'])],
-              ...(meta.version !== undefined ? { version: meta.version } : {}),
-              enabled: true,
-              state: installed ? ('running' as const) : ('degraded' as const),
-              permissions: [],
-              services: [...(meta.provides ?? [])],
-              hasConfig: installed?.plugin.Config !== undefined,
-            };
-          }),
-      }));
-      runtime.commands._registerKernel(PLUGIN_MANAGER_CONFIG_COMMAND, (args) => {
-        const id = typeof (args as { id?: unknown } | null)?.id === 'string' ? (args as { id: string }).id : '';
-        return { id, revision: 'mobile-static', values: null, schema: null };
-      });
-    },
+  return serveSession(transport, session, async (runtime, _handshake, isClosing) => {
+    const entries = await installs();
+    if (isClosing()) return;
+    runtime.startup.mark('modules imported');
+    await loadImportedProfile(runtime, entries, platform ? { platform } : {});
+    if (isClosing()) return;
+    runtime.commands._registerKernel(PLUGIN_MANAGER_LIST_COMMAND, () => ({
+      revision: 'mobile-static',
+      safeMode: runtime.safeMode,
+      plugins: entries
+        .filter((entry) => entry.plugin.meta.id !== 'dstu.mobile.shell')
+        .map((entry) => {
+          const meta = entry.plugin.meta;
+          const id = meta.id;
+          const installed = runtime.get(id);
+          return {
+            id,
+            origin: 'builtin' as const,
+            source: 'builtin' as const,
+            trust: 'full' as const,
+            displayName:
+              meta.displayName ??
+              id
+                .replace(/^dstu\./, '')
+                .split(/[.-]/)
+                .map((part) => (part[0] ? part[0].toUpperCase() + part.slice(1) : ''))
+                .join(' '),
+            icon: meta.icon ?? 'Package',
+            author: meta.author ?? 'Deep Student',
+            description: meta.description ?? (meta.provides ?? []).join(', '),
+            category: meta.category ?? (id.startsWith('dstu.platform.') ? 'platform' : meta.lane ?? 'application'),
+            homepage: meta.homepage ?? 'https://github.com/helixnow/deep-student',
+            ...(meta.displayNameKey ? { displayNameKey: meta.displayNameKey } : {}),
+            ...(meta.descriptionKey ? { descriptionKey: meta.descriptionKey } : {}),
+            platforms: [...(meta.platforms ?? ['desktop', 'mobile'])],
+            ...(meta.version !== undefined ? { version: meta.version } : {}),
+            enabled: true,
+            state: installed ? ('running' as const) : ('degraded' as const),
+            permissions: [],
+            services: [...(meta.provides ?? [])],
+            hasConfig: installed?.plugin.Config !== undefined,
+          };
+        }),
+    }));
+    runtime.commands._registerKernel(PLUGIN_MANAGER_CONFIG_COMMAND, (args) => {
+      const id = typeof (args as { id?: unknown } | null)?.id === 'string' ? (args as { id: string }).id : '';
+      return { id, revision: 'mobile-static', values: null, schema: null };
+    });
   });
 }
 
 function isMessage(value: unknown): value is MainToHostMessage {
   return typeof value === 'object' && value !== null && typeof (value as { kind?: unknown }).kind === 'string';
+}
+
+function startupFailure(error: unknown): HostFatal {
+  try {
+    if (!(error instanceof Error)) return { kind: 'fatal', message: String(error) };
+    const { message, stack } = error;
+    return { kind: 'fatal', message, ...(stack ? { stack } : {}) };
+  } catch {
+    // A loader can reject with a value that cannot be coerced to a string.
+    return { kind: 'fatal', message: thrownMessage(error) };
+  }
 }
 
 function validateHandshake(message: Handshake): string | null {
@@ -222,6 +232,14 @@ async function finishStartup(runtime: HostRuntime): Promise<void> {
 
 /** 在一个传输上运行 Host：等待握手 → 创建运行时 → `options.load` 装载插件 → 启动收尾 → HostReady → 路由消息。 */
 export function serveHostCore(transport: HostTransport, options: ServeCoreOptions): HostSession {
+  return serveSession(transport, options, (runtime, handshake) => options.load(runtime, handshake));
+}
+
+function serveSession(
+  transport: HostTransport,
+  options: Omit<ServeCoreOptions, 'load'>,
+  load: (runtime: HostRuntime, handshake: Handshake, isClosing: () => boolean) => Promise<void>,
+): HostSession {
   let runtime: HostRuntime | null = null;
   let booting = false;
   let closing: Promise<void> | null = null;
@@ -234,29 +252,6 @@ export function serveHostCore(transport: HostTransport, options: ServeCoreOption
   });
 
   const send = (message: HostToMain) => transport.send(message);
-
-  const fatal = (error: unknown) => {
-    // 之后的断开事件不再走正常退出流程（退出码保持 1）。
-    closing ??= Promise.resolve();
-    const message = error instanceof Error ? error.message : String(error);
-    const fatalMessage: HostToMain = error instanceof Error && error.stack ? { kind: 'fatal', message, stack: error.stack } : { kind: 'fatal', message };
-    try {
-      send(fatalMessage);
-    } finally {
-      resolveReady(null);
-      const current = runtime;
-      runtime = null;
-      const finish = () => {
-        transport.close();
-        options.exit?.(1);
-      };
-      if (current) current.dispose().then(finish, (disposeError) => {
-        writeHostStderr(`[dstu-host] cleanup after boot failure failed:\n${describeError(disposeError)}\n`);
-        finish();
-      });
-      else finish();
-    }
-  };
 
   const boot = async (handshake: Handshake) => {
     const handshakeAt = performance.now();
@@ -279,7 +274,8 @@ export function serveHostCore(transport: HostTransport, options: ServeCoreOption
     created.startup.mark('runtime created');
     runtime = created;
     options.onRuntime?.(created);
-    await options.load(created, handshake);
+    if (closing) return created;
+    await load(created, handshake, () => closing !== null);
     if (closing) return created;
     await finishStartup(created);
     created.startup.mark('finalizers done');
@@ -366,29 +362,45 @@ export function serveHostCore(transport: HostTransport, options: ServeCoreOption
     }
   };
 
-  const shutdown = (): Promise<void> => {
-    if (closing) return closing;
-    // A shell can close before handshake/HostReady; callers must not wait forever for startup.
-    resolveReady(null);
+  // Rejections can be undefined. Keep them wrapped until the shared shutdown
+  // promise is visible to any getters or string conversions on the thrown value.
+  type BootFailure = { error: unknown };
+  const closeOnce = async (failure?: BootFailure): Promise<void> => {
+    const current = runtime;
+    runtime = null;
     buffered.length = 0;
-    closing = (async () => {
-      const current = runtime;
-      runtime = null;
-      current?.markExiting('shutdown');
-      for (const controller of invokes.values()) controller.abort('reloaded');
-      let code = 0;
+    resolveReady(null);
+    if (failure) {
       try {
-        if (current) await current.dispose();
+        send(startupFailure(failure.error));
       } catch (error) {
-        code = 1;
-        writeHostStderr(`[dstu-host] shutdown cleanup failed:\n${describeError(error)}\n`);
-      } finally {
-        transport.close();
-        options.exit?.(code);
+        writeHostStderr(`[dstu-host] could not report startup failure: ${thrownMessage(error)}\n`);
       }
-    })();
+    }
+    current?.markExiting(failure ? 'dispose' : 'shutdown');
+    for (const controller of invokes.values()) controller.abort('reloaded');
+    let code = failure ? 1 : 0;
+    try {
+      if (current) await current.dispose();
+    } catch (error) {
+      code = 1;
+      writeHostStderr(`[dstu-host] shutdown cleanup failed:\n${describeError(error)}\n`);
+    } finally {
+      transport.close();
+      options.exit?.(code);
+    }
+  };
+
+  const close = (failure?: BootFailure): Promise<void> => {
+    if (closing) return closing;
+    // Publish before synchronous callbacks can reenter, but start disposal in
+    // this turn, before another caller or an already resolved install can run.
+    let join!: (cleanup: Promise<void>) => void;
+    closing = new Promise<void>(resolve => { join = resolve; });
+    join(closeOnce(failure));
     return closing;
   };
+  const shutdown = () => close();
 
   transport.onMessage((raw) => {
     if (closing) return;
@@ -425,7 +437,7 @@ export function serveHostCore(transport: HostTransport, options: ServeCoreOption
     }, (error) => {
       booting = false;
       if (closing) return;
-      fatal(error);
+      void close({ error });
     });
   });
 

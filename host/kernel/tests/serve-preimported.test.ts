@@ -5,7 +5,8 @@
  * HostReady 顺序保持不变。
  */
 import { describe, expect, it } from 'vitest';
-import { serveHost, type HostTransport } from '../connection.ts';
+import { serveHost, type HostSession, type HostTransport } from '../connection.ts';
+import { serveHostCore } from '../serve.ts';
 import { definePlugin } from '../api.ts';
 import { AppError } from '../../platform/errors/api.ts';
 import { ContractSet } from '../contracts.ts';
@@ -76,6 +77,107 @@ describe('serveHost with pre-imported installs', () => {
     expect(transport.sent).toEqual([]);
   });
 
+  it.each([false, true])('joins shutdown requested from host/exiting until cleanup finishes (boot failure %s)', async (failBoot) => {
+    const order: string[] = [];
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    let joined: Promise<void> | undefined;
+    const transport = new TestTransport();
+    transport.close = () => { order.push('close'); };
+    const plugin = definePlugin({
+      meta: { id: 'fixture.cleanup', provides: ['storage'] },
+      apply(ctx) {
+        ctx.provide('storage', { runStartupFinalizers: async () => {
+          if (failBoot) throw new Error('startup failed');
+        } });
+        ctx.on('host/exiting', ({ reason }) => {
+          order.push(reason);
+          joined = session.shutdown().then(() => { order.push('joined'); });
+        });
+        ctx.effect(() => async () => {
+          order.push('cleaning');
+          await cleanup;
+          order.push('cleaned');
+        });
+      },
+    });
+    const session = serveHost(transport, {
+      installs: async () => [{ plugin }], contracts: () => new ContractSet([]),
+      exit: code => order.push(`exit ${code}`),
+    });
+    transport.deliver(handshake());
+    const runtime = await session.ready;
+    const closing = session.shutdown();
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeRelease = [...order];
+    release();
+    await Promise.all([closing, joined]);
+
+    const reason = failBoot ? 'dispose' : 'shutdown';
+    expect(runtime === null).toBe(failBoot);
+    expect(beforeRelease).toEqual([reason, 'cleaning']);
+    expect(order).toEqual([reason, 'cleaning', 'cleaned', 'close', failBoot ? 'exit 1' : 'exit 0', 'joined']);
+  });
+
+  it('owns cleanup failures when the caller also disposes the ready runtime in the same turn', async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const transport = new TestTransport();
+    transport.close = () => { order.push('close'); };
+    const plugin = definePlugin({
+      meta: { id: 'fixture.cleanup.failure' },
+      apply(ctx) {
+        ctx.effect(() => async () => {
+          order.push('cleaning');
+          await cleanup;
+          order.push('failed');
+          throw new Error('cleanup failed');
+        });
+      },
+    });
+    const session = serveHost(transport, {
+      installs: async () => [{ plugin }], contracts: () => new ContractSet([]),
+      exit: code => order.push(`exit ${code}`),
+    });
+    transport.deliver(handshake());
+    const runtime = await session.ready;
+    // Cordis normally consumes a failed effect after logging it. A failing exporter
+    // makes the fiber's disposal reject and exercises the session's failure path.
+    runtime!.ctx.logger.exporter({ export(message) {
+      if (message.type === 'error') throw new Error('cannot record cleanup failure');
+    } });
+    const closing = session.shutdown();
+    const outcomes = Promise.allSettled([closing, runtime!.dispose()]);
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeRelease = [...order];
+    release();
+    const [sessionOutcome] = await outcomes;
+    expect(beforeRelease).toEqual(['cleaning']);
+    expect(order).toEqual(['cleaning', 'failed', 'close', 'exit 1']);
+    expect(sessionOutcome.status).toBe('fulfilled');
+  });
+
+  it('does not start resolved installs after shutdown in the handshake turn', async () => {
+    const order: string[] = [];
+    const plugin = definePlugin({
+      meta: { id: 'fixture.late' },
+      apply() { order.push('apply'); },
+    });
+    const transport = new TestTransport();
+    transport.close = () => { order.push('close'); };
+    const session = serveHost(transport, {
+      installs: async () => [{ plugin }], contracts: () => new ContractSet([]),
+      exit: code => order.push(`exit ${code}`),
+    });
+    transport.deliver(handshake());
+    await session.shutdown();
+    expect(await session.ready).toBeNull();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual(['close', 'exit 0']);
+    expect(transport.sent).toEqual([]);
+  });
+
   it('installs the given plugins without reading any profile file, then finalizes and reports ready', async () => {
     const order: string[] = [];
     const { storage, probe, orphan } = fixtures(order);
@@ -132,6 +234,72 @@ describe('serveHost with pre-imported installs', () => {
     await expect.poll(() => result('own')).toEqual({ kind: 'result', id: 'own', ok: true, value: 42 });
     expect(runtime!.hostCallsWithoutCaller()).toEqual({});
     await session.shutdown();
+  });
+
+  it('still closes and exits once when the transport cannot deliver HostFatal', async () => {
+    const transport = new TestTransport();
+    const order: string[] = [];
+    transport.send = message => {
+      order.push(message.kind);
+      throw new Error('port disconnected');
+    };
+    transport.close = () => { order.push('close'); };
+    const session = serveHost(transport, {
+      installs: async () => { throw new Error('startup failed'); },
+      contracts: () => new ContractSet([]),
+      exit: code => order.push(`exit ${code}`),
+    });
+    transport.deliver(handshake());
+    expect(await session.ready).toBeNull();
+    await session.shutdown();
+    expect(order).toEqual(['fatal', 'close', 'exit 1']);
+  });
+
+  it('settles startup and exits when the loader rejects with a null-prototype dictionary', async () => {
+    const transport = new TestTransport();
+    const exits: number[] = [];
+    const session = serveHost(transport, {
+      installs: async () => { throw Object.assign(Object.create(null) as object, { message: 'missing module' }); },
+      contracts: () => new ContractSet([]),
+      exit: code => exits.push(code),
+    });
+    transport.deliver(handshake());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(transport.sent).toEqual([{ kind: 'fatal', message: 'missing module' }]);
+    expect(await session.ready).toBeNull();
+    await session.shutdown();
+    expect(exits).toEqual([1]);
+  });
+
+  it.each([
+    ['installs', 'toString'], ['installs', 'message'], ['installs', 'undefined'],
+    ['load', 'toString'], ['load', 'message'], ['load', 'undefined'],
+  ])('keeps %s failure fatal when formatting %s can reenter shutdown', async (route, trigger) => {
+    const transport = new TestTransport();
+    const order: string[] = [];
+    transport.close = () => { order.push('close'); };
+    transport.send = message => { order.push(message.kind === 'fatal' ? message.message : message.kind); };
+    const joined: Promise<void>[] = [];
+    const reenter = () => {
+      joined.push(session.shutdown());
+      return 'boot failed';
+    };
+    const load = async (): Promise<never> => {
+      if (trigger === 'undefined') throw undefined;
+      if (trigger === 'toString') throw { toString: reenter };
+      throw Object.defineProperty(new Error(), 'message', { get: reenter });
+    };
+    const options = { contracts: () => new ContractSet([]), exit: (code: number) => order.push(`exit ${code}`) };
+    const session: HostSession = route === 'installs'
+      ? serveHost(transport, { ...options, installs: load })
+      : serveHostCore(transport, { ...options, load });
+    transport.deliver(handshake());
+    expect(await session.ready).toBeNull();
+    const closing = session.shutdown();
+    await closing;
+    expect(order).toEqual([trigger === 'undefined' ? 'undefined' : 'boot failed', 'close', 'exit 1']);
+    if (trigger !== 'undefined') expect(joined.length).toBeGreaterThan(0);
+    for (const promise of joined) expect(promise).toBe(closing);
   });
 
   it('reports HostFatal when the installs factory itself fails', async () => {

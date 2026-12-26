@@ -287,12 +287,11 @@ interface TrackedCdpDownload {
   savePath: string | null;
 }
 
-interface AttachedSocketListeners {
+interface CdpConnection {
   socket: RemoteCdpWebSocketLike;
-  onOpen: () => void;
-  onError: (event: unknown) => void;
-  onClose: () => void;
-  onMessage: (event: unknown) => void;
+  browserLevel: boolean;
+  present: boolean;
+  detach: () => void;
 }
 
 const WS_OPEN = 1;
@@ -398,10 +397,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly log: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
   private readonly transport: CdpSessionTransport;
 
-  private ws: RemoteCdpWebSocketLike | null = null;
-  private wsListeners: AttachedSocketListeners | null = null;
-  private isBrowserLevelWs = false;
-  private present = false;
+  private connection: CdpConnection | null = null;
   private activeTargetId: string | null = null;
   private activeSessionId: string | null = null;
   private readonly targetSessions = new Map<string, string>();
@@ -519,20 +515,24 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return 'remote';
   }
 
+  private get ws(): RemoteCdpWebSocketLike | null {
+    return this.connection?.socket ?? null;
+  }
+
   hasContentWindow(): boolean {
-    return this.present;
+    return this.connection?.present === true && this.connection.socket.readyState === WS_OPEN;
   }
 
   async createContentWindow(options: BrowserSurfaceCreateOptions): Promise<void> {
     await this.assertUrlAllowed(options.url, true);
     this.viewportWidth = options.width;
     this.viewportHeight = options.height;
-    await this.ensureConnected();
+    const connection = await this.ensureConnected();
 
     const trimmedUrl = options.url.trim();
     const isBlankTarget = trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank';
 
-    if (this.isBrowserLevelWs) {
+    if (connection.browserLevel) {
       await this.syncDownloadBehavior();
       this.creatingPageTargetDepth += 1;
       let created: { targetId?: string };
@@ -577,6 +577,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
     }
 
+    // Optional setup commands swallow errors, so verify their connection before publishing the window.
+    if (this.connection !== connection || connection.socket.readyState !== WS_OPEN) {
+      throw new Error('CDP connection closed during window setup');
+    }
     this.currentUrl = options.url;
     this.currentTitle = options.title;
     this.recordCommittedOriginForSession(this.activeSessionId ?? undefined, options.url, true);
@@ -584,12 +588,13 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.refMap.clear();
     this.inflightRequests.clear();
     this.lastNetworkActivityAt = Date.now();
-    this.present = true;
+    connection.present = true;
   }
 
   async destroyContentWindow(): Promise<boolean> {
+    const connection = this.connection;
     await this.stopScreencast();
-    if (this.ws !== null && this.isBrowserLevelWs && this.activeTargetId !== null) {
+    if (connection?.browserLevel && connection === this.connection && this.activeTargetId !== null) {
       const targetId = this.activeTargetId;
       try {
         await this.sendCdp('Target.closeTarget', { targetId });
@@ -597,28 +602,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         this.log('warn', `[remote-cdp] closeTarget during destroy failed: ${String(error)}`);
       }
     }
-    this.closeSocket('destroyContentWindow');
-    this.clearHighlightTimer();
-    this.pendingDialog = null;
-    this.present = false;
-    this.activeTargetId = null;
-    this.activeSessionId = null;
-    this.targetSessions.clear();
-    this.attachedChildSessions.clear();
-    this.managedPageTargets.clear();
-    this.autoAttachSessions.clear();
-    this.activeDownloads.clear();
-    this.blockedDownloadGuids.clear();
-    this.fetchEnabledSessions.clear();
-    this.committedOriginByFrameId.clear();
-    this.committedOriginBySessionId.clear();
-    this.mainFrameIdBySessionId.clear();
-    this.hostNavigationTokens.clear();
-    this.responseIpByNetworkId.clear();
-    this.pausedFetchByNetworkId.clear();
-    this.inflightRequests.clear();
-    this.refMap.clear();
-    this.lastSnapshotText = null;
+    if (connection !== null && connection === this.connection) {
+      this.releaseConnection('destroyContentWindow');
+    }
     return true;
   }
 
@@ -694,7 +680,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   async focusContentWindow(): Promise<void> {
-    if (!this.present) return;
+    if (!this.hasContentWindow()) return;
     try {
       await this.sendSessionCdp('Page.bringToFront', {});
     } catch (error) {
@@ -714,7 +700,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (bounds.width > 0 && bounds.height > 0) {
       this.viewportWidth = Math.round(bounds.width);
       this.viewportHeight = Math.round(bounds.height);
-      if (this.present) {
+      if (this.hasContentWindow()) {
         await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
       }
     }
@@ -736,9 +722,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       agentPrivateNetworkGuard: policy.agentPrivateNetworkGuard,
       agentAllowInsecureHttp: policy.agentAllowInsecureHttp,
     };
-    if (this.ws !== null && this.ws.readyState === WS_OPEN) {
+    if (this.ws?.readyState === WS_OPEN) {
       const guardedTypes = new Set(['service_worker', 'shared_worker', 'worker', 'iframe', 'page']);
-      if (this.isBrowserLevelWs) {
+      if (this.connection?.browserLevel) {
         const sessionIds = new Set<string>(this.targetSessions.values());
         if (this.activeSessionId !== null) sessionIds.add(this.activeSessionId);
         for (const [sid, info] of this.attachedChildSessions.entries()) {
@@ -747,7 +733,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         for (const sid of sessionIds) {
           await this.syncFetchInterceptionForSession(sid);
         }
-      } else if (this.present) {
+      } else if (this.hasContentWindow()) {
         await this.syncFetchInterceptionForSession(undefined);
         for (const [sid, info] of this.attachedChildSessions.entries()) {
           if (guardedTypes.has(info.type)) {
@@ -784,7 +770,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       artifactDir: normalizedArtifactDir,
       quarantineDir: derivedQuarantine,
     };
-    if (this.ws !== null && this.ws.readyState === WS_OPEN && this.isBrowserLevelWs) {
+    if (this.ws?.readyState === WS_OPEN && this.connection?.browserLevel) {
       await this.syncDownloadBehavior();
     }
   }
@@ -965,7 +951,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         x: rx,
         y: ry,
       }),
-      isContextStillValid: () => this.present && this.activeSessionId === session && this.snapshotEpoch === epoch,
+      isContextStillValid: () => this.hasContentWindow() && this.activeSessionId === session && this.snapshotEpoch === epoch,
       contextChangedMessage: 'page changed while checking the input target',
       contextChangedDetails: { x: rx, y: ry },
     });
@@ -1190,7 +1176,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   // ---------------------------------------------------------------- screenshot / wait / extract
 
   async screenshot(options: BrowserScreenshotOptions = {}): Promise<BrowserScreenshotResult> {
-    if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) {
+    if (!this.hasContentWindow()) {
       return {
         available: false,
         capability: 'browser_visible_webview_screenshot',
@@ -1294,7 +1280,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       const sid = this.activeSessionId;
       const epoch = this.snapshotEpoch;
       const tab = this.activeTargetId;
-      const sameTab = () => this.present && sid === this.activeSessionId && tab === this.activeTargetId && epoch === this.snapshotEpoch;
+      const sameTab = () => this.hasContentWindow() && sid === this.activeSessionId && tab === this.activeTargetId && epoch === this.snapshotEpoch;
       const tree = await this.sendSessionCdp<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree', {});
       const frameId = tree.frameTree?.frame?.id;
       if (!frameId || !sameTab()) return null;
@@ -1514,7 +1500,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async hideHighlight(): Promise<void> {
     this.clearHighlightTimer();
-    if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    if (!this.hasContentWindow()) return;
     try {
       await this.sendSessionCdp('Overlay.hideHighlight', {});
     } catch (error) {
@@ -1526,7 +1512,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async listTabs(): Promise<BrowserTabInfo[]> {
     this.ensureSessionReady();
-    if (!this.isBrowserLevelWs) {
+    if (!this.connection?.browserLevel) {
       return [{
         tabId: this.activeTargetId ?? 'default',
         url: this.currentUrl,
@@ -1577,7 +1563,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   async newTab(url: string): Promise<BrowserTabInfo> {
     this.ensureSessionReady();
     await this.assertUrlAllowed(url, true);
-    if (!this.isBrowserLevelWs) {
+    if (!this.connection?.browserLevel) {
       await this.navigate(url);
       return { tabId: this.activeTargetId ?? 'default', url, title: '', active: true };
     }
@@ -1620,7 +1606,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async switchTab(tabId: string): Promise<BrowserTabInfo> {
     this.ensureSessionReady();
-    if (!this.isBrowserLevelWs) {
+    if (!this.connection?.browserLevel) {
       return { tabId: this.activeTargetId ?? tabId, url: this.currentUrl, title: this.currentTitle, active: true };
     }
     const previousSessionId = this.activeSessionId;
@@ -1646,7 +1632,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async closeTab(tabId: string): Promise<JsonValue> {
     this.ensureSessionReady();
-    if (!this.isBrowserLevelWs) {
+    if (!this.connection?.browserLevel) {
       return {
         closed: false,
         tabId,
@@ -1684,7 +1670,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     const remaining = await this.listTabs();
     if (remaining.length === 0) {
-      this.present = false;
+      if (this.connection !== null) this.connection.present = false;
       this.activeTargetId = null;
       this.activeSessionId = null;
       this.refMap.clear();
@@ -1770,7 +1756,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   async stopScreencast(): Promise<void> {
     this.screencastListener = null;
     this.screencastOptions = null;
-    if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    if (!this.hasContentWindow()) return;
     try {
       await this.sendSessionCdp('Page.stopScreencast', {});
     } catch (error) {
@@ -1912,13 +1898,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   // ---------------------------------------------------------------- CDP transport internals
 
-  private async ensureConnected(): Promise<void> {
-    if (this.ws !== null && this.ws.readyState === WS_OPEN) return;
+  private async ensureConnected(): Promise<CdpConnection> {
+    if (this.connection?.socket.readyState === WS_OPEN) return this.connection;
     const { wsUrl, browserLevel } = await this.resolveWebSocketUrl();
-    await this.openSocket(wsUrl, browserLevel);
-    if (this.isBrowserLevelWs) {
-      await this.enableAutoAttachForSession(undefined);
-    }
+    const connection = await this.openSocket(wsUrl, browserLevel);
+    if (connection.browserLevel) await this.enableAutoAttachForSession(undefined);
+    return connection;
   }
 
   private assertLoopbackCdpUrl(rawUrl: string, label: string): string {
@@ -2007,23 +1992,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { wsUrl: validatedPageWs, browserLevel: false };
   }
 
-  private detachSocketListeners(socket?: RemoteCdpWebSocketLike | null): void {
-    const attached = this.wsListeners;
-    if (attached === null) return;
-    if (socket !== undefined && socket !== null && attached.socket !== socket) return;
-    this.wsListeners = null;
-    try {
-      attached.socket.removeEventListener?.('open', attached.onOpen);
-      attached.socket.removeEventListener?.('error', attached.onError);
-      attached.socket.removeEventListener?.('close', attached.onClose);
-      attached.socket.removeEventListener?.('message', attached.onMessage);
-    } catch (error) {
-      this.log('debug', `[remote-cdp] removeEventListener ignored: ${String(error)}`);
-    }
-  }
-
-  private openSocket(wsUrl: string, browserLevel: boolean): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  private openSocket(wsUrl: string, browserLevel: boolean): Promise<CdpConnection> {
+    return new Promise<CdpConnection>((resolve, reject) => {
       const socket = this.webSocketFactory(wsUrl);
       let settled = false;
 
@@ -2050,13 +2020,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(timer);
-        if (this.ws !== null && this.ws !== socket) {
-          this.detachSocketListeners(this.ws);
-        }
-        this.ws = socket;
-        this.wsListeners = { socket, onOpen, onError, onClose, onMessage };
-        this.isBrowserLevelWs = browserLevel;
-        resolve();
+        if (this.connection !== null) this.releaseConnection('socket replaced');
+        this.connection = { socket, browserLevel, present: false, detach: detachLocal };
+        resolve(this.connection);
       };
 
       const onError = (event: unknown): void => {
@@ -2077,7 +2043,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           return;
         }
         if (this.ws !== socket) return;
-        this.handleSocketClosed('remote peer closed');
+        const reason = 'remote peer closed';
+        this.releaseConnection(reason);
+        this.onDisconnectedFn?.(reason);
       };
 
       const onMessage = (event: unknown): void => {
@@ -2100,39 +2068,47 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     });
   }
 
-  private closeSocket(reason: string): void {
-    const socket = this.ws;
-    this.ws = null;
-    this.detachSocketListeners(socket);
-    this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
-    if (socket !== null) {
-      try { socket.close(1000, reason); }
-      catch (error) { this.log('debug', `[remote-cdp] socket close ignored: ${String(error)}`); }
+  /** Retire socket-owned state before notifying callers that may immediately reconnect. */
+  private releaseConnection(reason: string): void {
+    const connection = this.connection;
+    this.connection = null;
+    connection?.detach();
+    const error = new Error(`CDP connection closed: ${reason}`);
+    for (const entry of this.pending.values()) {
+      globalThis.clearTimeout(entry.timer);
+      entry.reject(error);
     }
-  }
-
-  private handleSocketClosed(reason: string): void {
-    const socket = this.ws;
-    this.ws = null;
-    this.detachSocketListeners(socket);
-    this.present = false;
+    this.pending.clear();
+    this.screencastListener = null;
+    this.screencastOptions = null;
+    this.consoleRing.clear();
+    this.networkRing.clear();
+    this.currentUrl = 'about:blank';
+    this.currentTitle = '';
+    this.snapshotEpoch += 1;
     this.clearHighlightTimer();
     this.pendingDialog = null;
-    this.autoAttachSessions.clear();
+    this.activeTargetId = null;
+    this.activeSessionId = null;
+    this.targetSessions.clear();
     this.attachedChildSessions.clear();
+    this.managedPageTargets.clear();
+    this.autoAttachSessions.clear();
     this.activeDownloads.clear();
     this.blockedDownloadGuids.clear();
     this.fetchEnabledSessions.clear();
+    this.committedOriginByFrameId.clear();
+    this.committedOriginBySessionId.clear();
+    this.mainFrameIdBySessionId.clear();
+    this.hostNavigationTokens.clear();
+    this.responseIpByNetworkId.clear();
+    this.pausedFetchByNetworkId.clear();
     this.inflightRequests.clear();
-    this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
-    this.onDisconnectedFn?.(reason);
-  }
-
-  private rejectAllPending(error: Error): void {
-    for (const [id, entry] of this.pending.entries()) {
-      globalThis.clearTimeout(entry.timer);
-      entry.reject(error);
-      this.pending.delete(id);
+    this.refMap.clear();
+    this.lastSnapshotText = null;
+    if (connection?.socket.readyState === WS_OPEN) {
+      try { connection.socket.close(1000, reason); }
+      catch (error) { this.log('debug', `[remote-cdp] socket close ignored: ${String(error)}`); }
     }
   }
 
@@ -2248,7 +2224,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       return;
     }
 
-    const isOtherTabSession = this.isBrowserLevelWs
+    const isOtherTabSession = this.connection?.browserLevel
       && this.activeSessionId !== null
       && sessionId !== undefined
       && sessionId !== this.activeSessionId;
@@ -2747,7 +2723,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async syncFetchInterceptionForSession(sessionId?: string): Promise<void> {
-    if (this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    if (this.ws?.readyState !== WS_OPEN) return;
     const key = sessionId ?? '__default__';
     if (this.navigationPolicy.agentPrivateNetworkGuard) {
       if (this.fetchEnabledSessions.has(key)) return;
@@ -2929,7 +2905,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async enableAutoAttachForSession(sessionId?: string): Promise<void> {
-    if (this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    if (this.ws?.readyState !== WS_OPEN) return;
     const key = sessionId ?? '__browser__';
     if (this.autoAttachSessions.has(key)) return;
     try {
@@ -3194,7 +3170,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async syncDownloadBehavior(): Promise<void> {
-    if (this.ws === null || this.ws.readyState !== WS_OPEN || !this.isBrowserLevelWs) return;
+    if (this.ws?.readyState !== WS_OPEN || !this.connection?.browserLevel) return;
     const quarantineDir = this.downloadPolicy.quarantineDir ?? this.defaultQuarantineDir;
     if (quarantineDir === null || quarantineDir === '') return;
     try {
@@ -3403,7 +3379,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private ensureSessionReady(): void {
-    if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) {
+    if (!this.hasContentWindow()) {
       throw makeBridgeError('NOT_READY', 'remote CDP browser session is not open');
     }
   }
