@@ -102,6 +102,8 @@ export function missingSequenceIsProven(expected: bigint, observed: bigint, publ
   return observed > expected && expected <= (publishedMax > observed ? publishedMax : observed);
 }
 
+const STAGE_OR_PROBE_SUFFIX = /\.json(?:\.zst)?\.tmp-[0-9a-f-]+$/iu;
+
 async function listCompleteKeys(storage: CloudStorage, prefix: string, label: string): Promise<string[]> {
   let list;
   try {
@@ -112,7 +114,9 @@ async function listCompleteKeys(storage: CloudStorage, prefix: string, label: st
   if (list.truncated) {
     throw new SyncError(`Network error: ${label}列表被截断，拒绝推进游标或执行清理`);
   }
-  return list.files.map(file => file.key);
+  // Ignore conditional-write probe / staging objects left beside shards on
+  // backends without conditional DELETE so they never poison history scans.
+  return list.files.map(file => file.key).filter(key => !STAGE_OR_PROBE_SUFFIX.test(key));
 }
 
 /** `SyncManager::list_all_change_keys`。 */

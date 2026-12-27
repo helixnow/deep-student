@@ -87,7 +87,8 @@ describe('P2-2: resumable cloud ZIP download stays honest', () => {
     expect(s3).toContain('Range: `bytes=${resumeFrom}-`');
     expect(s3).toContain('续传起点与请求不一致');
     expect(s3).toContain('written !== totalSize');
-    expect(s3).toContain('uploadPartWithRetry');
+    expect(s3).toContain('private async uploadPart(');
+    expect(s3).toContain('new UploadPartCommand(');
     expect(s3).toContain("ensureMemoryGetMatchesDeclaredLen('S3'");
     expect(s3).toContain('S3 内存对象下载停滞超过 90 秒');
     expect(s3).toContain('abortStaleMultipartUploads');
