@@ -197,7 +197,23 @@ async function openAnchorViaHost(
   }
 }
 
+interface DstuChange {
+  type: string;
+  node?: { type: string };
+  path?: string;
+}
+
+function affectsNotes(change: DstuChange): boolean {
+  if (!['created', 'updated', 'deleted', 'restored', 'purged'].includes(change?.type)) return false;
+  if (change.node) return change.node.type === 'note';
+  // Delete and trash events may carry only a resource path.
+  const path = change.path ?? '';
+  return /(?:^|\/)(?:note_[^/]+|notes\/[^/]+)$/.test(path) ||
+    (change.type === 'purged' && (path === '/_trash' || path === '/note/_trash'));
+}
+
 function createTauriAnchorEdgesAdapter(): AnchorEdgesAdapter {
+  let listening: Promise<void> | undefined;
   return {
     upsert: async (edges: AnchorEdgeRecord[]) => {
       try {
@@ -225,22 +241,29 @@ function createTauriAnchorEdgesAdapter(): AnchorEdgesAdapter {
       }
     },
     queryByTarget: async (params) => {
-      try {
-        const [{ invoke }, { normalizePersistedAnchorEdgeRecord }] = await Promise.all([
-          import('@tauri-apps/api/core'),
-          import('./contracts/interop'),
-        ]);
-        const raw = await invoke<unknown>('vfs_anchor_edges_query_by_target', {
-          targetResourceIds: params.targetResourceIds,
-          ...(params.targetKind ? { targetKind: params.targetKind } : {}),
-        });
-        if (!Array.isArray(raw)) return [];
-        return raw
-          .map((row) => normalizePersistedAnchorEdgeRecord(row))
-          .filter((row): row is AnchorEdgeRecord => row !== null);
-      } catch {
-        return [];
-      }
+      const { invoke } = await import('@tauri-apps/api/core');
+      // Readers start their first query and subscribe in the same turn.
+      // Arm the listener before taking the snapshot so a commit cannot be lost.
+      await listening;
+      return invoke<AnchorEdgeRecord[]>('vfs_anchor_edges_query_by_target', params);
+    },
+    watchNoteChanges: (notify) => {
+      let stopped = false;
+      let unlisten: (() => void) | undefined;
+      listening = import('@tauri-apps/api/event')
+        .then(({ listen }) => listen<DstuChange>('dstu:change', ({ payload }) => {
+          if (!stopped && affectsNotes(payload)) notify();
+        }))
+        .then((off) => {
+          if (stopped) off();
+          else unlisten = off;
+        })
+        .catch(() => { /* Queries still work without a host event transport. */ });
+      return () => {
+        stopped = true;
+        listening = undefined;
+        unlisten?.();
+      };
     },
   };
 }
