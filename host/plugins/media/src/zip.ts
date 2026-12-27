@@ -3,7 +3,7 @@
  * EPUB parser and the Office fidelity inspector. Supports stored and deflated
  * entries (the two methods produced by Office/zip writers); ZIP64 is not read.
  */
-import { inflateRawSync } from 'node:zlib';
+import { crc32, inflateRawSync } from 'node:zlib';
 
 export interface ZipEntry {
   name: string;
@@ -13,6 +13,8 @@ export interface ZipEntry {
 export interface ZipDirectoryEntry {
   name: string;
   method: number;
+  flags: number;
+  crc32: number;
   /** 中央目录声明的解压后大小（不可信，可能被伪造）。 */
   declaredSize: number;
   compressedSize: number;
@@ -38,7 +40,9 @@ export function zipDirectory(bytes: Uint8Array): ZipDirectoryEntry[] | null {
   let pos = offset;
   for (let i = 0; i < count; i += 1) {
     if (pos + 46 > buffer.length || buffer.readUInt32LE(pos) !== CENTRAL) return null;
+    const flags = buffer.readUInt16LE(pos + 8);
     const method = buffer.readUInt16LE(pos + 10);
+    const crc32 = buffer.readUInt32LE(pos + 16);
     const compressedSize = buffer.readUInt32LE(pos + 20);
     const declaredSize = buffer.readUInt32LE(pos + 24);
     const nameLength = buffer.readUInt16LE(pos + 28);
@@ -47,7 +51,7 @@ export function zipDirectory(bytes: Uint8Array): ZipDirectoryEntry[] | null {
     const localOffset = buffer.readUInt32LE(pos + 42);
     if (pos + 46 + nameLength > buffer.length) return null;
     const name = buffer.toString('utf8', pos + 46, pos + 46 + nameLength);
-    entries.push({ name, method, declaredSize, compressedSize, localOffset });
+    entries.push({ name, method, flags, crc32, declaredSize, compressedSize, localOffset });
     pos += 46 + nameLength + extraLength + commentLength;
   }
   return entries;
@@ -78,6 +82,11 @@ export function zipEntryData(
       maxOutputLength === undefined ? {} : { maxOutputLength });
   }
   return null;
+}
+
+/** Data descriptors may leave the local CRC empty. The directory carries the final value. */
+export function zipEntryMatches(entry: ZipDirectoryEntry, data: Uint8Array): boolean {
+  return data.length === entry.declaredSize && crc32(data) === entry.crc32;
 }
 
 /** 条目名（不读内容）；不是可解析的 ZIP 时返回 null。 */

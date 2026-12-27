@@ -22,6 +22,7 @@ import { FolderRepo } from '../../vfs-repos/repository/folders.ts';
 // boundary-allow cross-plugin-impl: 同上；跨空间零拷贝挂载的真实行为
 import { StudySpaceRepo } from '../../vfs-repos/repository/study-spaces.ts';
 import media from '../index.ts';
+import { zipPackage } from './helpers/zip-fixture.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import {
   TEXTBOOK_EAGER_PREVIEW_MAX_PAGES,
@@ -393,47 +394,11 @@ it('retries transient lock errors on insert and skips the file on a hard failure
   ]);
 }, 20_000);
 
-/** stored-only ZIP（CRC 置 0；EPUB 解析只读条目名与内容）。 */
-function zipOf(parts: Array<[string, string]>): Buffer {
-  const locals: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const [name, content] of parts) {
-    const nameBytes = Buffer.from(name, 'utf8');
-    const data = Buffer.from(content, 'utf8');
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x0403_4b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(nameBytes.length, 26);
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x0201_4b50, 0);
-    central.writeUInt16LE(20, 4);
-    central.writeUInt16LE(20, 6);
-    central.writeUInt32LE(data.length, 20);
-    central.writeUInt32LE(data.length, 24);
-    central.writeUInt16LE(nameBytes.length, 28);
-    central.writeUInt32LE(offset, 42);
-    locals.push(local, nameBytes, data);
-    centrals.push(central, nameBytes);
-    offset += local.length + nameBytes.length + data.length;
-  }
-  const centralBytes = Buffer.concat(centrals);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x0605_4b50, 0);
-  eocd.writeUInt16LE(parts.length, 8);
-  eocd.writeUInt16LE(parts.length, 10);
-  eocd.writeUInt32LE(centralBytes.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, centralBytes, eocd]);
-}
-
 function twoChapterEpub(): Buffer {
   const chapter = (title: string, body: string) => `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
 <body><h1>${title}</h1><p>${body}</p></body></html>`;
-  return zipOf([
+  return zipPackage([
     ['mimetype', 'application/epub+zip'],
     ['META-INF/container.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -485,7 +450,7 @@ it('render progress follows the Rust f32/u8 arithmetic', () => {
 
 it.each([false, true])('does not retain a rejected staged document or acquire a shared blob reference (shared=%s)', async shared => {
   const stage = path.join(root, 'staging');
-  const bytes = zipOf([['mimetype', 'application/epub+zip']]);
+  const bytes = zipPackage([['mimetype', 'application/epub+zip']]);
   const id = beginStagedUpload(stage, 'incomplete.epub', bytes.length, STAGED_UPLOAD_MAX_BYTES);
   appendStagedUpload(id, 0, bytes);
   const blobs = new BlobRepo();

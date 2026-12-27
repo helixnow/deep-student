@@ -24,6 +24,7 @@ import { createNodeFiles } from '../../../platform/files/index.ts';
 import { appendMobileStagedUpload, beginMobileStagedUpload, resetMobileLocalRuntime } from '../../../platform/files/mobile-local-runtime.ts';
 import type { Textbook } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import mobileMedia from '../mobile.ts';
+import { epubFixture } from './helpers/epub-fixture.ts';
 
 let template: string;
 let root: string;
@@ -109,6 +110,18 @@ it('exposes the document service used for uploads and Bilibili guest status', as
   expect(docs.isPlainTextCodeExtension('wav')).toBe(false);
   await expect(docs.extractTextFromBytes('example.py', new TextEncoder().encode('print(42)'))).resolves.toBe('print(42)');
   await expect(host.invoke('media_bilibili_auth_status', {})).resolves.toMatchObject({ loggedIn: false });
+});
+
+it('checks protected, missing and damaged chapters on mobile before publishing EPUB text', async () => {
+  const docs = host.ctx.get('docs')!;
+  const parse = (bytes: Buffer) => docs.extractTextFromBytes('book.epub', bytes);
+  await expect(parse(epubFixture({ protectedUri: '/OPS/text/Ch%202.xhtml' }))).rejects.toThrow(/加密/);
+  await expect(parse(epubFixture({ chapter: null }))).rejects.toThrow(/Ch 2.xhtml/);
+  const damaged = epubFixture();
+  damaged[damaged.indexOf('Second chapter')] = 0x58;
+  await expect(parse(damaged)).rejects.toThrow(/checksum/);
+  await expect(parse(epubFixture({ protectedUri: 'OPS/font.otf', chapter: Buffer.from('\uFEFF<p>正文</p>', 'utf16le') })))
+    .resolves.toBe('# Study guide\n\n正文');
 });
 
 it('lists the media library through the portable data path', async () => {
