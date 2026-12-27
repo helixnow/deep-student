@@ -10,15 +10,14 @@
 
 /* ===== Block Rhythm ===== */
 
-/* Crepe prepends a temporary widget while a text caret exists. Exclude
-   it from the block rhythm so switching to a block selection cannot move
-   the document beneath the pointer. */
+/* Before the first browser selection, Crepe's caret is still an empty
+   ProseMirror widget. Keep the first block in place as it takes focus. */
 .crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + * {
   margin-top: var(--notes-block-gap, 0.4em);
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror > :is(h1, h2, h3, h4, h5, h6):first-child,
-.crepe-editor-wrapper .milkdown .ProseMirror > :where(.prosemirror-virtual-cursor):first-child + :is(h1, h2, h3, h4, h5, h6) {
+.crepe-editor-wrapper .milkdown .ProseMirror > :where(.prosemirror-virtual-cursor, div.ProseMirror-widget:empty):first-child + :is(h1, h2, h3, h4, h5, h6) {
   margin-top: 0.4em;
 }
 
@@ -27,6 +26,24 @@
 .crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + pre,
 .crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + .milkdown-code-block {
   margin-top: var(--notes-callout-gap, 1em);
+}
+
+.crepe-editor-wrapper .ProseMirror > :where(div.ProseMirror-widget:empty:first-child) + :where(p, ol, ul, div, section, aside),
+.crepe-editor-wrapper .ProseMirror > :where(div.ProseMirror-widget:empty:first-child) + :is(blockquote, pre, .milkdown-code-block) {
+  margin-top: 0;
+}
+
+/* These blocks have their own leading space even without a preceding block. */
+.crepe-editor-wrapper .ProseMirror > :where(div.ProseMirror-widget:empty:first-child) + :is(.crepe-callout, .milkdown-toggle) {
+  margin-top: 0.5em;
+}
+
+.crepe-editor-wrapper .ProseMirror > :where(div.ProseMirror-widget:empty:first-child) + .ds-note-columns {
+  margin-top: 1rem;
+}
+
+.crepe-editor-wrapper .ProseMirror > :where(div.ProseMirror-widget:empty:first-child) + .crepe-transclusion-card {
+  margin-top: 0.35rem;
 }
 
 .crepe-editor-wrapper .ProseMirror > blockquote + *,

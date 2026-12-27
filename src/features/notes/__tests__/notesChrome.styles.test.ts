@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { TOGGLE_STYLE } from '@/components/crepe/plugins/toggle/styles';
 
 // Vitest disables CSS imports in this repository. Read the actual stylesheets
 // so this test exercises selectors/cascade instead of mocked CSS modules.
@@ -47,6 +48,44 @@ describe('notes preset CSS', () => {
     expect(normal).toBe('var(--notes-content-max-w, 816px)');
     expect(getComputedStyle(shell).getPropertyValue('--notes-content-max-w').trim()).toBe(maxW);
     expect(header.isConnected).toBe(true);
+  });
+
+  it('keeps the first block in place as the empty caret widget becomes a cursor', () => {
+    const style = document.createElement('style');
+    style.dataset.chromeTest = '';
+    style.textContent = TOGGLE_STYLE + '\n' + readFileSync(resolve(process.cwd(), 'src/components/crepe/styles/crepe-prose.css'), 'utf8');
+    document.head.append(style);
+    const wrapper = document.createElement('div');
+    wrapper.dataset.chromeTest = '';
+    wrapper.className = 'crepe-editor-wrapper';
+    wrapper.innerHTML = '<div class="milkdown"><div class="ProseMirror virtual-cursor-enabled editor"></div></div>';
+    document.body.append(wrapper);
+    const editor = wrapper.querySelector('.ProseMirror')!;
+    const widget = document.createElement('div');
+    // jsdom ignores specificity when applying the later heading defaults.
+    // Check the actual leading-heading selector against each DOM state.
+    const headingRules = Array.from(style.sheet!.cssRules).filter((rule): rule is CSSStyleRule =>
+      rule instanceof CSSStyleRule && rule.style.getPropertyValue('margin-top') === '0.4em');
+    for (const tag of ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'pre', 'ul', 'ol', 'div']) {
+      const first = document.createElement(tag);
+      if (tag === 'div') first.className = 'milkdown-toggle';
+      const next = first.cloneNode() as HTMLElement;
+      editor.replaceChildren(first, next);
+      const spacing = (block: HTMLElement) => tag.startsWith('h')
+        ? headingRules.some(rule => block.matches(rule.selectorText))
+        : getComputedStyle(block).marginTop || '0px';
+      const initial = [spacing(first), spacing(next)];
+      expect(initial[0], tag).not.toBe(initial[1]);
+      widget.textContent = '';
+      for (const name of ['ProseMirror-widget', 'prosemirror-virtual-cursor']) {
+        widget.className = name;
+        editor.prepend(widget);
+        expect([spacing(first), spacing(next)], tag).toEqual(initial);
+      }
+      widget.className = 'ProseMirror-widget';
+      widget.textContent = 'Visible block';
+      expect(spacing(first), tag).toBe(initial[1]);
+    }
   });
 
   it('keeps a single --notes-gutter source in typography and compact 24px block handle in 460–680px fine-pointer split', () => {
