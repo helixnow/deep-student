@@ -238,6 +238,38 @@ export function serveHostCore(transport: HostTransport, options: ServeCoreOption
   return serveSession(transport, options, (runtime, handshake) => options.load(runtime, handshake));
 }
 
+// A paused player may hold a response without cancelling it. Bound the time
+// a single unread chunk can pin its producer and open file.
+const PROTOCOL_IDLE_MS = 5 * 60_000;
+
+class ProtocolFlow {
+  readonly controller = new AbortController();
+  private resume?: (ready: boolean) => void;
+
+  wait(): Promise<boolean> {
+    if (this.controller.signal.aborted) return Promise.resolve(false);
+    return new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.resume = undefined;
+        reject(new Error('Protocol consumer timed out'));
+      }, PROTOCOL_IDLE_MS);
+      timer.unref?.();
+      this.resume = ready => {
+        clearTimeout(timer);
+        this.resume = undefined;
+        resolve(ready);
+      };
+    });
+  }
+
+  acknowledge(): void { this.resume?.(true); }
+
+  cancel(): void {
+    this.controller.abort();
+    this.resume?.(false);
+  }
+}
+
 function serveSession(
   transport: HostTransport,
   options: Omit<ServeCoreOptions, 'load'>,
@@ -248,6 +280,7 @@ function serveSession(
   let closing: Promise<void> | null = null;
   const buffered: MainToHostMessage[] = [];
   const invokes = new Map<string, AbortController>();
+  const protocols = new Map<string, ProtocolFlow>();
 
   let resolveReady!: (runtime: HostRuntime | null) => void;
   const ready = new Promise<HostRuntime | null>((resolve) => {
@@ -348,9 +381,21 @@ function serveSession(
       case 'window':
         rt.deliverWindow(message);
         return;
-      case 'protocol':
-        rt.serveProtocol(message, send, transport.protocolReady?.bind(transport))
-          .catch((error) => rt.ctx.logger('connection').error(`protocol request ${message.id} failed:\n${describeError(error)}`));
+      case 'protocol': {
+        if (protocols.has(message.id)) return;
+        const flow = new ProtocolFlow();
+        protocols.set(message.id, flow);
+        const ready = message.flowControl === 'pull' ? () => flow.wait() : transport.protocolReady?.bind(transport);
+        rt.serveProtocol(message, send, ready, flow.controller.signal)
+          .catch((error) => rt.ctx.logger('connection').error(`protocol request ${message.id} failed:\n${describeError(error)}`))
+          .finally(() => { protocols.delete(message.id); });
+        return;
+      }
+      case 'protocol-ready':
+        protocols.get(message.id)?.acknowledge();
+        return;
+      case 'protocol-cancel':
+        protocols.get(message.id)?.cancel();
         return;
       case 'shell-result':
         if (!rt.resolveShell(message)) rt.ctx.logger('connection').warn(`shell result for unknown or expired request ${message.id}`);
@@ -383,6 +428,8 @@ function serveSession(
     }
     current?.markExiting(failure ? 'dispose' : 'shutdown');
     for (const controller of invokes.values()) controller.abort('reloaded');
+    for (const flow of protocols.values()) flow.cancel();
+    protocols.clear();
     let code = failure ? 1 : 0;
     try {
       if (current) await current.dispose();

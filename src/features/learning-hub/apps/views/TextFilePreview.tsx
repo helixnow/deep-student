@@ -506,6 +506,15 @@ const FileMetaBar: React.FC<FileMetaBarProps> = ({ ext, items, copyText, childre
 
 const MARKDOWN_REMARK_PLUGINS = [remarkMath, remarkGfm];
 
+// A long single paragraph can skip tokenization only when whitespace, Markdown,
+// math, entities and GFM autolinks cannot change its rendered text.
+function isLongPlainParagraph(text: string): boolean {
+  return text.length > TEXT_FIRST_CHUNK_CHARS
+    && !text.startsWith(' ')
+    && !text.endsWith(' ')
+    && !/[^\p{L}\p{M}\p{N} ]/u.test(text);
+}
+
 function renderMathHtml(latex: string, displayMode: boolean): React.ReactNode {
   const trimmed = latex.trim();
   if (!trimmed) return null;
@@ -1832,13 +1841,17 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
             </pre>
           ) : (
             <div className="prose prose-sm dark:prose-invert max-w-none break-words">
-              <ReactMarkdown
-                remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-                urlTransform={allowSafeMarkdownHref}
-                components={markdownComponents as any}
-              >
-                {cappedText}
-              </ReactMarkdown>
+              {isLongPlainParagraph(cappedText) ? (
+                <p>{cappedText}</p>
+              ) : (
+                <ReactMarkdown
+                  remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+                  urlTransform={allowSafeMarkdownHref}
+                  components={markdownComponents as any}
+                >
+                  {cappedText}
+                </ReactMarkdown>
+              )}
             </div>
           )}
         </div>

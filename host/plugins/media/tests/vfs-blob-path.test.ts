@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import media from '../index.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
@@ -177,3 +178,54 @@ it('RF-W04-blob-relative-path-escape: vfs_get_file_blob_path never hands out a p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('resolves uploaded and referenced videos by live file, resource and synced IDs without modifying the database', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vfs-video-'));
+  const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+  try {
+    const report = await storage.migrations.runAll();
+    expect(report.success, report.error ?? '').toBe(true);
+    const conn = storage.database('vfs');
+    const blobsDir = join(root, 'vfs_blobs');
+    const path = join(blobsDir, 'ab', 'video.mp4');
+    mkdirSync(join(blobsDir, 'ab'), { recursive: true });
+    writeFileSync(path, 'video');
+    conn.exec(`
+      INSERT INTO blobs (hash, relative_path, size, mime_type, ref_count, created_at)
+        VALUES ('abc', 'ab/video.mp4', 5, 'video/mp4', 1, 1);
+      INSERT INTO resources (id, hash, type, source_id, created_at, updated_at)
+        VALUES ('res_upload', 'upload', 'file', 'att_video', 1, 1),
+               ('res_direct', 'direct', 'file', 'att_video', 1, 1),
+               ('res_reference', 'reference', 'file', 'res_upload', 1, 1),
+               ('res_historical', 'old', 'file', 'att_old', 1, 1);
+      INSERT INTO files (id, resource_id, blob_hash, sha256, file_name, size, mime_type, type, created_at, updated_at)
+        VALUES ('att_video', 'res_upload', 'abc', 'abc', 'lecture.mp4', 5, 'video/mp4', 'video', '1', '1');
+      CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT);
+      INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+        VALUES ('files', 'att_old', 'file_earlier'), ('files', 'file_earlier', 'att_video'),
+               ('resources', 'res_old', 'res_reference'), ('resources', 'res_missing', 'res_removed');
+    `);
+    const vfsDatabase = { getConnSafe: () => conn, blobsDir: () => blobsDir } as unknown as VfsDatabase;
+    const host = await createTestHost({ plugins: [media], provide: {
+      storage, settings: settings(), paths: { appDataDir: root }, vfsDatabase,
+    } });
+    try {
+      const resolve = (id: string) => host.invoke('vfs_get_file_blob_path', { id });
+      const changes = conn.pluck('SELECT total_changes()');
+      for (const id of ['att_video', 'res_upload', 'res_direct', 'res_reference', 'res_historical', 'att_old', 'res_old']) {
+        expect(await resolve(id), id).toBe(path);
+      }
+      expect(await resolve('res_missing')).toBeNull();
+      expect(conn.pluck('SELECT total_changes()')).toBe(changes);
+      conn.run("UPDATE resources SET deleted_at = 1 WHERE id = 'res_reference'");
+      expect(await resolve('res_old')).toBeNull();
+      expect(await resolve('res_upload')).toBe(path);
+      conn.run("UPDATE blobs SET relative_path = '../outside.mp4' WHERE hash = 'abc'");
+      writeFileSync(join(root, 'outside.mp4'), 'outside');
+      expect(await resolve('res_historical')).toBeNull();
+    } finally { await host.dispose(); }
+  } finally {
+    storage.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);

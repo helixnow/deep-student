@@ -77,6 +77,7 @@ function repositories(db: DatabaseHandle): VfsReposService {
       stageStream: () => { throw new Error('not used'); },
       storeStagedBlob: () => { throw new Error('not used'); },
     },
+    attachments: owner.attachments,
     files: owner.files,
     exams: owner.exams,
     resources: owner.resources,
@@ -185,6 +186,158 @@ function insertFile(
     [blobHash, fileName, mime],
   );
 }
+
+describe('PDF recovery with file-backed previews', () => {
+  async function setup() {
+    const { db, blobsDir } = freshDb();
+    const bytes = new TextEncoder().encode('%PDF-1.4');
+    const reader = pdfium(bytes, 'native '.repeat(24));
+    const document = await reader.open(bytes);
+    const close = vi.spyOn(document, 'close');
+    const open = vi.spyOn(reader, 'open').mockResolvedValue({ ...document, pageCount: 3 });
+    const context = deps(db, { pdfium: reader });
+    const owner = realOwner();
+    bindVfsTableOwners(db, owner);
+    const source = owner.blobs.storeBlob(db, blobsDir, bytes, 'application/pdf', 'pdf');
+    const file = owner.files.createFileWithDocDataInFolder(
+      db, source.hash, 'mixed.pdf', bytes.length, 'file', 'application/pdf', source.hash, null, null, null, null, null,
+    );
+    const original = owner.blobs.getBlobPath(db, blobsDir, source.hash)!;
+    const read = vi.spyOn(context.deps.files(), 'readBytes');
+    const recognize = vi.fn(async () => {
+      if (close.mock.calls.length !== open.mock.calls.length) throw new Error('Document still open during OCR');
+      return 'Repeated image';
+    });
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps, blobsDir, repositories: () => owner,
+      imageQuality: () => ({ adjustImageQualityBytes: async () => Uint8Array.of(1, 2), adjustImageQualityBase64 }),
+      ocr: () => ({ available: async () => true, recognize }),
+    });
+    const controller = new AbortController();
+    const run = (progress: (stage: ProcessingStage, value: ProcessingProgress) => void = () => {}) =>
+      runtime.run(file.id, 'ocr_processing', controller.signal, { progress, status() {} });
+    const saved = () => owner.files.getFile(db, file.id)!;
+    return { db, blobsDir, owner, original, read, open, close, recognize, run, controller, saved, indexed: context.indexed };
+  }
+
+  it('opens the original once, closes before OCR and repairs repeated previews without adding references', async () => {
+    const { db, owner, blobsDir, original, read, open, close, recognize, run, controller, saved } = await setup();
+    expect((await run()).failedStages).toBeUndefined();
+    expect(read.mock.calls.filter(([file]) => file === original)).toEqual([
+      [original, { maxBytes: owner.attachments.maxUploadSizeBytes('application/pdf'), signal: controller.signal }],
+    ]);
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(recognize).toHaveBeenCalledTimes(2);
+    const file = saved();
+    expect(file.extractedText?.split('\f')).toEqual(['native '.repeat(24).trim(), '', '']);
+    expect(JSON.parse(file.ocrPagesJson!)).toMatchObject({ pages: [{ pageIndex: 1 }, { pageIndex: 2 }] });
+    const preview = parsePreviewJson(file.previewJson!)!;
+    const hash = preview.pages[0]!.blobHash;
+    expect(preview.pages.map(page => page.blobHash)).toEqual([hash, hash, hash]);
+    expect(owner.blobs.getBlob(db, hash)?.refCount).toBe(3);
+    const image = owner.blobs.getBlobPath(db, blobsDir, hash)!;
+    fs.unlinkSync(image);
+    owner.files.updatePdfOcrPages(db, file.id, '[]');
+    expect((await run()).failedStages).toBeUndefined();
+    expect(fs.existsSync(image)).toBe(true);
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(recognize).toHaveBeenCalledTimes(4);
+    expect(owner.blobs.getBlob(db, hash)?.refCount).toBe(3);
+  });
+
+  it.each(['cancel', 'replace', 'write failure'])('releases only unpublished page references after %s', async mode => {
+    const { db, owner, blobsDir, original, close, recognize, run, controller, saved, indexed } = await setup();
+    const id = saved().id;
+    let pagePath: string | undefined;
+    await run((stage, value) => {
+      if (stage !== 'page_rendering' || value.currentPage !== 2) return;
+      const hash = db.pluck<string>('SELECT hash FROM blobs WHERE ref_count = 2')!;
+      pagePath = owner.blobs.getBlobPath(db, blobsDir, hash)!;
+      if (mode === 'cancel') controller.abort();
+      if (mode === 'replace') db.run("UPDATE files SET sha256='new' WHERE id=?1", [id]);
+      if (mode === 'write failure') {
+        db.run(`CREATE TRIGGER reject_preview BEFORE UPDATE OF preview_json ON files
+          BEGIN SELECT RAISE(FAIL, 'preview write failed'); END`);
+      }
+    });
+    expect(pagePath).toBeTruthy();
+    expect(fs.existsSync(pagePath!)).toBe(false);
+    expect(fs.existsSync(original)).toBe(true);
+    expect(db.pluck('SELECT COUNT(*) FROM blobs')).toBe(1);
+    expect(saved().previewJson).toBeUndefined();
+    expect(close).toHaveBeenCalledOnce();
+    expect(recognize).not.toHaveBeenCalled();
+    if (mode !== 'write failure') expect(indexed).toEqual([]);
+  });
+
+  it('removes a persisted image if its blob registration fails', async () => {
+    const { db, blobsDir, original, saved, run } = await setup();
+    db.run(`CREATE TRIGGER reject_image BEFORE INSERT ON blobs
+      BEGIN SELECT RAISE(FAIL, 'blob registration failed'); END`);
+    expect((await run()).failedStages).toMatchObject([{ stage: 'page_rendering', retriable: true }]);
+    const images = fs.readdirSync(blobsDir, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
+    expect(images).toEqual([original]);
+    expect(saved().previewJson).toBeUndefined();
+  });
+
+  it('keeps unpublished compressed images out of subsequent preview repairs', async () => {
+    const { db, owner, blobsDir, saved, run, recognize } = await setup();
+    const pages = [0, 1, 2].map(pageIndex => ({
+      pageIndex, width: 2, height: 2, mimeType: 'image/png',
+      blobHash: owner.blobs.storeBlob(db, blobsDir, new Uint8Array(128).fill(pageIndex), 'image/png', 'png').hash,
+    }));
+    const preview = JSON.stringify({ pages, totalPages: 3, renderDpi: 150, renderedAt: 'now' });
+    owner.files.updatePdfPreview(db, saved().id, preview, 3);
+    fs.unlinkSync(owner.blobs.getBlobPath(db, blobsDir, pages[1]!.blobHash)!);
+    const publish = vi.spyOn(owner.files, 'updatePdfPreviewOnly').mockImplementationOnce(() => {
+      throw new Error('Preview write unavailable');
+    });
+    let attempted: string | undefined;
+    try {
+      await run();
+      expect(publish).toHaveBeenCalledOnce();
+      attempted = parsePreviewJson(publish.mock.calls[0]![2])!.pages[0]!.compressedBlobHash;
+    } finally {
+      publish.mockRestore();
+    }
+    expect(attempted).toBeTruthy();
+    expect(owner.blobs.getBlob(db, attempted!)).toBeNull();
+    expect(recognize).toHaveBeenCalledTimes(3);
+    const repaired = parsePreviewJson(saved().previewJson!)!.pages;
+    expect(repaired[1]!.blobHash).not.toBe(pages[1]!.blobHash);
+    expect(repaired[0]).toEqual(pages[0]);
+    expect(repaired[2]).toEqual(pages[2]);
+  });
+
+  it('releases new compressed images on cancellation and retains the original preview', async () => {
+    const { db, owner, blobsDir, saved, run, controller, recognize } = await setup();
+    const pages = [0, 1].map(pageIndex => ({
+      pageIndex, width: 2, height: 2, mimeType: 'image/png',
+      blobHash: owner.blobs.storeBlob(db, blobsDir, new Uint8Array(128), 'image/png', 'png').hash,
+    }));
+    const preview = JSON.stringify({ pages, totalPages: 2, renderDpi: 150, renderedAt: 'now' });
+    owner.files.updatePdfPreview(db, saved().id, preview, 2);
+    await run((stage, value) => {
+      if (stage === 'page_compression' && value.currentPage === 1) controller.abort();
+    });
+    expect(controller.signal.aborted).toBe(true);
+    expect(saved().previewJson).toBe(preview);
+    expect(db.pluck('SELECT COUNT(*) FROM blobs')).toBe(2);
+    expect(owner.blobs.getBlob(db, pages[0]!.blobHash)?.refCount).toBe(2);
+    expect(recognize).not.toHaveBeenCalled();
+  });
+
+  it('checks the actual original size before loading a PDF with stale size metadata', async () => {
+    const { owner, original, open, run, saved } = await setup();
+    fs.truncateSync(original, owner.attachments.maxUploadSizeBytes('application/pdf') + 1);
+    expect((await run()).failedStages).toMatchObject([{ retriable: true }]);
+    expect(open).not.toHaveBeenCalled();
+    expect(saved().previewJson).toBeUndefined();
+  });
+});
 
 describe('Rust pdf_processing_service.rs native stages', () => {
   it.each(['rebound', 'empty', 'newer'])('keeps foreground OCR from overwriting a changed source or cache (%s)', async mode => {

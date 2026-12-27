@@ -60,6 +60,7 @@ import { sealBackupSecrets } from './backup-cipher.ts';
 import { isFileNotFound, type FilesService, type WalkEntry } from '../files/api.ts';
 import { createMobileSecrets } from '../secrets/mobile.ts';
 import type { DatabaseName, MaintenanceLease } from '../storage/api.ts';
+import { assertNoUnconfirmedUploadInDatabase } from '../storage/upload-receipts.ts';
 import { ZipReader, ZipWriter, type ZipEntry } from '../zip/core/index.ts';
 import type { MobileStorageService } from './service.ts';
 import type { SqliteDatabase, SqliteRuntime } from './sqlite-wasm.ts';
@@ -1540,6 +1541,16 @@ export class MobileBackupService {
       ...(previous && sanitizeBackupId(previous) === previous ? { previousBackupId: previous } : {}) };
   }
 
+  private assertNoUnconfirmedUpload(): void {
+    // Recovery can run before the sync plugin or a device ID is available.
+    // Check every local writer in the existing pool database without creating it.
+    const path = this.storage.pathOf('sync_state');
+    if (!this.runtime.exists(path)) return;
+    const reader = this.storage.openFile(path, { profile: { readonly: true }, mustExist: true, createParentDirs: false });
+    try { assertNoUnconfirmedUploadInDatabase(reader); }
+    finally { this.storage.close(reader); }
+  }
+
   private async writeRestoreIntent(intent: MobileRestoreIntent): Promise<void> {
     // Both readers limit the marker to 64 KiB. Reserve room for the device rotation on restart.
     const limit = 60 * 1024;
@@ -1549,6 +1560,8 @@ export class MobileBackupService {
       json = JSON.stringify({ ...intent, destinationPlugins: { ...intent.destinationPlugins, schedules: {} } });
     }
     if (utf8ByteLength(json) > limit) throw new CommandError('恢复标记过大，无法安全保存');
+    // Staging and draining writers can outlive the initial check. Preserve any prior intent on failure.
+    this.assertNoUnconfirmedUpload();
     await this.files.writeAtomic(this.restoreIntent, json, { createParents: true });
   }
 
@@ -1574,6 +1587,7 @@ export class MobileBackupService {
 
   /** The slot may contain mixed data. Use the existing durable snapshot or a newly verified full import. */
   async replacePendingRestore(id: string, previousBackupId: string | null, check: CheckBackup): Promise<void> {
+    this.assertNoUnconfirmedUpload();
     let target = id;
     if (id === previousBackupId) {
       const previousZip = await this.existingZip(id);
@@ -1650,6 +1664,7 @@ export class MobileBackupService {
   private async activatePendingStage({ stage, present }: Awaited<ReturnType<MobileBackupService['validatePendingStage']>>, destinationCloud?: string): Promise<void> {
     await this.assertCloudCredentialsSettled();
     if (destinationCloud) await this.verifyDestinationCloud(stage);
+    this.assertNoUnconfirmedUpload();
     for (const db of present) {
       const bytes = await this.files.readBytes(`${stage}/${archiveForDatabase(db)}`, { maxBytes: MAX_DATABASE_BYTES });
       await this.importChecked(this.storage.pathOf(db), bytes, db);
@@ -1687,6 +1702,7 @@ export class MobileBackupService {
   /** Close active connections and replace the validated snapshot, leaving an intent before the first write. */
   async restoreArchive(id: string) {
     await this.assertMarkerAbsent(this.restoreIntent);
+    this.assertNoUnconfirmedUpload();
     const { stage: stageDir, present, isolatedDomains, isolatedCount, hasCloud } = await this.validatePendingStage(id);
     const settings = this.ctx.get('settings') as Context['settings'] | undefined;
     const destinationSync = deviceSyncSettingsForRestore(key => settings?.get(key) ?? null);

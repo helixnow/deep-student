@@ -6,6 +6,7 @@
 import * as path from '../../../platform/util/path.ts';
 import { fs, type LocalDirent } from './local-runtime.ts';
 import { CommandError } from '../../../kernel/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { VfsDatabase, VfsExamSheet, VfsFile, VfsMindMap, VfsTextbook, VfsTranslation } from '../api.ts';
 import type { VfsEssaySession as RepoEssaySession } from '../../vfs-repos/api.ts';
 import type { VfsNote } from '../../../../contracts/ipc/generated/_shared.ts';
@@ -32,6 +33,7 @@ import {
   collectDeleteManyResourceIdsWithConn,
   collectPurgeAllResourceIdsWithConn,
   collectTrashResourceIdsWithConn,
+  compactTrashWithConn,
   isTrashedWithConn,
   listDeletedIdsWithConn,
   listNoteIdsInFolderTreeWithConn,
@@ -101,20 +103,8 @@ function unknownItemType(itemType: string): DstuFailure {
   return new DstuFailure('InvalidPath', `Unknown item type: ${itemType}`);
 }
 
-function beginImmediate<T>(deps: DstuTrashDeps, operation: (conn: ReturnType<VfsDatabase['getConnSafe']>) => T): T {
-  const conn = deps.database.getConnSafe();
-  conn.exec('BEGIN IMMEDIATE');
-  try {
-    const value = operation(conn);
-    conn.exec('COMMIT');
-    return value;
-  } catch (error) {
-    try { conn.exec('ROLLBACK'); }
-    catch (rollbackError) { // boundary-allow empty-catch: Rust `let _ = conn.execute("ROLLBACK")` 忽略回滚失败
-      void rollbackError;
-    }
-    throw error;
-  }
+function beginImmediate<T>(deps: DstuTrashDeps, operation: (tx: SqlExecutor) => T): T {
+  return deps.database.getConnSafe().transaction(operation, { behavior: 'immediate' });
 }
 
 function rfc3339Millis(value: string | null | undefined, fallback = 0): number {
@@ -156,7 +146,7 @@ function markResourcePendingAfterRestore(deps: DstuTrashDeps, itemType: string, 
 /** `delete_resource_by_type_with_conn` (delete_helpers.rs:118-173) for batch commands. */
 export function deleteResourceByTypeWithConn(
   deps: DstuTrashDeps,
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
+  conn: SqlExecutor,
   resourceType: string,
   id: string,
 ): void {
@@ -220,7 +210,7 @@ export function deleteResourceByTypeWithConn(
 /** `restore_resource_by_type_with_conn` (delete_helpers.rs:407-455). */
 export function restoreResourceByTypeWithConn(
   deps: DstuTrashDeps,
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
+  conn: SqlExecutor,
   resourceType: string,
   id: string,
   action: 'restore' | 'restore_with_conn' = 'restore_with_conn',
@@ -291,51 +281,6 @@ export function restoreResourceByTypeWithConn(
 }
 
 /** `purge_resource_by_type_if_trashed` (delete_helpers.rs:239-352). */
-type TrashDbConn = ReturnType<VfsDatabase['getConnSafe']>;
-
-function hasNoteRevisionsTable(conn: TrashDbConn): boolean {
-  return conn.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_document_revisions'") !== undefined;
-}
-
-/** Explicit permanent-delete / empty-trash unpins retained revisions only after verifying trashed state. */
-function unpinNoteRevisionsForNote(conn: TrashDbConn, noteId: string): void {
-  if (!hasNoteRevisionsTable(conn)) return;
-  conn.run('UPDATE note_document_revisions SET pinned = 0 WHERE note_id = ?1 AND pinned != 0', [noteId]);
-}
-
-function unpinNoteRevisionsForDeletedNotes(conn: TrashDbConn): void {
-  if (!hasNoteRevisionsTable(conn)) return;
-  conn.run(`UPDATE note_document_revisions SET pinned = 0
-    WHERE pinned != 0 AND note_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL)`);
-}
-
-function unpinNoteRevisionsForDeletedFolder(conn: TrashDbConn, folderId: string): void {
-  if (!hasNoteRevisionsTable(conn)) return;
-  conn.run(`WITH RECURSIVE tree AS (
-      SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NOT NULL
-      UNION ALL
-      SELECT f.id FROM folders f INNER JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at IS NOT NULL
-    )
-    UPDATE note_document_revisions SET pinned = 0
-    WHERE pinned != 0 AND note_id IN (
-      SELECT fi.item_id FROM folder_items fi
-      INNER JOIN tree t ON fi.folder_id = t.id
-      INNER JOIN notes n ON n.id = fi.item_id
-      WHERE fi.item_type = 'note' AND n.deleted_at IS NOT NULL
-    )`, [folderId]);
-}
-
-function unpinNoteRevisionsForAllDeletedFolders(conn: TrashDbConn): void {
-  if (!hasNoteRevisionsTable(conn)) return;
-  conn.run(`UPDATE note_document_revisions SET pinned = 0
-    WHERE pinned != 0 AND note_id IN (
-      SELECT fi.item_id FROM folder_items fi
-      INNER JOIN folders f ON fi.folder_id = f.id
-      INNER JOIN notes n ON n.id = fi.item_id
-      WHERE f.deleted_at IS NOT NULL AND fi.item_type = 'note' AND n.deleted_at IS NOT NULL
-    )`);
-}
-
 function purgeResourceByTypeIfTrashed(deps: DstuTrashDeps, resourceType: string, id: string): void {
   beginImmediate(deps, (conn) => {
     const trashed = isTrashedWithConn(conn, resourceType, id);
@@ -350,7 +295,6 @@ function purgeResourceByTypeIfTrashed(deps: DstuTrashDeps, resourceType: string,
       switch (resourceType) {
         case 'notes':
         case 'note':
-          unpinNoteRevisionsForNote(conn, id);
           notesRepository().purgeNote(id, conn);
           break;
         case 'textbooks':
@@ -375,7 +319,6 @@ function purgeResourceByTypeIfTrashed(deps: DstuTrashDeps, resourceType: string,
           break;
         case 'folders':
         case 'folder':
-          unpinNoteRevisionsForDeletedFolder(conn, id);
           vfsRepositories().folders.purgeFolder(conn, id, deps.database.blobsDir());
           break;
         case 'images':
@@ -672,65 +615,7 @@ function purgeNotesFtsAndVacuum(
   commandName: string,
 ): void {
   try {
-    if (typeof conn.get === 'function' && typeof conn.all === 'function') {
-      const hasNotesFts = conn.get<{ ok: number }>(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'",
-      );
-      if (hasNotesFts) {
-        let rebuilt = false;
-        try {
-          conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');");
-          rebuilt = true;
-        } catch {
-          rebuilt = false;
-        }
-        if (!rebuilt) {
-          const hasNotes = Boolean(conn.get<{ ok: number }>(
-            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'notes'",
-          ));
-          conn.exec('BEGIN IMMEDIATE');
-          try {
-            conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('delete-all');");
-            if (hasNotes) {
-              const noteCols = new Set(conn.all<{ name?: unknown }>('PRAGMA table_info("notes")').map(r => String(r.name ?? '')));
-              const hasResources = Boolean(conn.get<{ ok: number }>(
-                "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'resources'",
-              ));
-              const deletedFilter = noteCols.has('deleted_at') ? ' WHERE n.deleted_at IS NULL' : '';
-              if (hasResources && noteCols.has('resource_id')) {
-                conn.exec(
-                  `INSERT INTO notes_fts(rowid, title, body)
-                   SELECT n.rowid, COALESCE(n.title, ''), COALESCE(r.data, '')
-                   FROM notes n
-                   LEFT JOIN resources r ON r.id = n.resource_id${deletedFilter};`,
-                );
-              } else {
-                conn.exec(
-                  `INSERT INTO notes_fts(rowid, title, body)
-                   SELECT n.rowid, COALESCE(n.title, ''), ''
-                   FROM notes n${deletedFilter};`,
-                );
-              }
-            }
-            conn.exec('COMMIT');
-          } catch (ftsError) {
-            try { conn.exec('ROLLBACK'); } catch { /* ignore */ }
-            throw ftsError;
-          }
-        }
-        conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('optimize');");
-      }
-      const hasQuestionsFts = conn.get<{ ok: number }>(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'questions_fts'",
-      );
-      if (hasQuestionsFts) {
-        try { conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('rebuild');"); } catch { /* ignore */ }
-        try { conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('optimize');"); } catch { /* ignore */ }
-      }
-    }
-    try { conn.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-    conn.exec('VACUUM');
-    try { conn.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    compactTrashWithConn(conn);
   } catch (error) {
     log.warn(`[DSTU::trash] ${commandName}: post-purge VACUUM skipped: %s`, failureMessage(error));
   }
@@ -814,16 +699,10 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
         catch (error) { throw new DstuFailure('VfsError', failureMessage(error)); }
       };
       if (wantsTrashType(filter, 'folder')) {
-        sep(() => {
-          unpinNoteRevisionsForAllDeletedFolders(tx);
-          return vfsRepositories().folders.purgeDeletedFolders(tx, blobsDir);
-        });
+        sep(() => vfsRepositories().folders.purgeDeletedFolders(tx, blobsDir));
       }
       if (wantsTrashType(filter, 'note')) {
-        sep(() => {
-          unpinNoteRevisionsForDeletedNotes(tx);
-          return notesRepository().purgeDeletedNotes(tx);
-        });
+        sep(() => notesRepository().purgeDeletedNotes(tx));
       }
       if (wantsTrashType(filter, 'exam')) {
         sep(() => {
@@ -890,10 +769,7 @@ export function purgeAllCommand(deps: DstuTrashDeps, resourceType: string): numb
     let count: number;
     try {
       if (resourceType === 'notes') {
-        count = beginImmediate(deps, (tx) => {
-          unpinNoteRevisionsForDeletedNotes(tx);
-          return notesRepository().purgeDeletedNotes(tx);
-        });
+        count = beginImmediate(deps, tx => notesRepository().purgeDeletedNotes(tx));
       } else if (resourceType === 'textbooks') {
         count = vfsRepositories().textbooks.purgeDeletedTextbooks(conn, deps.database.blobsDir());
       } else {

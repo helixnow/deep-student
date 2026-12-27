@@ -7,6 +7,7 @@ import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { DstuNode } from '../api.ts';
 import plugin from '../index.ts';
+import { compactTrashWithConn } from '../repository/trash.ts';
 import pathsPlugin from '../../../platform/paths/index.ts';
 // boundary-allow cross-plugin-impl: 安装真实 L10 notes 插件，验证 notes 表只经其写入
 import notesPlugin from '../../notes/index.ts';
@@ -383,6 +384,51 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
     expect(restored).toMatchObject({ name: '恢复译稿', path: `/${translation.id}`,
       metadata: { srcLang: 'en', tgtLang: 'zh' } });
     expect(host.eventsNamed('dstu:change').at(-1)).toMatchObject({ type: 'restored', path, node: restored });
+  });
+
+  it('rolls back revision pins on failed folder purge and releases only the selected notes on retry', async () => {
+    const parent = await folder('History');
+    const child = await folder('Chapter', parent.id);
+    const nested = await createNote('Nested');
+    const separate = await createNote('Separate');
+    const kept = await createNote('Kept');
+    await invoke('dstu_move_to_folder', { resourceId: nested.id, targetFolderId: child.id });
+    conn.exec('UPDATE note_document_revisions SET pinned=1');
+    const pinned = (id: string) => conn.pluck('SELECT pinned FROM note_document_revisions WHERE note_id=?1', [id]);
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    await invoke('dstu_soft_delete', { itemType: 'note', id: separate.id });
+    const purge = () => invoke('dstu_permanently_delete', { itemType: 'folder', id: parent.id });
+    conn.exec(`CREATE TEMP TRIGGER stop_purge BEFORE DELETE ON notes
+      BEGIN SELECT RAISE(ABORT, 'purge blocked'); END`);
+    await expect(purge()).rejects.toBeDefined();
+    expect(conn.inTransaction).toBe(false);
+    expect(pinned(nested.id)).toBe(1);
+    expect(host.eventsNamed('dstu:change')).not.toContainEqual(expect.objectContaining({ type: 'purged' }));
+    conn.exec('DROP TRIGGER stop_purge');
+    await expect(purge()).resolves.toBeNull();
+    expect(pinned(nested.id)).toBeUndefined();
+    expect(pinned(separate.id)).toBe(1);
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['note'] })).resolves.toBe(1);
+    expect(pinned(separate.id)).toBeUndefined();
+    expect(pinned(kept.id)).toBe(1);
+  });
+
+  it('restores the previous contentless index if inserting its replacement fails', () => {
+    conn.exec(`CREATE VIRTUAL TABLE temp.notes_fts USING fts5(title, content='');
+      INSERT INTO notes_fts(rowid,title) VALUES(42,'preserved')`);
+    expect(() => compactTrashWithConn(conn)).toThrow(/body/);
+    expect(conn.inTransaction).toBe(false);
+    expect(conn.pluck("SELECT rowid FROM notes_fts WHERE notes_fts MATCH 'preserved'")).toBe(42);
+  });
+
+  it('still vacuums and retries the checkpoint when optional maintenance fails', () => {
+    conn.exec(`CREATE TEMP TABLE questions_fts(questions_fts TEXT CHECK(questions_fts != 'rebuild'))`);
+    const checkpoint = vi.spyOn(conn, 'checkpoint').mockImplementationOnce(() => { throw new Error('busy'); });
+    const exec = vi.spyOn(conn, 'exec');
+    compactTrashWithConn(conn);
+    expect(conn.pluck('SELECT questions_fts FROM questions_fts')).toBe('optimize');
+    expect(exec).toHaveBeenCalledWith('VACUUM');
+    expect(checkpoint.mock.calls).toEqual([['TRUNCATE'], ['TRUNCATE']]);
   });
 
   it('S5-14: rebuilds contentless notes_fts and VACUUMs vfs.db on hard purge leaving zero canary bytes on disk', async () => {

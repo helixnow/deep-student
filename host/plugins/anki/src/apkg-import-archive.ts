@@ -15,6 +15,7 @@ import {
   APKG_ERROR_COLPKG,
   APKG_ERROR_INVALID_ARCHIVE,
   APKG_ERROR_LIMIT_EXCEEDED,
+  MAX_APKG_ARCHIVE_BYTES,
   MAX_MEDIA_MANIFEST_BYTES,
   MEDIA_SKIP_REASON_ENTRY_MISSING,
   MEDIA_SKIP_REASON_ENTRY_OVERSIZED,
@@ -91,6 +92,7 @@ export function decodeCollection(
   predecoded?: Uint8Array,
 ): Uint8Array {
   if (predecoded !== undefined) {
+    if (predecoded.length > limit) throw limitError(`Decompressed APKG collection exceeds the ${limit} byte limit`);
     if (!equalBytes(predecoded.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
       throw validationError(
         APKG_ERROR_COLLECTION_INVALID,
@@ -269,7 +271,7 @@ function readZipEntryBounded(
   label: string,
 ): Uint8Array {
   try {
-    return archive.readEntry(index, limit);
+    return archive.readEntryView(index, limit);
   } catch (error) {
     if (error instanceof ZipError && error.kind === 'limit') {
       throw limitError(`APKG ${label} exceeds the ${limit} byte limit`);
@@ -561,7 +563,7 @@ function extractDeclaredMedia(
 
       let entryBytes: Uint8Array;
       try {
-        entryBytes = archive.readEntry(prepared.entryIndex);
+        entryBytes = archive.readEntryView(prepared.entryIndex);
       } catch (error) {
         warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
         skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
@@ -666,7 +668,7 @@ async function extractDeclaredMediaAsync(
 
       let entryBytes: Uint8Array;
       try {
-        entryBytes = archive.readEntry(prepared.entryIndex);
+        entryBytes = archive.readEntryView(prepared.entryIndex);
       } catch (error) {
         warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
         skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
@@ -734,18 +736,23 @@ interface ScannedArchive {
   readonly modernPackage: boolean;
 }
 
-function scanArchiveHeaders(archiveBytes: ZipSource, limits: ImportLimits): ScannedArchive {
-  let archive: ZipArchiveReader;
+function openApkgArchive(archiveBytes: ZipSource, limits: ImportLimits): ZipArchiveReader {
+  const size = archiveBytes instanceof Uint8Array ? archiveBytes.length : archiveBytes.size;
+  if (size > MAX_APKG_ARCHIVE_BYTES) {
+    throw limitError(`APKG data is larger than the ${MAX_APKG_ARCHIVE_BYTES} byte limit`);
+  }
   try {
-    archive = ZipArchiveReader.open(archiveBytes);
+    return ZipArchiveReader.open(archiveBytes, limits.maxEntries);
   } catch (error) {
+    if (error instanceof ZipError && error.kind === 'limit') throw limitError(`APKG ${error.message}`);
     throw validationError(APKG_ERROR_INVALID_ARCHIVE, `Invalid APKG zip archive: ${errorMessage(error)}`);
   }
+}
+
+function scanArchiveHeaders(archiveBytes: ZipSource, limits: ImportLimits): ScannedArchive {
+  const archive = openApkgArchive(archiveBytes, limits);
   if (archive.isEmpty) {
     throw validationError(APKG_ERROR_INVALID_ARCHIVE, 'APKG archive is empty');
-  }
-  if (archive.length > limits.maxEntries) {
-    throw limitError(`APKG archive contains more than ${limits.maxEntries} entries`);
   }
 
   const slots: {
@@ -939,38 +946,27 @@ export async function predecodeArchiveZstdEntries(
   const predecoded = new Map<number, Uint8Array>();
   let archive: ZipArchiveReader;
   try {
-    archive = ZipArchiveReader.open(archiveBytes);
-  } catch {
+    archive = openApkgArchive(archiveBytes, limits);
+  } catch (error) {
+    if (isAppErrorValue(error) && errorCodeOf(error) === APKG_ERROR_LIMIT_EXCEEDED) throw error;
     return predecoded;
-  }
-  if (archive.length > limits.maxEntries) {
-    throw limitError(`APKG archive contains more than ${limits.maxEntries} entries`);
   }
   const budget = new UncompressedBudget(limits.maxTotalUncompressedBytes);
   for (let index = 0; index < archive.length; index += 1) {
-    let name: string;
-    try {
-      name = archive.entry(index).name;
-    } catch {
-      continue;
-    }
+    const name = archive.entry(index).name;
     let entryLimit: number;
-    let readLimit: number | undefined;
     if (name === 'collection.anki21' || name === 'collection.anki2' || name === 'collection.anki21b') {
       entryLimit = limits.maxCollectionBytes;
-      readLimit = entryLimit;
     } else if (name === 'media') {
       entryLimit = MAX_MEDIA_MANIFEST_BYTES;
-      readLimit = entryLimit;
     } else if (isNumericMediaName(name)) {
       entryLimit = limits.maxEntryBytes;
-      readLimit = undefined;
     } else {
       continue;
     }
     let raw: Uint8Array;
     try {
-      raw = archive.readEntry(index, readLimit);
+      raw = archive.readEntryView(index, Math.min(limits.maxEntryBytes, entryLimit));
     } catch {
       continue;
     }

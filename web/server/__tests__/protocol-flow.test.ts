@@ -12,6 +12,7 @@ import { createWebHostGateway, type WebHostGateway } from '../gateway.ts';
 
 const source = vi.hoisted(() => ({ pulls: 0, closed: 0 }));
 const range = new Uint8Array([7, 8, 9]);
+const admission = new EventEmitter();
 
 // Exercise the real protocol service and Web bridge with a deterministic streaming producer.
 vi.mock('../../../host/kernel/connection.ts', () => ({
@@ -19,6 +20,11 @@ vi.mock('../../../host/kernel/connection.ts', () => ({
     const plugin = definePlugin({
       meta: { id: 'fixture.stream' },
       apply(ctx) {
+        ctx.protocols.register('bilistream', async ({ signal }) => {
+          admission.emit('started', signal);
+          await once(signal!, 'abort');
+          throw signal!.reason;
+        });
         ctx.protocols.register('pdfstream', () => ({
           status: 206, headers: { 'Content-Length': String(range.length) }, body: range,
         }));
@@ -138,4 +144,19 @@ it.each(['GET', 'HEAD'])('sends an owned %s range without another allocation or 
   else expect(response.parts).toHaveLength(0);
   response.release?.();
   expect(gateway.pendingProtocolCount?.()).toBe(0);
+});
+
+it('aborts queued work on disconnect before a response or a first chunk exists', async () => {
+  const gateway = await openGateway();
+  const req = requestFor('GET');
+  const res = new SlowResponse();
+  const started = once(admission, 'started');
+  const finished = gateway.handleProtocolHttp('bilistream', 'queued', req, res as unknown as ServerResponse);
+  const [signal] = await started;
+  req.emit('aborted');
+  expect(signal.aborted).toBe(true);
+  await finished;
+  expect(res.status).toBeUndefined();
+  expect(gateway.pendingProtocolCount?.()).toBe(0);
+  expect(res.listenerCount('close')).toBe(0);
 });

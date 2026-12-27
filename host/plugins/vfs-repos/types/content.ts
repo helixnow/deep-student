@@ -187,7 +187,8 @@ export interface AttachmentProcessingAdapter {
 }
 export interface AttachmentRepository {
   readyForRead?(): Promise<void> | undefined;
-  maxUploadSizeBytes(mimeType: string): number;
+  /** Omit diskStream for bytes, Base64 and memory-backed storage. */
+  maxUploadSizeBytes(mimeType: string, diskStream?: { readonly name?: string }): number;
   isSupportedUploadType(name: string, mimeType: string): boolean;
   isSafeOriginalPath(blobsDir: string, path: string): boolean;
   isProbablyBase64(input: string): boolean;

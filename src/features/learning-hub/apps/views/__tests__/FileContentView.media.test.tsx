@@ -31,7 +31,11 @@ vi.mock('@/features/learning-hub/useReferenceToChat', () => ({ useReferenceToCha
 vi.mock('../previewPersistence', () => ({ createPreviewPersistController: () => ({ dispose: vi.fn() }) }));
 vi.mock('../EpubPreview', () => ({ default: () => null }));
 vi.mock('../TextFilePreview', () => ({ TextFilePreview: () => null }));
-vi.mock('../RichDocumentPreview', () => ({ RichDocumentPreview: () => null }));
+vi.mock('../RichDocumentPreview', () => ({
+  // Exercise the bounded fallback without desktop conversion.
+  isDesktopOfficePreview: () => false,
+  RichDocumentPreview: () => null,
+}));
 vi.mock('../../../dragDropRouting', () => ({ markdownConversionHandler: vi.fn() }));
 vi.mock('@/utils/fileManager', () => ({ fileManager: { saveFromSource: mock.copy } }));
 vi.mock('@/utils/systemFileOpener', () => ({ canOpenFilesExternally: mock.canOpen, openFileExternally: mock.open }));

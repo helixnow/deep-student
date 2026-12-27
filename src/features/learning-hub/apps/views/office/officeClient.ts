@@ -1,12 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   OfficeAction, OfficeFormat, OfficeFrame, OfficeInput, OfficeOpened, OfficePresentationControl,
-  OfficeRect, OfficeRequest, OfficeSnapshot, OfficeState,
+  OfficeRect, OfficeRequest, OfficeSnapshot, OfficeState, OfficeStreamRequest, OfficeStreamResult, OfficeStreamSource,
 } from '../../../../../../contracts/office-document';
 
 export type * from '../../../../../../contracts/office-document';
 
-function request<T>(value: OfficeRequest): Promise<T> {
+function request<T>(value: OfficeRequest | OfficeStreamRequest): Promise<T> {
   return invoke<T>('office_document', { request: value });
 }
 
@@ -16,6 +16,18 @@ export function officeCapabilities() {
 
 export function convertOffice(format: OfficeFormat, base64: string) {
   return request<{ base64: string; pageCount: number }>({ op: 'convert', format, base64 });
+}
+
+export async function convertOfficeSource(format: OfficeFormat, source: OfficeStreamSource) {
+  const { pdfstreamUrl, pageCount } = await request<OfficeStreamResult>({
+    op: 'convert', format, ...source, priority: 'foreground',
+  });
+  // The viewer uses convertFileSrc to map the same cached file to the current shell's Range endpoint.
+  const prefix = 'pdfstream://localhost/';
+  if (!pdfstreamUrl.startsWith(prefix) || pdfstreamUrl.length === prefix.length) {
+    throw new Error('Invalid Office preview URL');
+  }
+  return { pdf: decodeURIComponent(pdfstreamUrl.slice(prefix.length)), pages: pageCount };
 }
 
 type Command = Extract<OfficeAction, { op: 'command' }>['command'];

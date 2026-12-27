@@ -837,8 +837,9 @@ export class HostRuntime {
     request: ProtocolRequest,
     send: (message: ProtocolResponse | ProtocolChunk) => void,
     ready?: ProtocolReady,
+    signal?: AbortSignal,
   ): Promise<void> {
-    return this.protocols._serve(request, send, ready);
+    return this.protocols._serve(request, send, ready, signal);
   }
 
   resolveShell(response: ShellResponse): boolean {

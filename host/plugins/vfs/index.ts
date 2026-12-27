@@ -20,6 +20,7 @@ export type { VfsPluginOptions } from './src/plugin.ts';
 export default createVfsPlugin({
   platforms: ['desktop'],
   localRuntime: () => nodeLocalRuntime,
+  diskBackedMedia: true,
   workbenchBridge: () => ({
     probeTimeoutMs: PROBE_TIMEOUT_MS,
     acrBridgeCall,

@@ -2,7 +2,7 @@
 import type { NoteFormat } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { NoteDocumentError, invalid } from './errors.ts';
-import { blocks as parseBlocks, marker, roots, type StableBlock } from '../src/structure.ts';
+import { blocks as parseBlocks, hasNoteStructureTokens, marker, roots, type StableBlock } from '../src/structure.ts';
 import { noteRepository } from './notes.ts';
 import { noteRevisionRepository } from './revisions.ts';
 import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
@@ -43,7 +43,8 @@ export const noteFormatRepository = {
   },
 
   detect(noteId: string, content: string): NoteFormat {
-    const ranges = roots(content);
+    // Ordinary Markdown needs no syntax tree. Keep full validation for any potential marker.
+    const ranges = hasNoteStructureTokens(content) ? roots(content) : [];
     if (ranges.some((range) => rustTrimStart(content.slice(range.start, range.end)).startsWith('<!-- ds:')
       && marker(content.slice(range.start, range.end)) === null)) {
       invalid('Unsupported note schema/marker; open with a compatible editor');

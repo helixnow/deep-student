@@ -5,7 +5,7 @@ import { fromBase64, toBase64 } from '../../../platform/crypto/encoding.ts';
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { posix, win32 } from '../../../platform/util/path.ts';
 import { vfsReposLocalRuntime, type LocalReadHandle } from '../src/local-runtime.ts';
-import { isTextAttachmentMime } from '../src/media-kind.ts';
+import { isLinkItem, isTextAttachmentMime, mediaKind } from '../src/media-kind.ts';
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import {
   VfsRepositoryError,
@@ -22,6 +22,7 @@ import {
   base64ByteLength,
   MAX_FILE_BYTES,
   MAX_IMAGE_BYTES,
+  MAX_MEDIA_IMPORT_BYTES,
   SUPPORTED_EXTENSIONS,
   SUPPORTED_MIME_TYPES,
   NATIVE_ATTACHMENT_PATHS,
@@ -91,8 +92,20 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
-  maxUploadSizeBytes(mimeType: string): number {
-    return mimeType.trim().toLowerCase().startsWith('image/') ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+  maxUploadSizeBytes(mimeType: string, diskStream?: { readonly name?: string }): number {
+    const mime = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+    if (mime.startsWith('image/')) return MAX_IMAGE_BYTES;
+    if (!diskStream || isLinkItem(mime, diskStream.name ?? '')) return MAX_FILE_BYTES;
+    const { name } = diskStream;
+    const mediaName = name !== undefined && mediaKind('', name) !== null;
+    if (mime.startsWith('audio/') || mime.startsWith('video/')) {
+      if (name === undefined || mediaName) return MAX_MEDIA_IMPORT_BYTES;
+    }
+    // A .ts file without a video MIME type may be source code.
+    if (mediaName && !/\.ts$/i.test(name) && (mime === 'application/octet-stream' || mime === 'binary/octet-stream')) {
+      return MAX_MEDIA_IMPORT_BYTES;
+    }
+    return MAX_FILE_BYTES;
   }
 
   isSupportedUploadType(name: string, mimeType: string): boolean {

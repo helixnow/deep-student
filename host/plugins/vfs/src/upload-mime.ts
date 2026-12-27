@@ -2,7 +2,7 @@ import { extname } from '../../../platform/util/path.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { VfsFile, VfsReposService } from '../../vfs-repos/api.ts';
 
-export const IMAGE_AND_PDF_MIME: Readonly<Record<string, string>> = {
+export const UPLOAD_MIME: Readonly<Record<string, string>> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
@@ -13,6 +13,33 @@ export const IMAGE_AND_PDF_MIME: Readonly<Record<string, string>> = {
   heic: 'image/heic',
   heif: 'image/heif',
   pdf: 'application/pdf',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  m4a: 'audio/mp4',
+  m4b: 'audio/mp4',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/opus',
+  wma: 'audio/x-ms-wma',
+  aiff: 'audio/aiff',
+  aif: 'audio/aiff',
+  caf: 'audio/x-caf',
+  weba: 'audio/webm',
+  mka: 'audio/x-matroska',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  avi: 'video/x-msvideo',
+  wmv: 'video/x-ms-wmv',
+  flv: 'video/x-flv',
+  ogv: 'video/ogg',
+  mpg: 'video/mpeg',
+  mpeg: 'video/mpeg',
+  '3gp': 'video/3gpp',
 };
 
 /** Recover missing browser metadata before validating size, type and content. */
@@ -21,7 +48,7 @@ export function resolveUploadMimeType(name: string, supplied: string): string {
   if (type.startsWith('image/') || type === 'application/pdf') return type;
   if (type && type !== 'application/octet-stream' && type !== 'binary/octet-stream') return supplied;
   const ext = extname(name).slice(1).toLowerCase();
-  return Object.hasOwn(IMAGE_AND_PDF_MIME, ext) ? IMAGE_AND_PDF_MIME[ext]! : supplied;
+  return Object.hasOwn(UPLOAD_MIME, ext) ? UPLOAD_MIME[ext]! : supplied;
 }
 
 /** A differently named copy must not reclassify a file with a specific content type. */

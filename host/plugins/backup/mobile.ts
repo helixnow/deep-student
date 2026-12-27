@@ -36,6 +36,8 @@ export async function finalizeMobileRestore(ctx: Context): Promise<void> {
   const sync = ctx.get('sync') as SyncService | undefined;
   const support = ctx.get('syncSupport') as SyncSupportService | undefined;
   if (!sync || !support) throw new CommandError('同步服务尚未就绪，无法激活恢复的数据');
+  // Device rotation clears local receipts. Recheck even when retrying a persisted identity pair.
+  await sync.assertNoUnconfirmedUpload();
   if (intent.oldDeviceId === undefined && intent.newDeviceId === undefined) {
     intent.oldDeviceId = await ctx.paths.deviceId();
     intent.newDeviceId = ctx.paths.generateDeviceIdAfterRestore();

@@ -191,7 +191,7 @@ export interface DstuUploadRoots {
 /** L11 policy + L13b vfs_upload_file business entry, including all indexing/OCR side effects. */
 export interface DstuUploadPort {
   isSupportedUploadType(name: string, mimeType: string): boolean;
-  maxUploadSizeBytes(mimeType: string): number;
+  maxUploadSizeBytes(mimeType: string, name?: string): number;
   stageFromPath?(sourcePath: string, name: string, maxBytes: number): Promise<{ uploadId: string; size: number }>;
   upload(params: VfsUploadFileParams, context?: DstuRuntimeRootContext): Promise<VfsUploadFileResult>;
 }
@@ -524,7 +524,7 @@ export class DstuToolExecutor implements ToolExecutor {
     if (!stat.isFile()) {
       return fail(dstuToolError('INVALID_UPLOAD_SOURCE', 'upload source is not a regular file', 'Choose a supported file rather than a directory or device.', false));
     }
-    const max = upload.maxUploadSizeBytes(mimeType);
+    const max = upload.maxUploadSizeBytes(mimeType, name);
     if (stat.size > BigInt(max)) {
       return fail(dstuToolError('UPLOAD_TOO_LARGE', `file is ${stat.size} bytes; maximum for this type is ${max} bytes`, 'Choose a smaller file.', false));
     }

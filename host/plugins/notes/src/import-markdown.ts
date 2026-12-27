@@ -1,7 +1,7 @@
 import { notesLog } from '../repository/log.ts';
 import { notesLocalRuntime } from './local-runtime.ts';
 import * as path from '../../../platform/util/path.ts';
-import { lines, trim } from './markdown.ts';
+import { trim } from './markdown.ts';
 
 function stripBom(content: string): string {
   return content.startsWith('\ufeff') ? content.slice(1) : content;
@@ -194,6 +194,17 @@ function parseScalarPropValue(raw: string): FrontmatterPropValue | null {
   return text;
 }
 
+/** Scan only the lines needed by the importer, retaining offsets into the original body. */
+export function* markdownLines(content: string, start = 0) {
+  while (start < content.length) {
+    const lf = content.indexOf('\n', start);
+    const next = lf < 0 ? content.length : lf + 1;
+    const end = lf < 0 ? next : content[lf - 1] === '\r' ? lf - 1 : lf;
+    yield { start, next, text: content.slice(start, end) };
+    start = next;
+  }
+}
+
 /**
  * Parses optional YAML frontmatter (`--- ... ---`) at the top of a Markdown file,
  * extracting `tags`, `aliases`, title/folder/favorite metadata, and valid scalar `props`
@@ -214,23 +225,19 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     body: strippedBom,
   });
 
-  if (!/^---[ \t]*\r?\n/.test(strippedBom)) return emptyResult();
-  const rawLines = strippedBom.split(/\r?\n/);
+  const opening = /^---[ \t]*\r?\n/.exec(strippedBom);
+  if (!opening) return emptyResult();
+  const headerStart = opening[0].length;
 
-  let endIndex = -1;
-  for (let i = 1; i < rawLines.length; i += 1) {
-    if (/^(?:---|\.\.\.)[ \t]*$/.test(rawLines[i] ?? '')) {
-      endIndex = i;
-      break;
-    }
-  }
-  if (endIndex < 0) return emptyResult();
-
-  // Validate that the region is genuine YAML frontmatter rather than two Markdown `<hr>` lines.
+  // Validate the header before interpreting fields. Horizontal rules alone are Markdown.
   let activeBlockKey: string | null = null;
   let hasField = false;
-  for (let i = 1; i < endIndex; i += 1) {
-    const rawLine = rawLines[i] ?? '';
+  let bodyStart = -1;
+  for (const { text: rawLine, next } of markdownLines(strippedBom, headerStart)) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(rawLine)) {
+      bodyStart = next;
+      break;
+    }
     const trimmed = rustTrim(rawLine);
     if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
     if (trimmed.startsWith('-')) {
@@ -251,7 +258,7 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     activeBlockKey = rest.length === 0 ? keyCandidate.toLowerCase() : null;
   }
   // A Markdown heading between rules also looks like a YAML comment.
-  if (!hasField) return emptyResult();
+  if (!hasField || bodyStart < 0) return emptyResult();
 
   let id: string | null = null;
   let title: string | null = null;
@@ -283,8 +290,8 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
   };
 
   let currentListTarget: 'tags' | 'aliases' | 'ignore' | null = null;
-  for (let i = 1; i < endIndex; i += 1) {
-    const rawLine = rawLines[i] ?? '';
+  for (const { text: rawLine, next } of markdownLines(strippedBom, headerStart)) {
+    if (next === bodyStart) break;
     const trimmed = rustTrim(rawLine);
     if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
     if (trimmed.startsWith('-')) {
@@ -375,8 +382,8 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
       continue;
     }
     if (FRONTMATTER_SYSTEM_KEYS.has(lowerKey)) continue;
-    if (parseInlineYamlArray(rawValue) !== null) {
-      const arr = parseInlineYamlArray(rawValue) ?? [];
+    const arr = parseInlineYamlArray(rawValue);
+    if (arr !== null) {
       const joined = arr.join(', ');
       if (joined.length > 0 && charCount(joined) <= MAX_PROP_VALUE_CHARS && !hasControlChar(joined)) {
         setProp(rawKey, joined);
@@ -393,25 +400,10 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     }
   }
 
-  // Compute exact byte/char slice after closing delimiter so body line endings stay lossless.
-  let lineIdx = 0;
-  let pos = 0;
-  while (lineIdx <= endIndex && pos < strippedBom.length) {
-    const nl = strippedBom.indexOf('\n', pos);
-    if (nl === -1) {
-      pos = strippedBom.length;
-      break;
-    }
-    pos = nl + 1;
-    lineIdx += 1;
-  }
-  let body = strippedBom.slice(pos);
-  // Strip immediate blank separator lines right after frontmatter.
-  while (body.length > 0) {
-    const nl = body.indexOf('\n');
-    const firstLine = nl === -1 ? body : body.slice(0, nl);
-    if (rustTrim(firstLine).length !== 0) break;
-    body = nl === -1 ? '' : body.slice(nl + 1);
+  // Skip separator lines without normalizing the body's original line endings.
+  for (const { text, next } of markdownLines(strippedBom, bodyStart)) {
+    if (rustTrim(text).length !== 0) break;
+    bodyStart = next;
   }
 
   return {
@@ -424,7 +416,7 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     folderPath,
     createdAt,
     updatedAt,
-    body,
+    body: strippedBom.slice(bodyStart),
   };
 }
 
@@ -438,8 +430,8 @@ function headingTitle(line: string): string | null {
 }
 
 export function extractFirstHeading(content: string): string | null {
-  for (const line of lines(content)) {
-    const title = headingTitle(line);
+  for (const { text } of markdownLines(content)) {
+    const title = headingTitle(text);
     if (title !== null && charCount(title) <= 500) return title;
   }
   return null;

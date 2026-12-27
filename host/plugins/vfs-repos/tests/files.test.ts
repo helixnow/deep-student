@@ -280,3 +280,35 @@ describe('RF-W10-blob-path-containment', { timeout: 120_000 }, () => {
     }
   });
 });
+
+it('resolves the same live file as an attachment read and never redirects a tombstone or a missing blob', () => {
+  const blob = blobs().storeBlob(db, blobsDir, Buffer.from('video'), 'video/mp4', null);
+  const video = files().createFile(db, blob.hash, 'video.mp4', blob.size, 'video', 'video/mp4', blob.hash);
+  const local = files().createFile(db, 'without-blob', 'missing.mp4', 5, 'video', 'video/mp4', null);
+  const read = (id: string) => files().getFileBlobHash!(db, id);
+  expect(read(video.id)).toBe(blob.hash);
+  expect(read(video.resourceId!)).toBe(blob.hash);
+  expect(read('file_missing')).toBeNull();
+  db.exec('CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT)');
+  db.run(`INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+    VALUES ('files', 'tb_old', ?1), ('resources', 'res_old', ?2),
+           ('files', ?3, ?1), ('resources', ?4, ?2),
+           ('files', 'file_cycle', 'file_other'), ('files', 'file_other', 'file_cycle')`,
+  [video.id, video.resourceId!, local.id, local.resourceId!]);
+  for (const id of ['tb_old', 'res_old']) {
+    expect(host.ctx.vfsRepo.attachments.getById(db, id, { resolveAlias: true })?.id).toBe(video.id);
+    expect(read(id)).toBe(blob.hash);
+  }
+  db.run("UPDATE files SET status = 'expired' WHERE id = ?1", [video.id]);
+  expect(read('tb_old')).toBeNull();
+  expect(read('res_old')).toBeNull();
+  db.run("UPDATE files SET status = 'active' WHERE id = ?1", [video.id]);
+  expect(read('file_cycle')).toBeNull();
+  expect(read(local.id)).toBeNull();
+  db.run("UPDATE files SET blob_hash = ?1, status = 'deleted' WHERE id = ?2", [blob.hash, local.id]);
+  expect(read(local.id)).toBeNull();
+  db.run("UPDATE files SET status = 'active', deleted_at = 'removed' WHERE id = ?1", [local.id]);
+  expect(read(local.id)).toBeNull();
+  db.run('UPDATE resources SET deleted_at = 1 WHERE id IN (?1, ?2)', [local.resourceId!, video.resourceId!]);
+  for (const id of [local.resourceId!, video.id, 'tb_old', 'res_old']) expect(read(id), id).toBeNull();
+}, 120_000);

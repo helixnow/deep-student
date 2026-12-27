@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type { EditorDocument, EditorInfo, EditorPixels } from '@deepseek-ai/libreoffice-kit/editor';
 import type {
@@ -6,29 +7,24 @@ import type {
 import type { OfficeDocumentCommandArgs } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import type { CallContext } from '../../../kernel/api.ts';
 import { AppError, CommandError } from '../../../platform/errors/api.ts';
-import { memoryZipSource, ZipReader } from '../../../platform/zip/core/index.ts';
 import {
-  convertOfficePdf, decodeOfficeBytes, encodeOfficeBytes,
-  loadLibreOfficeKit, officeConversionSupported, resolveEnginePackage,
+  encodeOfficeBytes, loadLibreOfficeKit, officeConversionSupported, resolveEnginePackage,
 } from '../../../platform/native/office/libreoffice-runtime.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
-import { xmlTokens } from './document-xml.ts';
-import { MAX_PACKAGE_BYTES, MAX_PART_BYTES, MAX_PARTS } from './office-fidelity.ts';
+import { officeOptions, OfficePreviewPool } from './office-document-pool.ts';
+import { prepareOfficeSource } from './office-document-source.ts';
 import { editorInput, MAX_DOCUMENT_BYTES, requiresWritable, validateOfficeRequest } from './office-document-request.ts';
 
-const OPTIONS = {
-  timeoutMs: 60_000,
-  maxInputBytes: MAX_DOCUMENT_BYTES,
-  maxOutputBytes: MAX_DOCUMENT_BYTES,
-  resolveEnginePackage,
-};
-const MAX_PROCESSES = 5;
+const MAX_EDITORS = 5;
+const MAX_CONVERSION_REQUESTS = 64;
+const MAX_INLINE_CONVERSIONS = 5;
 const MAX_PENDING = 32;
 const GEOMETRY_EVENTS = new Set([0, 1, 2, 3, 4, 5, 6, 13, 14, 17]);
 const CELL_FORMULA = 19;
 
 type OfficeReply = OfficeOpened | OfficeState | OfficeFrame | OfficeSnapshot |
-  { base64: string; pageCount: number } | { native: boolean; convert: boolean } | null;
+  { base64: string; pageCount: number } | { pdfstreamUrl: string; pageCount: number } |
+  { native: boolean; convert: boolean } | null;
 
 function fail(code: string): never {
   throw new CommandError(AppError.configuration(code));
@@ -52,29 +48,6 @@ async function capabilities() {
     // Unsupported architecture or an omitted optional package: keep CPU previews available.
     return { native: false, convert: false };
   }
-}
-
-// Impress can omit an entire equation shape in the preview, PDF and saved copy.
-// Check actual DrawingML math, including AlternateContent choices, before either engine runs.
-async function hasSlideEquations(bytes: Uint8Array, signal: AbortSignal): Promise<boolean> {
-  const zip = await ZipReader.open(memoryZipSource(bytes), { maxEntries: MAX_PARTS });
-  let remaining = MAX_PACKAGE_BYTES;
-  for (const entry of zip.entries) {
-    if (!/^ppt\/slides\/[^/]+\.xml$/i.test(entry.name)) continue;
-    signal.throwIfAborted();
-    if (entry.size > remaining || entry.size > MAX_PART_BYTES) fail('OFFICE_INVALID_REQUEST');
-    remaining -= entry.size;
-    const data = await zip.readEntry(entry);
-    const encoding = data[0] === 0xff ? 'utf-16le' : data[0] === 0xfe ? 'utf-16be' : 'utf-8';
-    const slide = new TextDecoder(encoding).decode(data);
-    if (!slide.includes('oMath')) continue;
-    let mathDepth = 0;
-    for (const token of xmlTokens(slide)) {
-      if (token.local === 'm') mathDepth += token.kind === 'start' ? 1 : -1;
-      if (mathDepth > 0 && token.kind === 'start' && token.local === 'oMath') return true;
-    }
-  }
-  return false;
 }
 
 class OfficeSession {
@@ -220,6 +193,11 @@ class OfficeSession {
 }
 
 export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDeps, 'encodePng'>): void {
+  let pool: OfficePreviewPool | undefined;
+  let options: ReturnType<typeof officeOptions> | undefined;
+  let openingEditors = 0;
+  let conversions = 0;
+  let inlineConversions = 0;
   const sessions = new Map<string, OfficeSession>();
   const log = ctx.logger('media.office');
   const onCleanupError = () => log.warn('Native Office session cleanup failed.');
@@ -240,6 +218,7 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
   ctx.effect(() => async () => {
     lifetime.abort();
     await Promise.allSettled([...sessions.values()].map(session => session.close()));
+    await pool?.dispose();
   });
 
   ctx.commands.register<OfficeDocumentCommandArgs, OfficeReply>('office_document', async ({ request }, call) => {
@@ -260,25 +239,44 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
         return await session.run(request, signal);
       }
 
-      // Reserve before the first await, including during font discovery and conversion.
-      if (sessions.size + opening.size >= MAX_PROCESSES) fail('OFFICE_BUSY');
+      // Only the desktop may supply host file references or receive a PDF URL.
+      if (!('base64' in request) && caller !== 'main') fail('OFFICE_UNAUTHORIZED');
+      const background = 'priority' in request && request.priority === 'background';
+      const inline = 'base64' in request;
+      if (request.op === 'open') {
+        if (sessions.size + openingEditors >= MAX_EDITORS) fail('OFFICE_BUSY');
+        openingEditors++;
+      } else {
+        // Bound the metadata queue before stat(), reserving admission for foreground work.
+        if (conversions >= MAX_CONVERSION_REQUESTS - Number(background)) fail('OFFICE_BUSY');
+        if (inline && inlineConversions >= MAX_INLINE_CONVERSIONS) fail('OFFICE_BUSY');
+        conversions++;
+        if (inline) inlineConversions++;
+      }
       const controller = new AbortController();
       signal = AbortSignal.any([signal, controller.signal]);
       opening.set(controller, caller);
       try {
-        const bytes = decodeOfficeBytes(request.base64, MAX_DOCUMENT_BYTES);
-        if (!bytes) throw new CommandError(AppError.validation('OFFICE_INVALID_REQUEST'));
-        if (request.format === 'pptx' && await hasSlideEquations(bytes, signal)) fail('OFFICE_UNSUPPORTED_CONTENT');
-        if (request.op === 'convert') {
-          const result = await convertOfficePdf({ ...OPTIONS, format: request.format, bytes, signal });
+        options ??= officeOptions(ctx.settings);
+        const source = await prepareOfficeSource(ctx, request, options.maxInputBytes, signal);
+        if (!(source instanceof Uint8Array)) {
+          pool ??= new OfficePreviewPool(options);
+          const { path, pageCount, size } = await pool.convert(source, background, signal);
           signal.throwIfAborted();
-          return result;
+          if (!('base64' in request)) {
+            return { pdfstreamUrl: 'pdfstream://localhost/' + encodeURIComponent(path), pageCount };
+          }
+          if (size > MAX_DOCUMENT_BYTES) fail('OFFICE_OPERATION_FAILED');
+          const pdf = await readFile(path, { signal });
+          return { base64: encodeOfficeBytes(pdf, MAX_DOCUMENT_BYTES), pageCount };
         }
         const { openDocument } = await import('@deepseek-ai/libreoffice-kit/editor');
         signal.throwIfAborted();
         // openDocument owns a separate native process and a private profile per document.
         const doc = await openDocument({
-          bytes, format: request.format, writable: !request.readOnly, renderBackend: 'raster', options: OPTIONS, signal,
+          bytes: source, format: request.format,
+          writable: request.op === 'open' && 'base64' in request && !request.readOnly,
+          renderBackend: 'raster', options, signal,
         });
         const sessionId = globalThis.crypto.randomUUID();
         const session = new OfficeSession(doc, caller, controller,
@@ -294,6 +292,11 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
         }
       } finally {
         opening.delete(controller);
+        if (request.op === 'open') openingEditors--;
+        else {
+          conversions--;
+          if (inline) inlineConversions--;
+        }
       }
     } catch (error) {
       if (error instanceof CommandError) throw error;

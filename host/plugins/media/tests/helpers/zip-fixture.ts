@@ -3,7 +3,7 @@
  * Stored entries by default; `{ deflate: true }` compresses every entry the way
  * the zip crate's default options do.
  */
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 
 export interface ZipFixtureOptions {
   deflate?: boolean;
@@ -26,7 +26,8 @@ export function zipPackage(
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0, 6);
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(0, 14);
+    const checksum = crc32(data);
+    local.writeUInt32LE(checksum, 14);
     local.writeUInt32LE(stored.length, 18);
     local.writeUInt32LE(data.length, 22);
     local.writeUInt16LE(nameBytes.length, 26);
@@ -35,6 +36,7 @@ export function zipPackage(
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(checksum, 16);
     central.writeUInt32LE(stored.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(nameBytes.length, 28);

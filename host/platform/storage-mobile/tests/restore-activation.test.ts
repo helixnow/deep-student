@@ -8,6 +8,7 @@ import { createNodeFiles } from '../../files/index.ts';
 import { createOpfsFiles } from '../../files/opfs.ts';
 import { createFakeOpfs } from '../../files/tests/__fixtures__/fake-opfs.ts';
 import { createStorageService } from '../../storage/service.ts';
+import { assertNoUnconfirmedUploadInDatabase, uploadReceiptScope } from '../../storage/upload-receipts.ts';
 import { MOBILE_MIGRATION_ORDER } from '../migrations.ts';
 import { mobileRestoreActivationPath } from '../restore-intent.ts';
 
@@ -60,6 +61,8 @@ it('retains the activation marker through migration failure and retries with the
   const db = storage.database('mistakes');
   db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)');
   for (const [key, value] of rows) db.run("INSERT INTO settings VALUES (?, ?, 'original')", [key, value]);
+  const state = storage.database('sync_state');
+  state.exec('CREATE TABLE legacy_processed_key (instance_id TEXT, object_key TEXT)');
   const ctx = {
     files,
     paths: { deviceId: async () => deviceId, generateDeviceIdAfterRestore: generate, persistDeviceIdAfterRestore: persisted },
@@ -67,15 +70,34 @@ it('retains the activation marker through migration failure and retries with the
       locations: { baseDir: root }, startupMigrationReport: () => ({ success: migrated }),
       database: storage.database.bind(storage),
     },
-    get: (name: string) => name === 'sync' ? { resetSyncBaselineAfterRestore: reset } : { state: { recordDeviceRotation: rotate } },
+    get: (name: string) => name === 'sync' ? {
+      assertNoUnconfirmedUpload: async () => assertNoUnconfirmedUploadInDatabase(state),
+      resetSyncBaselineAfterRestore: reset,
+    } : { state: { recordDeviceRotation: rotate } },
   } as unknown as Context;
   await finalizeMobileRestore(ctx);
   expect(await files.exists(marker)).toBe(true);
   expect(reset).not.toHaveBeenCalled();
   expect(generate).not.toHaveBeenCalled();
   migrated = true;
+  // A receipt can appear after installation, including on a restart with both IDs already persisted.
+  async function blockActivation(previousAttempts: number) {
+    const before = await files.readText(marker);
+    const writer = uploadReceiptScope('prior-device');
+    state.run("INSERT INTO legacy_processed_key VALUES (?, 'pending')", [writer]);
+    await expect(finalizeMobileRestore(ctx)).rejects.toThrow('E_SYNC_UPLOAD_UNCONFIRMED');
+    expect(await files.readText(marker)).toBe(before);
+    expect(state.pluck('SELECT instance_id FROM legacy_processed_key')).toBe(writer);
+    expect(generate).toHaveBeenCalledTimes(previousAttempts);
+    expect(reset).toHaveBeenCalledTimes(previousAttempts * MOBILE_MIGRATION_ORDER.length);
+    expect(rotate).toHaveBeenCalledTimes(previousAttempts);
+    expect(persisted).toHaveBeenCalledTimes(previousAttempts);
+    state.run('DELETE FROM legacy_processed_key WHERE instance_id = ?', [writer]);
+  }
+  await blockActivation(0);
   await expect(finalizeMobileRestore(ctx)).rejects.toThrow('process interrupted');
   expect(JSON.parse(await files.readText(marker))).toEqual({ id: 'restore-1', oldDeviceId: 'device-old', newDeviceId: 'device-new' });
+  await blockActivation(1);
   await finalizeMobileRestore(ctx);
   await finalizeMobileRestore(ctx);
   expect(await files.exists(marker)).toBe(false);

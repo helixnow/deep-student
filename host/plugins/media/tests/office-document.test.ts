@@ -12,6 +12,14 @@ const writer = createOfficeWriter(() => {});
 const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 const source = { window: 'main', webview: 'main' };
 const command = 'office_document';
+type Capabilities = { native: boolean; convert: boolean };
+type Pdf = { base64: string; pageCount: number };
+
+// Linux engines support PDF conversion, but do not expose editor sessions.
+function workflow(editor: string, conversion: string) {
+  return process.platform === 'linux' ? 'Conversion only: ' + conversion : editor;
+}
+
 async function createHost() {
   return createTestHost({
     plugins: [media],
@@ -65,9 +73,22 @@ it('cancels work on reload, releases failed opens and leaves the other tab conne
   const host = await createHost();
   try {
     const caps = await host.invoke<{ native: boolean; convert: boolean }>(command, { request: { op: 'capabilities' } });
-    if (!caps.native) return context.skip();
+    if (!caps.native && !caps.convert) return context.skip();
     const base64 = toBase64(await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Isolation' }] }));
     const request = { op: 'open', format: 'docx', base64 };
+    if (!caps.native) {
+      const convert = { ...request, op: 'convert' };
+      const other = fromTab<Pdf>(host, 'web-2', convert);
+      const pending = host.startInvoke(command, { request: convert });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      host.window(source, 'page-load-started');
+      await expect(pending.result).rejects.toMatchObject({ message: 'OFFICE_CANCELLED' });
+      await expect(other).resolves.toMatchObject({ pageCount: 1 });
+      await Promise.all(Array.from({ length: 5 }, () => expect(host.invoke(command, { request }))
+        .rejects.toMatchObject({ message: 'OFFICE_OPERATION_FAILED' })));
+      await expect(host.invoke(command, { request: convert })).resolves.toMatchObject({ pageCount: 1 });
+      return;
+    }
     const resumed = fromTab<OfficeOpened>(host, 'web-2', request);
     const pending = [host.startInvoke(command, { request })];
     if (caps.convert) pending.push(host.startInvoke(command, { request: { ...request, op: 'convert' } }));
@@ -87,12 +108,24 @@ it('cancels work on reload, releases failed opens and leaves the other tab conne
   } finally { await host.dispose(); }
 });
 
-it('drains edits and a queued snapshot before concurrent close requests release the document', async context => {
+it(workflow('drains edits and a queued snapshot before concurrent close requests release the document',
+  'rejects edits, snapshots and closes after a failed editor open'), async context => {
   const host = await createHost();
   try {
     const run = <T>(request: unknown) => fromTab<T>(host, 'web-3', request);
-    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const caps = await run<Capabilities>({ op: 'capabilities' });
+    if (!caps.native && !caps.convert) return context.skip();
     const base64 = toBase64(await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Before' }] }));
+    if (!caps.native) {
+      await expect(run({ op: 'open', format: 'docx', base64, readOnly: false }))
+        .rejects.toMatchObject({ message: 'OFFICE_OPERATION_FAILED' });
+      const id = randomUUID();
+      await Promise.all([
+        { op: 'input', events: [{ op: 'paste', text: 'ONE' }] }, { op: 'snapshot' }, { op: 'close' },
+      ].map(action => expect(run({ ...action, sessionId: id }))
+        .rejects.toMatchObject({ message: 'OFFICE_SESSION_UNAVAILABLE' })));
+      return;
+    }
     const { sessionId } = await run<OfficeOpened>({ op: 'open', format: 'docx', base64, readOnly: false });
     await run({ op: 'command', command: 'SelectAll', sessionId });
     const [state, copy] = await Promise.all([
@@ -108,11 +141,13 @@ it('drains edits and a queued snapshot before concurrent close requests release 
   } finally { await host.dispose(); }
 });
 
-it('preserves native selections in read-only Writer, Calc and Impress without accepting any edits', async context => {
+it(workflow('preserves native selections in read-only Writer, Calc and Impress without accepting any edits',
+  'previews Writer, Calc and Impress documents without issuing writable sessions'), async context => {
   const host = await createHost();
   try {
     const run = <T>(request: unknown) => fromTab<T>(host, 'web-4', request);
-    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const caps = await run<Capabilities>({ op: 'capabilities' });
+    if (!caps.native && !caps.convert) return context.skip();
     const inputs = [
       ['docx', await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Original' }] })],
       ['xlsx', await writer.generateXlsx({ sheets: [{ name: 'Test', headers: ['Header'], rows: [['Original']] }] })],
@@ -120,6 +155,14 @@ it('preserves native selections in read-only Writer, Calc and Impress without ac
     ] as const;
     const navigation = { op: 'key', type: 0, character: 0, key: 1027 };
     for (const [format, bytes] of inputs) {
+      if (!caps.native) {
+        const base64 = toBase64(bytes);
+        await expect(run({ op: 'open', format, base64, readOnly: true }))
+          .rejects.toMatchObject({ message: 'OFFICE_OPERATION_FAILED' });
+        const pdf = await run<Pdf>({ op: 'convert', format, base64 });
+        expect(pdf).toEqual({ base64: expect.stringMatching(/^JVBER/), pageCount: 1 });
+        continue;
+      }
       const { sessionId } = await run<OfficeOpened>({ op: 'open', format, base64: toBase64(bytes), readOnly: true });
       const selected = await run<OfficeState>({ op: 'command', command: 'SelectAll', sessionId });
       if (format === 'pptx') {
@@ -147,14 +190,24 @@ it('preserves native selections in read-only Writer, Calc and Impress without ac
   } finally { await host.dispose(); }
 });
 
-it('opens private Writer bytes, edits, undoes, renders and reopens the original-format copy', async context => {
+it(workflow('opens private Writer bytes, edits, undoes, renders and reopens the original-format copy',
+  'keeps web previews independent of file handles and renderer lifetimes'), async context => {
   const host = await createHost();
   try {
     const caps = await host.invoke<{ native: boolean; convert: boolean }>(command, { request: { op: 'capabilities' } });
     expect(caps).toEqual({ native: expect.any(Boolean), convert: expect.any(Boolean) });
-    if (!caps.native) return context.skip();
+    if (!caps.native && !caps.convert) return context.skip();
     const original = toBase64(await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Original' }] }));
     const run = <T>(request: unknown) => fromTab<T>(host, 'web-1', request);
+    if (!caps.native) {
+      const request = { op: 'convert', format: 'docx', base64: original };
+      const preview = await run<Pdf>(request);
+      host.window({ window: 'web-1', webview: 'web-1' }, 'destroyed');
+      await expect(fromTab(host, 'web-2', request)).resolves.toEqual(preview);
+      await expect(run({ op: 'convert', format: 'docx', fileId: 'document' }))
+        .rejects.toMatchObject({ message: 'OFFICE_UNAUTHORIZED' });
+      return;
+    }
     const opened = await run<OfficeOpened>({ op: 'open', format: 'docx', base64: original });
     const { sessionId } = opened;
     expect(opened.info.documentType).toBe('text');
@@ -189,12 +242,24 @@ it('opens private Writer bytes, edits, undoes, renders and reopens the original-
   } finally { await host.dispose(); }
 });
 
-it('repaginates a multiline paste in Writer and preserves its final paragraph break across undo and export', async context => {
+it(workflow('repaginates a multiline paste in Writer and preserves its final paragraph break across undo and export',
+  'repaginates a long Writer revision and restores the short preview by content'), async context => {
   const host = await createHost();
   try {
     const run = <T>(request: unknown) => fromTab<T>(host, 'web-6', request);
-    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const caps = await run<Capabilities>({ op: 'capabilities' });
+    if (!caps.native && !caps.convert) return context.skip();
     const bytes = await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Original' }] });
+    if (!caps.native) {
+      const short = { op: 'convert', format: 'docx', base64: toBase64(bytes) };
+      const first = await run<Pdf>(short);
+      const long = await writer.generateDocx({
+        blocks: Array.from({ length: 160 }, (_, i) => ({ type: 'paragraph' as const, text: 'Line ' + i })),
+      });
+      expect((await run<Pdf>({ ...short, base64: toBase64(long) })).pageCount).toBeGreaterThan(first.pageCount);
+      await expect(run(short)).resolves.toEqual(first);
+      return;
+    }
     const opened = await run<OfficeOpened>({ op: 'open', format: 'docx', base64: toBase64(bytes) });
     const { sessionId } = opened;
     const text = Array.from({ length: 160 }, (_, i) => '第 ' + i + ' 行').join('\r\n') + '\r\n\r\n';
@@ -213,12 +278,22 @@ it('repaginates a multiline paste in Writer and preserves its final paragraph br
   } finally { await host.dispose(); }
 });
 
-it('tracks active Calc edits even when saving before Enter, without dirtying on navigation', async context => {
+it(workflow('tracks active Calc edits even when saving before Enter, without dirtying on navigation',
+  'isolates converted Calc revisions and reuses the unchanged workbook'), async context => {
   const host = await createHost();
   try {
     const run = <T>(request: unknown) => fromTab<T>(host, 'web-5', request);
-    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const caps = await run<Capabilities>({ op: 'capabilities' });
+    if (!caps.native && !caps.convert) return context.skip();
     const bytes = await writer.generateXlsx({ sheets: [{ name: 'Data', headers: ['First'], rows: [['Second']] }] });
+    if (!caps.native) {
+      const request = { op: 'convert', format: 'xlsx', base64: toBase64(bytes) };
+      const before = await run<Pdf>(request);
+      const update = await writer.generateXlsx({ sheets: [{ name: 'Data', headers: ['First'], rows: [['Changed']] }] });
+      expect((await run<Pdf>({ ...request, base64: toBase64(update) })).base64).not.toBe(before.base64);
+      await expect(run(request)).resolves.toEqual(before);
+      return;
+    }
     const { sessionId } = await run<OfficeOpened>({ op: 'open', format: 'xlsx', base64: toBase64(bytes) });
     const key = (key: number, character = 0) => run<OfficeState>({
       op: 'input', sessionId, events: [0, 1].map(type => ({ op: 'key', type, key, character })),
@@ -272,15 +347,28 @@ it('runs a real conversion and returns only PDF bytes and page count', async con
   } finally { await host.dispose(); }
 });
 
-it('renders a background slide without changing focus and releases Impress on stop', async context => {
+it(workflow('renders a background slide without changing focus and releases Impress on stop',
+  'preserves both slides in a static preview and exposes no playback session'), async context => {
   const host = await createHost();
   try {
-    const caps = await host.invoke<{ native: boolean }>(command, { request: { op: 'capabilities' } });
-    if (!caps.native) return context.skip();
+    const caps = await host.invoke<Capabilities>(command, { request: { op: 'capabilities' } });
+    if (!caps.native && !caps.convert) return context.skip();
     const bytes = await writer.generatePptx({ slides: [
       { type: 'content', title: 'First slide', bullets: ['Plain text: <m:oMath/>'] },
       { type: 'content', title: 'Second slide', bullets: ['B'] },
     ] });
+    if (!caps.native) {
+      const preview = await host.invoke<Pdf>(command, {
+        request: { op: 'convert', format: 'pptx', base64: toBase64(bytes) },
+      });
+      expect(preview.pageCount).toBe(2);
+      expect(preview).not.toHaveProperty('sessionId');
+      await expect(host.invoke(command, { request: {
+        op: 'presentation', control: { action: 'start', pixelWidth: 320, pixelHeight: 180, part: 0 },
+        sessionId: randomUUID(),
+      } })).rejects.toMatchObject({ message: 'OFFICE_SESSION_UNAVAILABLE' });
+      return;
+    }
     const opened = await host.invoke<OfficeOpened>(command, {
       request: { op: 'open', format: 'pptx', base64: toBase64(bytes) },
     });

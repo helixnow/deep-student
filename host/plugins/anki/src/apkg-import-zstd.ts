@@ -32,32 +32,16 @@ export function isZstdFrame(bytes: Uint8Array): boolean {
  * 单段帧的 content size）。Rust 侧用 `Decoder::window_log_max(27)` 限制解码窗口。
  */
 export function zstdFrameWindowLog(bytes: Uint8Array): number | null {
-  if (bytes.length < 5) return null;
-  const descriptor = bytes[4]!;
-  const contentSizeFlag = descriptor >>> 6;
-  const singleSegment = (descriptor >>> 5) & 1;
-  const dictionaryIdFlag = descriptor & 3;
-  let cursor = 5;
-  let windowLog: number | null = null;
-  if (singleSegment === 0) {
-    if (cursor >= bytes.length) return null;
-    const windowDescriptor = bytes[cursor]!;
-    cursor += 1;
-    windowLog = 10 + (windowDescriptor >>> 3);
+  if (!isZstdFrame(bytes) || bytes.length < 5) return null;
+  if ((bytes[4]! & 0x20) !== 0) {
+    const size = zstdFrameContentSize(bytes);
+    return size === null ? null : size <= 1 ? 0 : Math.ceil(Math.log2(size));
   }
-  cursor += [0, 1, 2, 4][dictionaryIdFlag]!;
-  const contentSizeBytes = contentSizeFlag === 0
-    ? (singleSegment === 1 ? 1 : 0)
-    : contentSizeFlag === 1 ? 2 : contentSizeFlag === 2 ? 4 : 8;
-  if (windowLog === null && contentSizeBytes > 0 && cursor + contentSizeBytes <= bytes.length) {
-    let contentSize: number;
-    if (contentSizeBytes === 1) contentSize = bytes[cursor]!;
-    else if (contentSizeBytes === 2) contentSize = readU16LE(bytes, cursor) + 256;
-    else if (contentSizeBytes === 4) contentSize = readU32LE(bytes, cursor);
-    else contentSize = Number(readU64LE(bytes, cursor));
-    windowLog = contentSize <= 1 ? 0 : Math.ceil(Math.log2(contentSize));
-  }
-  return windowLog;
+  if (bytes.length < 6) return null;
+  // The low three bits add eighths of the base window. Even one eighth
+  // above a power of two requires the next window log.
+  const descriptor = bytes[5]!;
+  return 10 + (descriptor >>> 3) + ((descriptor & 7) === 0 ? 0 : 1);
 }
 
 /** 读取 zstd 帧头声明的解压后字节数（单段帧或设置 contentSizeFlag 时存在）。 */
@@ -88,16 +72,18 @@ function isTooLargeError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE';
 }
 
-/** 解压至多 `limit` 字节；`overflow` 表示真实输出超过上限。畸形帧抛错。 */
-export function zstdDecompressUpTo(bytes: Uint8Array, limit: number): { overflow: boolean; data: Uint8Array } {
+function exceedsZstdLimit(bytes: Uint8Array, limit: number): boolean {
   const windowLog = zstdFrameWindowLog(bytes);
   if (windowLog !== null && windowLog > MAX_ZSTD_WINDOW_LOG) {
     throw new Error(`frame window size (2^${windowLog}) exceeds the ${MAX_ZSTD_WINDOW_LOG} window-log limit`);
   }
   const declaredContentSize = zstdFrameContentSize(bytes);
-  if (declaredContentSize !== null && declaredContentSize > limit) {
-    return { overflow: true, data: new Uint8Array(0) };
-  }
+  return declaredContentSize !== null && declaredContentSize > limit;
+}
+
+/** 解压至多 `limit` 字节；`overflow` 表示真实输出超过上限。畸形帧抛错。 */
+export function zstdDecompressUpTo(bytes: Uint8Array, limit: number): { overflow: boolean; data: Uint8Array } {
+  if (exceedsZstdLimit(bytes, limit)) return { overflow: true, data: new Uint8Array(0) };
   try {
     const data = ankiLocalRuntime().zstdDecompress(bytes, Math.max(1, limit));
     if (data.length > limit) return { overflow: true, data: new Uint8Array(0) };
@@ -114,14 +100,7 @@ export async function zstdDecompressUpToWith(
   bytes: Uint8Array,
   limit: number,
 ): Promise<{ overflow: boolean; data: Uint8Array }> {
-  const windowLog = zstdFrameWindowLog(bytes);
-  if (windowLog !== null && windowLog > MAX_ZSTD_WINDOW_LOG) {
-    throw new Error(`frame window size (2^${windowLog}) exceeds the ${MAX_ZSTD_WINDOW_LOG} window-log limit`);
-  }
-  const declaredContentSize = zstdFrameContentSize(bytes);
-  if (declaredContentSize !== null && declaredContentSize > limit) {
-    return { overflow: true, data: new Uint8Array(0) };
-  }
+  if (exceedsZstdLimit(bytes, limit)) return { overflow: true, data: new Uint8Array(0) };
   try {
     const decoded = await compression.zstdDecode(bytes, Math.max(1, limit));
     const data = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);

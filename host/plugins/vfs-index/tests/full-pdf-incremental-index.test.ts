@@ -6,6 +6,7 @@ import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { EmbeddingRuntime, VfsLanceRow } from '../api.ts';
 import { VfsEmbeddingPipeline } from '../src/embedding.ts';
 import { VfsFullIndexingService } from '../src/index-service.ts';
+import { NativePdfStageRuntime, defaultPdfOcrConfig } from '../src/pdf-runtime.ts';
 import { VfsOcrRecovery } from '../src/ocr-recovery.ts';
 import { VfsUnitIndexService } from '../src/unit-sync-service.ts';
 import { syncUnitsAfterPreviewExpansion } from '../src/runtime-adapter.ts';
@@ -176,6 +177,66 @@ describe('Issue #629: full PDF preview expansion, textbook unit sync, incrementa
     expect(segments()).toBe(2);
     expect(JSON.parse(pages()!)).toMatchObject({ covered_pages: 2, pages: [{ page_index: 0 }, { page_index: 1 }] });
     expect(progress.at(-1)).toMatchObject({ type: 'auto_ocr_completed', totalPages: 2, successCount: 2, failCount: 0 });
+  });
+
+  it.each(['immediate', 'cancelled', 'unavailable'])('indexes the missing mixed-PDF page on %s retry without replacing other segments', async mode => {
+    const { db, owner, blobsDir, file, unitIndex, runtime, embeddedTexts, store, blobHash } = await createScannedPdf(3);
+    const id = file.resourceId!;
+    const native = 'Native text from the first page. '.repeat(4).trim();
+    const second = 'Recovered scan on the second page.';
+    const third = 'Previously indexed text from the last page.';
+    owner.files.updatePdfExtractedText(db, file.id, native + '\f\f', 3);
+    owner.files.updatePdfOcrPages(db, file.id, JSON.stringify({ totalPages: 3, pages: [{ pageIndex: 2, text: third }] }));
+    const preview = JSON.parse(file.previewJson!);
+    for (const page of preview.pages) page.compressedBlobHash = blobHash;
+    owner.files.updatePdfPreview(db, file.id, JSON.stringify(preview), 3);
+    const indexing = new VfsFullIndexingService({
+      db, pipeline: new VfsEmbeddingPipeline(runtime, store), lanceStore: store,
+      unitSync: { syncResourceUnits: key => unitIndex.syncResourceUnitsForResource(key).length },
+    });
+    await indexing.indexResource(id);
+    expect(embeddedTexts).toEqual([native, third]);
+    const units = () => owner.embeddingUnits.getByResource(db, id);
+    const before = units();
+    const segments = () => db.all('SELECT unit_id, lance_row_id FROM vfs_index_segments');
+    const original = segments();
+    expect(original).toHaveLength(2);
+    expect(getIndexState(db, id)?.state).toBe('indexed');
+
+    const files = createNodeFiles({ roots: [{ name: 'appData', path: blobsDir }] });
+    let calls = 0;
+    let available = mode !== 'unavailable';
+    const pdf = new NativePdfStageRuntime({
+      db, blobsDir, appDataDir: blobsDir, files: () => files, repositories: () => owner,
+      pdfium: () => undefined, nativeImage: () => undefined, imageQuality: () => undefined,
+      indexing: () => available ? indexing : undefined, ocrConfig: defaultPdfOcrConfig, chatModelIsMultimodal: async () => false,
+      ocr: () => ({ available: async () => true, recognize: async () => { calls++; return second; } }),
+    });
+    if (mode !== 'immediate') {
+      const controller = new AbortController();
+      const first = await pdf.run(file.id, 'ocr_processing', controller.signal, {
+        progress(stage, value) {
+          if (mode === 'cancelled' && stage === 'ocr_processing' && value.currentPage === 3) controller.abort();
+        },
+        status() {},
+      });
+      if (mode === 'cancelled') expect(controller.signal.aborted).toBe(true);
+      else expect(first.failedStages).toContainEqual(expect.objectContaining({ stage: 'vector_indexing' }));
+      expect(owner.files.getFile(db, file.id)?.ocrPagesJson).toContain(second);
+      expect(segments()).toEqual(original);
+      expect(getIndexState(db, id)?.state).toBe('indexed');
+      available = true;
+    }
+    const result = await pdf.run(file.id, 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(result.failedStages).toBeUndefined();
+    expect(calls).toBe(1);
+    expect(embeddedTexts).toEqual([native, third, second]);
+    expect(units().map(unit => unit.id)).toEqual(before.map(unit => unit.id));
+    expect(units().map(unit => [unit.unitIndex, unit.textSource, unit.textContent])).toEqual([
+      [0, 'native', native], [1, 'ocr', second], [2, 'ocr', third],
+    ]);
+    expect(segments()).toHaveLength(3);
+    expect(segments()).toEqual(expect.arrayContaining(original));
   });
 
   it('respects current PDF OCR settings on later indexing passes and reuses completed pages', async () => {

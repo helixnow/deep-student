@@ -16,7 +16,7 @@ import type { VfsUploadFileParams, VfsUploadFileResult } from '../upload-file.ts
 import type { AnkiApkgImportOptions } from '../../../anki/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import { fs } from '../local-runtime.ts';
-import { IMAGE_AND_PDF_MIME, resolveUploadMimeType } from '../upload-mime.ts';
+import { UPLOAD_MIME, resolveUploadMimeType } from '../upload-mime.ts';
 import { createFolderCommand, type FolderCommandDeps } from '../folders.ts';
 import { createdEvent, updatedEvent } from '../dstu-types.ts';
 import { fileToDstuNode, noteToDstuNode } from '../node-converters.ts';
@@ -49,7 +49,7 @@ const URL_SHORTCUT_EXTENSIONS = new Set(['url', 'webloc']);
 const MAX_URL_SHORTCUT_BYTES = 16 * 1024;
 
 const EXTENDED_MIME: Record<string, string> = {
-  ...IMAGE_AND_PDF_MIME,
+  ...UPLOAD_MIME,
   epub: 'application/epub+zip',
   doc: 'application/msword',
   url: 'application/internet-shortcut',
@@ -93,29 +93,6 @@ const EXTENDED_MIME: Record<string, string> = {
   hpp: 'text/plain',
   sh: 'text/plain',
   tex: 'text/plain',
-  mp3: 'audio/mpeg',
-  wav: 'audio/wav',
-  ogg: 'audio/ogg',
-  oga: 'audio/ogg',
-  m4a: 'audio/mp4',
-  m4b: 'audio/mp4',
-  flac: 'audio/flac',
-  aac: 'audio/aac',
-  opus: 'audio/opus',
-  wma: 'audio/x-ms-wma',
-  aiff: 'audio/aiff',
-  aif: 'audio/aiff',
-  caf: 'audio/x-caf',
-  weba: 'audio/webm',
-  mp4: 'video/mp4',
-  m4v: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/quicktime',
-  mkv: 'video/x-matroska',
-  avi: 'video/x-msvideo',
-  wmv: 'video/x-ms-wmv',
-  flv: 'video/x-flv',
-  '3gp': 'video/3gpp',
 };
 
 const asciiLower = (value: string) => value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
@@ -1085,7 +1062,7 @@ async function importSingleFileEntry(
       };
     }
 
-    const maxBytes = upload.maxUploadSizeBytes(mimeType);
+    const maxBytes = upload.maxUploadSizeBytes(mimeType, source.name);
     if (source.size > maxBytes) {
       disposeStagedIfUnused();
       return {

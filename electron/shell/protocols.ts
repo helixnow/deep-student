@@ -62,46 +62,83 @@ export interface ProtocolDeps {
 }
 
 async function forwardToHost(deps: ProtocolDeps, scheme: string, url: string, request: Request): Promise<Response> {
-  const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : new Uint8Array(await request.arrayBuffer());
-  return new Promise<Response>((resolve) => {
-    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const { signal, method } = request;
+  signal.throwIfAborted();
+  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await request.arrayBuffer());
+  signal.throwIfAborted();
+  return new Promise<Response>((resolve, reject) => {
+    let control: ReturnType<HostSupervisor['protocol']>;
+    let controller: ReadableStreamDefaultController<Uint8Array>;
     let headSent = false;
     let ended = false;
+    let unread = false;
+    const finish = () => {
+      ended = true;
+      signal.removeEventListener('abort', abort);
+    };
+    const cancel = () => {
+      if (ended) return;
+      finish();
+      control?.cancel();
+    };
+    const abort = () => {
+      cancel();
+      if (headSent) controller.error(signal.reason);
+      else reject(signal.reason);
+    };
+    // A pending read consumes the chunk immediately. Otherwise retain one
+    // chunk and grant the Host a new read only when the consumer pulls.
+    const acknowledge = () => {
+      if (unread && !ended) {
+        unread = false;
+        control?.ready();
+      }
+    };
     const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        controller = c;
-      },
-      cancel() {
-        ended = true;
-      },
+      start(c) { controller = c; },
+      pull: acknowledge,
+      cancel,
     });
-    deps.host.protocol(
-      { scheme, url, method: request.method, headers: headersOf(request), ...(body !== undefined ? { body } : {}) },
+    signal.addEventListener('abort', abort, { once: true });
+    control = deps.host.protocol(
+      { scheme, url, method, headers: headersOf(request), flowControl: 'pull', ...(body !== undefined ? { body } : {}) },
       {
         head(response) {
-          headSent = true;
-          if (!ended && response.body.length > 0) controller?.enqueue(response.body);
-          if (!ended && response.final) {
-            ended = true;
-            controller?.close();
+          if (ended) return;
+          const nullBody = [204, 205, 304].includes(response.status) || method === 'HEAD';
+          try {
+            const reply = new Response(nullBody ? null : stream, { status: response.status, headers: response.headers });
+            headSent = true;
+            if (nullBody) cancel();
+            else {
+              if (response.body.length > 0) controller.enqueue(response.body);
+              if (response.final) {
+                finish();
+                controller.close();
+              }
+            }
+            resolve(reply);
+          } catch (error) {
+            cancel();
+            reject(error);
           }
-          const nullBody = [101, 103, 204, 205, 304].includes(response.status) || request.method === 'HEAD';
-          resolve(new Response(nullBody ? null : stream, { status: response.status, headers: response.headers }));
         },
         chunk(chunk) {
           if (ended) return;
-          if (chunk.body.length > 0) controller?.enqueue(chunk.body);
+          if (chunk.body.length > 0) controller.enqueue(chunk.body);
           if (chunk.final) {
-            ended = true;
-            const error = (chunk as { error?: string }).error;
-            if (error !== undefined) controller?.error(new Error(error));
-            else controller?.close();
+            finish();
+            if (chunk.error !== undefined) controller.error(new Error(chunk.error));
+            else controller.close();
+          } else {
+            unread = true;
+            if (controller.desiredSize! > 0) acknowledge();
           }
         },
         fail(message) {
           if (ended) return;
-          ended = true;
-          if (headSent) controller?.error(new Error(message));
+          finish();
+          if (headSent) controller.error(new Error(message));
           else resolve(new Response(message, { status: 502, headers: { 'Content-Type': 'text/plain' } }));
         },
       },

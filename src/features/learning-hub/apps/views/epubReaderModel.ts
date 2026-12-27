@@ -1,4 +1,5 @@
 import JSZip, { type JSZipObject } from 'jszip';
+import crc32 from 'pako/lib/zlib/crc32';
 import { decodeBase64ToArrayBuffer, normalizeBase64 } from './previewUtils';
 import { inspectOfficeZipContainer } from './officeZipContainer';
 
@@ -66,8 +67,9 @@ export interface EpubSearchResult {
   matchIndex: number;
 }
 
-type ZipEntryWithSizes = JSZipObject & {
-  _data?: { compressedSize?: number; uncompressedSize?: number };
+type ArchiveEntry = JSZipObject & {
+  _data?: { uncompressedSize?: number; crc32?: number };
+  internalStream(type: 'uint8array'): JSZip.JSZipStreamHelper<Uint8Array>;
 };
 
 function parseXml(xml: string, label: string): Document {
@@ -108,36 +110,83 @@ function fragmentOf(href: string): string | undefined {
 function resolveArchivePath(basePath: string, href: string): string {
   const path = href.trim().split('#')[0]?.split('?')[0] ?? '';
   if (!path) return basePath;
-  if (path.startsWith('/')) return normalizePath(decodeUriPath(path));
-  return normalizePath(`${directoryOf(basePath)}${decodeUriPath(path)}`);
+  const decoded = decodeUriPath(path);
+  return normalizePath(decoded.startsWith('/') ? decoded : directoryOf(basePath) + decoded);
 }
 
 function textContent(element: Element | null): string {
   return element?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 }
 
+const lookupByCase = new WeakMap<JSZip, Map<string, JSZipObject>>();
+
 function validateArchive(zip: JSZip, compressedBytes: number): void {
-  const files = Object.values(zip.files).filter((entry) => !entry.dir) as ZipEntryWithSizes[];
+  const files = Object.values(zip.files).filter((entry) => !entry.dir) as ArchiveEntry[];
   if (files.length > MAX_ARCHIVE_ENTRIES) throw new Error('EPUB contains too many files');
 
+  const lookup = new Map<string, JSZipObject>();
   let expandedBytes = 0;
   for (const file of files) {
+    const key = normalizePath(file.name).toLowerCase();
+    if (!lookup.has(key)) lookup.set(key, file);
     const size = file._data?.uncompressedSize;
-    if (typeof size === 'number') expandedBytes += size;
+    if (size !== undefined) {
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid EPUB entry size');
+      expandedBytes += size;
+    }
   }
   if (expandedBytes > MAX_EXPANDED_BYTES) throw new Error('EPUB expanded content is too large');
   if (compressedBytes > 0 && expandedBytes / compressedBytes > MAX_COMPRESSION_RATIO) {
     throw new Error('EPUB compression ratio is unsafe');
   }
+  lookupByCase.set(zip, lookup);
 }
 
 function findZipFile(zip: JSZip, path: string): JSZipObject | null {
   const normalized = normalizePath(path);
-  const exact = zip.file(normalized);
-  if (exact) return exact;
-  const lower = normalized.toLocaleLowerCase();
-  return Object.values(zip.files).find((entry) => !entry.dir && entry.name.toLocaleLowerCase() === lower) ?? null;
+  return zip.file(normalized) ?? lookupByCase.get(zip)?.get(normalized.toLowerCase()) ?? null;
 }
+
+// JSZip's archive-wide CRC option inflates every resource before the size
+// checks. Verify just the entry being consumed and stop at its declared size.
+async function readEntry(file: JSZipObject, limit: number): Promise<Uint8Array> {
+  const entry = file as ArchiveEntry;
+  const size = entry._data?.uncompressedSize;
+  const expected = entry._data?.crc32;
+  if (size === undefined) {
+    // JSZip collapses zero-length members to an empty string. Only new,
+    // in-memory files can contain data without archive metadata.
+    if (file.unsafeOriginalName !== undefined) return new Uint8Array(0);
+    const bytes = await file.async('uint8array');
+    if (bytes.length > limit) throw new Error(`EPUB entry is too large: ${file.name}`);
+    return bytes;
+  }
+  if (size > limit) throw new Error(`EPUB entry is too large: ${file.name}`);
+  const corrupt = () => new Error(`Corrupt EPUB entry: ${file.name}`);
+  return new Promise((resolve, reject) => {
+    const bytes = new Uint8Array(size);
+    const stream = entry.internalStream('uint8array');
+    let offset = 0;
+    stream.on('data', chunk => {
+      if (offset + chunk.length > size) {
+        stream.pause();
+        reject(corrupt());
+        return;
+      }
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    });
+    stream.on('error', () => reject(corrupt()));
+    stream.on('end', () => {
+      if (offset !== size || expected === undefined || (crc32(0, bytes, size, 0) >>> 0) !== (expected >>> 0)) {
+        reject(corrupt());
+      } else resolve(bytes);
+    });
+    stream.resume();
+  });
+}
+
+const protectedEntries = new WeakSet<JSZipObject>();
 
 async function readZipText(zip: JSZip, path: string, required = true): Promise<string> {
   const file = findZipFile(zip, path);
@@ -145,11 +194,33 @@ async function readZipText(zip: JSZip, path: string, required = true): Promise<s
     if (required) throw new Error(`EPUB entry is missing: ${path}`);
     return '';
   }
-  const size = (file as ZipEntryWithSizes)._data?.uncompressedSize;
-  if (typeof size === 'number' && size > MAX_CHAPTER_BYTES) {
-    throw new Error(`EPUB entry is too large: ${path}`);
+  if (protectedEntries.has(file)) {
+    if (required) throw new Error('EPUB content is encrypted and cannot be read');
+    return '';
   }
-  return file.async('string');
+  const bytes = await readEntry(file, MAX_CHAPTER_BYTES);
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`Invalid EPUB text encoding: ${path}`);
+  }
+}
+
+async function markProtectedEntries(zip: JSZip): Promise<void> {
+  const path = 'META-INF/encryption.xml';
+  if (!findZipFile(zip, path)) return;
+  const xml = parseXml(await readZipText(zip, path), 'encryption document');
+  const references = xml.getElementsByTagNameNS('*', 'CipherReference');
+  if (!references.length) throw new Error('Invalid EPUB encryption document');
+  for (const reference of Array.from(references)) {
+    const uri = reference.getAttribute('URI')?.trim();
+    if (!uri) throw new Error('Invalid EPUB encryption reference');
+    // CipherReference URIs are relative to the container root, not META-INF.
+    const file = findZipFile(zip, resolveArchivePath('', uri));
+    if (file) protectedEntries.add(file);
+  }
 }
 
 function parseManifest(opf: Document, opfPath: string): Map<string, ManifestItem> {
@@ -158,12 +229,14 @@ function parseManifest(opf: Document, opfPath: string): Map<string, ManifestItem
     const id = item.getAttribute('id') ?? '';
     const href = item.getAttribute('href') ?? '';
     if (!id || !href) continue;
+    if (!href.trim().split(/[?#]/, 1)[0]) continue;
     manifest.set(id, {
       id,
       href: resolveArchivePath(opfPath, href),
       mediaType: item.getAttribute('media-type') ?? '',
       properties: item.getAttribute('properties') ?? '',
     });
+    if (manifest.size > MAX_ARCHIVE_ENTRIES) throw new Error('EPUB contains too many files');
   }
   return manifest;
 }
@@ -329,6 +402,7 @@ export async function loadEpubBook(base64Content: string): Promise<EpubBookModel
   }
   const zip = await JSZip.loadAsync(normalizedBuffer, { createFolders: false });
   validateArchive(zip, normalizedBuffer.byteLength);
+  await markProtectedEntries(zip);
 
   const container = parseXml(await readZipText(zip, 'META-INF/container.xml'), 'container');
   const opfPath = container.getElementsByTagNameNS('*', 'rootfile')[0]?.getAttribute('full-path');
@@ -340,7 +414,8 @@ export async function loadEpubBook(base64Content: string): Promise<EpubBookModel
   for (const itemref of Array.from(opf.getElementsByTagNameNS('*', 'itemref'))) {
     const id = itemref.getAttribute('idref') ?? '';
     const item = manifest.get(id);
-    if (!item) continue;
+    if (!item) throw new Error('EPUB chapter manifest entry is missing');
+    if (chapters.length >= MAX_ARCHIVE_ENTRIES) throw new Error('EPUB contains too many files');
     chapters.push({
       id,
       path: item.href,
@@ -364,16 +439,26 @@ export async function loadEpubBook(base64Content: string): Promise<EpubBookModel
       // Try the next index, then fall back to the spine in reading order.
     }
   }
-  if (!toc.length) {
-    for (const [chapterIndex, chapter] of chapters.entries()) {
-      try {
-        chapter.title = chapterTitle(await readZipText(zip, chapter.path), chapter.title);
-      } catch {
-        // Keep the chapter number stable. Opening this entry offers retry/skip.
+  // A valid navigation document says nothing about the integrity of the
+  // referenced chapters. Validate once per entry in order, retaining no bodies.
+  const headings = new Map<JSZipObject, string>();
+  const fallback = !toc.length;
+  for (const [chapterIndex, chapter] of chapters.entries()) {
+    const file = findZipFile(zip, chapter.path);
+    if (!file) throw new Error(`EPUB entry is missing: ${chapter.path}`);
+    if (!headings.has(file)) {
+      const html = await readZipText(zip, chapter.path);
+      if (!/<[a-zA-Z]/.test(html) || !html.includes('>') || /[^\t\n\r\u0020-\uFFFF]/.test(html)) {
+        throw new Error('Invalid EPUB chapter content');
       }
+      headings.set(file, fallback ? chapterTitle(html, '') : '');
+    }
+    if (fallback) {
+      chapter.title = headings.get(file) || chapter.title;
       toc.push({ title: chapter.title, chapterIndex, depth: 0 });
     }
-  } else {
+  }
+  if (!fallback) {
     const namedChapters = new Set<number>();
     for (const entry of toc) {
       if (entry.depth === 0 && !namedChapters.has(entry.chapterIndex)) {
@@ -417,7 +502,7 @@ async function resourceUrl(zip: JSZip, chapterPath: string, href: string, urls: 
   if (existing) return existing + fragment;
   // JSZip 类型返回裸 Uint8Array；TS 5.7+ 的 BlobPart 要求 ArrayBuffer 背书的
   // 视图（排除 SharedArrayBuffer），运行时值满足该约束，收窄为 BlobPart。
-  const blob = new Blob([(await file.async('uint8array')) as BlobPart], { type: mimeTypeForPath(path) });
+  const blob = new Blob([(await readEntry(file, MAX_EXPANDED_BYTES)) as BlobPart], { type: mimeTypeForPath(path) });
   const url = URL.createObjectURL(blob);
   urls.set(file.name, url);
   return url + fragment;

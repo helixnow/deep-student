@@ -14,6 +14,7 @@ import { officeText } from '../../../platform/native/office/text.ts';
 import { createOfficeWriter } from '../../../platform/native/office/writer.ts';
 import media from '../index.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
+import { epubFixture } from './helpers/epub-fixture.ts';
 import { zipPackage } from './helpers/zip-fixture.ts';
 
 let dir: string;
@@ -34,6 +35,22 @@ beforeEach(async () => {
 afterEach(async () => {
   await host?.dispose();
   rmSync(dir, { recursive: true, force: true });
+});
+
+it('reports EPUB failures consistently from paths and Base64 without returning partial text', async () => {
+  const filePath = join(dir, 'reading.epub');
+  const damaged = epubFixture();
+  damaged[damaged.indexOf('Second chapter')] = 0x58;
+  for (const [bytes, message] of [
+    [epubFixture({ protectedUri: 'OPS/text/Ch%202.xhtml' }), /文档已加密/],
+    [epubFixture({ chapter: null }), /Ch 2.xhtml/],
+    [damaged, /CRC/],
+  ] as const) {
+    writeFileSync(filePath, bytes);
+    await expect(host.invoke('parse_document_from_path', { filePath })).rejects.toMatch(message);
+    await expect(host.invoke('parse_document_from_base64', { fileName: 'reading.epub', base64Content: b64(bytes) }))
+      .rejects.toMatch(message);
+  }
 });
 
 it('docx through both commands (bytes version gates as document.docx, path as the real name)', async () => {

@@ -219,64 +219,9 @@ it('test_check_pdf_encryption_encrypt_as_content', async () => {
     'text_with_encrypt.pdf'))).toBe('EncryptedDocument');
 });
 
-/** 仅用 stored 条目拼一个 ZIP（中央目录足够让加密检查读取条目名）。 */
-function zipOf(parts: Array<[string, string]>): Buffer {
-  const locals: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const [name, content] of parts) {
-    const nameBytes = Buffer.from(name, 'utf8');
-    const data = Buffer.from(content, 'utf8');
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x0403_4b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0, 6);
-    local.writeUInt16LE(0, 8);
-    local.writeUInt16LE(0, 10);
-    local.writeUInt16LE(0, 12);
-    local.writeUInt32LE(0, 14);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(nameBytes.length, 26);
-    local.writeUInt16LE(0, 28);
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x0201_4b50, 0);
-    central.writeUInt16LE(20, 4);
-    central.writeUInt16LE(20, 6);
-    central.writeUInt16LE(0, 8);
-    central.writeUInt16LE(0, 10);
-    central.writeUInt16LE(0, 12);
-    central.writeUInt16LE(0, 14);
-    central.writeUInt32LE(0, 16);
-    central.writeUInt32LE(data.length, 20);
-    central.writeUInt32LE(data.length, 24);
-    central.writeUInt16LE(nameBytes.length, 28);
-    central.writeUInt16LE(0, 30);
-    central.writeUInt16LE(0, 32);
-    central.writeUInt16LE(0, 34);
-    central.writeUInt16LE(0, 36);
-    central.writeUInt32LE(0, 38);
-    central.writeUInt32LE(offset, 42);
-    locals.push(local, nameBytes, data);
-    centrals.push(central, nameBytes);
-    offset += local.length + nameBytes.length + data.length;
-  }
-  const centralBytes = Buffer.concat(centrals);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x0605_4b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(parts.length, 8);
-  eocd.writeUInt16LE(parts.length, 10);
-  eocd.writeUInt32LE(centralBytes.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-  return Buffer.concat([...locals, centralBytes, eocd]);
-}
-
 it('test_check_office_encryption_with_encrypted_package', async () => {
   const parser = new DocumentParser();
-  const zip = zipOf([['EncryptedPackage', 'encrypted content placeholder']]);
+  const zip = zipPackage([['EncryptedPackage', 'encrypted content placeholder']]);
   const error = await errorOf(() => parser.checkOfficeEncryption(zip, 'encrypted.docx'));
   expect(error.kind).toBe('EncryptedDocument');
   expect(error.message).toContain('encrypted.docx');
@@ -285,7 +230,7 @@ it('test_check_office_encryption_with_encrypted_package', async () => {
 
 it('test_check_office_encryption_missing_content_types', async () => {
   const parser = new DocumentParser();
-  const zip = zipOf([['random/file.txt', 'some random content']]);
+  const zip = zipPackage([['random/file.txt', 'some random content']]);
   const error = await errorOf(() => parser.checkOfficeEncryption(zip, 'suspicious.docx'));
   expect(error.kind).toBe('EncryptedDocument');
   expect(error.message).toContain('suspicious.docx');
@@ -293,7 +238,7 @@ it('test_check_office_encryption_missing_content_types', async () => {
 
 it('test_check_office_encryption_valid_document', async () => {
   const parser = new DocumentParser();
-  const zip = zipOf([
+  const zip = zipPackage([
     ['[Content_Types].xml', '<Types/>'],
     ['word/document.xml', '<document>content</document>'],
   ]);
@@ -302,7 +247,7 @@ it('test_check_office_encryption_valid_document', async () => {
 
 it('test_check_office_encryption_has_office_structure_but_missing_content_types', async () => {
   const parser = new DocumentParser();
-  const zip = zipOf([
+  const zip = zipPackage([
     ['word/document.xml', '<document>content</document>'],
     ['docProps/core.xml', '<core>metadata</core>'],
   ]);
@@ -311,7 +256,7 @@ it('test_check_office_encryption_has_office_structure_but_missing_content_types'
 
 it('test_check_office_encryption_empty_zip', async () => {
   const parser = new DocumentParser();
-  expect(await kindOf(() => parser.checkOfficeEncryption(zipOf([]), 'empty.docx')))
+  expect(await kindOf(() => parser.checkOfficeEncryption(zipPackage([]), 'empty.docx')))
     .toBe('EncryptedDocument');
 });
 
@@ -323,7 +268,7 @@ it('test_check_office_encryption_invalid_zip', async () => {
 
 /** 构造一个最小的合法 EPUB（zip 容器 + container.xml + OPF + 单章 xhtml）。 */
 function buildMinimalEpub(): Buffer {
-  return zipOf([
+  return zipPackage([
     ['mimetype', 'application/epub+zip'],
     ['META-INF/container.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -383,7 +328,7 @@ it('test_epub_extension_case_insensitive', async () => {
 it('test_integration_extract_encrypted_docx', async () => {
   const parser = new DocumentParser();
   // 创建一个带 EncryptedPackage 的 ZIP
-  const zip = zipOf([['EncryptedPackage', 'encrypted content']]);
+  const zip = zipPackage([['EncryptedPackage', 'encrypted content']]);
   expect(await kindOf(() => parser.extractTextFromBytes('encrypted.docx', zip)))
     .toBe('EncryptedDocument');
 });
@@ -423,7 +368,7 @@ it('test_office_encryption_rejects_real_cfb_container_signature', async () => {
 
 it('test_integration_extract_encrypted_xlsx', async () => {
   const parser = new DocumentParser();
-  const zip = zipOf([['EncryptedPackage', 'encrypted content']]);
+  const zip = zipPackage([['EncryptedPackage', 'encrypted content']]);
 
   expect(await kindOf(() => parser.editXlsxCells(zip, []))).toBe('EncryptedDocument');
   expect(await kindOf(() => parser.replaceTextInXlsx(zip, []))).toBe('EncryptedDocument');
@@ -445,7 +390,7 @@ it('test_xlsx_edit_paths_reject_zip_bombs_before_parsing', async () => {
 
 it('test_xlsx_replace_rejects_empty_find_term', async () => {
   const parser = new DocumentParser();
-  const workbook = zipOf([
+  const workbook = zipPackage([
     ['[Content_Types].xml', '<Types/>'],
     ['xl/workbook.xml', '<workbook/>'],
   ]);

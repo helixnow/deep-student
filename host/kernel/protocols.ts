@@ -65,7 +65,9 @@ export class ProtocolService extends Service implements ProtocolRegistry {
     request: ProtocolRequest,
     send: (message: ProtocolResponse | ProtocolChunk) => void,
     ready?: ProtocolReady,
+    signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return;
     const logger = this._kernel.root.logger('protocols');
     const handler = this._handlers.get(request.scheme);
     if (!handler) {
@@ -75,11 +77,12 @@ export class ProtocolService extends Service implements ProtocolRegistry {
     }
     let reply: ProtocolReply;
     try {
-      const info: ProtocolRequestInfo = { url: request.url, method: request.method, headers: { ...request.headers } };
+      const info: ProtocolRequestInfo = { url: request.url, method: request.method, headers: { ...request.headers }, signal };
       if (request.body !== undefined) info.body = request.body;
       reply = await handler(info);
       assertReply(reply);
     } catch (error) {
+      if (signal?.aborted) return;
       const text = describeError(error);
       logger.error(`protocol handler for "${request.scheme}" failed on ${request.url}:\n${text}`);
       send({
@@ -94,24 +97,34 @@ export class ProtocolService extends Service implements ProtocolRegistry {
     }
     const headers = { ...reply.headers };
     if (reply.body instanceof Uint8Array) {
+      if (signal?.aborted) return;
       send({ kind: 'protocol-result', id: request.id, status: reply.status, headers, body: reply.body, final: true });
       return;
     }
-    send({ kind: 'protocol-result', id: request.id, status: reply.status, headers, body: EMPTY, final: false });
     try {
+      if (!signal?.aborted) send({ kind: 'protocol-result', id: request.id, status: reply.status, headers, body: EMPTY, final: false });
+      // A request can be cancelled while the handler is opening a file, or
+      // synchronously by a header-only consumer when it receives the status.
+      if (signal?.aborted) {
+        await reply.body[Symbol.asyncIterator]().return?.();
+        return;
+      }
       for await (const chunk of reply.body) {
+        if (signal?.aborted) return;
         if (!(chunk instanceof Uint8Array)) throw new TypeError('protocol body stream yielded a non-Uint8Array chunk');
         if (chunk.byteLength === 0) continue;
         send({ kind: 'protocol-chunk', id: request.id, body: chunk, final: false });
         // Exiting the loop also calls return() on the producer, releasing file handles.
         if (ready && !await ready(request.id)) return;
+        if (signal?.aborted) return;
       }
     } catch (error) {
+      if (signal?.aborted) return;
       const text = describeError(error);
       logger.error(`protocol body stream for "${request.scheme}" failed on ${request.url}:\n${text}`);
       send({ kind: 'protocol-chunk', id: request.id, body: EMPTY, final: true, error: error instanceof Error ? error.message : String(error) });
       return;
     }
-    send({ kind: 'protocol-chunk', id: request.id, body: EMPTY, final: true });
+    if (!signal?.aborted) send({ kind: 'protocol-chunk', id: request.id, body: EMPTY, final: true });
   }
 }

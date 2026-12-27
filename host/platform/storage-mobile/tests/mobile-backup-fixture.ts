@@ -89,14 +89,15 @@ export async function mobileBackupFixture(onRelease?: () => void) {
     storage: {
       locations: { baseDir: root, activeDir: active },
       pathOf: (name: string) => name,
-      openFile(path: string) {
+      openFile(path: string, options?: { profile?: { readonly?: boolean } }) {
         const db = new Database(Buffer.from(dbs.get(path)!));
         return {
+          iterate: (sql: string, params: unknown[] = []) => db.prepare(sql).iterate(...params),
           all: (sql: string, params: unknown[] = []) => db.prepare(sql).all(...params),
           pluck: (sql: string, params: unknown[] = []) => db.prepare(sql).pluck().get(...params),
           run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...params),
           exec: (sql: string) => db.exec(sql),
-          close() { dbs.set(path, db.serialize()); db.close(); },
+          close() { if (!options?.profile?.readonly) dbs.set(path, db.serialize()); db.close(); },
         };
       },
       close: (db: { close(): void }) => db.close(),

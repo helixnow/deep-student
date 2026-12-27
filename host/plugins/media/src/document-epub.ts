@@ -1,85 +1,72 @@
-/** `dstu-docs/src/document_parser.rs` EPUB extraction: container.xml → OPF metadata/spine → chapter text. */
-import { rustTrim } from './transcript.ts';
-import { readZipEntries } from './zip.ts';
+/** EPUB extraction: container.xml → OPF metadata/spine → chapter text. */
+import { zipDirectory, zipEntryData, zipEntryMatches, type ZipDirectoryEntry } from './zip.ts';
 import { ParsingError } from './document-errors.ts';
-import { MAX_SINGLE_ENTRY_SIZE, checkFileSize, checkZipBomb } from './document-guards.ts';
-import { htmlToText } from './document-xml.ts';
-import { epubFindRootFile, epubParseOpf } from './epub-structure.ts';
+import {
+  MAX_DECOMPRESSED_SIZE, MAX_FILES_IN_ARCHIVE, MAX_SINGLE_ENTRY_SIZE, checkFileSize, checkZipBomb,
+} from './document-guards.ts';
+import {
+  decodeEpubXml, epubChapterText, epubDirectory, epubFindRootFile, epubHeader, epubPages, epubParseOpf,
+  epubReference, normalizeEpubPath,
+} from './epub-structure.ts';
 
-function normalizeEpubPath(path: string): string {
-  const parts: string[] = [];
-  for (const part of path.replace(/\\/g, '/').split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') parts.pop();
-    else parts.push(part);
-  }
-  return parts.join('/');
-}
-
-/** `extract_epub_pages_from_bytes`：第一页为元信息（标题/作者），其后每个 spine 条目一页。 */
-export function extractEpubPagesFromBytes(bytes: Uint8Array, warn: (message: string) => void): string[] {
-  checkFileSize(bytes.length);
-  checkZipBomb(bytes, 'book.epub', warn);
-  const entries = readZipEntries(bytes);
+// Keep directory records, never the expanded images, fonts and audio of an entire book.
+function openEpub(bytes: Uint8Array) {
+  const entries = zipDirectory(bytes);
   if (entries === null) {
     throw new ParsingError('EpubParsingError', '无法打开EPUB ZIP: invalid Zip archive');
   }
-  const files = new Map<string, Uint8Array>();
-  const lowerFiles = new Map<string, Uint8Array>();
-  for (const entry of entries) {
-    const normalized = normalizeEpubPath(entry.name);
-    files.set(entry.name, entry.bytes);
-    if (!files.has(normalized)) files.set(normalized, entry.bytes);
-    const lower = normalized.toLowerCase();
-    if (!lowerFiles.has(lower)) lowerFiles.set(lower, entry.bytes);
-  }
-  const readEntry = (name: string): string => {
-    const normalized = normalizeEpubPath(name);
-    const content = files.get(name)
-      ?? files.get(normalized)
-      ?? lowerFiles.get(normalized.toLowerCase());
-    if (content === undefined) {
-      throw new ParsingError('EpubParsingError', `EPUB 中未找到 ${name}: file not found`);
+  const directory = epubDirectory(entries);
+  const unread = new Set(entries.filter(entry => !entry.name.endsWith('/')));
+  const read = (entry: ZipDirectoryEntry): Buffer => {
+    unread.delete(entry);
+    if (entry.flags & 1) throw new ParsingError('EncryptedDocument', 'EPUB ZIP 条目受保护，无法读取');
+    let content: Buffer | null;
+    try { content = zipEntryData(bytes, entry, MAX_SINGLE_ENTRY_SIZE); }
+    catch { content = null; }
+    if (content === null) throw new ParsingError('EpubParsingError', `无法读取EPUB ZIP 条目: ${entry.name}`);
+    if (!zipEntryMatches(entry, content)) {
+      throw new ParsingError('EpubParsingError', `EPUB ZIP 条目大小或 CRC 校验失败: ${entry.name}`);
     }
-    if (content.length > MAX_SINGLE_ENTRY_SIZE) {
-      throw new ParsingError('ZipBombDetected',
-        `ZIP 条目 '${name}' 实际解压大小超过 `
-        + `${(MAX_SINGLE_ENTRY_SIZE / (1024 * 1024)).toFixed(0)}MB 上限（声明大小可能被伪造）`);
-    }
-    // Each XML part has its own encoding. Only a leading BOM overrides lenient UTF-8.
-    const encoding = content[0] === 0xff && content[1] === 0xfe ? 'utf-16le'
-      : content[0] === 0xfe && content[1] === 0xff ? 'utf-16be' : 'utf-8';
-    return new TextDecoder(encoding, { fatal: false }).decode(content);
+    return content;
   };
+  const encryption = directory.find('META-INF/encryption.xml');
+  if (encryption) directory.markEncrypted(decodeEpubXml(read(encryption)));
+  const xml = (name: string) => decodeEpubXml(read(directory.required(name)));
+  // The size guard skips unreadable entries. Keep rejecting malformed archives
+  // even when the damaged entry isn't referenced by the spine.
+  const verifyRemaining = () => {
+    for (const entry of unread) read(entry);
+  };
+  return { required: directory.required, read, xml, verifyRemaining };
+}
 
-  const opfPath = normalizeEpubPath(epubFindRootFile(readEntry('META-INF/container.xml')));
-  const slash = opfPath.lastIndexOf('/');
-  const opfDir = slash >= 0 ? opfPath.slice(0, slash + 1) : '';
-  const { metadata, spineHrefs } = epubParseOpf(readEntry(opfPath));
-
+/** Metadata precedes the spine pages only when there is extractable chapter text. */
+export function extractEpubPagesFromBytes(bytes: Uint8Array, warn: (message: string) => void): string[] {
+  checkFileSize(bytes.length);
+  checkZipBomb(bytes, 'book.epub', warn);
+  const book = openEpub(bytes);
+  const opfPath = normalizeEpubPath(epubFindRootFile(book.xml('META-INF/container.xml')));
+  const { metadata, spineHrefs } = epubParseOpf(book.xml(opfPath), MAX_FILES_IN_ARCHIVE);
+  const header = epubHeader(metadata);
   const pages: string[] = [];
-  let header = '';
-  const title = metadata.get('title');
-  if (title !== undefined && title !== '') header += `# ${title}\n\n`;
-  const creator = metadata.get('creator');
-  if (creator !== undefined && creator !== '') header += `作者: ${creator}\n\n`;
-  if (rustTrim(header) !== '') pages.push(rustTrim(header));
 
+  // Several spine references can resolve to one ZIP entry. Render it once,
+  // but charge its actual size for every occurrence in the joined document.
+  const chapters = new Map<ZipDirectoryEntry, { size: number; text: string }>();
+  let remaining = MAX_DECOMPRESSED_SIZE - Buffer.byteLength(header);
   for (const href of spineHrefs) {
-    const rawPath = href.split('#')[0]?.split('?')[0] ?? '';
-    let decoded = rawPath;
-    // Rust `unwrap_or` 在解码失败时保留原始 href。
-    try { decoded = decodeURIComponent(rawPath); }
-    catch { decoded = rawPath; }
-    const fullPath = decoded.startsWith('/')
-      ? normalizeEpubPath(decoded)
-      : normalizeEpubPath(`${opfDir}${decoded}`);
-    if (fullPath === '') continue;
-    let xhtml: string;
-    try { xhtml = readEntry(fullPath); }
-    catch { continue; }
-    const plainText = htmlToText(xhtml);
-    if (rustTrim(plainText) !== '') pages.push(rustTrim(plainText));
+    const entry = book.required(epubReference(href, opfPath));
+    let chapter = chapters.get(entry);
+    if (!chapter) {
+      const content = book.read(entry);
+      chapter = { size: content.length, text: epubChapterText(decodeEpubXml(content, true)) };
+      chapters.set(entry, chapter);
+    }
+    remaining -= chapter.size;
+    if (chapter.text !== '' && (header || pages.length)) remaining -= 2; // Paragraph separator between pages.
+    if (remaining < 0) throw new ParsingError('ZipBombDetected', 'EPUB 章节累计大小超过解压上限');
+    if (chapter.text !== '') pages.push(chapter.text);
   }
-  return pages;
+  book.verifyRemaining();
+  return epubPages(header, pages);
 }

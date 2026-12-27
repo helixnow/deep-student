@@ -142,11 +142,6 @@
       "count": 1
     },
     {
-      "rule": "empty-catch",
-      "file": "host/plugins/vfs/src/dstu-trash.ts",
-      "count": 5
-    },
-    {
       "rule": "sql-outside-repository",
       "file": "host/plugins/backup/src/backup-manager.ts",
       "count": 12
@@ -170,11 +165,6 @@
       "rule": "sql-outside-repository",
       "file": "host/plugins/sync/src/status.ts",
       "count": 1
-    },
-    {
-      "rule": "sql-outside-repository",
-      "file": "host/plugins/vfs/src/dstu-trash.ts",
-      "count": 19
     },
     {
       "rule": "test-double",

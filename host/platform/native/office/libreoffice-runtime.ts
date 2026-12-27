@@ -67,13 +67,3 @@ export function encodeOfficeBytes(bytes: Uint8Array, maxBytes: number): string {
   if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) throw new Error('Office output exceeds limit.');
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
 }
-
-export async function convertOfficePdf(options: Parameters<typeof runWithOfficeConverter>[0]) {
-  return runWithOfficeConverter(options, async (converter, inputPath, dir) => {
-    const outputPath = join(dir, 'preview.pdf');
-    const { pageCount } = await converter.render({ inputPath, outputPath }, options.signal);
-    if (!pageCount) throw new Error('Office conversion did not produce pages.');
-    const pdf = await fs.readFile(outputPath, { signal: options.signal });
-    return { base64: encodeOfficeBytes(pdf, options.maxOutputBytes), pageCount };
-  });
-}

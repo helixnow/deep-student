@@ -23,7 +23,10 @@ import { testOcrEngine } from './ocr-engine-test.ts';
 import { registerHandoutCommands } from './register-handout.ts';
 import { isPlainTextCodeExtension } from './document-extensions.ts';
 import { checkPdfEncryption, pdfEncryptionError } from './pdf-encryption.ts';
-import { epubFindRootFile, epubParseOpf } from './epub-structure.ts';
+import {
+  decodeEpubXml, epubChapterText, epubDirectory, epubFindRootFile, epubHeader, epubPages, epubParseOpf,
+  epubReference, normalizeEpubPath,
+} from './epub-structure.ts';
 import { resolveFile, sanitizeId } from './document-processing.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { DocsService } from '../api.ts';
@@ -51,39 +54,26 @@ async function openDocumentZip(bytes: Uint8Array) {
 
 async function extractEpub(bytes: Uint8Array): Promise<string[]> {
   const zip = await openDocumentZip(bytes);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const directory = epubDirectory(zip.entries);
   let remaining = MAX_DOCUMENT_BYTES;
   const read = async (name: string) => {
-    const entry = zip.find(name);
-    if (!entry) return null;
+    const entry = directory.required(name);
     if (entry.size > MAX_DOCUMENT_XML_BYTES || entry.size > remaining) {
       throw new Error('EPUB 正文超过移动端解析上限');
     }
     remaining -= entry.size;
-    return decoder.decode(await zip.readEntry(entry));
+    return decodeEpubXml(await zip.readEntry(entry));
   };
-  const container = await read('META-INF/container.xml');
-  if (!container) throw new Error('EPUB 缺少 container.xml');
-  const opfPath = epubFindRootFile(container);
-  const opf = await read(opfPath);
-  if (!opf) throw new Error('EPUB 缺少内容清单');
-  const { metadata, spineHrefs } = epubParseOpf(opf);
+  const encryption = directory.find('META-INF/encryption.xml');
+  if (encryption) directory.markEncrypted(await read('META-INF/encryption.xml'));
+  const opfPath = normalizeEpubPath(epubFindRootFile(await read('META-INF/container.xml')));
+  const { metadata, spineHrefs } = epubParseOpf(await read(opfPath), 10_000);
   const pages: string[] = [];
-  const title = metadata.get('title');
-  const creator = metadata.get('creator');
-  const header = [title ? `# ${title}` : '', creator ? `作者: ${creator}` : ''].filter(Boolean).join('\n\n');
-  if (header) pages.push(header);
   for (const href of spineHrefs) {
-    let decoded = href;
-    try { decoded = decodeURIComponent(href); } catch { decoded = href; }
-    const path = decoded.startsWith('/')
-      ? posix.normalize(decoded).slice(1)
-      : posix.join(posix.dirname(opfPath), decoded);
-    const xml = await read(path);
-    const plainText = xml && htmlToText(xml).trim();
+    const plainText = epubChapterText(await read(epubReference(href, opfPath)));
     if (plainText) pages.push(plainText);
   }
-  return pages;
+  return epubPages(epubHeader(metadata), pages);
 }
 
 async function extractText(fileName: string, bytes: Uint8Array): Promise<string> {

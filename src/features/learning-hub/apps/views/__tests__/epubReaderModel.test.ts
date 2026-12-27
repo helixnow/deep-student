@@ -232,3 +232,84 @@ describe('epubReaderModel', () => {
     expect(resolveEpubNavigation(book, 0, 'https://example.com')).toBeNull();
   });
 });
+
+describe('EPUB spine integrity', () => {
+  const chapter = 'OPS/text/chapter-2.xhtml';
+  const fixture = async () => JSZip.loadAsync(await createMinimalEpub(), { base64: true });
+
+  function protect(zip: JSZip, uri: string) {
+    zip.file('META-INF/encryption.xml', `<encryption xmlns:e="http://www.w3.org/2001/04/xmlenc#">
+      <e:EncryptedData><e:CipherData><e:CipherReference URI="${uri}"/></e:CipherData></e:EncryptedData>
+    </encryption>`);
+  }
+
+  it('rejects protected text before opening even when the chapter bytes look readable', async () => {
+    const zip = await fixture();
+    protect(zip, './ops/sub/../text/chapter-%32.xhtml#part');
+    await expect(loadEpubBook(await zip.generateAsync({ type: 'base64' }))).rejects.toThrow(/encrypted/);
+  });
+
+  it('allows obfuscated fonts and decodes individual UTF-16 chapters in rendering and search', async () => {
+    const zip = await fixture();
+    zip.file('OPS/fonts/face.otf', Uint8Array.of(0, 254, 13));
+    protect(zip, 'OPS/fonts/face.otf');
+    zip.file(chapter, new Uint8Array(Buffer.from('\uFEFF<html><body><p>向量空间</p></body></html>', 'utf16le').swap16()));
+    const book = await loadEpubBook(await zip.generateAsync({ type: 'base64', compression: 'DEFLATE', streamFiles: true }));
+    expect((await renderEpubChapter(book, 1, { theme: 'light', fontScale: 1 })).srcDoc).toContain('向量空间');
+    expect(await searchEpubBook(book, '向量')).toMatchObject([{ chapterIndex: 1 }]);
+  });
+
+  it.each([true, false])('rejects missing chapters at load with navigation=%s', async withNavigation => {
+    const zip = await fixture();
+    zip.remove(chapter);
+    if (!withNavigation) zip.remove('OPS/nav.xhtml');
+    await expect(loadEpubBook(await zip.generateAsync({ type: 'base64' }))).rejects.toThrow(/entry is missing/);
+  });
+
+  it('does not drop an unresolved manifest reference between valid chapters', async () => {
+    const zip = await fixture();
+    const opf = await zip.file('OPS/package.opf')!.async('string');
+    zip.file('OPS/package.opf', opf.replace('<spine>', '<spine><itemref idref="absent"/>'));
+    await expect(loadEpubBook(await zip.generateAsync({ type: 'base64' }))).rejects.toThrow(/manifest entry is missing/);
+  });
+
+  it('rejects a single changed byte before corrupt text can be displayed or searched', async () => {
+    const data = Buffer.from(await createMinimalEpub(), 'base64');
+    data[data.indexOf('More searchable text.')] = 0x58;
+    await expect(loadEpubBook(data.toString('base64'))).rejects.toThrow(/Corrupt EPUB/);
+  });
+
+  it.each(['STORE', 'DEFLATE'] as const)('verifies zero central CRC values for %s entries', async compression => {
+    const zip = await fixture();
+    const bytes = Buffer.from(await zip.generateAsync({ type: 'uint8array', compression }));
+    const central = bytes.lastIndexOf(chapter) - 46;
+    bytes.writeUInt32LE(0, central + 16);
+    await expect(loadEpubBook(bytes.toString('base64'))).rejects.toThrow(/Corrupt EPUB/);
+  });
+
+  it('stops a compressed chapter growing beyond its declared size', async () => {
+    const zip = await fixture();
+    zip.file(chapter, '<p>' + 'body'.repeat(16_384) + '</p>');
+    const bytes = Buffer.from(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+    const central = bytes.lastIndexOf(chapter) - 46;
+    bytes.writeUInt32LE(64, central + 24);
+    await expect(loadEpubBook(bytes.toString('base64'))).rejects.toThrow(/Corrupt EPUB/);
+  });
+
+  it.each(['', 'binary', '<p>\0bad text</p>'])('rejects invalid chapter content (%s)', async content => {
+    const zip = await fixture();
+    zip.file(chapter, content);
+    await expect(loadEpubBook(await zip.generateAsync({ type: 'base64' }))).rejects.toThrow(/Invalid EPUB chapter/);
+  });
+});
+
+it('checks linked resources only when needed and keeps image-only chapters readable', async () => {
+  const zip = await JSZip.loadAsync(await createMinimalEpub(), { base64: true });
+  zip.file('OPS/text/plate.png', Uint8Array.of(137, 80, 78, 71));
+  zip.file('OPS/text/chapter-2.xhtml', '<html><body><img src="plate.png"></body></html>');
+  const bytes = Buffer.from(await zip.generateAsync({ type: 'uint8array' }));
+  const central = bytes.lastIndexOf('OPS/text/plate.png') - 46;
+  bytes.writeUInt32LE(0, central + 16);
+  const book = await loadEpubBook(bytes.toString('base64'));
+  await expect(renderEpubChapter(book, 1, { theme: 'light', fontScale: 1 })).rejects.toThrow(/Corrupt EPUB/);
+});

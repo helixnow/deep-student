@@ -198,6 +198,8 @@ export interface ProtocolRequestInfo {
   method: string;
   headers: Record<string, string>;
   body?: Uint8Array;
+  /** Aborted on disconnect, cancellation or Host shutdown. */
+  readonly signal?: AbortSignal;
 }
 
 /** @stable */
