@@ -867,6 +867,7 @@
     "opening": "Opening…",
     "settings": {
       "label": "Needed from you",
+      "addressTooLong": "The address must be {{max}} characters or fewer.",
       "icsHintTitle": "Where do I find the .ics address?",
       "secretSaved": "Saved (hidden); type a new one to replace it",
       "icsHint": "In your school timetable system or app, look for “Subscribe to calendar”, “Export to calendar” or “iCal” and copy the link starting with https:// (it often ends in .ics). The workshop reads it once when you press Start building to make sure it is a calendar."

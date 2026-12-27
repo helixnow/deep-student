@@ -228,6 +228,15 @@ export const ImmersiveFocusMode: React.FC<{
     showGlobalNotification('info', t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }));
   });
   const confirmingStop = !!pending;
+  const stopButton = useRef<HTMLButtonElement>(null);
+  const wasConfirmingStop = useRef(false);
+  React.useLayoutEffect(() => {
+    // 确认区卸载后只补回丢失的焦点，不打断用户操作音量等常驻控件。
+    if (wasConfirmingStop.current && !confirmingStop && mode === 'work' && document.activeElement === document.body) {
+      stopButton.current?.focus({ preventScroll: true });
+    }
+    wasConfirmingStop.current = confirmingStop;
+  }, [confirmingStop, mode]);
 
   // Android 系统返回键 = 退出沉浸模式（与 ESC 同语义；桌面端无 Android 桥接，零影响）
   const onCloseRef = useRef(onClose);
@@ -454,7 +463,7 @@ export const ImmersiveFocusMode: React.FC<{
       aria-label={t('pomodoro.controls.immersive')}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -641,6 +650,7 @@ export const ImmersiveFocusMode: React.FC<{
                 {mode !== 'idle' && (
                   <DsButton variant="ghost"
                     type="button"
+                    ref={stopButton}
                     data-testid="immersive-pomodoro-stop-btn"
                     onClick={() => begin()}
                     className="inline-flex h-11 lg:h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
