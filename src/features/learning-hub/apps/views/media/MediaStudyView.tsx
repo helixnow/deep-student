@@ -5,8 +5,8 @@
  * FileContentView 的音视频分支里，学习资源页标签、聊天右侧面板、工作台 file
  * 窗共用。
  *
- * 布局：容器宽 ≥ SIDE_LAYOUT_MIN_WIDTH 时字幕面板在右侧；否则（手机 / 窄面板）
- * 在播放器下方。顶部一条工具栏放转写入口与字幕操作。
+ * 宽容器将字幕置于播放器右侧，低矮的音频预览在两栏都够宽时平分空间。
+ * 其余窄面板将字幕置于播放器下方。
  *
  * 音视频子应用（学习页）经 MediaStudyCompanionContext 注入讲义 / 问答 / 练习分区：
  * 字幕面板变为「字幕 / 讲义 / 问答 / 练习」分段面板（始终可见），讲义入口移入讲义分区；
@@ -149,7 +149,7 @@ import {
 } from './mediaInteropBridge';
 import { resolveCueBranchTintMap, useMediaTintDarkTheme } from './mediaKeyframeExcerpt';
 
-/** 字幕面板放到右侧所需的最小容器宽度（>=900px 确保左侧 16:9 视频不被压出 70% 黑边） */
+/** 常规高度下字幕面板放到右侧所需的最小容器宽度 */
 export const SIDE_LAYOUT_MIN_WIDTH = 900;
 
 /** 「到点暂停作答」偏好（默认只标记不打断） */
@@ -237,21 +237,32 @@ export interface MediaStudyViewProps {
   bilibili?: BilibiliLinkDescriptor | null;
 }
 
-function useContainerWidth(ref: React.RefObject<HTMLElement | null>): number {
-  const [width, setWidth] = useState(0);
+function useMediaLayout(ref: React.RefObject<HTMLElement | null>, preview: MediaStudyViewProps['kind'] | null) {
+  const [layout, setLayout] = useState<'side' | 'bottom' | 'split-audio' | 'split-video' | 'short'>('bottom');
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    setWidth(el.clientWidth);
+    const measure = (width: number, height: number) => {
+      const short = height > 0 && height <= 540;
+      if (width >= SIDE_LAYOUT_MIN_WIDTH) setLayout('side');
+      else if (preview === 'audio' && short) {
+        // Reserve at least 360px per column for the transport and transcript actions.
+        setLayout(width >= 720 ? 'split-audio' : 'short');
+      } else if (preview === 'video' && short) {
+        // The full controls need 544px when both timecodes include hours, plus 300px for the transcript.
+        setLayout(width >= 544 + 300 ? 'split-video' : 'short');
+      } else setLayout('bottom');
+    };
+    measure(el.clientWidth, el.clientHeight);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
-      const next = entries[0]?.contentRect.width;
-      if (typeof next === 'number') setWidth(next);
+      const rect = entries[0]?.contentRect;
+      if (rect) measure(rect.width, rect.height);
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [ref]);
-  return width;
+  }, [ref, preview]);
+  return layout;
 }
 
 export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
@@ -303,10 +314,11 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     shellRoot?.dispatchEvent(new CustomEvent('file-preview-shell-action', { detail: { action } }));
   }, []);
   const handleRef = useRef<MediaPlayerHandle | null>(null);
-  const containerWidth = useContainerWidth(rootRef);
-  const sideLayout = containerWidth >= SIDE_LAYOUT_MIN_WIDTH;
   const isVideo = kind === 'video';
+  const companion = useMediaStudyCompanion();
   const isLink = bilibili !== null;
+  const layout = useMediaLayout(rootRef, companion || isLink ? null : kind);
+  const sideLayout = layout !== 'bottom' && layout !== 'short';
   const androidEmbed = usesAndroidSaf();
   /** 链接条目直接播放出错后退回 B 站外链播放器（换条目时重置） */
   const [linkEmbed, setLinkEmbed] = useState(androidEmbed);
@@ -324,7 +336,6 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   const playerSrc = normalizeWebUiMediaUrl(isLink ? (bilibiliQuality.streamUrl ?? src) : src);
   /** 讲义 / 伴随分区按此取帧：外链播放器没有可抽帧的画面 */
   const contentKind = embedPlayback ? 'audio' : kind;
-  const companion = useMediaStudyCompanion();
 
   // ---------------------------------------------------------------- 转写
   const transcriptState = useMediaTranscript({
@@ -1348,7 +1359,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       handleRef={handleRef}
       onStatusChange={handleStatusChange}
       onManualSeek={handleManualSeek}
-      compact={panelOpen && !sideLayout}
+      compact={panelOpen && layout !== 'side'}
       scrubberMarkers={scrubberMarkers}
       scrubberHighlights={scrubberHighlights}
     />
@@ -1841,16 +1852,17 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         <div
           className={cn(
             'relative min-h-0 min-w-0',
+            // Keep a 44px target above the 146px touch controls without moving the scrubber.
+            isVideo && (layout === 'split-video' || layout === 'short')
+              && '[@media(pointer:coarse)]:[&_.media-video-center-play]:!bottom-[max(0px,calc(336px-100%))]',
             !panelOpen || sideLayout
               ? 'flex-1'
-              : companion
-                ? isVideo
+              : isVideo
+                ? companion
                   // 手机学习页：播放器固定在上方，16:9 且不超过 42% 视口高
                   ? 'aspect-video max-h-[42svh] w-full shrink-0'
-                  : 'shrink-0'
-                : isVideo
-                  ? 'h-[45%] min-h-[200px] shrink-0'
-                  : 'h-[300px] shrink-0',
+                  : 'h-[45%] min-h-[200px] shrink-0'
+                : cn('shrink-0', !companion && layout === 'bottom' && 'h-[300px]'),
           )}
         >
           {isLink && !embedPlayback && (bilibiliQuality.error || linkFailure) && <div className="absolute inset-x-0 top-0 z-10 flex flex-wrap items-center gap-2 bg-black/80 px-3 py-2 text-xs text-white" role="alert" data-bilibili-stream-error="">
@@ -2046,7 +2058,16 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             onRetry={() => void handleRetry()}
             retrying={starting}
             layout={sideLayout ? 'side' : 'bottom'}
-            className={sideLayout ? 'w-[clamp(300px,33%,400px)] shrink-0' : 'min-h-0 min-w-0 flex-1 overflow-x-hidden'}
+            className={cn(
+              layout === 'split-audio' ? 'w-1/2 shrink-0'
+                : sideLayout ? 'w-[clamp(300px,33%,400px)] shrink-0'
+                  : 'min-h-0 min-w-0 flex-1 overflow-x-hidden',
+              (layout === 'split-audio' || layout === 'short') && '!min-h-[18rem]',
+              layout === 'split-video' && [
+                'overflow-y-auto [&>.transcript-results]:min-h-20',
+                '[&>[role=toolbar]]:gap-x-1 [&>[role=toolbar]]:px-2 [&>[role=toolbar]>button]:!px-1',
+              ],
+            )}
             onQuoteSelection={handleQuoteSelection}
             onMakeCardsFromSelection={handleCardsFromSelection}
             onTranslateSelection={handleTranslateSelection}

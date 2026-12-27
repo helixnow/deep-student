@@ -34,7 +34,9 @@ vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
   convertFileSrc: (path: string, protocol: string) => `${protocol}://localhost/${path}`,
 }));
-vi.mock('../AudioPlayer', () => ({ AudioPlayer: () => <div data-testid="audio-player" /> }));
+vi.mock('../AudioPlayer', () => ({
+  AudioPlayer: ({ compact }: { compact: boolean }) => <div data-testid="audio-player" data-compact={compact} />,
+}));
 vi.mock('../useMediaTranscript', () => ({
   useMediaTranscript: () => ({
     transcript: transcriptState.transcript,
@@ -76,17 +78,19 @@ import {
 } from '../mediaStudyCompanion';
 
 let observedWidth = 0;
+let observedHeight = 0;
 class FakeResizeObserver {
   constructor(private cb: ResizeObserverCallback) {}
   observe() {
-    this.cb([{ contentRect: { width: observedWidth } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+    this.cb([{ contentRect: { width: observedWidth, height: observedHeight } } as ResizeObserverEntry], this as unknown as ResizeObserver);
   }
   disconnect() {}
   unobserve() {}
 }
 
-function renderView(options: { width: number; companion?: Partial<MediaStudyCompanionValue> | null; kind?: 'audio' | 'video' }) {
+function renderView(options: { width: number; height?: number; companion?: Partial<MediaStudyCompanionValue> | null; kind?: 'audio' | 'video' }) {
   observedWidth = options.width;
+  observedHeight = options.height ?? 0;
   const onTab = vi.fn();
   const handoutRender = vi.fn(() => <div data-testid="handout-content" />);
   const companion: MediaStudyCompanionValue | null = options.companion === null ? null : {
@@ -129,8 +133,61 @@ describe('MediaStudyView companion panel', () => {
     expect(screen.getByRole('button', { name: 'learningHub:mediaTranscript.hidePanel' })).toBeTruthy();
   });
 
-  it('phone width: tabs under a pinned 16:9 video, transcript default, panel cannot be hidden', () => {
-    renderView({ width: 400 });
+  it.each([
+    { width: 844, height: 390, kind: 'audio', split: true },
+    { width: 720, height: 390, kind: 'audio', split: true },
+    { width: 680, height: 390, kind: 'audio', split: false },
+    { width: 844, height: 900, kind: 'audio', split: false },
+    { width: 844, height: 390, kind: 'video', split: true },
+    { width: 844, height: 540, kind: 'video', split: true },
+    { width: 843, height: 390, kind: 'video', split: false },
+    { width: 820, height: 390, kind: 'video', split: false },
+    { width: 819, height: 390, kind: 'video', split: false },
+    { width: 844, height: 541, kind: 'video', split: false },
+    { width: 844, height: 0, kind: 'video', split: false },
+  ] as const)('fits the $kind preview and transcript in a $width × $height container', ({ width, height, kind, split }) => {
+    transcriptState.transcript = {
+      status: 'completed', progress: null,
+      segments: [{ idx: 0, startMs: 0, endMs: 900, text: 'First cue', status: 'done' }],
+    };
+    renderView({ width, height, kind, companion: null });
+    const player = screen.getByTestId(kind + '-player');
+    const transcript = screen.getByText('First cue').closest('section');
+    expect(transcript?.parentElement).toHaveClass(split ? 'flex-row' : 'flex-col');
+    if (kind === 'video' && height > 0 && height <= 540) {
+      expect(player.parentElement?.className).toContain('media-video-center-play');
+    } else {
+      expect(player.parentElement?.className).not.toContain('media-video-center-play');
+    }
+    if (split && kind === 'video') {
+      expect(player.parentElement).toHaveClass('flex-1');
+      expect(transcript).toHaveClass('w-[clamp(300px,33%,400px)]', '[&>.transcript-results]:min-h-20');
+      fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaTranscript.selectMode' }));
+      fireEvent.click(screen.getByText('First cue'));
+      expect(screen.getByText('First cue').closest('[role="button"]')).toHaveAttribute('aria-pressed', 'true');
+    }
+    if (!split && kind === 'video' && height === 390) {
+      expect(player.parentElement).toHaveClass('min-h-[200px]');
+      expect(transcript).toHaveClass('!min-h-[18rem]');
+      expect(transcript?.parentElement).toHaveClass('overflow-y-auto');
+    }
+    if (kind === 'audio') {
+      if (split) expect(transcript).toHaveClass('w-1/2');
+      expect(player).toHaveAttribute('data-compact', 'true');
+      if (height === 390) {
+        expect(player.parentElement).not.toHaveClass('h-[300px]');
+        expect(transcript).toHaveClass('!min-h-[18rem]');
+      }
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaTranscript.hidePanel' }));
+    expect(screen.queryByText('First cue')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaTranscript.showPanel' }));
+    expect(screen.getByText('First cue')).toBeInTheDocument();
+    expect(screen.getByTestId(kind + '-player')).toBe(player);
+  });
+
+  it.each([[400, 800], [844, 390]])('keeps companion tabs under a pinned video at %i × %i', (width, height) => {
+    renderView({ width, height });
     const rail = document.querySelector('[data-media-study-companion]');
     expect(rail?.getAttribute('data-media-study-companion')).toBe('bottom');
     expect(screen.getByTestId('video-player').parentElement?.className).toContain('aspect-video');
@@ -209,6 +266,17 @@ describe('MediaStudyView · Bilibili link items', () => {
     kind: 'bilibili', version: 1, bvid: 'BV1xx411c7mD', aid: 1, cid: 2, page: 1, pageCount: 1,
     title: '线代', part: '', owner: null, cover: null, durationMs: 60_000, url: 'https://www.bilibili.com/video/BV1xx411c7mD',
   };
+
+  it('keeps the full width for linked video controls in short containers', () => {
+    observedWidth = 844;
+    observedHeight = 390;
+    transcriptState.transcript = {
+      status: 'completed', progress: null,
+      segments: [{ idx: 0, startMs: 0, endMs: 900, text: 'Linked cue', status: 'done' }],
+    };
+    render(<MediaStudyView kind="video" src="" bilibili={LINK as never} resourceId="file_link" fileName="sample" onError={vi.fn()} />);
+    expect(screen.getByText('Linked cue').closest('section')?.parentElement).toHaveClass('flex-col');
+  });
 
   it('keeps the app player on error and offers explicit retry or external player', () => {
     observedWidth = 1200;
