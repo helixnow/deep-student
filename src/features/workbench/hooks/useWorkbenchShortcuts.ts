@@ -12,6 +12,7 @@
  * - Ctrl+Alt+↑          最大化
  * - Ctrl+Alt+↓          恢复原尺寸（非 floating 时）/ 最小化（floating 时）
  * - Ctrl+Alt+C          居中
+ * - Ctrl+Alt+Z / Ctrl+Alt+Shift+Z  撤销 / 重做窗口布局
  * - Ctrl+Alt+Shift+方向 贴靠到桌面边缘（保持尺寸）
  * - Ctrl+Tab / Ctrl+Shift+Tab  窗口循环切换（按住循环，松开 Ctrl 聚焦）
  * - Ctrl+` / Ctrl+Shift+`      同应用窗口循环（对标 macOS Cmd+`）
@@ -36,11 +37,13 @@ import { useEffect, useRef } from 'react';
 import i18n from 'i18next';
 import { appRegistry } from '../core/appRegistry';
 import { useWindowStore } from '../core/windowStore';
+import { isShellGestureActive } from '../core/shellGestureFlags';
 import {
   computeCenteredFrame,
   computeEdgeMovedFrame,
   isMacShortcutPlatform,
   isShortcutGuardedEvent,
+  resolveShortcutEventTarget,
   matchWorkbenchShortcut,
   useWorkbenchOverlay,
   WORKBENCH_SHORTCUT_FEEDBACK_EVENT,
@@ -59,6 +62,7 @@ import { computeTiledFrame, DEFAULT_TILE_MARGIN } from '../core/tiling';
 import type { DisplayMode, Frame } from '../core/types';
 import {
   closeAppsPanel,
+  isAppsPanelOpen,
   openAppsPanel,
   toggleAppsPanel,
 } from '../components/appsPanelStore';
@@ -292,15 +296,23 @@ const EDGE_BY_ID: Partial<Record<WorkbenchShortcutId, EdgeDirection>> = {
   'move-down': 'down',
 };
 
-/** 平铺态先恢复 floating（restoreFrame 语义），返回恢复后的最新窗口 frame */
-function ensureFloating(windowId: string): Frame | null {
+function replayLayout(e: KeyboardEvent, id: 'undo-layout' | 'redo-layout'): void {
+  const overlay = useWorkbenchOverlay.getState();
+  if (overlay.exposeOpen || overlay.cheatsheetOpen || overlay.switcherOpen || isAppsPanelOpen() ||
+      isShellGestureActive() || isPaletteShortcutBlocked(e) || e.getModifierState?.('AltGraph')) return;
+  const target = resolveShortcutEventTarget(e);
+  const element = target instanceof Element ? target : document.activeElement;
+  if (element === document.body) {
+    if (!document.querySelector('[data-wb-desktop]')) return;
+  } else if (!element?.closest('[data-wb-desktop]') ||
+      element.closest('[role="searchbox"], [role="combobox"], [role="menu"], [aria-modal="true"]')) return;
+
   const store = useWindowStore.getState();
-  const win = store.windows[windowId];
-  if (!win) return null;
-  if (win.displayMode !== 'floating') {
-    store.setDisplayMode(windowId, 'floating');
-  }
-  return useWindowStore.getState().windows[windowId]?.frame ?? null;
+  const changed = id === 'undo-layout' ? store.undoLayout() : store.redoLayout();
+  if (!changed) return;
+  e.preventDefault();
+  e.stopPropagation();
+  dispatchShortcutFeedback({ shortcutId: id });
 }
 
 function runShortcut(id: WorkbenchShortcutId): void {
@@ -396,11 +408,8 @@ function runShortcut(id: WorkbenchShortcutId): void {
   // 贴边移动族（保持尺寸；平铺态先恢复 floating）
   const edge = EDGE_BY_ID[id];
   if (edge) {
-    const current = ensureFloating(focusedId);
-    if (!current) return;
-    const fresh = useWindowStore.getState();
-    const moved = computeEdgeMovedFrame(current, fresh.desktopSize, edge);
-    fresh.moveWindow(focusedId, moved);
+    const moved = computeEdgeMovedFrame(win.restoreFrame ?? win.frame, store.desktopSize, edge);
+    store.commitGesture(focusedId, moved, null, false);
     flashTargetRegion(moved);
     dispatchShortcutFeedback({ shortcutId: id, windowId: focusedId, frame: moved });
     return;
@@ -425,11 +434,8 @@ function runShortcut(id: WorkbenchShortcutId): void {
       dispatchShortcutFeedback({ shortcutId: id, windowId: focusedId });
       return;
     case 'center': {
-      const current = ensureFloating(focusedId);
-      if (!current) return;
-      const fresh = useWindowStore.getState();
-      const centered = computeCenteredFrame(current, fresh.desktopSize);
-      fresh.moveWindow(focusedId, centered);
+      const centered = computeCenteredFrame(win.restoreFrame ?? win.frame, store.desktopSize);
+      store.commitGesture(focusedId, centered, null, false);
       flashTargetRegion(centered);
       dispatchShortcutFeedback({ shortcutId: id, windowId: focusedId, frame: centered });
       return;
@@ -559,6 +565,10 @@ export function useWorkbenchShortcuts(options?: UseWorkbenchShortcutsOptions): v
 
       const def = matchWorkbenchShortcut(e);
       if (!def) return;
+      if (def.id === 'undo-layout' || def.id === 'redo-layout') {
+        replayLayout(e, def.id);
+        return;
+      }
       if (def.id === 'close-window' && !closeEnabledRef.current) return;
       // Let tabbed apps handle Ctrl+W consistently regardless of whether focus
       // is in their editor, tree, or tab strip. Do not reserve close-all.

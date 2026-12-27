@@ -469,7 +469,7 @@ export class WindowPointerEngine {
     // 未武装：纯点击取消，无 commit / 无回位副作用
     if (!g.armed) {
       this.teardown();
-      this.opts.onMoveDismissed?.();
+      (this.opts.onMoveCancelled ?? this.opts.onMoveDismissed)?.();
       return;
     }
     const cb = this.opts.getCallbacks();
@@ -479,7 +479,7 @@ export class WindowPointerEngine {
     if (g.lastZone !== null) cb.onSnapZoneChange(null);
     // A maximized window can have a restore frame of exactly the same size.
     // Cancellation must preserve its mode even when the geometry did not change.
-    if (g.kind === 'move' && this.opts.onMoveCancelled) {
+    if (this.opts.onMoveCancelled) {
       this.opts.onMoveCancelled();
       return;
     }

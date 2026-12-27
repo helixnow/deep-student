@@ -8,13 +8,11 @@
 import { Pause, Play, Plus, Robot } from '@phosphor-icons/react';
 import i18next from 'i18next';
 import type { Command } from '../registry/types';
-import { activateWorkbenchApp } from '@/shared/workbenchHost';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { useAutomationStore } from '@/features/todo/stores/useAutomationStore';
-import { useTodoStore } from '@/features/todo';
 import { isMobilePlatform } from '@/utils/platform';
 import {
   AUTOMATION_REQUEST_CREATE_EVENT,
+  openAutomationsWorkspace,
   requestAutomationCreate,
 } from '@/features/todo/automationCreateRequest';
 
@@ -27,27 +25,6 @@ export const AUTOMATION_EVENTS = {
   /** 请求在自动化工作区打开"新建任务"表单 */
   REQUEST_CREATE: AUTOMATION_REQUEST_CREATE_EVENT,
 } as const;
-
-/** 与 StatusBar / todoActivation 一致的 showAutomations 打开路径（含经典壳与移动端兜底） */
-async function openAutomationsWorkspace(): Promise<boolean> {
-  const handled = await activateWorkbenchApp({
-    typeId: 'todo',
-    instanceKey: '',
-    action: 'showAutomations',
-    fallbackLaunch: {
-      typeId: 'todo',
-      reason: 'api',
-      payload: { todoView: 'automations' },
-    },
-  });
-  if (handled) return true;
-  useTodoStore.getState().setWorkspaceView('automations');
-  if (isMobilePlatform()) {
-    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'todo' });
-    return true;
-  }
-  return false;
-}
 
 /**
  * 后台自动化总开关。

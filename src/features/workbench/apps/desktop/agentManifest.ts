@@ -14,6 +14,7 @@
  *   （新窗由 windowStore 自动打 'opening' 瞬态标记 → O9 入场动画）。
  */
 import { appRegistry } from '../../core/appRegistry';
+import { isDesktopCurrent, readDesktop } from '../../core/desktopRead';
 import { getSortedWindows } from '../../core/windowListCache';
 import {
   clampTilingRatio,
@@ -637,6 +638,7 @@ function executeLaunchApp(typeId: string, resourceId?: string): AgentActionResul
   const windowId = workbenchBus.launch({
     typeId,
     instanceKey: resourceId?.trim() || undefined,
+    background: getAgentControlMode() === 'background',
     reason: 'api',
   });
   if (!windowId) {
@@ -650,17 +652,6 @@ function executeLaunchApp(typeId: string, resourceId?: string): AgentActionResul
   const after = useWindowStore.getState();
   if (!after.windows[windowId]) {
     return actionNoop(`launchApp 已派发但窗口 ${windowId} 未出现在桌面上`);
-  }
-  // ACR 4.0（A8 集成核对，对齐 stageManager handleOpenApp 的 background 焦点策略）：
-  // workbenchBus.launch 会 focus 新窗；background 档下把焦点还给原窗
-  // （新窗保留在桌面，不 minimize），避免 agent 后台开窗抢用户焦点。
-  if (
-    getAgentControlMode() === 'background'
-    && prevFocusedId
-    && prevFocusedId !== windowId
-    && after.windows[prevFocusedId]
-  ) {
-    useWindowStore.getState().focusWindow(prevFocusedId);
   }
   const created = !beforeIds.has(windowId);
   if (!created && prevFocusedId === windowId) {
@@ -1053,6 +1044,7 @@ async function executeOpenSearchResult(
     case 'chat': {
       // Search is read-only and may have run in a previous turn. Verify the
       // persisted session before dispatching navigation, including on retries.
+      const desktop = readDesktop();
       const cancelled = { handled: false, changed: false, code: 'ABORTED', hint: '已取消打开会话' };
       if (signal?.aborted) return cancelled;
       const controller = new AbortController();
@@ -1076,6 +1068,9 @@ async function executeOpenSearchResult(
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
       }
+      if (!isDesktopCurrent(desktop)) return {
+        handled: false, changed: false, code: 'STALE_OBSERVATION', hint: '桌面状态已变化，请重新观察',
+      };
       const windowId = openChatInWorkbenchForAgent(id);
       if (!windowId) {
         return {
@@ -1518,13 +1513,13 @@ export const desktopAgentManifest: AppAgentManifest = {
       targetKinds: ['desktop-app'], targetOptional: true, targetIdPath: 'typeId',
     },
   ],
-  observe() {
-    const state = useWindowStore.getState();
-    const focusedId = focusedTopWindowId();
+  observe({ desktop }) {
+    const state = desktop ?? readDesktop();
+    const focusedId = state.focusStack.at(-1) ?? null;
     const sorted = getSortedWindows(state.windows);
     const visibleWindows = sorted.slice(0, MAX_OBSERVED_WINDOWS);
     const pair = getActiveTilingPair(state.windows);
-    const dockPinned = getDockPinned();
+    const dockPinned = state.dockPinned;
     const launchable = launchableAppTypeIds();
     const presenceEntries = Object.entries(usePresenceStore.getState().byWindow)
       .map(([windowId, presence]) => ({ windowId, status: presence.status }));

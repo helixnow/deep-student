@@ -25,7 +25,13 @@ export function provideWorkbenchModeService(service: WorkbenchModeService): void
 
 export const workbenchMode: WorkbenchModeService = {
   async setEnabled(enabled) {
-    const service = provided ?? await new Promise<WorkbenchModeService>((resolve) => { waiting.push(resolve); });
-    return service.setEnabled(enabled);
+    if (provided) return provided.setEnabled(enabled);
+    return new Promise<boolean>((resolve, reject) => {
+      // Invoke during registration so a later click cannot overtake a queued request.
+      waiting.push(service => {
+        try { resolve(service.setEnabled(enabled)); }
+        catch (error) { reject(error); }
+      });
+    });
   },
 };

@@ -60,6 +60,53 @@ beforeEach(() => resetWorkbenchState());
 afterEach(() => resetWorkbenchState());
 
 describe('窗口管理快捷键', () => {
+  it('only consumes layout undo and redo in the active desktop with matching history', () => {
+    seedThree();
+    const hook = renderHook(() => useWorkbenchShortcuts());
+    const desktop = document.createElement('div');
+    desktop.dataset.wbDesktop = '';
+    document.body.append(desktop);
+    const chord = { code: 'KeyZ', key: 'z', ctrlKey: true, altKey: true };
+    try {
+      expect(keydown(chord, desktop).defaultPrevented).toBe(false);
+      keydown({ key: 'ArrowLeft', ctrlKey: true, altKey: true }, desktop);
+      const tiled = useWindowStore.getState().windows;
+      keydown({ code: 'KeyC', key: 'c', ctrlKey: true, altKey: true }, desktop);
+      const centered = useWindowStore.getState().windows;
+      expect(centered.a.displayMode).toBe('floating');
+      expect(keydown(chord, desktop).defaultPrevented).toBe(true);
+      expect(useWindowStore.getState().windows).toBe(tiled);
+      expect(keydown({ ...chord, shiftKey: true }, desktop).defaultPrevented).toBe(true);
+      expect(useWindowStore.getState().windows).toBe(centered);
+      expect(keydown({ ...chord, shiftKey: true }, desktop).defaultPrevented).toBe(false);
+
+      for (const tag of ['input', 'textarea', 'select']) {
+        const field = document.createElement(tag);
+        desktop.append(field);
+        expect(keydown(chord, field).defaultPrevented).toBe(false);
+      }
+      const editor = document.createElement('div');
+      desktop.append(editor);
+      editor.className = 'cm-editor';
+      expect(keydown(chord, editor).defaultPrevented).toBe(false);
+      editor.className = '';
+      editor.setAttribute('role', 'searchbox');
+      expect(keydown(chord, editor).defaultPrevented).toBe(false);
+      expect(keydown({ ...chord, isComposing: true }, desktop).defaultPrevented).toBe(false);
+      expect(keydown({ ...chord, repeat: true }, desktop).defaultPrevented).toBe(false);
+      expect(keydown({ ...chord, altKey: false }, desktop).defaultPrevented).toBe(false);
+      useWorkbenchOverlay.getState().openExpose();
+      expect(keydown(chord, desktop).defaultPrevented).toBe(false);
+      useWorkbenchOverlay.getState().closeExpose();
+      desktop.remove();
+      expect(keydown(chord).defaultPrevented).toBe(false);
+      expect(useWindowStore.getState().windows).toBe(centered);
+    } finally {
+      desktop.remove();
+      hook.unmount();
+    }
+  });
+
   it('Ctrl+Alt+←/→/↑ 作用于焦点窗口', () => {
     seedThree();
     const hook = renderHook(() => useWorkbenchShortcuts());

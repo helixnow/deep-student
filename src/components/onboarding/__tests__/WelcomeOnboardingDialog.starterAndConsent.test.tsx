@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { addTypedEventListener } from '@/events';
 import zhCommon from '@/locales/zh-CN/common.json';
+import { installWorkbenchHost, uninstallWorkbenchHost } from '@/app/workbench/host-runtime';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   LEGAL_CONSENT_STORAGE_KEY,
@@ -33,12 +34,14 @@ vi.mock('../byok', () => ({
 
 describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
   beforeEach(() => {
+    installWorkbenchHost();
     invokeMock.mockClear();
     localStorage.clear();
     workbenchBus.setEnabled(false);
   });
 
   afterEach(() => {
+    uninstallWorkbenchHost();
     workbenchBus.setEnabled(false);
     vi.restoreAllMocks();
     cleanup();

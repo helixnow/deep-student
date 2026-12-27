@@ -183,7 +183,6 @@ interface PointerSession {
   startX: number;
   startY: number;
   startFrame: Frame;
-  lastFrame: Frame;
   raf: number;
   latestX: number;
   latestY: number;
@@ -228,6 +227,7 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
   minSize,
   getDesktopSize,
   callbacks,
+  onMoveCancelled,
   onDragStateChange,
 }) => {
   const sessionRef = useRef<PointerSession | null>(null);
@@ -252,7 +252,6 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
         startX: e.clientX,
         startY: e.clientY,
         startFrame,
-        lastFrame: startFrame,
         raf: 0,
         latestX: e.clientX,
         latestY: e.clientY,
@@ -269,16 +268,16 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
           // ignore
         }
         sessionRef.current = null;
-        onDragStateChange?.(false);
         const cb = cbRef.current;
         if (commit) {
-          cb.onCommit(session.lastFrame, null);
+          cb.onCommit(computeSessionFrame(session, minSize, getDesktopSize()), null);
         } else {
           // Esc / pointercancel：回原位，不产生位移
           cb.onFrameChange(session.startFrame);
           cb.onSnapZoneChange(null);
-          cb.onCommit(session.startFrame, null);
+          onMoveCancelled?.();
         }
+        onDragStateChange?.(false);
       };
 
       const onMove = (ev: PointerEvent) => {
@@ -290,7 +289,6 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
           session.raf = 0;
           if (sessionRef.current !== session) return;
           const frame = computeSessionFrame(session, minSize, getDesktopSize());
-          session.lastFrame = frame;
           const cb = cbRef.current;
           cb.onFrameChange(frame);
           cb.onSnapZoneChange(null);
@@ -298,6 +296,8 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
       };
       const onUp = (ev: PointerEvent) => {
         if (ev.pointerId !== session.pointerId) return;
+        session.latestX = ev.clientX;
+        session.latestY = ev.clientY;
         finish(true);
       };
       const onCancel = (ev: PointerEvent) => {
@@ -325,7 +325,7 @@ export const useDefaultWindowPointer: WindowShellPointerHook = ({
       sessionRef.current = session;
       onDragStateChange?.(true);
     },
-    [frameRef, minSize, getDesktopSize, onDragStateChange],
+    [frameRef, minSize, getDesktopSize, onDragStateChange, onMoveCancelled],
   );
 
   return {
@@ -358,6 +358,7 @@ export interface WindowShellProps {
 interface ShellGestureSession {
   kind: 'move' | 'resize';
   releaseCursor: () => void;
+  placementIsCurrent: () => boolean;
 }
 
 /** 一次 restore FLIP 的原生表面租约；cleanup 必须只清理自身会话。 */
@@ -626,7 +627,18 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     if (lifecPhase === 'opening' || lifecPhase === 'restoring') {
       el.removeAttribute('data-wb-lifec');
     }
-    gestureRef.current = { kind, releaseCursor };
+    const { windows, spaceId, desktopSize } = useWindowStore.getState();
+    const initial = windows[windowId];
+    gestureRef.current = {
+      kind, releaseCursor,
+      placementIsCurrent() {
+        const state = useWindowStore.getState();
+        const live = state.windows[windowId];
+        return state.spaceId === spaceId && state.desktopSize === desktopSize &&
+          live?.frame === initial.frame && live.displayMode === initial.displayMode &&
+          live.minimized === initial.minimized;
+      },
+    };
     // ANTI-REGRESSION：手势期间只关内容命中。禁止动态切 contain /
     // content-visibility（即使延到 rAF）——会在首个 transform 前强制整棵
     // 重内容子树重新布局/绘制，跨 WebView2 / WKWebView / WebKitGTK 都会起拖卡一下。
@@ -713,6 +725,19 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     markInteraction('armed');
   }, [ensureLayoutFrame, windowId]);
 
+  const finishPendingFocus = useCallback(() => {
+    if (!pendingFocusRef.current || gestureRef.current) return;
+    pendingFocusRef.current = false;
+    dragZRef.current = null;
+    const store = useWindowStore.getState();
+    if (!rootRef.current || !store.windows[windowId]) return;
+    if (store.focusStack.at(-1) !== windowId) {
+      store.focusWindow(windowId);
+      requestAnimationFrame(() => recomputeLifecycles());
+    }
+    bringDomFocusToShell();
+  }, [windowId, bringDomFocusToShell]);
+
   const endShellGesture = useCallback(() => {
     const el = rootRef.current;
     const session = gestureRef.current;
@@ -750,28 +775,11 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     }
     resumeNativeSurface(windowId);
 
-    // 拖拽期间延后的焦点：松手后再写 store（跟手优先）
-    if (pendingFocusRef.current) {
-      pendingFocusRef.current = false;
-      const id = windowId;
-      queueMicrotask(() => {
-        const s = useWindowStore.getState();
-        if (s.focusStack[s.focusStack.length - 1] === id) {
-          dragZRef.current = null;
-          bringDomFocusToShell();
-          return;
-        }
-        s.focusWindow(id);
-        dragZRef.current = null;
-        bringDomFocusToShell();
-        requestAnimationFrame(() => {
-          recomputeLifecycles();
-        });
-      });
-    } else {
-      dragZRef.current = null;
-    }
-  }, [windowId, bringDomFocusToShell, writeLayoutFrame]);
+    // A title-bar click ends without a placement. Drag and resize already
+    // included the focus edit in the single placement command.
+    if (pendingFocusRef.current) queueMicrotask(finishPendingFocus);
+    else dragZRef.current = null;
+  }, [windowId, finishPendingFocus, writeLayoutFrame]);
 
   const settleShellFrame = useCallback((f: Frame) => {
     const el = rootRef.current;
@@ -872,8 +880,8 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
           h: clampedDefaultH,
         };
       ownedRestoreSettleRef.current = true;
-      store.setDisplayMode(windowId, 'floating');
-      if (targetFrame || !current.restoreFrame) store.moveWindow(windowId, to);
+      if (targetFrame || !current.restoreFrame) store.commitGesture(windowId, to, null, false);
+      else store.setDisplayMode(windowId, 'floating');
       runRestoreSettle(from, to);
       queueMicrotask(() => {
         ownedRestoreSettleRef.current = false;
@@ -1008,18 +1016,37 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     [windowId, def, minSize.w, minSize.h, cancelRestoreSettle, settleShellFrame],
   );
 
-  const handleMoveCancelled = useCallback(() => {
-    tearOutActiveRef.current = false;
+  // Cancellation and a drop back into the original zone both discard the
+  // preview. Re-read the live placement in case another command won the race.
+  const restoreCommittedFrame = useCallback((from?: Frame) => {
     const store = useWindowStore.getState();
     const current = store.windows[windowId];
     const el = rootRef.current;
-    if (el && current) {
-      el.classList.toggle('wb-window-maximized', current.displayMode === 'maximized');
-      el.classList.toggle('wb-window-tiled', current.displayMode.startsWith('tiled-'));
-      el.setAttribute('data-display-mode', current.displayMode);
-    }
+    if (!el || !current) return;
+    const mode = current.displayMode;
+    el.classList.toggle('wb-window-maximized', mode === 'maximized');
+    el.classList.toggle('wb-window-tiled', mode.startsWith('tiled-'));
+    el.setAttribute('data-display-mode', mode);
+    el.style.zIndex = String(current.zIndex);
+    const peer = getTiledPeerWindow(store.windows, windowId);
+    const target = computeTiledFrame(mode, {
+      desktopSize: store.desktopSize,
+      margin: mode === 'maximized' ? 0 : tileMargin,
+      ratio: getTilingRatioForWindow(store.windows, store.tilingRatios, windowId),
+      minSize,
+      peerMinSize: peer ? (appRegistry.get(peer.typeId)?.minSize ?? FALLBACK_MIN_SIZE) : undefined,
+    }) ?? current.frame;
+    if (from) runRestoreSettle(from, target);
+    else settleShellFrame(target);
+  }, [windowId, tileMargin, minSize, runRestoreSettle, settleShellFrame]);
+
+  const handleMoveCancelled = useCallback(() => {
+    tearOutActiveRef.current = false;
+    pendingFocusRef.current = false;
+    dragZRef.current = null;
+    restoreCommittedFrame();
     onSnapZoneChange?.(windowId, null);
-  }, [windowId, onSnapZoneChange]);
+  }, [windowId, onSnapZoneChange, restoreCommittedFrame]);
 
   const handleDragStateChange = useCallback(
     (dragging: boolean) => {
@@ -1091,7 +1118,11 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
   const handleCommit = useCallback(
     (f: Frame, zone: SnapZone) => {
       const store = useWindowStore.getState();
-      if (!store.windows[windowId]) return;
+      const current = store.windows[windowId];
+      if (!current || gestureRef.current?.placementIsCurrent() === false) {
+        handleMoveCancelled();
+        return;
+      }
       // 先取整落 DOM，再写 store——避免亚像素跟手 → 整数 commit 的可见跳动被感知成「放下」
       const final = {
         x: Math.round(f.x),
@@ -1101,49 +1132,14 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
       };
       settleShellFrame(final);
       const zoneMode = zoneToDisplayMode(zone);
-      if (zoneMode) {
-        const curWin = store.windows[windowId];
-        if (curWin.displayMode === zoneMode) {
-          // tear-out 后又放回原吸附区：store.setDisplayMode 会因同模式短路，
-          // 必须手动把 DOM 与圆角类还原到受管目标位，避免窗口卡在撕出的浮动尺寸上。
-          const el = rootRef.current;
-          if (el) {
-            el.classList.toggle('wb-window-maximized', zoneMode === 'maximized');
-            el.classList.toggle('wb-window-tiled', zoneMode.startsWith('tiled-'));
-            el.setAttribute('data-display-mode', zoneMode);
-          }
-          const isLeftRight = zoneMode === 'tiled-left' || zoneMode === 'tiled-right';
-          const commitPeer = isLeftRight
-            ? getTiledPeerWindow(store.windows, windowId)
-            : undefined;
-          const commitPeerMinSize = commitPeer
-            ? (appRegistry.get(commitPeer.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
-            : undefined;
-          const tiledTarget = computeTiledFrame(zoneMode, {
-            desktopSize: store.desktopSize,
-            margin: zoneMode === 'maximized' ? 0 : tileMargin,
-            ratio: isLeftRight
-              ? getTilingRatioForWindow(store.windows, store.tilingRatios, windowId)
-              : undefined,
-            minSize,
-            peerMinSize: commitPeerMinSize,
-          });
-          if (tiledTarget) {
-            runRestoreSettle(final, tiledTarget);
-          }
-        } else {
-          store.setDisplayMode(windowId, zoneMode, { revealPair: true });
-        }
-      } else if (typeof store.commitFloatingFrame === 'function') {
-        // tear-out / 从平铺拖走：松手才写 floating + frame（合并单次 set，
-        // 避免全部 selector 在 commit 瞬间跑两遍）
-        store.commitFloatingFrame(windowId, final);
-      } else {
-        if (store.windows[windowId].displayMode !== 'floating') {
-          store.setDisplayMode(windowId, 'floating');
-        }
-        store.moveWindow(windowId, final);
-      }
+      const focus = pendingFocusRef.current;
+      pendingFocusRef.current = false;
+      dragZRef.current = null;
+      store.commitGesture(windowId, final, zoneMode, focus);
+      if (focus) queueMicrotask(() => {
+        if (useWindowStore.getState().focusStack.at(-1) === windowId) bringDomFocusToShell();
+      });
+      if (zoneMode === current.displayMode) restoreCommittedFrame(final);
       tearOutActiveRef.current = false;
       onSnapZoneChange?.(windowId, null);
       // 松手后先落位绘制，遮挡重算延后一帧，避免「放下」卡顿
@@ -1151,7 +1147,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
         recomputeLifecycles();
       });
     },
-    [windowId, tileMargin, minSize, onSnapZoneChange, settleShellFrame, runRestoreSettle],
+    [windowId, onSnapZoneChange, settleShellFrame, handleMoveCancelled, restoreCommittedFrame, bringDomFocusToShell],
   );
 
   const callbacks: WindowPointerCallbacks = {
@@ -1209,25 +1205,14 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     }
 
     pendingFocusRef.current = true;
-    queueMicrotask(() => {
-      if (!pendingFocusRef.current) return;
-      // 标题栏拖拽已在同一次 pointerdown 里抬升壳层 → 延后到 endShellGesture
-      if (gestureRef.current) return;
-      pendingFocusRef.current = false;
-      const s = useWindowStore.getState();
-      if (s.focusStack[s.focusStack.length - 1] === windowId) {
-        dragZRef.current = null;
-        bringDomFocusToShell();
-        return;
-      }
-      s.focusWindow(windowId);
-      dragZRef.current = null;
-      bringDomFocusToShell();
-      requestAnimationFrame(() => {
-        recomputeLifecycles();
-      });
-    });
-  }, [windowId, bringDomFocusToShell]);
+    // Browsers can flush microtasks between the capture callback and the
+    // native title-bar / resize listener. Let that listener claim the gesture.
+    if (e.target instanceof Element && e.target.closest('[data-wb-titlebar], [data-wb-resize]')) {
+      requestAnimationFrame(finishPendingFocus);
+    } else {
+      queueMicrotask(finishPendingFocus);
+    }
+  }, [windowId, bringDomFocusToShell, finishPendingFocus]);
 
   /** Tab / 程序化 focus 进入非顶层窗口时同步提升 store，但保留子控件焦点。 */
   const handleFocusCapture = useCallback(() => {

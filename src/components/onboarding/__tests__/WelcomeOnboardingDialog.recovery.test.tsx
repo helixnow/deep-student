@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { addAppEventListener, addTypedEventListener, APP_EVENTS } from '@/events';
+import { installWorkbenchHost, uninstallWorkbenchHost } from '@/app/workbench/host-runtime';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   resetWelcomeOnboardingRuntimeState,
@@ -37,6 +38,7 @@ function observeStarter() {
 
 describe('welcome check with the shell props', () => {
   beforeEach(() => {
+    installWorkbenchHost();
     localStorage.clear();
     resetWelcomeOnboardingRuntimeState();
     invoke.mockReset().mockImplementation(async (command) =>
@@ -45,6 +47,7 @@ describe('welcome check with the shell props', () => {
   });
 
   afterEach(() => {
+    uninstallWorkbenchHost();
     cleanup();
     vi.restoreAllMocks();
     resetWelcomeOnboardingRuntimeState();

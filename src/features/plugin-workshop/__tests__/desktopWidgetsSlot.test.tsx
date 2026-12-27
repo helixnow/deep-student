@@ -15,8 +15,8 @@ vi.mock('@/features/workbench/core/snapshot', () => ({
   saveSnapshot: () => {},
 }));
 vi.mock('@/features/workbench/core/spaceSnapshots', () => ({
-  bootInitialSpaceWorkbench: async () => ({ snapshot: null }),
-  getSpaceSwitchGeneration: () => 0,
+  bootInitialSpaceWorkbench: async () => ({ snapshot: null, isCurrent: () => true, complete: () => true }),
+  beginSessionRestore: () => null,
   handleStudySpaceChanged: async () => {},
   installSpaceSnapshotMirror: () => () => {},
 }));

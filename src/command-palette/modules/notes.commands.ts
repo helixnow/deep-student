@@ -35,7 +35,6 @@ import { openOrCreateDailyNoteWithMeta } from '@/shared/notes';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { dispatchTypedEvent } from '@/events/registry';
 import { COMMAND_EVENTS, type CommandEventName } from '../hooks/useCommandEvents';
-import { openFileFromPalette } from '../hooks/useResourceSearch';
 import type { Command, CommandView, DependencyResolver } from '../registry/types';
 
 export const NOTES_WORKSPACE_COMMAND_EVENT = 'notes:workspace-command' as const;
@@ -194,8 +193,11 @@ async function executeOpenDailyNoteCommand(deps: DependencyResolver): Promise<vo
 
   try {
     const { node } = await openOrCreateDailyNoteWithMeta();
+    if (deps.signal?.aborted || deps.getCurrentView() !== view) return;
     const useWorkbench = view === 'workbench' || isWorkbenchHostEnabled();
     if (useWorkbench && launchWorkbenchNote(node.id, node.name)) return;
+    const { openFileFromPalette } = await import('../hooks/useResourceSearch');
+    if (deps.signal?.aborted || deps.getCurrentView() !== view) return;
     await openFileFromPalette(deps, node);
   } catch (error) {
     const hasRawMessage = !(error instanceof Error && !error.message.trim());

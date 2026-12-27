@@ -22,7 +22,7 @@ import { useTranslation } from 'react-i18next';
 import '../styles/workbench.css';
 import '../styles/workbench-drag-pause.css';
 import '../styles/a11y-cursor.css';
-import '../apps/registerAll';
+import { registerDesktopAgentTarget } from '../apps/desktop/register';
 import { DEFAULT_DOCK_PINNED } from '../apps/registerAll';
 import {
   STUDY_SPACE_CHANGED_EVENT,
@@ -41,7 +41,7 @@ import {
 } from '../core/snapshot';
 import {
   bootInitialSpaceWorkbench,
-  getSpaceSwitchGeneration,
+  beginSessionRestore,
   handleStudySpaceChanged,
   installSpaceSnapshotMirror,
 } from '../core/spaceSnapshots';
@@ -299,6 +299,7 @@ export const WorkbenchDesktop: React.FC = () => {
     if (!workbenchBus.isEnabled()) {
       workbenchBus.setEnabled(true);
     }
+    return registerDesktopAgentTarget();
   }, []);
   /** 全桌面根：Windows 合成器自愈需要覆盖完整客户区。 */
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -581,8 +582,6 @@ export const WorkbenchDesktop: React.FC = () => {
   useEffect(() => {
     let disposed = false;
     let bootReady = false;
-    const bootGeneration = getSpaceSwitchGeneration();
-    const bootCancelled = () => disposed || bootGeneration !== getSpaceSwitchGeneration();
     const stopScheduler = startScheduler();
     const disposeProjections = registerSystemProjections();
     const disposeSpaceMirror = installSpaceSnapshotMirror();
@@ -619,7 +618,11 @@ export const WorkbenchDesktop: React.FC = () => {
       // 默认冷启动不恢复旧布局；但同一浏览器标签页内刷新（sessionStorage 仍存活）时保留用户当前桌面窗口。
       // 若上一次刷新在窗口恢复期间发生卡死/中断（SESSION_HYDRATING_STORAGE_KEY 仍残留），
       // 跳过自动恢复并降级为「恢复上次桌面」CTA，避免刷新陷入重型 PDF 死循环。
-      const restoreSessionVal = await readSetting(SETTING_KEYS.restoreSession);
+      const [bootResult, restoreSessionVal] = await Promise.all([
+        bootInitialSpaceWorkbench(), readSetting(SETTING_KEYS.restoreSession),
+      ]);
+      const bootCancelled = () => disposed || !bootResult.isCurrent();
+      if (bootCancelled()) return;
       const isSameTabReload = (() => {
         try {
           return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(SESSION_ACTIVE_STORAGE_KEY) === '1';
@@ -646,11 +649,6 @@ export const WorkbenchDesktop: React.FC = () => {
           String(restoreSessionVal ?? '') === 'true'
           || (String(restoreSessionVal ?? '') !== 'false' && isSameTabReload)
         );
-      if (bootCancelled()) return;
-
-      // Read before any default Dock write can schedule an empty snapshot save.
-      const bootResult = await bootInitialSpaceWorkbench();
-      if (bootCancelled()) return;
       let clearHydratingGuardTimer: number | null = null;
       if (shouldRestoreSession) {
         const snapshot = bootResult.snapshot;
@@ -676,15 +674,16 @@ export const WorkbenchDesktop: React.FC = () => {
           useWindowStore.getState().hydrate(windows, snapshot.tilingRatios, {
             preserveExisting: true,
           });
+          if (bootCancelled()) return;
           setDockPinned(
             snapshot.dockPinned.length > 0 ? snapshot.dockPinned : [...DEFAULT_DOCK_PINNED],
           );
-        } else if (getDockPinned().length === 0) {
-          setDockPinned([...DEFAULT_DOCK_PINNED]);
         }
-      } else if (getDockPinned().length === 0) {
+      }
+      if ((!shouldRestoreSession || !bootResult.snapshot) && (bootResult.replacing || getDockPinned().length === 0)) {
         setDockPinned([...DEFAULT_DOCK_PINNED]);
       }
+      if (bootCancelled() || !bootResult.complete()) return;
       bootReady = true;
       setHydrated(true);
       // 快照恢复完成后补投运行中的长活实例（番茄钟等）
@@ -721,17 +720,21 @@ export const WorkbenchDesktop: React.FC = () => {
   const restoreLastSession = useCallback(() => {
     const snapshot = restorableSnapshot;
     if (!snapshot) return;
+    const restore = beginSessionRestore();
+    if (!restore) return;
     setRestorableSnapshot(null);
-    const generation = getSpaceSwitchGeneration();
     void (async () => {
       const prunedWindows = await pruneSnapshotWindows(snapshot.windows);
-      if (!rootRef.current || generation !== getSpaceSwitchGeneration()) return;
+      if (!rootRef.current || !restore.isCurrent()) return;
       const windows = sanitizeHydratedWindowsForReload(prunedWindows);
       setPendingRestoreDesktopSize(snapshot.desktopSize ?? null);
       useWindowStore.getState().hydrate(windows, snapshot.tilingRatios, {
         preserveExisting: true,
       });
+      if (!rootRef.current || !restore.isCurrent()) return;
       if (snapshot.dockPinned.length > 0) setDockPinned(snapshot.dockPinned);
+      if (!rootRef.current || !restore.complete()) return;
+      saveSnapshot('layout');
       resyncProjections();
     })();
   }, [restorableSnapshot]);

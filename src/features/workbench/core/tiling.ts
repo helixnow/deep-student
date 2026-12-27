@@ -71,43 +71,44 @@ export interface ActiveTilingPair {
   key: string;
 }
 
-// 按 windows 引用的单槽缓存（模式同 windowListCache）：每个 WindowShell 都经
-// getTilingRatioForWindow 订阅本函数，每次 store.set 对每窗跑一遍全量遍历
-// 会放大成 O(N²)；同一引用只算一次即回到 O(N)。store 从不原地改 windows，
-// 引用相等 ⇒ 内容相等。
-let pairCacheInput:
-  | Record<string, WorkbenchWindow>
-  | readonly WorkbenchWindow[]
-  | null = null;
-let pairCacheValue: ActiveTilingPair | null = null;
+type WindowCollection = Record<string, WorkbenchWindow> | readonly WorkbenchWindow[];
 
-/**
- * 当前可交互的左右平铺对。桌面允许同一侧暂存多扇窗口（例如先后吸附），
- * 视觉上真正组成一对的是左右两侧各自 zIndex 最高且未最小化的窗口。
- */
-export function getActiveTilingPair(
-  windows: Record<string, WorkbenchWindow> | readonly WorkbenchWindow[],
-): ActiveTilingPair | null {
-  if (windows === pairCacheInput) return pairCacheValue;
-  const list = Array.isArray(windows) ? windows : Object.values(windows);
-  let left: WorkbenchWindow | undefined;
-  let right: WorkbenchWindow | undefined;
-  for (const win of list) {
-    if (win.minimized) continue;
-    if (win.displayMode === 'tiled-left' && (!left || win.zIndex > left.zIndex)) left = win;
-    if (win.displayMode === 'tiled-right' && (!right || win.zIndex > right.zIndex)) right = win;
+/** Cache by immutable collection. An inactive desktop must not retain windows from a previous space. */
+function createPairSelector() {
+  let cache = new WeakMap<WindowCollection, ActiveTilingPair | null>();
+  function getActiveTilingPair(windows: WindowCollection): ActiveTilingPair | null {
+    const cached = cache.get(windows);
+    if (cached !== undefined) return cached;
+    const list = Array.isArray(windows) ? windows : Object.values(windows);
+    let left: WorkbenchWindow | undefined;
+    let right: WorkbenchWindow | undefined;
+    for (const win of list) {
+      if (win.minimized) continue;
+      if (win.displayMode === 'tiled-left' && (!left || win.zIndex > left.zIndex)) left = win;
+      if (win.displayMode === 'tiled-right' && (!right || win.zIndex > right.zIndex)) right = win;
+    }
+    const pair = left && right ? { left, right, key: tilingPairKey(left.id, right.id) } : null;
+    cache.set(windows, pair);
+    return pair;
   }
-  pairCacheInput = windows;
-  pairCacheValue = left && right
-    ? { left, right, key: tilingPairKey(left.id, right.id) }
-    : null;
-  return pairCacheValue;
+  return { getActiveTilingPair, resetActiveTilingPairCacheForTests: () => { cache = new WeakMap(); } };
 }
 
-/** 仅供测试：清空 active pair 缓存 */
-export function resetActiveTilingPairCacheForTests(): void {
-  pairCacheInput = null;
-  pairCacheValue = null;
+export const { getActiveTilingPair, resetActiveTilingPairCacheForTests } = createPairSelector();
+
+/** Only valid window pairs survive hydration or a change in layout topology. */
+export function pruneTilingRatios(
+  ratios: Record<string, number>, windows: Record<string, WorkbenchWindow>,
+): Record<string, number> {
+  let next = ratios;
+  for (const key of Object.keys(ratios)) {
+    const [left, right, extra] = key.split(':');
+    if (left && right && extra === undefined &&
+        windows[left]?.displayMode === 'tiled-left' && windows[right]?.displayMode === 'tiled-right') continue;
+    if (next === ratios) next = { ...ratios };
+    delete next[key];
+  }
+  return next;
 }
 
 /**
