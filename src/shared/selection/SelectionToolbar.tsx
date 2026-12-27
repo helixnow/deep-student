@@ -28,6 +28,7 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { SelectionRect } from './useTextSelection';
+import { selectionMarkdown } from './selectionMarkdown';
 
 // ============================================================================
 // 类型
@@ -595,10 +596,10 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     e.preventDefault();
     e.stopPropagation();
     if (onAddAsContext) {
-      onAddAsContext(selectedText);
+      onAddAsContext(selectionRect?.[selectionMarkdown] ?? selectedText);
     }
     onClear();
-  }, [selectedText, onAddAsContext, onClear]);
+  }, [selectedText, selectionRect, onAddAsContext, onClear]);
 
   if (!isVisible || !selectionRect) return null;
 

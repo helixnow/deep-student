@@ -11,6 +11,7 @@ import React, { useRef } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { MOBILE_LAYOUT } from '@/config/mobileLayout';
+import { registerMarkdownReader } from '../selectionMarkdown';
 import { useTextSelection } from '../useTextSelection';
 
 // jsdom 未实现 Range.getBoundingClientRect，补一个固定矩形
@@ -75,6 +76,36 @@ describe('useTextSelection', () => {
     fireEvent.mouseUp(document, { button: 0 });
     await flushEvaluation();
     expect(screen.getByTestId('state').textContent).toBe('visible');
+  });
+
+  it.each([0, 1])('clears hidden math with %i preceding spaces selected', async (spaces) => {
+    render(
+      <Harness>
+        <p className="markdown-content" data-testid="content">
+          some selectable text <span><span hidden>xy</span><span data-testid="glyph">y</span></span>
+        </p>
+      </Harness>,
+    );
+    const content = screen.getByTestId('content');
+    selectContentText();
+    fireEvent.mouseUp(document, { button: 0 });
+    await flushEvaluation();
+    expect(screen.getByTestId('toolbar')).toBeVisible();
+
+    const read = vi.fn(() => '');
+    registerMarkdownReader(content, read);
+    const before = content.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(before, before.length - spaces);
+    range.setEnd(screen.getByTestId('glyph').firstChild!, 0);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(selection.toString().trim()).toBe('xy');
+    fireEvent.mouseUp(document, { button: 0 });
+    await flushEvaluation();
+    expect(read).toHaveBeenCalledWith(range);
+    expect(screen.queryByTestId('toolbar')).toBeNull();
   });
 
   it('keeps a full equation when the selected range covers only one glyph', async () => {

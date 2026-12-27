@@ -59,13 +59,17 @@ vi.mock('../lazyKatex', () => ({
   scheduleKatexIdlePrefetch: vi.fn(),
 }));
 
+import { SelectionToolbar } from '../../SelectionToolbar';
+import { useTextSelection } from '../../../hooks/useTextSelection';
 import { MarkdownRenderer } from '../MarkdownRenderer';
 import { StreamingBlockRenderer } from '../StreamingBlockRenderer';
 import { CodeBlock, getMermaidThemeConfig, isDocumentDarkMode } from '../CodeBlock';
 import { RichCodeRenderer } from '../RichCodeRenderer';
 import {
   extractTextFromReactNode,
+  readMarkdownQuote,
   serializeSelectionFragmentToMarkdown,
+  setQuoteSource,
 } from '../markdownCopyFidelity';
 
 function makeWideTenColumnTable(): string {
@@ -146,6 +150,164 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
     document.documentElement.removeAttribute('data-theme');
     document.body.classList.remove('dark');
     window.getSelection()?.removeAllRanges();
+  });
+
+  describe('Markdown quotes from the selection toolbar', () => {
+    function Host({ content, quote, translate }: {
+      content: string;
+      quote: (text: string) => void;
+      translate?: (text: string) => void;
+    }) {
+      const ref = React.useRef<HTMLDivElement>(null);
+      const selection = useTextSelection(ref);
+      return (
+        <div ref={ref}>
+          <StreamingBlockRenderer content={content} isStreaming={false} />
+          <SelectionToolbar
+            {...selection}
+            containerRef={ref}
+            dismissOnLeaveView={null}
+            hideUnavailableActions
+            onClear={selection.clear}
+            onAddAsContext={quote}
+            onTranslate={translate}
+          />
+        </div>
+      );
+    }
+
+    function select(range: Range) {
+      range.getBoundingClientRect = () => new DOMRect(10, 50, 70, 16);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      fireEvent.mouseUp(document, { button: 0 });
+    }
+
+    it('quotes a partial mixed selection across streamed blocks, even after focus leaves it', async () => {
+      const content = [
+        'Skip **bold** and $\\frac{x}{y}$ plus `z`.',
+        '$$\nE=mc^2\n$$',
+        '```ts\n  const value = 42;\nreturn value;\n```',
+        'Skip this.',
+      ].join('\n\n');
+      const quote = vi.fn();
+      const { container, findByRole } = render(<Host content={content} quote={quote} />);
+      await waitFor(() => expect(container.querySelectorAll('.katex')).toHaveLength(2));
+      const range = document.createRange();
+      range.setStart(container.querySelector('strong')!.firstChild!, 1);
+      range.setEnd(container.querySelector('pre code')!.firstChild!, '  const value = 42'.length);
+      select(range);
+      const action = await findByRole('button', { name: '引用到聊天' });
+      window.getSelection()!.removeAllRanges();
+      fireEvent.click(action);
+      expect(quote).toHaveBeenCalledWith([
+        '**old** and $\\frac{x}{y}$ plus `z`.',
+        '$$E=mc^2$$',
+        '```ts\n  const value = 42\n```',
+      ].join('\n\n'));
+    });
+
+    it('recovers a single formula glyph from renderer metadata without duplicating TeX into attributes', async () => {
+      const quote = vi.fn();
+      const { container, findByRole, rerender } = render(<Host content="Value $x^2$." quote={quote} />);
+      for (const latex of ['x^2', 'x^3']) {
+        rerender(<Host content={`Value $${latex}$.`} quote={quote} />);
+        await waitFor(() => expect(container.querySelector('annotation')?.textContent).toBe(latex));
+        container.querySelector('.katex-mathml')!.remove();
+        expect(container.innerHTML).not.toContain(latex);
+        const range = document.createRange();
+        range.selectNodeContents(container.querySelector('.katex-html .mathnormal')!);
+        expect(range.toString()).toBe('x');
+        select(range);
+        fireEvent.click(await findByRole('button', { name: '引用到聊天' }));
+        expect(quote).toHaveBeenLastCalledWith(`$${latex}$`);
+      }
+    });
+
+    it.each([true, false])('quotes a fraction only when the range includes a glyph (MathML present: %s)', async (mathml) => {
+      const quote = vi.fn();
+      const { container, findByRole } = render(
+        <Host content={'**Start** before $\\frac{x}{y}$ after `limit`.'} quote={quote} />,
+      );
+      const formula = '.math-inline-scroll .katex-html';
+      await waitFor(() => expect(container.querySelectorAll(formula + ' .mathnormal')).toHaveLength(2));
+      if (!mathml) container.querySelector('.katex-mathml')!.remove();
+      const [first, last] = container.querySelectorAll(formula + ' .mathnormal');
+      const before = container.querySelector('strong')!.firstChild!;
+      const after = container.querySelector('code.inline-code')!.firstChild!;
+      const range = document.createRange();
+      range.setStart(before, 0);
+      range.setEnd(first.firstChild!, 0);
+      select(range);
+      fireEvent.click(await findByRole('button', { name: '引用到聊天' }));
+      expect(quote).toHaveBeenLastCalledWith('**Start** before');
+
+      range.setStart(last.firstChild!, 1);
+      range.setEnd(after, 5);
+      select(range);
+      fireEvent.click(await findByRole('button', { name: '引用到聊天' }));
+      expect(quote).toHaveBeenLastCalledWith('after `limit`');
+    });
+
+    it.each(['katex-loading', 'katex-error'])('retains TeX when the %s fallback is selected', (className) => {
+      const fallback = document.createElement('span');
+      fallback.className = className;
+      fallback.textContent = 'x^2';
+      setQuoteSource(fallback, { type: 'math', latex: 'x^2', displayMode: false });
+      const range = document.createRange();
+      range.setStart(fallback.firstChild!, 0);
+      range.setEnd(fallback.firstChild!, 1);
+      expect(readMarkdownQuote(range)).toBe('$x^2$');
+    });
+
+    it('keeps indentation, blank lines and literal fences when only part of a code block is selected', async () => {
+      const quote = vi.fn();
+      const part = '  before  \n\n\n```\nafter';
+      const { container, findByRole } = render(
+        <Host content={'````c++\nexcluded\n' + part + '\nexcluded\n````'} quote={quote} />,
+      );
+      const code = container.querySelector('pre code')!.firstChild!;
+      const range = document.createRange();
+      range.setStart(code, 'excluded\n'.length);
+      range.setEnd(code, 'excluded\n'.length + part.length);
+      select(range);
+      fireEvent.click(await findByRole('button', { name: '引用到聊天' }));
+      expect(quote).toHaveBeenCalledWith('````c++\n' + part + '\n````');
+    });
+
+    it('preserves table math and omits adjacent code when the range stops at its first token', async () => {
+      const quote = vi.fn();
+      const content = [
+        '## Title',
+        '| Value | Unit |\n| --- | --- |\n| $x^2$ | *cm* |',
+        '```js\nexcluded();\n```',
+      ].join('\n\n');
+      const { container, findByRole } = render(<Host content={content} quote={quote} />);
+      await waitFor(() => expect(container.querySelector('.katex')).not.toBeNull());
+      const range = document.createRange();
+      range.setStart(container.querySelector('h2')!.firstChild!, 0);
+      range.setEnd(container.querySelector('pre code')!.firstChild!, 0);
+      select(range);
+      fireEvent.click(await findByRole('button', { name: '引用到聊天' }));
+      expect(quote).toHaveBeenCalledWith('## Title\n\n| Value | Unit |\n| --- | --- |\n| $x^2$ | *cm* |');
+    });
+
+    it('leaves translation on the visible selection and rejects a single ordinary letter', async () => {
+      const translate = vi.fn();
+      const { container, findByRole } = render(<Host content="Text **bold**" quote={vi.fn()} translate={translate} />);
+      const range = document.createRange();
+      range.selectNodeContents(container.querySelector('strong')!);
+      select(range);
+      fireEvent.click(await findByRole('button', { name: '翻译' }));
+      expect(translate).toHaveBeenCalledWith('bold');
+
+      const first = container.querySelector('p')!.firstChild!;
+      range.setStart(first, 0);
+      range.setEnd(first, 1);
+      select(range);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+      expect(container.querySelector('[data-selection-toolbar]')).toBeNull();
+    });
   });
 
   describe('1. Wide Table, Long Code Block & Multi-Line KaTeX Containment', () => {

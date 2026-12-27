@@ -7,11 +7,12 @@
  * - 捕获阶段监听 scroll：一旦滚动开始且本容器选区存在，立即置 isScrolling = true 隐藏工具栏防止抖动；
  *   滚动停止 140ms（SELECTION_SETTLE_DELAY_MS）后重算 range.getBoundingClientRect()，
  *   若选区已滚出容器或视口可视区则保持隐藏，滚回可视区自动恢复。
- * - 选中文本 < 2 字符或选区不完全在本容器内时不弹出；Escape 键关闭。
+ * - 按阅读器结果（无阅读器时取原文）判定，不足 2 个字符或选区不完全在本容器内时不弹出；Escape 键关闭。
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { MOBILE_LAYOUT } from '@/config/mobileLayout';
+import { readSelectionMarkdown, selectionMarkdown } from './selectionMarkdown';
 
 /** 触屏无指针松手路径（如系统菜单扩选/长按自动分词）的 selectionchange 防抖时长 */
 const TOUCH_SELECTION_DEBOUNCE_MS = 300;
@@ -25,6 +26,7 @@ const CONTEXT_WINDOW = 200;
 const CLIPPING_OVERFLOW_PATTERN = /auto|scroll|hidden|clip/;
 
 export interface SelectionRect {
+  [selectionMarkdown]?: string;
   top: number;
   left: number;
   width: number;
@@ -216,7 +218,7 @@ export function useTextSelection<T extends { text: string }>(
     const range = selection.getRangeAt(0);
     if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) return null;
     const raw = selection.toString().trim();
-    if (!readSelection && raw.length < MIN_SELECTION_LENGTH) return null;
+    if (!readSelection && !raw) return null;
     return { container, range, raw };
   }, [containerRef, readSelection]);
 
@@ -241,7 +243,9 @@ export function useTextSelection<T extends { text: string }>(
     // A single selected glyph may represent a complete equation in a document.
     const snapshot = readSelection?.(range, raw);
     const text = snapshot?.text ?? raw;
-    if (text.length < MIN_SELECTION_LENGTH) {
+    const quote = readSelection ? undefined : readSelectionMarkdown(range);
+    // An empty Markdown selection can still contain hidden MathML in the browser's text.
+    if ((quote ?? text).length < MIN_SELECTION_LENGTH) {
       clear();
       return;
     }
@@ -253,6 +257,7 @@ export function useTextSelection<T extends { text: string }>(
       height: rect.height,
       bottom: rect.bottom,
     };
+    if (quote !== undefined && quote !== raw) nextRect[selectionMarkdown] = quote;
     const ctx = extractContext(container, range, raw);
     const inVisibleBounds = isSelectionRectInVisibleBounds(nextRect, container, range);
 

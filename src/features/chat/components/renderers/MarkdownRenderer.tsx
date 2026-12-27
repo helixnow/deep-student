@@ -34,7 +34,8 @@ import type { ContentCodeBlockContribution, MarkdownCodeBlockContribution, Markd
 import type { SlotEntry } from '@/ui-kernel/slots';
 import { CommunityContentBoundary } from '@/ui-plugins/official/content/CommunityContentBoundary';
 import { officialMarkdownEntries } from '@/ui-plugins/official/content/entries';
-import { extractTextFromReactNode, handleMarkdownCopyEvent } from './markdownCopyFidelity';
+import { registerMarkdownReader } from '@/shared/selection/selectionMarkdown';
+import { extractTextFromReactNode, handleMarkdownCopyEvent, readMarkdownQuote, setQuoteSource } from './markdownCopyFidelity';
 
 // Turn only well-formed app note links into local fragments before sanitizing.
 // Keep the default URL policy for external links, images and raw HTML.
@@ -892,10 +893,14 @@ const LazyMath: React.FC<{
     };
   }, [needsAsyncHydration, cacheKey, latex, displayMode, options]);
 
+  const mathRef = useCallback((element: HTMLSpanElement | null) => {
+    if (element) setQuoteSource(element, { type: 'math', latex, displayMode });
+  }, [latex, displayMode]);
+
   if (resolvedEntry?.ok) {
     return (
       <MathScrollShell displayMode={displayMode}>
-        <span key="rendered" dangerouslySetInnerHTML={{ __html: resolvedEntry.html }} />
+        <span ref={mathRef} key="rendered" dangerouslySetInnerHTML={{ __html: resolvedEntry.html }} />
       </MathScrollShell>
     );
   }
@@ -903,7 +908,7 @@ const LazyMath: React.FC<{
   if (resolvedEntry && !resolvedEntry.ok) {
     return (
       <MathScrollShell displayMode={displayMode}>
-        <span key="error" className="katex-error" style={{ display: displayMode ? 'block' : 'inline' }}>
+        <span ref={mathRef} key="error" className="katex-error" style={{ display: displayMode ? 'block' : 'inline' }}>
           {latex}
         </span>
       </MathScrollShell>
@@ -913,7 +918,7 @@ const LazyMath: React.FC<{
   // 加载或分片排队中降级：先显示原文，帧预算到位后自动无缝替换
   return (
     <MathScrollShell displayMode={displayMode}>
-      <span key="loading" className="katex-loading" style={{ display: displayMode ? 'block' : 'inline' }}>
+      <span ref={mathRef} key="loading" className="katex-loading" style={{ display: displayMode ? 'block' : 'inline' }}>
         {latex}
       </span>
     </MathScrollShell>
@@ -941,6 +946,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   const shouldEnableCitations = enableCitations ?? !!(onCitationClick || resolveCitationImage);
   const { query: searchQuery } = useMessageSearchContext();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bindContainer = useCallback((element: HTMLDivElement | null) => {
+    containerRef.current = element;
+    if (element) registerMarkdownReader(element, readMarkdownQuote);
+  }, []);
   const mathLikely = useMemo(() => hasLikelyMathSyntax(content), [content]);
   // 🚀 性能优化：仅在消息包含数学/化学公式迹象时按需加载 KaTeX CSS 与预取 JS
   useEffect(() => {
@@ -1362,7 +1371,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   return (
     <MarkdownRendererContext.Provider value={runtime}>
       <div
-        ref={containerRef}
+        ref={bindContainer}
         className={`markdown-content ${className}`.trim()}
         onClick={handleCitationClick}
         onCopy={handleMarkdownCopyEvent}
