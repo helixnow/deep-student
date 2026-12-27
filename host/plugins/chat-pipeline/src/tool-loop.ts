@@ -34,8 +34,9 @@ import {
   assignFinalRoundReasoningItems, retainFailedRoundUsage, type ToolFacePrefixSnapshot,
 } from './tool-face.ts';
 import { shouldCompact } from './compaction-budget.ts';
+import { projectRequestImages } from './images.ts';
 import {
-  insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage,
+  budgetRoundImages, insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage,
   isBrowserScreenshotImageMessage, isRetrievalPageImageMessage, retainBrowserScreenshotBatches,
 } from './retrieval-images.ts';
 import { foldHistoricalBrowserSnapshots } from './browser-snapshot-folding.ts';
@@ -312,7 +313,7 @@ export class ToolLoop {
     const requestSignal = desktop?.signal
       ? signal ? AbortSignal.any([signal, desktop.signal]) : desktop.signal
       : signal;
-    const foldedMessages = foldHistoricalBrowserSnapshots(messages);
+    const foldedMessages = await projectRequestImages(foldHistoricalBrowserSnapshots(messages), ctx.imageProjection, requestSignal);
     const idle = loadStreamIdleConfig(this.deps.readSetting,
       needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
     const officeSamples = turn.roundState.officeSamples;
@@ -599,7 +600,7 @@ export class ToolLoop {
           authority: this.deps.evidence, sessionId: ctx.sessionId, initial: ctx.studyContextResolution,
           memoryEnabled: ctx.options.memoryEnabled,
         });
-        const history = delivery.messages.map(messageForModel2);
+        const history = budgetRoundImages(delivery.messages).map(messageForModel2);
         return this.deps.model2.callUnifiedModel2Stream({
           context, chatHistory: history,
           ...(prepared.officeModelScope ? {

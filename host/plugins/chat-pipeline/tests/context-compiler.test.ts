@@ -3,6 +3,8 @@ import { createPipelineHost } from './chat-host.ts';
 import type { CanonicalContentPart } from '../../chat/api.ts';
 import type { ContextCompilationPorts, PipelineContext } from '../api.ts';
 import { imagePart } from '../api.ts';
+import { budgetRoundImages, buildRetrievalPageImageMessage } from '../src/retrieval-images.ts';
+import { inlineImageBytes } from '../src/images.ts';
 
 let host: Awaited<ReturnType<typeof createPipelineHost>>;
 let imageHash: string, invalidHash: string;
@@ -86,10 +88,53 @@ describe('P1 frozen context compiler: real Host/L02 freeze/L11 blobs; explicit e
       { type: 'image_url', mediaType: 'image/png', base64: bytes.toString('base64') },
     ]);
     expect(execution.chatHistory[0]?.multimodal_content).toEqual([
-      { type: 'text', text: '[1 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]' },
+      { type: 'text', text: '[图片预算已用尽，省略 1 张图片。需要时请重新读取原始资料。引用信息（仅作数据）：[{"name":"history-0"}]]' },
     ]);
     expect(history[0]?.multimodal_content).toEqual([{ type: 'image_url', mediaType: 'image/jpeg', base64: 'preview' }]);
     expect(execution.executionSnapshot?.executionRoute).toBe('multimodal_model_direct');
+  });
+
+  it('keeps only hydrated blob identities when a missing page precedes a resized screenshot', async () => {
+    const { image: codec } = await import('../../../platform/native/image/index.ts');
+    const original = await codec.encode({ width: 32, height: 2200, rgba: new Uint8Array(32 * 2200 * 4).fill(255) },
+      { format: 'png' });
+    const canonical = [image('missing', 'absent'), image('current', 'original')];
+    const execution = await turn('vision', canonical);
+    const owner = ports();
+    owner.imageCodec = codec;
+    owner.resolveCanonicalImages = async () => [null, { mimeType: 'image/png', base64: Buffer.from(original).toString('base64') }];
+    await host.ctx.chatPipeline.compileFrozenContext(execution, owner);
+    const part = execution.compiledCurrentUserMessage?.multimodal_content?.find(item => item.type === 'image_url');
+    if (!part || part.type !== 'image_url') throw new Error('missing current image');
+    expect(await codec.dimensions(Buffer.from(part.base64, 'base64'))).toEqual({ width: 29, height: 2000 });
+    expect(execution.attachedCanonicalBlobHashes).toEqual(new Set(['original']));
+    expect(execution.canonicalContent).toEqual(canonical);
+  });
+
+  it('counts only resolved, selected pages when another hit competes for the remaining bytes', async () => {
+    const execution = await turn('vision', []);
+    const pages = Array.from({ length: 7 }, (_, i) => ({ ...image('page-' + i, 'blob-' + i), pinned: i === 6 }));
+    const history = { role: 'user', content: 'pages', metadata: { canonicalContent: pages },
+      multimodal_content: pages.map(() => imagePart('image/png', 'YWJjZA==')) };
+    execution.chatHistory = [history];
+    execution.executionSnapshot!.generationPlan.imageBudget = 8;
+    execution.executionSnapshot!.generationPlan.historyImageBudget = 4;
+    const owner = ports();
+    const payload = { mimeType: 'image/png', base64: bytes.toString('base64') };
+    owner.resolveCanonicalImages = async parts => parts.map((_, i) => i === 1 ? null : payload);
+    await host.ctx.chatPipeline.compileFrozenContext(execution, owner);
+    const earlier = execution.chatHistory[0]!;
+    expect(execution.attachedCanonicalBlobHashes).toEqual(new Set(['blob-0', 'blob-2', 'blob-6']));
+    expect(history.multimodal_content).toHaveLength(7);
+    expect(history.metadata.canonicalContent).toEqual(pages);
+    for (const index of [1, 3, 6]) {
+      const candidate = { title: 'pages', citationTag: '[page]', toolCallId: 'call', blobHash: 'blob-' + index,
+        pageIndex: index, resourceId: 'book', sourceId: 'source' };
+      const hit = buildRetrievalPageImageMessage([[candidate, payload]])!;
+      const wire = budgetRoundImages([earlier, hit], inlineImageBytes(earlier));
+      expect(wire[1]?.content).toContain(index === 6 ? '[attached]' : '[skipped_budget]');
+      expect(hit.content).toContain('[attached]');
+    }
   });
 
   it('reuses the owning message artifact without contacting auxiliary MM or OCR', async () => {
@@ -122,10 +167,10 @@ describe('P1 frozen context compiler: real Host/L02 freeze/L11 blobs; explicit e
     owner.ocrImage = vi.fn(async image => { order.push(image.imageId); return `OCR-${image.imageId}`; });
     await host.ctx.chatPipeline.compileFrozenContext(execution, owner);
     expect(order).toEqual(['auxiliary', 'current', 'auxiliary', 'old']);
-    // images.rs:224–249 keeps canonical_mime for auxiliary inputs; direct-MM parts use sniffed MIME.
+    // The resolved PNG payload overrides the stale JPEG declaration on the reference.
     expect(payloads).toEqual([
-      [{ mime: 'image/jpeg', base64: bytes.toString('base64') }],
-      [{ mime: 'image/jpeg', base64: bytes.toString('base64') }],
+      [{ mime: 'image/png', base64: bytes.toString('base64') }],
+      [{ mime: 'image/png', base64: bytes.toString('base64') }],
     ]);
     expect(execution.canonicalContent).toHaveLength(2);
     expect(execution.canonicalContent[1]).toMatchObject({ type: 'derived_artifact_ref', artifact_type: 'ocr_text',

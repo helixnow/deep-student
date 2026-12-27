@@ -42,6 +42,8 @@ export {
 } from './src/prompt_cache.ts';
 export { mapSiliconFlowReasoningOverride, resolveAlwaysThinkingFallback } from './src/reasoning_level_map.ts';
 /** Stable pure request-policy functions shared with L01. */
+export { usesDeepseekV41ImageTokens } from './src/adapters/deepseek.ts';
+export { decodeImageDimensions, estimateVisionTokens, projectedImageSize } from './src/input_guard.ts';
 export { applyReasoningConfig } from './src/question_authoring.ts';
 export { preparePlainProviderRequest } from './src/prepared_request.ts';
 export { prepareProviderRequest } from './src/prepared_request.ts';

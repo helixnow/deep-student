@@ -41,8 +41,9 @@ import {
   anchoredSkillIdsInHistory, buildTransientSkillMessagesWithAudit, insertSkillMessagesAfterToolResult,
   insertTransientSkillMessages, type SessionSkillState, type SkillInjectionAudit,
 } from './skill-injection.ts';
+import { projectRequestImages } from './images.ts';
 import {
-  buildBrowserScreenshotImageInjection, countRequestImages, insertRetrievalPageImageMessage,
+  budgetRoundImages, buildBrowserScreenshotImageInjection, countRequestImages, insertRetrievalPageImageMessage,
   isBrowserScreenshotImageMessage, RetrievalPageImageBudget,
 } from './retrieval-images.ts';
 import { toWireTokenUsage } from './token-usage.ts';
@@ -362,7 +363,7 @@ async function prepareVariantRound(state: VariantTurnState, round: number): Prom
   }, ctx.variantId(), audit.skillStateVersion, roundId);
   context.chat_v2_compaction_checked = state.compactionCheckedRound === round;
 
-  const foldedMessages = foldHistoricalBrowserSnapshots(messages);
+  const foldedMessages = await projectRequestImages(foldHistoricalBrowserSnapshots(messages), state.compile.imageProjection, ctx.cancelToken());
   const idle = loadStreamIdleConfig(deps.readSetting, needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
   const streamEvent = buildRunScopedStreamEvent(
     sessionId, ctx.variantId(), globalThis.crypto.randomUUID().replaceAll('-', ''), options.streamGeneration ?? null,
@@ -398,7 +399,7 @@ async function executeVariantStream(state: VariantTurnState, prepared: PreparedV
         sessionId, authority: deps.history.evidence,
         initial: compile.studyContextResolution, memoryEnabled: options.memoryEnabled,
       });
-      const history = delivery.messages.map(messageForModel2);
+      const history = budgetRoundImages(delivery.messages).map(messageForModel2);
       return deps.model2.callUnifiedModel2Stream({
         context: { ...context },
         ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),

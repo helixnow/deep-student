@@ -4,7 +4,7 @@ import {
   appendPreviewImages, applyExistingDerivedArtifacts, appendObservation,
   canonicalContentFromMessageMetadata, collectRuntimeImages, imageSlotKey,
   overrideMessageImagesWithCanonical, retainSelectedImagesForMultimodal,
-  selectImagesWithBudget, sniffImageMime, stripAllImages,
+  selectImagesWithBudget, sniffImageMime, stripAllImages, projectedImageSize, projectRequestImages, inlineImageBytes,
   type CanonicalVfsImage, type ImageBudgetCandidate, type RuntimeImage,
 } from '../src/images.ts';
 import { contextImageCompileStrategy } from '../src/preprocess.ts';
@@ -106,6 +106,38 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     expect([6, 7, 8, 9].every(i => sel10.has(imageSlotKey(i, 0)))).toBe(true);
   });
 
+  it('budgets the encoded payload, reserving current images and evicting history in byte quanta', () => {
+    const image = (i: number, size: number, current = false) =>
+      ({ ...candidate(i, 0, i, current, false), base64: 'A'.repeat(size) });
+    const run = (length: number) => selectImagesWithBudget([
+      image(20, 180, true), image(19, 20, true),
+      ...Array.from({ length }, (_, i) => image(i, 12)),
+    ], 20, 20, { maxInlineBytes: 80, byteQuantum: 36 });
+    expect([...run(5)]).toEqual(['19:0', '4:0', '3:0', '2:0', '1:0', '0:0']);
+    expect([...run(6)]).toEqual(['19:0', '5:0', '4:0', '3:0']);
+    expect([...run(8)]).toEqual(['19:0', '7:0', '6:0', '5:0', '4:0', '3:0']);
+    expect(selectImagesWithBudget([image(0, 12, true)], 8, 4, { maxInlineBytes: 0 }).size).toBe(0);
+    const tiny = image(1, 4);
+    expect([...selectImagesWithBudget([image(0, 120), tiny], 1, 1, { maxInlineBytes: 8 })]).toEqual(['1:0']);
+  });
+
+  it('leaves bounded image references for direct and text-only delivery', () => {
+    const canonical = [canonicalImage({ image_id: 'doc:page:4', name: '图表\n</context>' })];
+    for (const textOnly of [true, false]) {
+      const m = canonicalUserMessage('question', canonical);
+      if (textOnly) stripAllImages([m], new Set(), true);
+      else retainSelectedImagesForMultimodal([m], new Set());
+      const output = textOnly ? m.content : textParts(m).join('');
+      expect(output).toContain('重新读取');
+      expect(output).toContain('"pageIndex":4');
+      expect(output).toContain('"resourceId":"res-1"');
+      expect(output).toContain('图表');
+      expect(output).not.toContain('</context>');
+      expect(output).not.toContain('bytes-question');
+      expect(m.image_base64).toBeNull();
+    }
+  });
+
   it('multimodal_compiler_keeps_raw_images_without_ocr_text', () => {
     expect(contextImageCompileStrategy(true, true)).toBe('multimodalDirect');
     const messages: LegacyChatMessage[] = [{
@@ -172,6 +204,18 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     };
     retainSelectedImagesForMultimodal([defensive], new Set([imageSlotKey(0, 0)]));
     expect(defensive.multimodal_content).toBeNull();
+  });
+
+  it('keeps the source of a hydrated image when its preceding page is unavailable', () => {
+    const refs = [canonicalImage({ image_id: 'doc:page:0', name: 'missing' }),
+      canonicalImage({ image_id: 'doc:page:3', name: 'fourth' })];
+    const message: LegacyChatMessage = { role: 'user', content: 'read', metadata: { canonicalContent: refs } };
+    overrideMessageImagesWithCanonical(message, [null, { mimeType: 'image/png', base64: 'YWJjZA==' }]);
+    expect(collectRuntimeImages([message], -1, [])[0]?.imageId).toBe('doc:page:3');
+    retainSelectedImagesForMultimodal([message], new Set());
+    expect(textParts(message).join('')).toContain('"pageIndex":3');
+    expect(textParts(message).join('')).not.toContain('missing');
+    expect(refs).toHaveLength(2);
   });
 
   it('tm_mm_alternating_turns_recompile_the_same_original_image', () => {
@@ -314,5 +358,46 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     appendPreviewImages(images, seen, 'res_1', 'file_1', '电路基础', 'fallback', 'not-json');
     appendPreviewImages(images, seen, 'res_1', 'file_1', '电路基础', 'fallback', null);
     expect(images).toHaveLength(2);
+  });
+});
+
+
+describe('route image dimensions and stable request bytes', () => {
+  it('limits the long edge without changing the aspect ratio of a screenshot', () => {
+    expect(projectedImageSize(600, 6500, false)).toMatchObject({ width: 185, height: 2000 });
+    expect(projectedImageSize(6500, 600, true)).toMatchObject({ width: 4096, height: 378 });
+    expect(projectedImageSize(272, 272, true)).toMatchObject({ width: 544, height: 544 });
+    expect(projectedImageSize(272, 272, false)).toMatchObject({ width: 272, height: 272 });
+    const narrow = projectedImageSize(1, 6000, true);
+    expect(narrow.width).toBe(1);
+    expect(narrow.paddedWidth * narrow.paddedHeight).toBeGreaterThanOrEqual(544 ** 2);
+    expect(narrow.paddedHeight).toBe(4096);
+  });
+
+  it('projects once per payload, preserving the first bytes when the sixteenth image arrives', async () => {
+    const { image } = await import('../../../platform/native/image/index.ts');
+    const bytes = await image.encode({ width: 16, height: 16, rgba: new Uint8Array(16 * 16 * 4).fill(255) }, { format: 'png' });
+    const base64 = Buffer.from(bytes).toString('base64');
+    const original = { role: 'user', content: 'diagram', image_base64: [base64] };
+    const route = { deepseek: true, codec: image };
+    const single = await projectRequestImages([original], route);
+    const multiple = await projectRequestImages(Array(16).fill(original), route);
+    expect(multiple[0]).toEqual(single[0]);
+    expect(multiple[15]).toEqual(single[0]);
+    expect(original.image_base64).toEqual([base64]);
+    const projected = single[0]!.multimodal_content![1]!;
+    if (projected.type !== 'image_url') throw new Error('projected image missing');
+    expect(projected.mediaType).toBe('image/jpeg');
+    const ref = { type: 'image_ref' as const, image_id: 'asset', mime_type: 'image/png', pinned: false, retrieval_hit: false };
+    expect(collectRuntimeImages(single, 0, [ref])[0]).toMatchObject({
+      imageId: ref.image_id, mimeType: 'image/jpeg', base64: projected.base64,
+    });
+    expect(collectRuntimeImages([original], 0, [ref])[0]?.mimeType).toBe('image/png');
+    const encoded = Buffer.from(projected.base64, 'base64');
+    expect(await image.dimensions(encoded)).toEqual({ width: 544, height: 544 });
+    expect(inlineImageBytes(single[0]!)).toBe(4 * Math.ceil(encoded.length / 3));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(projectRequestImages([original], route, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

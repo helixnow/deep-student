@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkRequestInputBudget, chatMessagesRequireMultimodal, deepseekV41ImageTokens,
-  effectiveRequestInputLimit, estimateRequestInputTokens, inlineImageTokenBudget,
+  effectiveRequestInputLimit, estimateRequestInputTokens, estimateVisionTokens, inlineImageTokenBudget,
   redactImagePayloadsForBudget, UNKNOWN_IMAGE_TOKEN_RESERVE,
   awaitVisualObservationOrCancel,
   type CancellableFuture, type LegacyChatMessageLike,
@@ -219,6 +219,9 @@ describe('llm_manager/model2_pipeline.rs', () => {
           content: [{ type: 'image_url', image_url: { url } }],
         }],
       };
+      const imageCost = estimateRequestInputTokens([url], config)
+        - estimateRequestInputTokens(['[image payload]'], config);
+      expect(estimateVisionTokens(config, [url])).toBe(imageCost);
       const result = checkRequestInputBudget(request, 2_000, config, false);
       expect(result === null, `${baseUrl}: ${model}`).toBe(usesProjection);
     }

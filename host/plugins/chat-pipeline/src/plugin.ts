@@ -275,7 +275,9 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   citationLedgerForReply = citationLedgerForReply;
   createPipelineContext: ChatPipelineService['createPipelineContext'] = request => new PipelineContext(request);
   compileFrozenContext: ChatPipelineService['compileFrozenContext'] = (execution, ports) =>
-    compileFrozenContext(execution, ports, this.ctx.logger);
+    compileFrozenContext(execution, { ...ports, imageCodec: ports.imageCodec
+      ?? (this.ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+      ?? (typeof createImageBitmap === 'function' ? webImage : undefined) }, this.ctx.logger);
   bindContextCompilationPorts: ChatPipelineService['bindContextCompilationPorts'] = (owner, fileBlob) => {
     const paths = this.ctx.get('paths');
     if (!paths) throw new Error('Context compilation requires paths service');

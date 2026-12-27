@@ -1,7 +1,7 @@
 /** pipeline/context_compiler.rs:63–258. Runs before any stream event or message write. */
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type CanonicalContentPart } from '../../chat/api.ts';
-import type { ApiConfig, LLMManager, LlmOcrModels } from '../../llm/api.ts';
+import { usesDeepseekV41ImageTokens, type ApiConfig, type LLMManager, type LlmOcrModels } from '../../llm/api.ts';
 import { isDedicatedOcrEngine } from '../../llm-providers/api.ts';
 import { availableCapability, unavailableCapability, planGeneration } from '../../vfs-index/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -82,6 +82,8 @@ export async function freezeExecutionContext(ctx: PipelineContext, manager: LLMM
   ctx.options.modelId = active.id;
   ctx.options.model2OverrideId = active.id;
   ctx.modelDisplayName = active.model;
+  const imageModel = active.isMultimodal ? active : auxiliary[0];
+  ctx.imageProjection = imageModel ? { deepseek: usesDeepseekV41ImageTokens(imageModel) } : undefined;
   ctx.canonicalContent = canonical;
   ctx.executionSnapshot = {
     requestedModelId: requestedId, resolvedModelId: active.id, resolvedModelName: active.model,

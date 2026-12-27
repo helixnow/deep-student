@@ -3,6 +3,7 @@ import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { takeGeneratedOfficeSample, type ToolResultInfo } from '../../chat/api.ts';
 import { computeReasoningStateScope, type ApiConfig } from '../../llm/api.ts';
 import { imagePart, makeEmptyMessage, textPart, type LegacyChatMessage } from './microcompact.ts';
+import { DEFAULT_MAX_INLINE_BYTES, inlineImageBytes } from './images.ts';
 import { countRequestImages, insertRetrievalPageImageMessage, MAX_RETRIEVAL_PAGE_IMAGES_PER_TURN } from './retrieval-images.ts';
 
 export function reviewModelScope(config: ApiConfig | null, snapshot: {
@@ -48,8 +49,13 @@ export function insertOfficeSamples(
     '交付时分开说明各列数值及结论、各文件实际目检的页码或单元格范围，未见的部分不得声称已检查。');
   message.metadata = { kind: 'generated_office_samples', hidden: true };
   message.multimodal_content = [textPart(message.content)];
+  let remaining = DEFAULT_MAX_INLINE_BYTES - messages.reduce((sum, item) => sum + inlineImageBytes(item), 0);
   for (const item of batch.images.slice(0, available)) {
+    const encodedBytes = 4 * Math.ceil(item.bytes.length / 3);
+    if (encodedBytes > remaining) continue;
+    remaining -= encodedBytes;
     message.multimodal_content.push(textPart('tool_call_id=' + item.callId), imagePart(item.mime, toBase64(item.bytes)));
   }
+  if (message.multimodal_content.length === 1) return;
   return insertRetrievalPageImageMessage(messages, batch.roundLastId, message) ? message : undefined;
 }
