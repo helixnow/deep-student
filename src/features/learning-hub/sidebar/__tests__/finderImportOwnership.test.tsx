@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useLearningHubSidebarController } from '../../useLearningHubSidebarController';
 import { UnifiedDragDropZone, FILE_TYPES } from '@/components/shared/UnifiedDragDropZone';
+import * as uploads from '@/utils/stagedUpload';
 import { libraryFileSizeError } from '../libraryImportSize';
 import { captureBrowserDrop } from '../../../../../web/shared/browserFileDrop';
 
@@ -304,6 +305,7 @@ describe('Finder media size limits', () => {
   }
 
   it.each(['pick', 'drop'])('admits only supported media above the attachment limit on Web %s', async mode => {
+    const stage = vi.spyOn(uploads, 'stageBlobUpload').mockResolvedValueOnce('lecture').mockResolvedValueOnce('book');
     render(<Finder />);
     const files = [
       file('lecture.MP4', 200 * MiB + 1),
@@ -319,9 +321,18 @@ describe('Finder media size limits', () => {
       fireEvent.drop(document.querySelector('[data-zone-id]')!, { dataTransfer: { files, items: [] } });
     }
     await waitFor(() => expect(mocks.finder.refresh).toHaveBeenCalledOnce());
-    expect(mocks.create.mock.calls.map(([f, , meta]) => [f.name, meta.mimeType])).toEqual([
-      ['lecture.MP4', 'video/mp4'], ['book.m4b', 'audio/mp4'],
-    ]);
+    const expected = [['lecture.MP4', 'video/mp4'], ['book.m4b', 'audio/mp4']];
+    if (mode === 'pick') {
+      expect(stage.mock.calls.map(([f]) => f)).toEqual(files.slice(0, 2));
+      expect(mocks.staged.mock.calls.map(([file]) => [file.name, file.mimeType])).toEqual(expected);
+      expect(mocks.staged.mock.calls.map(([file, type, meta]) => [file.uploadId, file.size, type, meta.folderId])).toEqual([
+        ['lecture', 200 * MiB + 1, 'file', 'fld_a'], ['book', mediaLimit, 'file', 'fld_a'],
+      ]);
+      expect(mocks.create).not.toHaveBeenCalled();
+    } else {
+      expect(stage).not.toHaveBeenCalled();
+      expect(mocks.create.mock.calls.map(([f, , meta]) => [f.name, meta.mimeType])).toEqual(expected);
+    }
     for (const f of files) expect(f.arrayBuffer).not.toHaveBeenCalled();
     const messages = mocks.notify.mock.calls.flat().join(' ');
     for (const text of ['oversize.mp4', '4096.0', 'notes.pdf', '200.0', 'photo.png', '50.0']) {

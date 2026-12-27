@@ -1,10 +1,8 @@
 import { CommandError, definePlugin } from '../../kernel/api.ts';
 import { AppError } from '../../platform/errors/api.ts';
-import type { HttpRequestInit, HttpService } from '../../platform/http/api.ts';
-import type { SettingsStore } from '../../platform/settings/api.ts';
+import { createHostFetch } from '../../platform/http/api.ts';
 import { createFeatureFlagCommands } from '../../platform/settings/feature-flag-commands.ts';
 import type {} from '../../platform/storage/api.ts';
-import { rustTrim } from '../../platform/util/portable.ts';
 import type {} from '../agent-skills/api.ts';
 import { artifactRoot } from '../agent-workspace/api.ts';
 import type {} from '../vfs/api.ts';
@@ -21,16 +19,12 @@ import type {
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import { browserToolPolicy, indexWebpageToolPolicy } from './api.ts';
 import { BrowserToolExecutor } from './src/browser-tool-executor.ts';
-import { createWebSearchFallback } from './src/web-search-fallback.ts';
 import { IndexWebpageToolExecutor } from './src/index-webpage-executor.ts';
 import {
   importDownloadToVfs as runLearningImportDownload,
   saveActivePageToVfs as runLearningSaveActivePage,
   type BrowserLearningVfsDeps,
 } from './src/learning-bridge.ts';
-import { doSearch, hasValidKeys, loadToolConfig, toolConfigFromEnv } from '../mcp/api.ts';
-import { createWebSearchToolRegistry } from '../mcp/api.ts';
-import type { SearchInput, SearchResult, ToolConfig } from '../mcp/api.ts';
 import { isSafeRemoteUrl } from '../../platform/net-policy/node.ts';
 import { networkProbe } from './src/network-probe.ts';
 import { BrowserRuntimeService, type BrowserPlatform } from './src/browser-service.ts';
@@ -39,24 +33,12 @@ import { CONTEXT_MENU_LEARNING_ACTION_EVENT, ShellBrowserSurface } from './src/s
 import { BrowserFailure } from './src/error.ts';
 import { mapBrowserError, stateResult, type JsonValue } from './src/command-result.ts';
 import { BROWSER_CONTENT_LABEL } from './src/session.ts';
-import { nowTimestamp } from './src/time.ts';
-import { registerSearchSettings } from './src/register-search-settings.ts';
+import { installWebTools } from './src/web-tools.ts';
 
-function hasAnyKey(config: ToolConfig, engine: string): boolean {
-  switch (engine) {
-    case 'serpapi': return config.keys.serpapi !== null;
-    case 'tavily': return config.keys.tavily !== null;
-    case 'brave': return config.keys.brave !== null;
-    case 'zhipu': return config.keys.zhipu !== null;
-    case 'bocha': return config.keys.bocha !== null;
-    case 'deepseek': return config.keys.deepseek !== null;
-    default: return false;
-  }
-}
 export default definePlugin({
   meta: {
     id: 'dstu.browser', lane: 'L19-mcp-browser',
-    provides: ['webSearch', 'llmWebSearchFallback', 'browser', 'browserToolPolicy', 'webpageToolPolicy'],
+    provides: ['webSearch', 'webFetch', 'llmWebSearchFallback', 'browser', 'browserToolPolicy', 'webpageToolPolicy'],
     commands: [
       'get_cn_whitelist_config', 'get_provider_strategies_config', 'save_provider_strategies_config',
       'test_search_engine', 'test_web_search_connectivity', 'test_all_search_engines', 'network_probe',
@@ -75,51 +57,11 @@ export default definePlugin({
   },
   inject: ['settings', 'storage', 'log', 'featureFlags'],
   apply(ctx) {
-    const searchLog = (message: string): void => {
-      ctx.log?.logger?.('dstu_mcp::tools::web_search')?.warn?.(message);
-    };
-    // Optional `http` service routes web search through Host proxy & network policy when present,
-    // while keeping minimal/test hosts without `http` working over `globalThis.fetch`.
-    let optionalHttp: HttpService | undefined = ctx.get('http') as HttpService | undefined;
-    ctx.inject(['http'], scoped => {
-      optionalHttp = scoped.http;
-      scoped.effect(() => () => { optionalHttp = undefined; });
+    const httpFetch = createHostFetch(() => ctx.get('http'));
+    const { testSearchEngine, fallback } = installWebTools(ctx, (level, message) => {
+      ctx.log?.logger?.('web_search')?.[level]?.(message);
     });
-    const httpFetch: typeof fetch = (input, init) => {
-      const http = optionalHttp ?? (ctx.get('http') as HttpService | undefined);
-      if (http !== undefined && typeof http.fetch === 'function') {
-        return http.fetch(input instanceof Request ? input.url : input, {
-          method: init?.method,
-          headers: init?.headers,
-          body: init?.body as HttpRequestInit['body'],
-          signal: init?.signal ?? undefined,
-          redirect: init?.redirect,
-        });
-      }
-      return globalThis.fetch(input, init);
-    };
-    // L13 loads config before emitting its start event, then searches with the run signal.
-    const webSearchDoSearch = async (
-      first: SearchInput | ToolConfig, input?: SearchInput | AbortSignal, signal?: AbortSignal,
-    ): Promise<SearchResult> => {
-      if (input === undefined || 'aborted' in input) {
-        return doSearch(await loadToolConfig(ctx.settings, searchLog), first as SearchInput, searchLog, input, httpFetch);
-      }
-      return doSearch(first as ToolConfig, input, searchLog, signal, httpFetch);
-    };
-    ctx.provide('webSearch', {
-      loadConfig: async (settings: SettingsStore | null): Promise<ToolConfig> =>
-        settings === null ? toolConfigFromEnv() : loadToolConfig(settings, searchLog),
-      doSearch: webSearchDoSearch,
-    });
-    // tools/mod.rs:630-648 install_web_search_fallback: llm's supports_tools=false injection path.
-    ctx.provide('llmWebSearchFallback', createWebSearchFallback({
-      settings: ctx.settings,
-      emit: (event, payload) => { ctx.backendEvents.emit(event, payload); },
-      log: (level, message) => { ctx.log?.logger?.('dstu_mcp::tools')?.[level]?.(message); },
-      searchLog,
-      fetchImpl: httpFetch,
-    }));
+    ctx.provide('llmWebSearchFallback', fallback);
     const flagCommands = createFeatureFlagCommands({
       featureFlags: ctx.featureFlags, settings: ctx.settings, appVersion: ctx.app.version, debug: ctx.app.debug,
     });
@@ -196,24 +138,6 @@ export default definePlugin({
     ctx.provide('browser', browserService);
     ctx.provide('browserToolPolicy', browserToolPolicy);
     ctx.provide('webpageToolPolicy', indexWebpageToolPolicy);
-    // `test_search_engine`: shared by the IPC command and `dstu_config_search_test`.
-    const testSearchEngine = async (engine: string) => {
-      const started = performance.now();
-      // cmd/web_search.rs:485-512: `num_results` is not a WebSearchTool field, so top_k stays 5.
-      const registry = createWebSearchToolRegistry({ doSearch: (input, signal) => webSearchDoSearch(input, signal) });
-      const [ok, , error] = await registry.callTool(
-        'web_search',
-        { query: 'AI artificial intelligence', num_results: 3, force_engine: engine },
-        { supports_tools: true, mcp_client: null, stream_event: null, stage: 'test', memory_enabled: null },
-      );
-      const responseTime = Math.trunc(performance.now() - started);
-      if (ok) return { ok: true, message: `${engine}搜索引擎连接正常`, response_time: responseTime, test_query: 'AI artificial intelligence' };
-      const errorMessageText = error ?? '未知错误';
-      return {
-        ok: false, message: `${engine}搜索引擎测试失败: ${errorMessageText}`,
-        response_time: responseTime, test_query: 'AI artificial intelligence', error_details: errorMessageText,
-      };
-    };
     const browserExecutor = new BrowserToolExecutor({
       service: () => browserService,
       settings: ctx.settings,
@@ -954,69 +878,6 @@ export default definePlugin({
           );
         } catch (error) { return browserFail(error); }
       });
-    registerSearchSettings(ctx, () => {
-      ctx.log?.logger?.('deep_student::cmd::web_search')?.info?.('Provider策略配置已保存');
-    });
-
-    ctx.commands.register<{ engine: string }>('test_search_engine', async ({ engine }) => {
-      return await testSearchEngine(engine);
-    });
-
-    // RUST-FIX(RF-W05-web-search-connectivity-unregistered): cmd/web_search.rs:43 is a #[tauri::command] the
-    // frontend wraps (settingsApi.ts), but Rust never put it in generate_handler!, so invoking it always failed.
-    ctx.commands.register<{ engine?: string | null }>('test_web_search_connectivity', async ({ engine }) => {
-      const config = await loadToolConfig(ctx.settings, searchLog);
-      if (engine != null && rustTrim(engine) !== '') config.default_engine = engine;
-      const result = await doSearch(config, {
-        query: 'connectivity test', top_k: 1, engine: null, site: null,
-        time_range: null, start: null, force_engine: null,
-      }, searchLog, undefined, httpFetch);
-      return result.ok ? { success: true, usage: result.usage ?? null } : { success: false, detail: result };
-    });
-
-    ctx.commands.register('test_all_search_engines', async () => {
-      const config = await loadToolConfig(ctx.settings, searchLog);
-      const engines: [string, string][] = [
-        ['bing_rss', 'Bing RSS（免费）'], ['google_cse', 'Google CSE'], ['serpapi', 'SerpAPI'],
-        ['tavily', 'Tavily'], ['brave', 'Brave'], ['searxng', 'SearXNG'],
-        ['zhipu', '智谱 AI'], ['bocha', '博查 AI'], ['deepseek', 'DeepSeek 官方搜索'],
-      ];
-      const results: Record<string, unknown> = {};
-      for (const [engineId, engineName] of engines) {
-        const started = performance.now();
-        const hasConfig = engineId === 'bing_rss' ? true
-          : engineId === 'google_cse' ? config.keys.google_cse !== null && config.keys.google_cse_cx !== null
-            : engineId === 'searxng' ? config.keys.searxng_endpoint !== null
-              : hasAnyKey(config, engineId);
-        if (!hasConfig) {
-          results[engineId] = { name: engineName, status: 'not_configured', message: '缺少API密钥或端点配置', elapsed_ms: 0 };
-          continue;
-        }
-        const result = await doSearch(config, {
-          query: 'test connectivity', top_k: 1, engine: engineId, site: null,
-          time_range: null, start: null, force_engine: null,
-        }, searchLog, undefined, httpFetch);
-        const elapsed = Math.trunc(performance.now() - started);
-        if (result.ok) {
-          results[engineId] = {
-            name: engineName, status: 'success', message: '连接成功', elapsed_ms: elapsed,
-            results_count: result.citations?.length ?? 0,
-          };
-        } else {
-          const error = typeof result.error === 'string' ? result.error : '未知错误';
-          results[engineId] = { name: engineName, status: 'failed', message: error, elapsed_ms: elapsed };
-        }
-      }
-      const values = Object.values(results) as { status: string }[];
-      const success = values.filter(entry => entry.status === 'success').length;
-      const configured = values.filter(entry => entry.status !== 'not_configured').length;
-      return {
-        results,
-        summary: { total: values.length, configured, success, failed: configured - success },
-        timestamp: nowTimestamp(),
-      };
-    });
-
     ctx.commands.register<{ url: string; method?: string | null; timeoutMs?: number | null }>(
       'network_probe', async ({ url, method, timeoutMs }, call) => {
         assertTrustedAppUiCaller('network_probe', call);

@@ -4,7 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import { rustTrim } from '../../../platform/util/portable.ts';
-import { parseSerdeJson } from '../../mcp/api.ts';
+import { parseSerdeJson } from '../../mcp/portable.ts';
 import type { BridgeError, JsonValue } from './command-result.ts';
 
 export const INIT_SCRIPT: string = readFileSync(new URL('./browser-bridge.js', import.meta.url), 'utf8');

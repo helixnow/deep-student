@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
-import type { DstuNode, VfsFolder } from '../api.ts';
+import { MAX_FOLDER_DEPTH, type DstuNode, type VfsFolder } from '../api.ts';
 import plugin from '../index.ts';
 import indexPlugin from '../../vfs-index/index.ts';
 import pathsPlugin from '../../../platform/paths/index.ts';
@@ -234,6 +234,75 @@ describe('dstu_list and dstu_list_deleted', { timeout: 30_000 }, () => {
     expect(await listIds({ typeFilter: 'file', limit: 1, offset: 1 })).toEqual(['file_old']);
     expect(await listIds({ typeFilter: 'mindmap', limit: 1, offset: 1 })).toEqual(['mm_b']);
     expect(await listIds({ typeFilter: 'mindmap', limit: 1, offset: 2 })).toEqual([]);
+  });
+
+  it('reads each distinct folder path once per file page without looking up individual memberships', async () => {
+    const first = await create('讲义', (await create('春季')).id);
+    const second = await create('讲义', (await create('秋季')).id);
+    const hidden = await create('讲义', (await create('__system__')).id);
+    for (const [id, folder] of [
+      ['att_a', first], ['file_a', hidden], ['file_b', second], ['file_c', first], ['tb_d', second],
+    ] as const) {
+      seedFile(id, '讲义.pdf', { favorite: true });
+      seedMembership(folder.id, 'file', id);
+    }
+    conn.run("UPDATE folder_items SET cached_path = '旧目录' WHERE item_id = 'file_c'");
+    const expected = ['春季/讲义/att_a', '秋季/讲义/file_b', '春季/讲义/file_c', '秋季/讲义/tb_d'];
+    const reads = [vi.spyOn(conn, 'all'), vi.spyOn(conn, 'iterate'), vi.spyOn(conn, 'get'), vi.spyOn(conn, 'pluck')];
+    try {
+      for (const typeFilter of ['file', 'textbook']) {
+        for (const read of reads) read.mockClear();
+        const options = { typeFilter, limit: 4 };
+        const page = await invoke<DstuNode[]>('dstu_list', { path: '/', options });
+        expect(page.map(node => node.path)).toEqual(expected);
+        const queries = reads.flatMap(read => read.mock.calls.map(([sql]) => String(sql)));
+        expect(queries.filter(sql => /\bFROM\s+folder_items\b/i.test(sql))).toHaveLength(0);
+        expect(queries.filter(sql => /\bWITH RECURSIVE folder_path\b/i.test(sql))).toHaveLength(2);
+        const next = await invoke<DstuNode[]>('dstu_list', { path: '/', options: { ...options, limit: 2, offset: 2 } });
+        expect(next).toEqual(page.slice(2));
+      }
+    } finally {
+      for (const read of reads) read.mockRestore();
+    }
+    conn.run("UPDATE folders SET title = '复习' WHERE id = ?1", [first.id]);
+    conn.run("UPDATE folders SET title = '__system__' WHERE id = ?1", [second.id]);
+    for (const options of [{ typeFilter: 'file' }, { isFavorite: true }]) {
+      const page = await invoke<DstuNode[]>('dstu_list', { path: '/', options });
+      expect(page.map(node => node.path).sort()).toEqual(['春季/复习/att_a', '春季/复习/file_c']);
+    }
+  });
+
+  it('keeps the location rules for unknown IDs, mismatched memberships, favorites and bounded ancestry', async () => {
+    const folder = await create('资料');
+    const cycle = await create('循环');
+    conn.run('UPDATE folders SET parent_id = id WHERE id = ?1', [cycle.id]);
+    for (const [id, type] of [
+      ['file_mismatch', 'note'], ['file_alias', 'textbook'], ['img_unknown', 'file'],
+      ['file_inactive', 'file'], ['att_valid', 'file'], ['tb_valid', 'file'],
+    ] as const) {
+      seedFile(id, '讲义.pdf', { favorite: true });
+      seedMembership(folder.id, type, id);
+    }
+    conn.run("UPDATE folder_items SET deleted_at = 1 WHERE item_id = 'file_inactive'");
+    seedFile('file_cycle', '循环.pdf');
+    seedMembership(cycle.id, 'file', 'file_cycle');
+    seedFile('file_root', '根目录.pdf');
+    seedMembership(null, 'file', 'file_root');
+    seedFile('file_unassigned', '未归档.pdf');
+    const favorites = {
+      file_mismatch: 'file_mismatch', file_alias: 'file_alias', img_unknown: 'img_unknown',
+      file_inactive: 'file_inactive', att_valid: '资料/att_valid', tb_valid: '资料/tb_valid',
+    };
+    const paths = async (options: Record<string, unknown>) => Object.fromEntries(
+      (await invoke<DstuNode[]>('dstu_list', { path: '/', options })).map(node => [node.id, node.path]),
+    );
+    expect(await paths({ isFavorite: true })).toEqual(favorites);
+    for (const typeFilter of ['file', 'textbook']) {
+      expect(await paths({ typeFilter })).toEqual({
+        ...favorites, file_root: 'file_root', file_unassigned: 'file_unassigned',
+        file_cycle: '循环/'.repeat(MAX_FOLDER_DEPTH + 1) + 'file_cycle',
+      });
+    }
   });
 
   it('keeps deleted files with stale folder memberships out of folder and favorite pages', async () => {

@@ -16,6 +16,7 @@ import JSZip from 'jszip';
 import { fileManager } from '@/utils/fileManager';
 import type { CanvasExportLayout, MindMapDocument, MindMapNode, MindMapSummaryBrace } from '../types';
 import { containsLatex } from './renderLatex';
+import { escapeMarkdownNoteLine, formatMarkdownListItem, markFencedLines } from './pasteMarkdown';
 import { LARGE_GRAPH_PROGRESSIVE_THRESHOLD } from '../constants/layout';
 import { exportLargePng, planLargePng } from './largePngExport';
 import type { NativeMathNode } from './nativeMathSvg';
@@ -176,15 +177,6 @@ export function exportToOpml(doc: MindMapDocument, title?: string): string {
 // Markdown 导出
 // ============================================================================
 
-/**
- * note 续行转义：行首若出现列表/任务标记或 `>`，加 `\` 前缀。
- * 防止 round-trip 导入时被误解析为子节点，或被旧格式的引用前缀剥离逻辑破坏
- * （导入侧对称反转义）。
- */
-function escapeMarkdownNoteLine(line: string): string {
-  return line.replace(/^([-*+•‣◦]\s|\d+[.)]\s|>)/, '\\$1');
-}
-
 function nodeToMarkdown(rootNode: MindMapNode, baseLevel: number): string {
   const out: string[] = [];
   const stack: Array<{ node: MindMapNode; level: number; depth: number }> = [
@@ -195,22 +187,26 @@ function nodeToMarkdown(rootNode: MindMapNode, baseLevel: number): string {
     const { node, level, depth } = stack.pop()!;
     if (depth > MAX_LEGACY_EXPORT_DEPTH) continue;
 
-    const taskMark =
-      node.completed === undefined ? '' : node.completed ? '[x] ' : '[ ] ';
-
+    // 每个标题只占一行，导入时沿用行内换行转空格的规则。
+    const title = node.text.replace(/\r\n?|\n/g, '<br />');
     if (level === 0) {
-      out.push(`# ${node.text}\n`);
+      out.push(`# ${title}\n`);
     } else {
       const indent = '  '.repeat(level - 1);
-      out.push(`${indent}- ${taskMark}${node.text}\n`);
+      out.push(`${indent}${formatMarkdownListItem(title, node.completed)}\n`);
     }
 
     if (node.note) {
       const indent = '  '.repeat(level === 0 ? 1 : level);
-      const noteLines = node.note.split('\n');
-      for (const line of noteLines) {
-        out.push(`${indent}${escapeMarkdownNoteLine(line)}\n`);
-      }
+      const noteLines = node.note.split(/\r\n?|\n/);
+      const fenced = markFencedLines(noteLines);
+      // 未闭合围栏、波浪号或公式自身的缩进可能与大纲冲突，用引用限制在当前节点内。
+      const quote = fenced.includes('unclosed') ||
+        noteLines.some(line => /^\s*~{3,}|^\s+\$\$\s*$/.test(line));
+      noteLines.forEach((line, index) => {
+        const content = quote ? '> ' + line : fenced[index] ? line : escapeMarkdownNoteLine(line);
+        out.push(`${indent}${content}\n`);
+      });
     }
     if (level === 0) out.push('\n');
 

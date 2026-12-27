@@ -32,6 +32,7 @@ import {
   moveFolderWithConn,
   renameFolderIfVersionWithConn,
 } from '../repository/folders.ts';
+import { resolveMoveItemTypeWithConn } from '../repository/locations.ts';
 import {
   getEssaySessionWithConn,
   getFolderWithConn,
@@ -117,7 +118,8 @@ export function moveCommand(deps: DstuMoveDeps, src: string, dst: string): DstuN
       // Reading a missing resource must not leave an active folder_items row.
       const resource = getResourceByTypeAndId(deps, resourceType === 'images' ? 'files' : resourceType, srcId);
       if (resource === null) throw new DstuFailure('NotFound', src);
-      moveItemToFolderWithConn(tx, itemType, srcId, destFolderId);
+      const memberType = resolveMoveItemTypeWithConn(tx, itemType, srcId);
+      moveItemToFolderWithConn(tx, memberType, srcId, destFolderId);
       return resource;
     }, { behavior: 'immediate' });
     emitDstuWatchEvent(deps, movedEvent(src, node.path, node));

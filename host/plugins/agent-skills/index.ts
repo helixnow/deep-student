@@ -327,6 +327,7 @@ export default definePlugin({
       }),
       // roster.rs:54 `web_fetch` (ctx.http `public-pinned`: every hop resolved, checked and pinned by the transport).
       new FetchChatToolExecutor({
+        webFetch: () => ctx.get('webFetch'),
         settings: () => ctx.settings,
         artifactRoot: sessionId => artifactRoot(ctx.app.dataDir, sessionId, true).path,
         log: ctx.logger,

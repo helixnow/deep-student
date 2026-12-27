@@ -32,16 +32,20 @@ it('WP-128 official profile routes backup configuration through real settings an
     const loaded = await loadStartupProfile(host.runtime, { official: OFFICIAL_PROFILE_PATH });
     const ids = loaded.installed.map(entry => entry.id);
     expect(loaded.degraded).toEqual([]);
-    expect(ids).toHaveLength(45);
-    expect(ids).toContain('dstu.agent-mesh');
-    expect(ids).toContain('dstu.plugin-workshop');
-    expect(ids).toEqual(expect.arrayContaining(['dstu.platform.crypto', 'dstu.platform.files', 'dstu.platform.http']));
-    expect(ids).toContain('dstu.platform.backup-config');
-    expect(ids.indexOf('dstu.sync-startup')).toBeLessThan(ids.indexOf('dstu.platform.storage'));
-    for (const dependency of ['dstu.platform.paths', 'dstu.platform.settings']) {
-      expect(ids.indexOf(dependency)).toBeGreaterThanOrEqual(0);
-      expect(ids.indexOf(dependency)).toBeLessThan(ids.indexOf('dstu.platform.backup-config'));
-    }
+    // Pin the complete startup order so replacing an existing plugin cannot pass a count check.
+    expect(ids).toEqual([
+      'dstu.platform.crypto', 'dstu.platform.http', 'dstu.native', 'dstu.platform.paths', 'dstu.sync-startup',
+      'dstu.platform.files', 'dstu.platform.log', 'dstu.platform.secrets', 'dstu.platform.storage',
+      'dstu.platform.diagnostics', 'dstu.platform.settings', 'dstu.plugins', 'dstu.platform.backup-config',
+      'dstu.vector', 'dstu.shell', 'dstu.agent-orchestration', 'dstu.agent-skills', 'dstu.agent-mesh',
+      'dstu.agent-workspace', 'dstu.anki', 'dstu.backup', 'dstu.platform.cloud-config', 'dstu.browser',
+      'dstu.integration', 'dstu.llm-providers', 'dstu.mcp', 'dstu.media', 'dstu.plugin-services', 'dstu.qbank',
+      'dstu.review', 'dstu.sync-providers', 'dstu.vfs-index', 'dstu.vfs-repos', 'dstu.notes', 'dstu.memory',
+      'dstu.sync-support', 'dstu.vfs', 'dstu.chat', 'dstu.chat-pipeline', 'dstu.llm', 'dstu.chatanki',
+      'dstu.plugin-workshop', 'dstu.sync', 'dstu.translation', 'dstu.vfs-handlers', 'dstu.web',
+    ]);
+    expect(host.ctx.web.search).toBeTypeOf('function');
+    expect(host.ctx.web.fetch).toBeTypeOf('function');
     const commands = ['get_backup_config', 'set_backup_config', 'pick_backup_directory', 'clear_backup_directory', 'get_default_backup_directory'];
     expect(loaded.installed.find(entry => entry.id === 'dstu.platform.backup-config')?.plugin.meta.commands).toEqual(commands);
     for (const command of commands) expect(host.runtime.commands.has(command), command).toBe(true);

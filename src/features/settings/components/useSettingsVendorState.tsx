@@ -889,11 +889,15 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     profileId: string,
     replacement: string | null,
     saveProfiles: () => Promise<unknown>,
+    editor?: ApiConfig,
   ) => {
     setUpdatingReferences(true);
     try {
       return await runAssignmentWrite(async () => {
         const current = await readAssignments(modelAssignments);
+        // The draft can close while queued or reading assignments. After the
+        // first write, finish the merge or restore its references even if closed.
+        if (editor && !isEditorOpen(editor)) return null;
         const keys = modelReferenceKeys(current, profileId);
         if (invoke && replacement === null && modelProfiles.some(item => item.id === profileId)) {
           await saveProfiles();
@@ -999,9 +1003,13 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       const nextProfiles = profiles
         .filter(profile => profile.id !== existingProfileId && profile.id !== duplicate.id);
       nextProfiles.push(toSave);
-      await changeProfileReferences(existingProfileId, toSave.enabled ? duplicate.id : null,
-        () => invoke ? persistModelProfiles(nextProfiles, profiles) : persistModelProfiles(nextProfiles));
-      return toSave;
+      const referencesChanged = await changeProfileReferences(
+        existingProfileId,
+        toSave.enabled ? duplicate.id : null,
+        () => invoke ? persistModelProfiles(nextProfiles, profiles) : persistModelProfiles(nextProfiles),
+        initial,
+      );
+      return referencesChanged === null ? null : toSave;
     }
 
     if (invoke) {

@@ -148,6 +148,10 @@
     {
       "id": "dstu.vfs-repos",
       "module": "../plugins/vfs-repos/mobile.ts"
+    },
+    {
+      "id": "dstu.web",
+      "module": "../plugins/web/index.ts"
     }
   ]
 }

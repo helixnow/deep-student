@@ -321,6 +321,59 @@ describe('model sections mounted through the official settings plugin', () => {
     expect(notify).not.toHaveBeenCalledWith('success', expect.anything());
   });
 
+  async function openAliasMerge() {
+    const source = {
+      vendorId: 'Alpha', id: 'source', model: 'chat', label: 'Original', enabled: true,
+      modelAdapter: 'general', isReasoning: false, isMultimodal: false, isEmbedding: false, isReranker: false,
+    };
+    profiles = [source, { ...source, id: 'target', label: 'Existing' }];
+    const view = openSettings();
+    const group = await screen.findByRole('group', { name: source.label }, { timeout: 4000 });
+    fireEvent.click(within(group).getByTitle(common.actions.edit));
+    edit(await screen.findByDisplayValue(source.label), 'Existing');
+    return view;
+  }
+
+  it.each(['close', 'switch'])('cancels an alias merge on %s during the assignment read', async action => {
+    const view = await openAliasMerge();
+    const pending = deferred<{ model2_config_id: string }>();
+    const host = invoke.getMockImplementation()!;
+    const read = vi.fn(() => pending.promise);
+    invoke.mockImplementation((command, args) => command === 'get_model_assignments' ? read() : host(command, args));
+    fireEvent.click(submit());
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    if (action === 'close') view.unmount();
+    else fireEvent.click(provider('Beta'));
+    await act(async () => pending.resolve({ model2_config_id: 'source' }));
+    expect(invoke).not.toHaveBeenCalledWith('save_model_assignments', expect.anything());
+    expect(saveProfiles).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
+  it.each([true, false])('finishes an alias merge after the assignment write starts even if closed (saved: %s)', async saved => {
+    const view = await openAliasMerge();
+    const pending = deferred<void>();
+    let assigned = 'source';
+    const host = invoke.getMockImplementation()!;
+    const write = vi.fn(async (id: string) => {
+      await pending.promise;
+      assigned = id;
+    });
+    invoke.mockImplementation((command, args) => {
+      if (command === 'get_model_assignments') return Promise.resolve({ model2_config_id: assigned });
+      if (command === 'save_model_assignments') return write(args.assignments.model2_config_id);
+      return host(command, args);
+    });
+    if (!saved) saveProfiles.mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(submit());
+    await waitFor(() => expect(write).toHaveBeenCalledWith('target'));
+    view.unmount();
+    await act(async () => pending.resolve());
+    expect(saveProfiles).toHaveBeenCalledOnce();
+    expect(assigned).toBe(saved ? 'target' : 'source');
+    expect(profiles.map(p => p.id)).toEqual(saved ? ['target'] : ['source', 'target']);
+  });
+
   it('does not clear assignments separately before disabling a model on the host', async () => {
     profiles = [{
       vendorId: 'Alpha', id: 'assigned', model: 'old', label: 'Assigned', enabled: true,

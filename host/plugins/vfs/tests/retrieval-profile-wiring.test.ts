@@ -9,6 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { withTimeout } from '../../../platform/concurrency/index.ts';
 import { CapabilityAcl } from '../../../kernel/acl.ts';
 import { loadStartupProfile, OFFICIAL_PROFILE_PATH } from '../../../kernel/profile.ts';
 import { PluginAdmin } from '../../../kernel/plugin-admin.ts';
@@ -95,14 +96,15 @@ function run(name: string, args: JsonValue): Promise<ToolResultInfo> {
   const runtime = host.ctx.chatPipeline.bindToolRuntime(authority, todo);
   return runtime.execute({ id: `call-${name}`, name, arguments: args }, init(`call-${name}`));
 }
-/** The registered planned executor under a real L04 execution context carrying `signal`. */
-function plannedExecutor(signal: AbortSignal) {
-  const executor = host.ctx.agentTools.toolExecutors().find(entry => entry.canHandle('builtin-rag_search'));
+/** The registered retrieval executor under a real L04 execution context carrying `signal`. */
+function retrievalExecutor(signal: AbortSignal) {
   const context = host.ctx.chatSession.createExecutionContext({ sessionId: SESSION, messageId: 'msg-retrieval-cancel',
     blockId: 'blk-retrieval-cancel', emitter: emitter(), services: host.ctx, window: null, toolRegistry: host.ctx.mcp.registry });
   const scoped = context.scopedWithCancellationToken(signal);
-  return (name: string, args: JsonValue) =>
-    executor!.execute!({ id: 'call-cancel', name, arguments: args }, scoped) as Promise<ToolResultInfo>;
+  return (name: string, args: JsonValue) => {
+    const executor = host.ctx.agentTools.toolExecutors().find(entry => entry.canHandle(name))!;
+    return executor.execute!({ id: 'call-cancel', name, arguments: args }, scoped) as Promise<ToolResultInfo>;
+  };
 }
 const phases = () => (host.eventsNamed(`chat_v2_event_${SESSION}`) as BackendEvent[]).map(event => [event.type, event.phase]);
 const detail = (result: ToolResultInfo) => (JSON.parse(result.error!) as { detail: string }).detail;
@@ -162,6 +164,29 @@ it('web_search runs L19 against the configured SearXNG endpoint', async () => {
   expect(phases()).toEqual([['web_search', 'start'], ['web_search', 'end']]);
 });
 
+it('cancels web configuration before emitting a start event and stops reading credentials', async () => {
+  const controller = new AbortController();
+  let entered!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const deferred = new Promise<void>(resolve => { finish = resolve; });
+  const read = vi.spyOn(host.ctx.settings, 'getSecret').mockImplementationOnce(async () => { entered(); await deferred; return null; });
+  const pending = retrievalExecutor(controller.signal)('builtin-web_search', { query: 'cancel', engine: 'searxng' });
+  await withTimeout(started, 2000);
+  controller.abort();
+  try {
+    const result = await withTimeout(pending, 500);
+    expect(result.success).toBe(false);
+    expect(detail(result)).toBe('Web search cancelled before search');
+  } finally {
+    finish();
+    await pending;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(searches).toEqual([]);
+  expect(phases()).toEqual([]);
+});
+
 it('a rejected retrieval request returns the Rust localized failure after the rag start event', async () => {
   const result = await run('builtin-rag_search', {});
   expect(result.success).toBe(false);
@@ -183,7 +208,7 @@ it('cancellation before start runs no retrieval and returns the Rust message', a
   const search = vi.spyOn(host.ctx.retrieval, 'search');
   const controller = new AbortController();
   controller.abort();
-  const result = await plannedExecutor(controller.signal)('builtin-unified_search', { query: '特征值' });
+  const result = await retrievalExecutor(controller.signal)('builtin-unified_search', { query: '特征值' });
   expect(detail(result)).toBe('Unified retrieval cancelled before start');
   expect(search).not.toHaveBeenCalled();
   expect(phases()).toEqual([]);
@@ -199,7 +224,7 @@ it.each([
   const started = new Promise<void>(resolve => { entered = resolve; });
   vi.spyOn(host.ctx.retrieval, method).mockImplementation(() => { entered(); return new Promise(resolve => { finish = resolve; }); });
   const controller = new AbortController();
-  const pending = plannedExecutor(controller.signal)(tool, { query: '特征值' });
+  const pending = retrievalExecutor(controller.signal)(tool, { query: '特征值' });
   await started;
   controller.abort();
   const result = await pending;

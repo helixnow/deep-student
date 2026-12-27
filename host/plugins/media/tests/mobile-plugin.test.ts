@@ -20,7 +20,8 @@ import type { VfsReposService } from '../../vfs-repos/api.ts';
 // boundary-allow cross-plugin-impl: install the VFS repository plugin from the real mobile profile in this integration test.
 import mobileVfsRepos from '../../vfs-repos/mobile.ts';
 import mobileCrypto from '../../../platform/crypto/mobile.ts';
-import { createNodeFiles } from '../../../platform/files/index.ts';
+import files from '../../../platform/files/index.ts';
+import paths from '../../../platform/paths/index.ts';
 import { appendMobileStagedUpload, beginMobileStagedUpload, resetMobileLocalRuntime } from '../../../platform/files/mobile-local-runtime.ts';
 import type { Textbook } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import mobileMedia from '../mobile.ts';
@@ -60,7 +61,8 @@ beforeEach(async () => {
     blobsDir: () => path.join(root, 'vfs_blobs'),
   } as unknown as VfsDatabase;
   host = await createTestHost({
-    plugins: [mobileCrypto, mobileVfsRepos, mobileMedia],
+    // Sibling plugins enforce the same service injection checks as the mobile host.
+    plugins: [paths, files, mobileCrypto, mobileVfsRepos, mobileMedia],
     // 与发布版移动端一致（握手 `debug: false`）：占位命令抛的是字符串，各命令契约的 error schema
     // 既有 `string` 也有 `AppError`，debug 模式的结果校验会把它们改写成 contract violation。
     app: { debug: false, dataDir: root },
@@ -69,8 +71,6 @@ beforeEach(async () => {
       settings: settings(),
       vfsDatabase: database,
       secrets: { openStore: () => ({ getSecret: async () => null }) },
-      paths: { appDataDir: root, dataSpaceDeviceId: async () => 'media-mobile-test' },
-      files: createNodeFiles({ roots: [{ name: 'appData', path: root }] }),
       notes: { repository: { getNoteContent: () => null } },
     },
   });

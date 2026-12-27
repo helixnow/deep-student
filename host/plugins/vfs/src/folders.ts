@@ -35,6 +35,7 @@ import {
   setFolderExpandedWithConn,
   type FolderLog,
 } from '../repository/folders.ts';
+import { resolveMoveItemTypeWithConn } from '../repository/locations.ts';
 
 export interface FolderCommandDeps {
   readonly database: VfsDatabase;
@@ -199,10 +200,11 @@ export function moveFolderItemCommand(
   return command(() => {
     if (itemType === 'folder') return moveFolderCommand(deps, itemId, newFolderId, expectedFolderId);
     deps.database.getConnSafe().transaction(tx => {
-      if (expectedFolderId !== undefined && !isItemInFolderWithConn(tx, itemType, itemId, expectedFolderId)) {
+      const memberType = resolveMoveItemTypeWithConn(tx, itemType, itemId);
+      if (expectedFolderId !== undefined && !isItemInFolderWithConn(tx, memberType, itemId, expectedFolderId)) {
         fail('folders.conflict');
       }
-      moveItemToFolderWithConn(tx, itemType, itemId, newFolderId ?? undefined);
+      moveItemToFolderWithConn(tx, memberType, itemId, newFolderId ?? undefined);
     }, { behavior: 'immediate' });
     return null;
   });

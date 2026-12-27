@@ -14,6 +14,8 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { mimeTypeFromFileName, resolveFileMimeType } from '@/shared/fileMime';
 import { pLimit } from '@/utils/concurrency';
+import * as stagedUpload from '@/utils/stagedUpload';
+import { err, toVfsError } from '@/shared/result';
 import i18n from '@/i18n';
 import type { ImportProgressState, ImportStage } from '../components/ImportProgressModal';
 import type { FinderPath } from '../stores/finderStore';
@@ -40,7 +42,8 @@ import { markdownRetryOptions, notifyImportFailure, refreshAfterImport } from '.
 import { canParseAsMobileTextbook, withStagedTextbookFile } from '../textbookFileImport';
 import { findCompleteZipEndOffset } from '../apps/views/officeZipContainer';
 
-type AttachImportProgress = { done: number; total: number } | null;
+type MediaImportPhase = { kind: 'transfer'; percent: number } | { kind: 'saving' };
+export type AttachImportProgress = { done: number; total: number; phase?: MediaImportPhase } | null;
 
 interface ImportQueueState {
   tail: Promise<void>;
@@ -1522,6 +1525,45 @@ async function validateImportFileContents(file: File, ext: string, t: SidebarT):
   return null;
 }
 
+async function importPickedMedia(
+  file: File,
+  mimeType: string,
+  folderId: string | null,
+  t: SidebarT,
+  report: (phase: MediaImportPhase) => void,
+) {
+  let percent = 0;
+  report({ kind: 'transfer', percent });
+  let uploadId: string;
+  try {
+    uploadId = await stagedUpload.stageBlobUpload(file, {
+      name: file.name,
+      onProgress(loaded, total) {
+        // The final acknowledgement completes staging only. Creation still has to persist the file.
+        if (loaded === total) return;
+        const next = Math.floor(100 * loaded / total);
+        if (next <= percent) return;
+        percent = next;
+        report({ kind: 'transfer', percent });
+      },
+    });
+  } catch (error) {
+    return err(toVfsError(error, t('finder.dragDrop.readFileFailed'), { path: '/', fileName: file.name }));
+  }
+
+  try {
+    report({ kind: 'saving' });
+    const result = await attachmentDstuAdapter.createFromStagedUpload(
+      { uploadId, name: file.name, mimeType, size: file.size }, 'file', folderId ? { folderId } : undefined,
+    );
+    if (!result.ok) void stagedUpload.abortStagedUpload(uploadId);
+    return result;
+  } catch (error) {
+    void stagedUpload.abortStagedUpload(uploadId);
+    throw error;
+  }
+}
+
 /**
  * 处理浏览器 File 对象拖拽（非 Tauri 环境兜底）
  */
@@ -1739,13 +1781,15 @@ export async function importDroppedFiles(
                 }
               }
               // ★ 2026-06-12（审阅问题 FE-M1）：传递当前文件夹 ID，并补齐扩展名对应的 MIME（避免浏览器空/通用 type 落盘失败）
-              const result = await attachmentDstuAdapter.create(
-                file, isImage ? 'image' : 'file',
-                {
-                  ...(currentCreatableFolderId ? { folderId: currentCreatableFolderId } : {}),
-                  mimeType,
-                },
-              );
+              const isMedia = MEDIA_EXTENSIONS.has(ext);
+              const result = fromPicker && isMedia && stagedUpload.shouldUseStagedUpload(file.size)
+                ? await importPickedMedia(file, mimeType, currentCreatableFolderId, t, phase => {
+                    if (isMountedRef.current) setAttachImportProgress(p => p && { ...p, phase });
+                  })
+                : await attachmentDstuAdapter.create(file, isImage ? 'image' : 'file', {
+                    ...(currentCreatableFolderId ? { folderId: currentCreatableFolderId } : {}),
+                    mimeType,
+                  });
               if (!result.ok) {
                 return {
                   ok: false as const,
@@ -1753,7 +1797,7 @@ export async function importDroppedFiles(
                   reason: result.error.toUserMessage() || textbookFailureReason,
                 };
               }
-              return { ok: true as const, name: file.name, node: result.value, isMedia: MEDIA_EXTENSIONS.has(ext) };
+              return { ok: true as const, name: file.name, node: result.value, isMedia };
             } catch (e) {
               return {
                 ok: false as const,
@@ -1762,7 +1806,10 @@ export async function importDroppedFiles(
               };
             } finally {
               if (isMountedRef.current) {
-                setAttachImportProgress(p => (p ? { ...p, done: p.done + 1 } : p));
+                setAttachImportProgress(p => {
+                  if (!p || (p.phase && p.done + 1 === p.total)) return null;
+                  return { done: p.done + 1, total: p.total };
+                });
               }
             }
           })

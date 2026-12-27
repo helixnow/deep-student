@@ -5,8 +5,7 @@ export type {
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { McpConfig, ToolConflict } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { WindowRef } from '../../kernel/api.ts';
-import type { ToolConfig } from './src/web-search.ts';
-import type { SettingsStore } from '../../platform/settings/api.ts';
+import type { RagSourceInfo } from '../web/api.ts';
 import type { ErrorDetails } from '../../platform/errors/api.ts';
 export type { ErrorDetails } from '../../platform/errors/api.ts';
 
@@ -22,20 +21,9 @@ export interface McpClient {
   isConnected(): boolean;
   disconnect(): Promise<void>;
 }
-export interface RagSourceInfo {
-  documentId: string; fileName: string; chunkText: string; score: number; chunkIndex: number;
-  sourceType?: string; subject?: string; stage?: string;
-}
-export interface SearchInput {
-  query: string; top_k: number; engine: string | null; site: string | null;
-  time_range: string | null; start: number | null; force_engine: string | null;
-}
-export interface SearchResult {
-  name: string; ok: boolean; args?: SearchInput; result?: JsonValue; error?: JsonValue;
-  error_details?: { code: 'CONFIG_MISSING' | 'HTTP_CLIENT_ERROR' | 'HTTP_SERVER_ERROR' | 'TIMEOUT'
-    | 'RATE_LIMIT' | 'UNREACHABLE' | 'PARSE_ERROR' | 'UNKNOWN'; message: string; suggestion: string; trace_id?: string };
-  citations?: RagSourceInfo[]; usage?: JsonValue; inject_text?: string;
-}
+export type {
+  RagSourceInfo, SearchInput, SearchResult, WebSearchService, CancellableWebSearchPort,
+} from '../web/api.ts';
 export interface ToolContext {
   supports_tools: boolean;
   mcp_client: McpClient | null;
@@ -66,27 +54,12 @@ export interface DetailedToolRegistry extends ToolRegistry {
   callToolWithDetails(name: string, args: JsonValue, context: ToolContext): Promise<ToolInvocationWithDetails>;
 }
 export const mcpService = { name: 'mcp', version: '1.0.0' } as const;
-export const webSearchService = { name: 'webSearch', version: '1.0.0' } as const;
+export { webSearchService } from '../web/api.ts';
 
 export interface McpService {
   getGlobalClient(): Promise<McpClient | null>;
   initializeGlobalClient(config: McpConfig): Promise<void>;
   registry: DetailedToolRegistry;
-}
-export interface WebSearchService {
-  doSearch(input: SearchInput, signal?: AbortSignal): Promise<SearchResult>;
-}
-/**
- * L13 `RetrievalWebSearchPort` (`builtin_retrieval_executor.rs:666-741`).
- *
- * The caller loads configuration before it emits the `web_search` start event,
- * then passes the run's cancellation signal into the same HTTP requests.
- */
-export interface CancellableWebSearchPort {
-  /** `WebSearchConfig::from_env_and_file` + DB overrides; `null` keeps env/file only. */
-  loadConfig(settings: SettingsStore | null): Promise<ToolConfig>;
-  /** `do_search(&config, input)` with the caller's signal aborting in-flight transport. */
-  doSearch(config: ToolConfig, input: SearchInput, signal: AbortSignal): Promise<SearchResult>;
 }
 export {
   CN_TRUSTED_SITES, buildInjectText, defaultProviderStrategies, defaultToolConfig, doSearch, getStrategy,
@@ -107,5 +80,5 @@ export { testStdio, testSse, testHttp, testWebSocket, testStreamableHttpRmcp } f
 /** serde_json::from_str / from_slice::<Value> input rules (shared with the browser bridge). */
 export { parseSerdeJson, parseSerdeJsonBytes, type SerdeJsonResult } from './src/serde-json.ts';
 declare module '@deepseek-ai/cordis' {
-  interface Context { mcp: McpService; webSearch: WebSearchService & CancellableWebSearchPort }
+  interface Context { mcp: McpService }
 }

@@ -12,19 +12,10 @@ import { definePlugin } from '../../kernel/api.ts';
 import { browserToolPolicy } from './src/tool-executor.ts';
 import { indexWebpageToolPolicy } from './src/index-webpage.ts';
 import { networkProbe } from './src/network-probe.ts';
-import { createWebSearchFallback } from './src/web-search-fallback.ts';
+import { mobileSearchFallback } from './src/web-tools.ts';
+import { createHostFetch } from '../../platform/http/api.ts';
 
 const PORTABLE_COMMANDS = ['network_probe'] as const;
-
-function createFetchBridge(ctx: Context): typeof globalThis.fetch {
-  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const http = ctx.get('http');
-    if (http !== undefined && (typeof input === 'string' || input instanceof URL)) {
-      return http.fetch(input, init as Parameters<typeof http.fetch>[1]);
-    }
-    return globalThis.fetch(input, init);
-  };
-}
 
 export default definePlugin({
   meta: {
@@ -40,7 +31,7 @@ export default definePlugin({
       string,
       ((message: string) => void) | undefined
     >;
-    const fetchImpl = createFetchBridge(ctx);
+    const fetchImpl = createHostFetch(() => ctx.get('http'));
     const emitLog = (level: 'debug' | 'info' | 'warn' | 'error', message: string): void => {
       const fn = rawLogger[level] ?? rawLogger.info ?? rawLogger.warn;
       fn?.call(rawLogger, message);
@@ -48,13 +39,7 @@ export default definePlugin({
 
     ctx.provide('browserToolPolicy', browserToolPolicy);
     ctx.provide('webpageToolPolicy', indexWebpageToolPolicy);
-    ctx.provide('llmWebSearchFallback', createWebSearchFallback({
-      settings: ctx.settings,
-      emit: (event, payload) => { ctx.get('backendEvents')?.emit(event, payload); },
-      log: emitLog,
-      searchLog: message => { emitLog('info', message); },
-      fetchImpl,
-    }));
+    ctx.provide('llmWebSearchFallback', mobileSearchFallback(ctx, emitLog));
 
     ctx.commands.register<{
       url: string;

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { StageBlobOptions } from '@/utils/stagedUpload';
 import type { DstuNode } from '@/dstu';
 import enLearningHub from '@/locales/en-US/learningHub.json';
 import zhLearningHub from '@/locales/zh-CN/learningHub.json';
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   importMarkdownContent: vi.fn(),
   importMarkdownFiles: vi.fn(),
   stagePathUpload: vi.fn(),
+  stageBlobUpload: vi.fn(),
   abortStagedUpload: vi.fn(async () => {}),
   notify: vi.fn(),
   dialogOpen: vi.fn(),
@@ -103,9 +105,10 @@ vi.mock('@/dstu/adapters/notesDstuAdapter', () => ({
   },
 }));
 
-vi.mock('@/utils/stagedUpload', () => ({
+vi.mock('@/utils/stagedUpload', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/utils/stagedUpload')>(),
   stagePathUpload: (...args: unknown[]) => mocks.stagePathUpload(...args),
-  stageBlobUpload: vi.fn(async () => 'staged_blob_1'),
+  stageBlobUpload: mocks.stageBlobUpload,
   abortStagedUpload: (...args: unknown[]) => mocks.abortStagedUpload(...args),
   createByteBudgetLimiter: () => <T,>(_size: number, task: () => Promise<T>) => task(),
 }));
@@ -137,6 +140,7 @@ vi.mock('@/hooks/useMotionPresence', () => ({
 }));
 
 import { importDroppedFiles, importPathsIntoLibrary } from '../importActions';
+import { AttachImportProgressBanner } from '../AttachImportProgressBanner';
 import { createResourceCreators } from '../resourceCreators';
 import { useMarkdownNoteImport } from '../useMarkdownNoteImport';
 import { FinderFileItem } from '../../components/finder/FinderFileItem';
@@ -159,6 +163,118 @@ function makeT() {
   return ((key: string, opts?: Record<string, unknown>) =>
     lookupLocale(mocks.language, key, opts)) as never;
 }
+
+describe('picked media import feedback', () => {
+  const size = 8 * 1024 * 1024 + 123;
+  function media(name: string) {
+    return Object.defineProperty(new File([], name), 'size', { value: size });
+  }
+
+  async function start(files: File[]) {
+    const handleRefresh = vi.fn(async () => {});
+    const onOpenApp = vi.fn();
+    const t = makeT();
+    let pending!: Promise<void>;
+    function Batch() {
+      const [progress, setProgress] = React.useState<React.ComponentProps<typeof AttachImportProgressBanner>['attachImportProgress'] | null>(null);
+      return <>
+        <button onClick={() => {
+          pending = importDroppedFiles({
+            pathsDropHandledRef: { current: false },
+            currentPath: { viewKind: 'folder', folderId: 'fld_a', breadcrumbs: [], typeFilter: null } as never,
+            t, importMarkdownFileObjects: vi.fn(), currentCreatableFolderId: 'fld_a',
+            isMountedRef: { current: true }, setAttachImportProgress: setProgress, handleRefresh,
+            openImportedMarkdownNote: vi.fn(), onOpenApp,
+          }, files, true);
+        }}>Import</button>
+        {progress && <AttachImportProgressBanner t={t} attachImportProgress={progress} />}
+      </>;
+    }
+    render(<Batch />);
+    await act(async () => { screen.getByRole('button').click(); });
+    return { pending, handleRefresh, onOpenApp };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.language = 'en-US';
+    mocks.createAttachment.mockResolvedValue({ ok: true, value: makeNode('file_1', 'lesson.mp4', 'file') });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    mocks.createAttachment.mockReset();
+    mocks.stageBlobUpload.mockReset();
+    mocks.createFromStagedUpload.mockReset();
+  });
+
+  it('reports acknowledged bytes, then waits for the actual save without claiming completion', async () => {
+    vi.useFakeTimers();
+    const upload = Promise.withResolvers<string>();
+    const save = Promise.withResolvers<unknown>();
+    mocks.stageBlobUpload.mockReturnValueOnce(upload.promise);
+    mocks.createFromStagedUpload.mockReturnValueOnce(save.promise);
+    const batch = await start([media('lesson.mp4')]);
+    expect(screen.getByRole('status').textContent).toBe('Transferring 1 of 1');
+    const options: StageBlobOptions = mocks.stageBlobUpload.mock.calls[0][1];
+    for (const [bytes, percent] of [[4194304, '49'], [8388608, '99']]) {
+      act(() => { options.onProgress!(bytes, size); });
+      expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe(percent);
+    }
+    await act(async () => { options.onProgress!(size, size); upload.resolve('ready'); });
+    expect(mocks.createFromStagedUpload).toHaveBeenCalledExactlyOnceWith(
+      { uploadId: 'ready', name: 'lesson.mp4', mimeType: 'video/mp4', size }, 'file', { folderId: 'fld_a' },
+    );
+    expect(screen.getByRole('status').textContent).toBe('Saving 1 of 1');
+    expect(screen.getByRole('progressbar').hasAttribute('aria-valuenow')).toBe(false);
+    act(() => { vi.advanceTimersByTime(11000); });
+    expect(screen.getByText('Waiting 11 s')).toBeTruthy();
+    expect(screen.queryByText(/100%|cancel/i)).toBeNull();
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(batch.onOpenApp).not.toHaveBeenCalled();
+    await act(async () => {
+      save.resolve({ ok: true, value: makeNode('file_1', 'lesson.mp4', 'file') });
+      await batch.pending;
+    });
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(batch.onOpenApp).toHaveBeenCalledOnce();
+    expect(mocks.abortStagedUpload).not.toHaveBeenCalled();
+  });
+
+  it('resets progress between items and opens only a successful result after a failed save', async () => {
+    mocks.language = 'zh-CN';
+    const second = Promise.withResolvers<string>();
+    mocks.stageBlobUpload.mockResolvedValueOnce('first').mockReturnValueOnce(second.promise);
+    mocks.createFromStagedUpload
+      .mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => '空间不足' } })
+      .mockResolvedValueOnce({ ok: true, value: makeNode('file_2', 'second.mp4', 'file') });
+    const batch = await start([media('first.mp4'), media('second.mp4')]);
+    expect(screen.getByRole('status').textContent).toBe('正在传输 2 / 2');
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('0');
+    expect(mocks.abortStagedUpload).toHaveBeenCalledExactlyOnceWith('first');
+    await act(async () => { second.resolve('second'); await batch.pending; });
+    expect(mocks.notify).toHaveBeenCalledExactlyOnceWith('warning', '导入 1 个成功，1 个失败', expect.stringContaining('空间不足'));
+    expect(batch.onOpenApp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'file_2' }));
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it.each(['transfer', 'save'])('clears the banner on %s errors and never opens a failed item', async phase => {
+    if (phase === 'transfer') mocks.stageBlobUpload.mockRejectedValueOnce(new Error('read failed'));
+    else {
+      mocks.stageBlobUpload.mockResolvedValueOnce('ready');
+      mocks.createFromStagedUpload.mockRejectedValueOnce(new Error('write failed'));
+    }
+    const batch = await start([media('lesson.mp4')]);
+    await act(async () => { await batch.pending; });
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(mocks.notify).toHaveBeenCalledExactlyOnceWith('error', 'File import failed', expect.stringContaining('lesson.mp4'));
+    expect(mocks.abortStagedUpload).toHaveBeenCalledTimes(phase === 'save' ? 1 : 0);
+    expect(mocks.createFromStagedUpload).toHaveBeenCalledTimes(phase === 'save' ? 1 : 0);
+    expect(mocks.createAttachment).not.toHaveBeenCalled();
+    expect(batch.handleRefresh).not.toHaveBeenCalled();
+    expect(batch.onOpenApp).not.toHaveBeenCalled();
+  });
+});
 
 describe('Wave-2C OOD fix: unified generic import, locale-clean errors, and Finder i18n key', () => {
   beforeEach(() => {

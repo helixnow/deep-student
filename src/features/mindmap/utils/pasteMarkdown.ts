@@ -6,11 +6,12 @@
  * - 任务列表 `- [ ]` / `- [x]`（解析为节点 completed 状态）；
  * - tab 缩进与 2/3/4 空格等任意缩进步长（按整篇文本的缩进公约数自适应）；
  * - 无标记的缩进续行并入上一节点（`> ` 前缀会被剥离，成为备注）；
- * - 代码围栏（``` / ~~~）整体并入上一节点备注——围栏里的 `# 注释`、`- x` 不成节点；
+ * - 代码围栏（``` / ~~~）及成对的独行 $$ 公式并入上一节点备注，块内的 `- x` 不成节点；
  * - 节点标题去掉行内标记（**粗体** / __粗体__ / `代码` / [链接](url)），整行粗体转为粗体样式；
  *   `$…$` 公式原样保留（节点支持 LaTeX 渲染）。
  */
 
+import i18n from 'i18next';
 import { nanoid } from 'nanoid';
 import type { MindMapNode } from '../types';
 
@@ -19,10 +20,9 @@ const MAX_PASTE_NODES = 10000;
 
 /** 判断剪贴板文本是否像 Markdown 列表/标题层级 */
 export function looksLikeMarkdownList(text: string): boolean {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\t/g, '    '))
-    .filter((l) => l.trim().length > 0);
+  const rawLines = text.split(/\r?\n/).map((line) => line.replace(/\t/g, '    '));
+  const fenced = markFencedLines(rawLines);
+  const lines = rawLines.filter((line, index) => !fenced[index] && line.trim().length > 0);
   if (lines.length === 0) return false;
 
   // 单行也识别显式列表项 / 标题（如 `- item`），粘贴为单个节点
@@ -141,13 +141,24 @@ function computeIndentUnit(indents: number[]): number {
   return unit > 0 ? unit : 2;
 }
 
-/**
- * 续行反转义：还原导出侧（exporters.escapeMarkdownNoteLine）为防止备注行
- * 被误判为子节点 / 被 `>` 前缀剥离逻辑破坏而添加的 `\` 前缀。
- * 文件导入与剪贴板粘贴共用本解析器，因此在这里做对称还原。
- */
+// 用行内代码保护普通标题开头的任务标记。
+export function formatMarkdownListItem(text: string, completed?: boolean): string {
+  if (typeof completed === 'boolean') return `- [${completed ? 'x' : ' '}] ${text}`;
+  return '- ' + text.replace(/^(\s*)(\[[ xX]\])(?=\s|$)/, '$1`$2`');
+}
+
+// 解析前会去掉行尾空格，单独的标记也需可逆。已有反斜线只增减一层。
+const NOTE_MARKER = /^\\*(?:(?:[-*+•‣◦]|\d+[.)])(?:\s|$)|>)/;
+
+export function escapeMarkdownNoteLine(line: string): string {
+  const text = line.trimStart();
+  // 单独未配对的分隔符用引用续行，避免与另一个节点的公式配对。
+  if (text.trimEnd() === '$$') return '> ' + line;
+  return NOTE_MARKER.test(text) ? line.slice(0, line.length - text.length) + '\\' + text : line;
+}
+
 function unescapeContinuationLine(line: string): string {
-  return line.replace(/^\\(?=[-*+•‣◦]\s|\d+[.)]\s|>)/, '');
+  return line.startsWith('\\') && NOTE_MARKER.test(line) ? line.slice(1) : line;
 }
 
 /** 提取任务列表标记：`[ ] 文本` / `[x] 文本` → { completed, text } */
@@ -158,23 +169,57 @@ function extractTaskMarker(text: string): { text: string; completed?: boolean } 
 }
 
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const OUTLINE_BOUNDARY = /^\s*(?:#{1,6}|[•‣◦]|\d+[.)]|[-+*]\s+\[[ xX]\])(?:\s|$)/;
 
-/** 标出代码围栏内（含围栏行本身）的行：这些行只能作为备注续行 */
-function markFencedLines(lines: string[]): boolean[] {
-  const fenced: boolean[] = [];
+type FencedLine = 'code' | 'unclosed' | { mathIndent: string };
+
+/** 文件导出、层级判断和备注清理共用块边界。未配对的 $$ 不影响后续列表。 */
+export function markFencedLines(lines: string[]): (FencedLine | undefined)[] {
+  const fenced = new Array<FencedLine | undefined>(lines.length);
   let open: string | null = null;
-  for (const line of lines) {
+  let codeStart = -1;
+  let listIndent = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const fence = line.match(FENCE_RE)?.[1];
     if (open) {
-      fenced.push(true);
+      fenced[i] = 'code';
       if (fence && fence[0] === open[0] && fence.length >= open.length && line.trim() === fence) open = null;
     } else if (fence) {
-      fenced.push(true);
+      codeStart = i;
+      fenced[i] = 'code';
       open = fence;
+    } else if (line.trim() === '$$') {
+      const mathIndent = line.match(/^\s*/)?.[0] ?? '';
+      let hasBody = false;
+      for (let end = i + 1; end < lines.length; end++) {
+        const next = lines[end];
+        const value = next.trim();
+        if (!value) continue;
+        if (value === '$$') {
+          if (next.trimEnd() === mathIndent + '$$') {
+            fenced.fill({ mathIndent }, i, end + 1);
+            i = end;
+          }
+          break;
+        }
+        if (OUTLINE_BOUNDARY.test(next)) break;
+        // 列表内的退级项和同级新项不能被未闭合的公式吸收。
+        const operator = next.match(/^(\s*)[-+*]\s/);
+        if (operator && listIndent >= 0 &&
+          (operator[1].length < mathIndent.length || (!hasBody && operator[1].length <= listIndent))) break;
+        // 有正文后才允许用波浪号表示公式间距，不能借用后面节点的代码围栏。
+        if (FENCE_RE.test(next) && !(hasBody && /^~{3,}$/.test(value))) break;
+        hasBody = true;
+      }
+    } else if (/^#{1,6}\s/.test(line)) {
+      listIndent = -1;
     } else {
-      fenced.push(false);
+      const item = line.match(/^(\s*)(?:[-+*•‣◦]|\d+[.)])\s/);
+      if (item) listIndent = item[1].length;
     }
   }
+  if (open) fenced.fill('unclosed', codeStart);
   return fenced;
 }
 
@@ -199,23 +244,20 @@ export function stripInlineMarkdown(text: string): { text: string; bold: boolean
 
 /** 清理节点备注行中的 `<br />` 与行内 Markdown 标记，同时完整保留代码围栏与 `$…$` 公式 */
 function cleanNoteLines(lines: string[]): string | undefined {
-  let inFence = false;
+  const fenced = markFencedLines(lines);
   const cleaned: string[] = [];
-  for (const rawLine of lines) {
-    if (FENCE_RE.test(rawLine)) {
-      inFence = !inFence;
-      cleaned.push(rawLine);
-      continue;
-    }
-    if (inFence) {
+  for (const [index, rawLine] of lines.entries()) {
+    if (fenced[index]) {
       cleaned.push(rawLine);
       continue;
     }
     const expanded = rawLine.replace(/<br\s*\/?>/gi, '\n').replace(/\\$/, '');
+    let indent = rawLine.match(/^\s*/)?.[0] ?? '';
     for (const seg of expanded.split('\n')) {
       const trimmed = seg.trim();
       if (!trimmed) continue;
-      cleaned.push(stripInlineMarkdown(trimmed).text);
+      cleaned.push(indent + stripInlineMarkdown(trimmed).text);
+      indent = '';
     }
   }
   return cleaned.length > 0 ? cleaned.join('\n') : undefined;
@@ -228,6 +270,7 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
   const lines = rawLines.filter((_, index) => !fenced[index]);
   const parsed: ParsedLine[] = [];
   let lastHeadingLevel = 0;
+  let noteIndent = 2;
   const hasExplicitMarkers = lines.some((line) =>
     /^\s*(?:#{1,6}\s+|[-*+•‣◦]\s+|\d+[.)]\s+)/.test(line),
   );
@@ -250,25 +293,32 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
 
   for (let index = 0; index < rawLines.length; index += 1) {
     const trimmed = rawLines[index];
-    if (!trimmed) continue;
-
-    if (fenced[index]) {
-      // 代码围栏：原样（保留缩进）并入上一节点备注；文首围栏没有可挂的节点，丢弃
-      if (parsed.length > 0) parsed[parsed.length - 1].text += '\n' + trimmed;
+    const block = fenced[index];
+    if (block) {
+      if (typeof block === 'object' && parsed.length === 0) {
+        parsed.push({ level: 0, text: i18n.t('mindmap:import.unnamedTopic') });
+      }
+      // 只去掉公式块随大纲导出时增加的缩进，保留矩阵行内的空格和反斜线。
+      const prefix = typeof block === 'object' ? block.mathIndent.slice(0, noteIndent) : '';
+      const line = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+      if (parsed.length > 0) parsed[parsed.length - 1].text += '\n' + line;
       continue;
     }
+    if (!trimmed) continue;
 
     const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length - 1;
       lastHeadingLevel = level;
+      noteIndent = 2;
       parsed.push({ level, text: headingMatch[2] });
       continue;
     }
 
-    const listMatch = trimmed.match(/^(\s*)[-*+•‣◦]\s+(.+)$/);
+    const listMatch = trimmed.match(/^(\s*)(?:[-*+•‣◦]|\d+[.)])\s+(.+)$/);
     if (listMatch) {
       const indent = listMatch[1].length;
+      noteIndent = indent + 2;
       const level = lastHeadingLevel + 1 + indentToLevel(indent);
       const { text, completed } = extractTaskMarker(listMatch[2]);
       parsed.push({ level, text, completed });
@@ -286,22 +336,19 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
       continue;
     }
 
-    const orderedMatch = trimmed.match(/^(\s*)\d+[.)]\s+(.+)$/);
-    if (orderedMatch) {
-      const indent = orderedMatch[1].length;
-      const level = lastHeadingLevel + 1 + indentToLevel(indent);
-      const { text, completed } = extractTaskMarker(orderedMatch[2]);
-      parsed.push({ level, text, completed });
-      continue;
-    }
-
-    // 无标记的续行：并入上一节点文本（`> ` 前缀剥离、`\` 转义还原后成为备注行）
+    // 剪贴板用 `> ` 标记备注，正文没有文件导出添加的转义。
     if (parsed.length > 0) {
       const indentMatch = trimmed.match(/^(\s*)(.+)$/);
-      if (indentMatch) {
-        parsed[parsed.length - 1].text +=
-          '\n' + unescapeContinuationLine(indentMatch[2].replace(/^>\s*/, ''));
+      if (!indentMatch) continue;
+      const [, indent, content] = indentMatch;
+      if (content.startsWith('>')) {
+        parsed[parsed.length - 1].text += '\n' + content.replace(/^> ?/, '');
+        continue;
       }
+      const note = unescapeContinuationLine(content);
+      // 转义行仅剥离大纲层级的缩进，保留备注自身的空格。
+      const padding = note === content ? '' : indent.slice(noteIndent);
+      parsed[parsed.length - 1].text += '\n' + padding + note;
     }
   }
 

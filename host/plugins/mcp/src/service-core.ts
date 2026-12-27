@@ -47,22 +47,31 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
 /** Rust `ToolRegistry::default_timeout_ms` (tools/mod.rs:92). */
 const LOCAL_TOOL_TIMEOUT_MS = 15_000;
 
-/** `tokio::time::timeout` for local tools; `null` means the tool timed out. */
-async function withTimeout<T>(invoke: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T | null> {
+async function runLocalSearch(
+  backend: WebSearchToolBackend, args: JsonValue, context: ToolContext,
+): Promise<ToolInvocation | null> {
+  const cancelled: ToolInvocation = [false, null, 'MCP 调用已取消', null, null, null];
+  if (context.signal?.aborted) return cancelled;
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const timeout = new Promise<null>(resolve => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const stop = new Promise<ToolInvocation | null>(resolve => {
+    onAbort = () => {
+      resolve(cancelled);
+      controller.abort(context.signal?.reason);
+    };
+    context.signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => {
       resolve(null);
-      // Dropping tokio's timed-out future also drops the semaphore permit and HTTP request.
       controller.abort(new Error('tool timeout'));
-    }, timeoutMs);
+    }, LOCAL_TOOL_TIMEOUT_MS);
     if (typeof timer === 'object' && timer !== null && 'unref' in timer) timer.unref();
   });
   try {
-    return await Promise.race([invoke(controller.signal), timeout]);
+    return await Promise.race([invokeWebSearchTool(backend, args, context.stage, controller.signal), stop]);
   } finally {
-    if (timer !== null) clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) context.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -228,9 +237,7 @@ class McpToolRegistry implements DetailedToolRegistry {
     // Rust's private enabled map is initialized only with true (no mutation API).
     if (name === 'web_search' && this.webSearch !== null) {
       const started = performance.now();
-      const backend = this.webSearch;
-      const result = await withTimeout(
-        signal => invokeWebSearchTool(backend, args, context.stage, signal), LOCAL_TOOL_TIMEOUT_MS);
+      const result = await runLocalSearch(this.webSearch, args, context);
       const elapsed = Math.trunc(performance.now() - started);
       if (result === null) {
         return [false, null, 'tool timeout', { elapsed_ms: elapsed }, null, null,
@@ -267,7 +274,7 @@ class McpToolRegistry implements DetailedToolRegistry {
   ): Promise<ToolInvocation> {
     // Rust `ToolRegistry::call_tool`: local tools win over the frontend MCP bridge.
     if (name === 'web_search' && this.webSearch !== null) {
-      return callLocalWebSearchTool(this.webSearch, args, context.stage, citations => {
+      return callLocalWebSearchTool(this.webSearch, args, context, citations => {
         this.emitWebSearchSources(citations, context);
       });
     }
@@ -438,12 +445,11 @@ function frontendErrorDetails(name: string, message: string): ErrorDetails {
  * `test_search_engine` uses `ToolRegistry::new_with([WebSearchTool])`, which resolves here.
  */
 async function callLocalWebSearchTool(
-  webSearch: WebSearchToolBackend, args: JsonValue, stage: string | null,
+  webSearch: WebSearchToolBackend, args: JsonValue, context: ToolContext,
   onCitations: (citations: RagSourceInfo[] | null) => void = () => undefined,
 ): Promise<ToolInvocation> {
   const started = performance.now();
-  const result = await withTimeout(
-    signal => invokeWebSearchTool(webSearch, args, stage, signal), LOCAL_TOOL_TIMEOUT_MS);
+  const result = await runLocalSearch(webSearch, args, context);
   if (result === null) {
     return [false, null, 'tool timeout', { elapsed_ms: Math.trunc(performance.now() - started) }, null, null];
   }

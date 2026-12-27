@@ -2,6 +2,7 @@
 import {
   AsyncSemaphore, RateLimiter, sleep, throwIfAborted, type Lease,
 } from '../../../platform/concurrency/index.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import type { RagSourceInfo, SearchInput, SearchResult } from '../api.ts';
 import {
   TOOL_NAME, ToolError, buildInjectText, citationOf, normalizeCustomDateRange,
@@ -91,8 +92,8 @@ class ProviderRuntimeState {
   async acquireRateSlot(signal?: AbortSignal): Promise<void> {
     if (this.rateLimiter !== null) await this.rateLimiter.acquire(signal === undefined ? undefined : { signal });
   }
-  getCached(key: string): SearchResult | null { return this.cache?.get(key) ?? null; }
-  storeCache(key: string, value: SearchResult): void { this.cache?.insert(key, value); }
+  getCached(key: string | null): SearchResult | null { return key === null ? null : this.cache?.get(key) ?? null; }
+  storeCache(key: string | null, value: SearchResult): void { if (key !== null) this.cache?.insert(key, value); }
 }
 class ProviderRuntimeManager {
   private readonly states = new Map<string, ProviderRuntimeState>();
@@ -132,10 +133,8 @@ export function buildCacheKey(input: SearchInput, engine: string, config: ToolCo
     `timeout=${config.timeout_ms ?? 15000}`,
     `retry=${config.retry?.max_attempts ?? 2}::${config.retry?.initial_delay_ms ?? 200}`,
   ];
-  if (engine.toLowerCase() === 'google_cse') {
-    const endpoint = config.keys.google_cse_endpoint?.trim() ?? '';
-    if (endpoint !== '') segments.push(`google_endpoint=${endpoint}`);
-  }
+  // Credential or endpoint rotation must invalidate cached hits without retaining plaintext secrets.
+  if (engine !== 'bing_rss') segments.push(`source=${sha256HexSync(JSON.stringify(config.keys))}`);
   if (config.site_whitelist !== null) segments.push(`white=${normalizeList(config.site_whitelist)}`);
   if (config.site_blacklist !== null) segments.push(`black=${normalizeList(config.site_blacklist)}`);
   if (config.cn_whitelist !== null) {
@@ -207,7 +206,7 @@ export async function doSearch(
     runtimeFingerprint = state.fingerprint;
   }
 
-  const cacheKey = buildCacheKey(input, engine, effective, runtimeFingerprint);
+  const cacheKey = input.cache === 'no-store' ? null : buildCacheKey(input, engine, effective, runtimeFingerprint);
   const cached = runtimeState.getCached(cacheKey);
   if (cached !== null) return cached;
 

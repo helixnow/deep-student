@@ -1329,7 +1329,8 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       handleRef={handleRef}
       onStatusChange={handleStatusChange}
       onManualSeek={handleManualSeek}
-      crossOrigin="anonymous"
+      // In Android WebView, CORS on a local blob can fail the built-in poster before playback starts.
+      crossOrigin={playerSrc.startsWith('blob:') ? undefined : 'anonymous'}
       extraControls={captionsButton}
       captionsVisible={Boolean(trackSrc) && captionsOn}
       quality={videoQuality}

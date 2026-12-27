@@ -73,7 +73,7 @@ Host 内核（host/kernel/）        Cordis 运行时：命令路由与契约校
 
 ## 5. Profile
 
-`host/profiles/desktop.json`（45 条）与 `host/profiles/mobile.json`（37 条）由 `host/profiles/generate.ts`
+`host/profiles/desktop.json`（46 条）与 `host/profiles/mobile.json`（38 条）由 `host/profiles/generate.ts`
 统一生成，覆盖内核入口（`host/kernel/plugins.ts`）、平台插件（`host/platform/`）、外壳插件（`electron/index.ts`）与
 业务插件（`host/plugins/`），并按平台过滤（移动端目录存在 `mobile.ts` 时优先选用）。
 用户 profile（`extends: "official"`）可以：

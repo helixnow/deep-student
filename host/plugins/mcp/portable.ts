@@ -24,7 +24,7 @@ export type {
   WebSearchService,
 } from './api.ts';
 export const mcpService = { name: 'mcp', version: '1.0.0' } as const;
-export const webSearchService = { name: 'webSearch', version: '1.0.0' } as const;
+export { webSearchService } from '../web/api.ts';
 export type { McpTransportConfig } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 export type { ProviderStrategies } from './src/web-search-core.ts';
 export {
@@ -35,6 +35,9 @@ export {
   doSearch,
   getStrategy,
   hasValidKeys,
+  hostAllowed,
+  citationOf,
+  standardize,
   hostAsFileName,
   isUrlWhitelisted,
   loadToolConfig,

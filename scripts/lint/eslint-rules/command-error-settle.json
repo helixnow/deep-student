@@ -5,7 +5,8 @@
     "host/plugins/media": "host/plugins/vfs-handlers/tests/command-error-settle.test.ts",
     "host/plugins/translation": "host/plugins/vfs-handlers/tests/command-error-settle.test.ts",
     "host/plugins/vfs-handlers": "host/plugins/vfs-handlers/tests/command-error-settle.test.ts",
-    "host/plugins/vfs-index": "host/plugins/vfs-handlers/tests/command-error-settle.test.ts"
+    "host/plugins/vfs-index": "host/plugins/vfs-handlers/tests/command-error-settle.test.ts",
+    "host/plugins/web": "host/plugins/browser/tests/command-error-settle-web.test.ts"
   },
   "unguarded": [
     "electron",

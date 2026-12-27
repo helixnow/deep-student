@@ -1,4 +1,5 @@
 import { CommandError } from '../../../kernel/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { BatchMoveRequest, BatchMoveResult, ResourceLocation } from '../api.ts';
 import type { VfsDatabase } from '../api.ts';
 import { dstuNodeTypeFromString, inferDstuResourceType, movedEvent, type DstuNode, type DstuWatchEvent } from './dstu-types.ts';
@@ -71,7 +72,7 @@ function movedLocationEvent(deps: LocationDeps, oldPath: string, location: Resou
   emitDstuWatchEvent(deps, movedEvent(oldPath, location.fullPath, eventNode(location)));
 }
 
-function folderPath(deps: LocationDeps, conn: ReturnType<VfsDatabase['getConnSafe']>, folderId: string): string {
+function folderPath(deps: LocationDeps, conn: SqlExecutor, folderId: string): string {
   try {
     return buildFolderPathWithConn(conn, folderId);
   } catch (error) {
@@ -99,25 +100,24 @@ export function buildPathCommand(
 
 /** `dstu_get_resource_location` (handlers.rs:5983-6038). */
 export function getResourceLocationCommand(deps: LocationDeps, resourceId: string): ResourceLocation {
-  return command(() => {
-    const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
-    const conn = deps.database.getConnSafe();
-    const row = resourceType === 'folder'
-      ? { folderId: getFolderWithConn(conn, resourceId)?.parentId, cachedPath: null }
-      : getActiveFolderItemLocationWithConn(conn, resourceType, resourceId);
-    const folderId = row?.folderId ?? null;
-    const cachedPath = row?.cachedPath ?? null;
-    const path = folderId === null ? '' : folderPath(deps, conn, folderId);
-    const fullPath = cachedPath ?? (path === '' ? `/${resourceId}` : `${path}/${resourceId}`);
-    return {
-      id: resourceId,
-      resourceType,
-      folderId,
-      folderPath: path,
-      fullPath,
-      hash: null,
-    };
-  });
+  return command(() => resourceLocationWithConn(deps, deps.database.getConnSafe(), resourceId));
+}
+
+function resourceLocationWithConn(deps: LocationDeps, conn: SqlExecutor, resourceId: string): ResourceLocation {
+  const inferred = inferDstuResourceType(resourceId) ?? 'unknown';
+  const row = inferred === 'folder'
+    ? { itemType: inferred, folderId: getFolderWithConn(conn, resourceId)?.parentId, cachedPath: null }
+    : getActiveFolderItemLocationWithConn(conn, inferred, resourceId);
+  const folderId = row?.folderId ?? null;
+  const path = folderId === null ? '' : folderPath(deps, conn, folderId);
+  return {
+    id: resourceId,
+    resourceType: row?.itemType ?? inferred,
+    folderId,
+    folderPath: path,
+    fullPath: row?.cachedPath ?? (path === '' ? `/${resourceId}` : `${path}/${resourceId}`),
+    hash: null,
+  };
 }
 
 /** `dstu_move_to_folder` (handlers.rs:6146-6247). */
@@ -133,13 +133,13 @@ export function moveToFolderCommand(
 
 function moveSingleItem(deps: LocationDeps, resourceId: string, target: string | null): ResourceLocation {
   const { location, oldPath } = deps.database.getConnSafe().transaction(tx => {
-    const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
-    let oldPath: string;
+    let previous: ResourceLocation;
     try {
-      oldPath = getResourceLocationCommand(deps, resourceId).fullPath;
+      previous = resourceLocationWithConn(deps, tx, resourceId);
     } catch (error) {
       throw new Error(`查询旧路径失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
     }
+    const { resourceType, fullPath: oldPath } = previous;
     const path = target === null ? '' : buildFolderPathWithConn(tx, target);
     const fullPath = path === '' ? `/${resourceId}` : `${path}/${resourceId}`;
     if (resourceType === 'folder') {
