@@ -108,10 +108,7 @@ export function setFavorite(conn: SqlExecutor, id: string, favorite: boolean): N
 
 export function deleteNote(conn: SqlExecutor, id: string): boolean {
   assertNonEmptyString('notes_delete', id, 'id');
-  return noteManagerStorage(() => {
-    noteRepository.deleteNoteWithFolderItem(id, conn);
-    return true;
-  }, 'VFS 删除笔记失败');
+  return noteManagerStorage(() => noteRepository.deleteNoteWithFolderItem(id, conn), 'VFS 删除笔记失败');
 }
 
 export function restoreNote(conn: SqlExecutor, id: string): boolean {

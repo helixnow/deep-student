@@ -1379,7 +1379,8 @@ export const noteRepository = {
     );
   },
 
-  deleteNoteWithFolderItem(id: string, conn?: SqlExecutor): void {
+  /** Repeated deletes still clean up memberships but do not change the note again. */
+  deleteNoteWithFolderItem(id: string, conn?: SqlExecutor): boolean {
     const executor = connection(conn);
     executor.exec('SAVEPOINT delete_note_with_folder_item');
     try {
@@ -1390,13 +1391,14 @@ export const noteRepository = {
         notFound('Note', id);
       }
       const nextTs = nextUpdatedAt(current.updated_at);
-      if (current.deleted_at === null) {
-        executor.run('UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [nextTs, id]);
-      }
+      const deleted = current.deleted_at === null && executor.run(
+        'UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [nextTs, id],
+      ).changes > 0;
       vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.softDeleteNoteMembershipsWithConn(executor, id, nextTs, Date.now()));
       disableNoteUnits(executor, id);
       notesLog.debug(`[VFS::NoteRepo] Soft deleted note ${id} and its folder_items`);
       executor.exec('RELEASE delete_note_with_folder_item');
+      return deleted;
     } catch (error) {
       try {
         executor.exec('ROLLBACK TO delete_note_with_folder_item; RELEASE delete_note_with_folder_item');
