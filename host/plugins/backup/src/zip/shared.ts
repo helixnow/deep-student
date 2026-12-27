@@ -258,10 +258,21 @@ export async function walkActualFiles(root: string): Promise<string[]> {
 
 /** Keep the checkpoint's directory reachable even if a second interruption stops cleanup. */
 export async function quarantineInterruptedWrites(stage: string): Promise<void> {
+  const parent = dirname(stage);
+  const prefix = `.${basename(stage)}.`;
+  // A crash may leave a fragment beside the checkpoint after rename and before removal.
+  const suffix = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.interrupted$/;
+  for (const entry of await readdir(parent, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.startsWith(prefix) && suffix.test(entry.name.slice(prefix.length))) {
+      await rm(join(parent, entry.name), { force: true });
+    }
+  }
+
   const files = await walkActualFiles(stage);
   const fragments = files.filter(path => /^\..+\.[\da-f-]{36}\.tmp$/i.test(basename(path)));
   for (const fragment of fragments) {
-    const quarantine = join(dirname(stage), `.${basename(stage)}.${randomUUID()}.interrupted`);
+    const quarantine = join(parent, `${prefix}${randomUUID()}.interrupted`);
     await rename(join(stage, fragment), quarantine);
+    await rm(quarantine, { force: true });
   }
 }

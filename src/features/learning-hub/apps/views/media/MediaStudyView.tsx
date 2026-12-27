@@ -96,6 +96,7 @@ import { BilibiliLinkDialog, type BilibiliLinkDialogMode } from './BilibiliLinkD
 import { buildBilibiliPageUrl, type BilibiliLinkDescriptor } from './bilibiliLinkApi';
 import { shortQualityLabel } from './bilibiliAccount';
 import { useBilibiliQuality } from './useBilibiliQuality';
+import type { MediaPlaybackError } from './useMediaPlayback';
 import type { MediaPlayerHandle, MediaPlayerStatus } from './mediaPlayerHandle';
 import type { TranscriptExportFormat, TranscriptSegment } from './mediaTranscriptApi';
 import { useMediaTranscript } from './useMediaTranscript';
@@ -219,8 +220,9 @@ function resolveSubtitleMimeType(fileName: string): string {
 export interface MediaStudyViewProps {
   kind: 'audio' | 'video';
   src: string;
-  /** FileContentView 传入的媒体源类型（stream 可回退 blob；用于播放守卫抑制中间态误报） */
+  /** FileContentView 传入的媒体源类型（用于播放守卫抑制中间态误报） */
   sourceKind?: 'stream' | 'blob';
+  sourceSizeBytes?: number;
   /** VFS File 资源 ID（file_*），转写 / 进度命令的 resource_id */
   resourceId: string;
   sourceId?: string;
@@ -230,7 +232,7 @@ export interface MediaStudyViewProps {
   compatibilityHint?: string;
   isActive?: boolean;
   focusScopeId?: string;
-  onError: () => void;
+  onError: (reason?: MediaPlaybackError) => void;
   /** B 站链接条目的描述；非空时用内嵌播放器 */
   bilibili?: BilibiliLinkDescriptor | null;
 }
@@ -256,6 +258,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   kind,
   src,
   sourceKind,
+  sourceSizeBytes,
   resourceId,
   sourceId,
   nodePath,
@@ -1246,7 +1249,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       </DsButton>
     ) : null;
 
-  const handleLinkStreamError = useCallback((reason?: 'timeout' | 'media') => {
+  const handleLinkStreamError = useCallback((reason?: MediaPlaybackError) => {
     setLinkFailure(reason === 'timeout' ? t('learningHub:mediaBilibili.playback.loadTimeout') : t('learningHub:mediaBilibili.playback.loadFailed'));
   }, [t]);
   useEffect(() => {
@@ -1306,6 +1309,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     <VideoPlayer
       key={playerSrc}
       src={playerSrc}
+      sourceSizeBytes={sourceSizeBytes}
       fileName={fileName}
       compatibilityHint={compatibilityHint}
       isActive={isActive}

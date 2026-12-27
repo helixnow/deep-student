@@ -711,7 +711,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     if (isCurrentImportTarget()) openImportedMarkdownNote(node);
   }, [isCurrentImportTarget, openImportedMarkdownNote]);
 
-  const importPaths = useCallback((paths: string[]) => importPathsIntoLibrary({
+  const importPaths = useCallback((paths: string[], fromPicker = false) => importPathsIntoLibrary({
     importProgress: { isImporting: importProgress.isImporting },
     currentPath,
     t,
@@ -723,7 +723,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     handleRefresh: refreshImportedFolder,
     openImportedMarkdownNote: openImportedNote,
     onOpenApp: openImportedResource,
-  }, paths), [currentCreatableFolderId, currentPath, importMarkdownPathNotes, importProgress.isImporting, openImportedNote, t, refreshImportedFolder, openImportedResource]);
+  }, paths, fromPicker), [currentCreatableFolderId, currentPath, importMarkdownPathNotes, importProgress.isImporting, openImportedNote, t, refreshImportedFolder, openImportedResource]);
 
   /**
    * 处理 Tauri 原生文件路径拖拽（优先路径，性能更好）
@@ -772,7 +772,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     onOpenApp,
     setSelectedIds,
     importProgress,
-    importPaths: async (paths) => { if (isCurrentImportTarget()) await importPaths(paths); },
+    importPaths: async (paths) => { if (isCurrentImportTarget()) await importPaths(paths, true); },
     importFiles: async (files) => { if (isCurrentImportTarget()) await importFileObjects(files, true); },
     openWebFileInput: () => {
       if (!isCurrentImportTarget() || pickerState.current === 'open') return true;

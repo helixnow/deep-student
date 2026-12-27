@@ -4,10 +4,11 @@
  *
  * Both protocols serve local files with the same security model: canonicalize, a
  * directory allowlist, TOCTOU re-check on the opened handle, Range/HEAD/CORS and a
- * bounded response budget. filestream additionally rejects hidden path segments,
+ * bounded set of active readers. filestream additionally rejects hidden path segments,
  * enforces a media-extension allowlist (relaxed inside VFS blob directories), and
  * supports `?mime=` overrides.
  */
+import { AsyncSemaphore } from '../../../platform/concurrency/api.ts';
 import * as path from '../../../platform/util/path.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { Context, ProtocolReply, ProtocolRequestInfo } from '../../../kernel/api.ts';
@@ -16,10 +17,10 @@ import { fs, type LocalStats } from './local-runtime.ts';
 
 export const DEFAULT_CORS_ORIGIN = 'tauri://localhost';
 export const PDF_PROTOCOL_MAX_RESPONSE_BYTES = 200 * 1024 * 1024;
-export const PDF_PROTOCOL_MAX_IN_FLIGHT_BYTES = 400 * 1024 * 1024;
 export const FILE_STREAM_MAX_RESPONSE_BYTES = 200 * 1024 * 1024;
-export const FILE_STREAM_MAX_IN_FLIGHT_BYTES = 400 * 1024 * 1024;
-export const FILE_STREAM_MEDIA_CHUNK_BYTES = 16 * 1024 * 1024;
+export const FILE_STREAM_MEDIA_CHUNK_BYTES = 256 * 1024;
+// Each active response holds one handle and produces at most one chunk per pull.
+const readers = new AsyncSemaphore(128);
 
 const ALLOWED_EXTENSIONS: readonly string[] = [
   'mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'aac', 'opus', 'weba', 'aiff', 'aif', 'caf',
@@ -32,43 +33,8 @@ export interface ProtocolRequest {
   url: string;
   method: string;
   headers: Record<string, string>;
+  signal?: AbortSignal;
 }
-
-class ResponseBudget {
-  readonly registry: FinalizationRegistry<ResponseBudget>;
-  private released = false;
-  private readonly onRelease: () => void;
-  constructor(registry: FinalizationRegistry<ResponseBudget>, onRelease: () => void) {
-    this.registry = registry;
-    this.onRelease = onRelease;
-  }
-  attach(body: Uint8Array): Uint8Array {
-    this.registry.register(body, this, this);
-    return body;
-  }
-  release(): void {
-    if (this.released) return;
-    this.released = true;
-    this.registry.unregister(this);
-    this.onRelease();
-  }
-}
-
-export function makeBudget(max: number) {
-  let inFlight = 0;
-  const registry = new FinalizationRegistry<ResponseBudget>(budget => budget.release());
-  return {
-    reserve(bytes: number): ResponseBudget | undefined {
-      if (!Number.isSafeInteger(bytes) || bytes < 0) return undefined;
-      if (inFlight + bytes > max) return undefined;
-      inFlight += bytes;
-      return new ResponseBudget(registry, () => { inFlight -= bytes; });
-    },
-  };
-}
-
-const pdfBudget = makeBudget(PDF_PROTOCOL_MAX_IN_FLIGHT_BYTES);
-const fileBudget = makeBudget(FILE_STREAM_MAX_IN_FLIGHT_BYTES);
 
 export function windowsComparablePathText(value: string): string {
   let unified = value.replaceAll('/', '\\');
@@ -307,7 +273,7 @@ export function checkedResponseLen(length: number, max: number): number | undefi
 
 interface OpenedFile {
   fd: number;
-  size: number;
+  stat: LocalStats;
   close(): void;
 }
 
@@ -317,14 +283,17 @@ export function openedFileMatchesAuthorizedPath(
   allowedDirs: readonly string[],
 ): boolean {
   try {
-    const opened = fs.fstatSync(fd);
-    const current = fs.statSync(expectedPath);
-    if (opened.dev !== current.dev || opened.ino !== current.ino) return false;
-    const canonicalCurrent = fs.realpathSync(expectedPath);
-    return allowedDirs.some(dir => pathIsWithin(canonicalCurrent, dir));
+    return matchesAuthorizedPath(fs.fstatSync(fd), expectedPath, allowedDirs);
   } catch {
     return false;
   }
+}
+
+function matchesAuthorizedPath(opened: LocalStats, expectedPath: string, allowedDirs: readonly string[]): boolean {
+  const current = fs.statSync(expectedPath);
+  if (!opened.isFile() || opened.dev !== current.dev || opened.ino !== current.ino) return false;
+  const canonicalCurrent = fs.realpathSync(expectedPath);
+  return allowedDirs.some(dir => pathIsWithin(canonicalCurrent, dir));
 }
 
 function openAuthorizedFile(
@@ -337,7 +306,7 @@ function openAuthorizedFile(
       fs.closeSync(fd);
       return undefined;
     }
-    return { fd, size: fs.fstatSync(fd).size, close: () => fs.closeSync(fd) };
+    return { fd, stat: fs.fstatSync(fd), close: () => fs.closeSync(fd) };
   } catch (error) {
     fs.closeSync(fd);
     throw error;
@@ -355,14 +324,63 @@ function readExact(file: OpenedFile, length: number, position: number): Uint8Arr
   return buffer;
 }
 
+// Open lazily: a discarded response must not pin a file descriptor. Compare the
+// opened handle to the authorized file again before returning the first byte.
+async function* fileChunks(
+  canonical: string, expected: LocalStats, start: number, length: number,
+  options: StreamOptions, signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  let last: Uint8Array | undefined;
+  const lease = await (options.readers ?? readers).acquire({ signal });
+  try {
+    signal?.throwIfAborted();
+    const handle = await fs.open(canonical, 'r');
+    try {
+      const opened = await handle.stat();
+      if (opened.dev !== expected.dev || opened.ino !== expected.ino
+        || !matchesAuthorizedPath(opened, canonical, options.allowedDirs)) {
+        throw new Error('The requested file has been replaced');
+      }
+      for (let offset = 0; offset < length;) {
+        signal?.throwIfAborted();
+        const chunk = new Uint8Array(Math.min(length - offset, FILE_STREAM_MEDIA_CHUNK_BYTES));
+        let filled = 0;
+        while (filled < chunk.length) {
+          const { bytesRead } = await handle.read(chunk, filled, chunk.length - filled, start + offset + filled);
+          signal?.throwIfAborted();
+          if (bytesRead === 0) throw new Error('Unexpected end of file');
+          filled += bytesRead;
+        }
+        const stat = await handle.stat();
+        signal?.throwIfAborted();
+        if (stat.size !== expected.size || stat.mtimeMs !== expected.mtimeMs) {
+          throw new Error('The requested file has changed');
+        }
+        offset += filled;
+        // A consumer may stop pulling as soon as it has received Content-Length bytes.
+        if (offset === length) last = chunk;
+        else yield chunk;
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (error instanceof Error && 'path' in error) throw new Error('Cannot read the requested file');
+    throw error;
+  } finally {
+    lease.release();
+  }
+  signal?.throwIfAborted();
+  if (last) yield last;
+}
+
 interface StreamOptions {
   readonly pdfOnly: boolean;
   readonly allowedDirs: readonly string[];
   readonly blobDirs: readonly string[];
   readonly maxResponseBytes: number;
-  readonly budget: ReturnType<typeof makeBudget>;
+  readonly readers?: AsyncSemaphore;
   readonly mime: (path: string) => string;
-  readonly chunkMedia: boolean;
   /** Validated `?mime=` override (see sanitizeMimeOverride). */
   readonly mimeOverride?: string;
 }
@@ -414,118 +432,55 @@ export function handleAssetProtocol(
   catch { return empty(404, deniedHeaders(origin)); }
   if (!stat.isFile()) return empty(404, deniedHeaders(origin));
 
-  let file: OpenedFile;
-  try {
-    const opened = openAuthorizedFile(canonical, options.allowedDirs);
-    if (opened === undefined) return empty(403, corsHeaders(origin));
-    file = opened;
-  } catch { return empty(404, deniedHeaders(origin)); }
-
-  try {
-    // Only sniff while holding the authorized handle: the bytes checked are the
-    // bytes served (the pre-open extension check cannot read content anyway).
-    const pdfMagic = options.pdfOnly ? hasPdfMagic(file) : false;
-    if (options.pdfOnly) {
-      const isPdfExtension = path.extname(canonical).toLowerCase() === '.pdf';
+  let contentType = options.mime(canonical);
+  if (options.pdfOnly) {
+    let file: OpenedFile | undefined;
+    try {
+      file = openAuthorizedFile(canonical, options.allowedDirs);
+      if (!file) return empty(403, corsHeaders(origin));
+      stat = file.stat;
+      const pdfMagic = hasPdfMagic(file);
       const overridePdf = options.mimeOverride === 'application/pdf';
-      const sniffable = isBlobLikePath(canonical, options.blobDirs) && pdfMagic;
-      if (!isPdfExtension && !overridePdf && !sniffable) {
+      if (path.extname(canonical).toLowerCase() !== '.pdf' && !overridePdf
+        && !(isBlobLikePath(canonical, options.blobDirs) && pdfMagic)) {
         return empty(403, deniedHeaders(origin));
       }
-    }
-
-    const fileSize = file.size;
-    const contentType = options.pdfOnly && (pdfMagic || options.mimeOverride === 'application/pdf')
-      ? 'application/pdf'
-      : options.mime(canonical);
-
-    if (method === 'HEAD') {
-      return empty(200, {
-        ...corsHeaders(origin),
-        'Content-Type': contentType,
-        'Content-Length': String(fileSize),
-        'Accept-Ranges': 'bytes',
-      });
-    }
-
-    const rangeHeader = headerValue(request.headers, 'range');
-    if (rangeHeader !== undefined) {
-      const range = parseRangeHeader(rangeHeader, fileSize);
-      if (range === undefined) {
-        return empty(416, {
-          ...corsHeaders(origin),
-          'Content-Range': `bytes */${fileSize}`,
-        });
-      }
-      const [start, initialEnd] = range;
-      let end = initialEnd;
-      if (!options.pdfOnly && isStreamedMedia(contentType)
-        && end - start + 1 > FILE_STREAM_MEDIA_CHUNK_BYTES) {
-        end = start + FILE_STREAM_MEDIA_CHUNK_BYTES - 1;
-      }
-      const length = end - start + 1;
-      const bufferLen = checkedResponseLen(length, options.maxResponseBytes);
-      if (bufferLen === undefined) {
-        return empty(416, {
-          ...corsHeaders(origin),
-          'Content-Range': `bytes */${fileSize}`,
-        });
-      }
-      const budget = options.budget.reserve(length);
-      if (budget === undefined) {
-        return empty(503, { ...corsHeaders(origin), 'Retry-After': '1' });
-      }
-      let body;
-      try { body = readExact(file, bufferLen, start); }
-      catch (error) { budget.release(); throw error; }
-      if (body === undefined) {
-        budget.release();
-        return empty(416, {
-          ...corsHeaders(origin),
-          'Content-Range': `bytes */${fileSize}`,
-        });
-      }
-      return {
-        status: 206,
-        headers: {
-          ...corsHeaders(origin),
-          'Content-Type': contentType,
-          'Content-Length': String(length),
-          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-          'Accept-Ranges': 'bytes',
-        },
-        body: budget.attach(body),
-      };
-    }
-
-    const bufferLen = checkedResponseLen(fileSize, options.maxResponseBytes);
-    if (bufferLen === undefined) {
-      return empty(413, { ...corsHeaders(origin), 'Accept-Ranges': 'bytes' });
-    }
-    const budget = options.budget.reserve(fileSize);
-    if (budget === undefined) {
-      return empty(503, { ...corsHeaders(origin), 'Retry-After': '1' });
-    }
-    let body;
-    try { body = readExact(file, bufferLen, 0); }
-    catch (error) { budget.release(); throw error; }
-    if (body === undefined) {
-      budget.release();
-      return empty(416, { ...corsHeaders(origin), 'Content-Range': `bytes */${fileSize}` });
-    }
-    return {
-      status: 200,
-      headers: {
-        ...corsHeaders(origin),
-        'Content-Type': contentType,
-        'Content-Length': String(bufferLen),
-        'Accept-Ranges': 'bytes',
-      },
-      body: budget.attach(body),
-    };
-  } finally {
-    file.close();
+      if (pdfMagic || overridePdf) contentType = 'application/pdf';
+    } catch { return empty(404, deniedHeaders(origin)); }
+    finally { file?.close(); }
   }
+
+  const fileSize = stat.size;
+  const headers = {
+    ...corsHeaders(origin),
+    'Content-Type': contentType,
+    'Content-Length': String(fileSize),
+    'Accept-Ranges': 'bytes',
+  };
+  if (method === 'HEAD') return empty(200, headers);
+
+  const unsatisfied = () => empty(416, {
+    ...corsHeaders(origin), 'Content-Range': `bytes */${fileSize}`,
+  });
+  const rangeHeader = headerValue(request.headers, 'range');
+  const range = rangeHeader === undefined ? undefined : parseRangeHeader(rangeHeader, fileSize);
+  if (rangeHeader !== undefined && !range) return unsatisfied();
+  const start = range?.[0] ?? 0;
+  const end = range?.[1] ?? fileSize - 1;
+  const media = !options.pdfOnly && isStreamedMedia(contentType);
+  const length = checkedResponseLen(end - start + 1, media ? Number.MAX_SAFE_INTEGER : options.maxResponseBytes);
+  if (length === undefined) {
+    return range ? unsatisfied() : empty(413, { ...corsHeaders(origin), 'Accept-Ranges': 'bytes' });
+  }
+  return {
+    status: range ? 206 : 200,
+    headers: range ? {
+      ...headers,
+      'Content-Length': String(length),
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+    } : headers,
+    body: fileChunks(canonical, stat, start, length, options, request.signal),
+  };
 }
 
 function isStreamedMedia(contentType: string): boolean {
@@ -545,9 +500,7 @@ export function handlePdfStream(
     allowedDirs,
     blobDirs,
     maxResponseBytes: PDF_PROTOCOL_MAX_RESPONSE_BYTES,
-    budget: pdfBudget,
     mime: pdfMimeType,
-    chunkMedia: false,
     ...(override === undefined ? {} : { mimeOverride: override }),
   });
 }
@@ -564,9 +517,7 @@ export function handleFileStream(
     allowedDirs,
     blobDirs,
     maxResponseBytes: FILE_STREAM_MAX_RESPONSE_BYTES,
-    budget: fileBudget,
     mime: value => override ?? fileStreamMimeType(value),
-    chunkMedia: true,
     ...(override === undefined ? {} : { mimeOverride: override }),
   });
 }
@@ -618,12 +569,12 @@ export function registerProtocols(ctx: Context, database: VfsDatabase): void {
   const allowedDirs = (): string[] => resolveAllowedDirs(database, ctx.app.dataDir);
   const blobDirs = (): string[] => resolveBlobDirs(database);
   ctx.protocols.register('pdfstream', (request: ProtocolRequestInfo) => handlePdfStream(
-    { url: request.url, method: request.method, headers: request.headers },
+    request,
     allowedDirs(),
     blobDirs(),
   ));
   ctx.protocols.register('filestream', (request: ProtocolRequestInfo) => handleFileStream(
-    { url: request.url, method: request.method, headers: request.headers },
+    request,
     allowedDirs(),
     blobDirs(),
   ));
