@@ -20,7 +20,7 @@ const CASES: readonly SplitCase[] = [{
     'qualifyTitleExpr', 'resolveImageInjectModes', 'resolvePdfInjectModes', 'resolveSourceIdByResourceId',
     'resourceExists', 'selectExtractedText',
   ],
-  addedSince: ['getImageResourceContent'],
+  addedSince: ['getFileImportExtension', 'getImageResourceContent'],
   load: () => import('../repository/refs.ts'),
 }];
 
