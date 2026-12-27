@@ -8,7 +8,7 @@ import { makeWin, registerTestApp } from '../../../core/__tests__/testUtils';
 import {
   actOnAgentWindow, getVirtualAgentManifest, observeAgentWindow, registerVirtualAgentTarget, revertAgentUndo,
 } from '../../../core/agentRuntime';
-import { getAgentUndo, resetAgentUndoJournalForTests } from '../../../core/agentUndoJournal';
+import { getAgentUndo, recordAgentUndo, resetAgentUndoJournalForTests } from '../../../core/agentUndoJournal';
 import { buildSnapshot, cancelPendingSnapshotSave, flushSnapshot, registerDockPinnedProvider } from '../../../core/snapshot';
 import {
   bootInitialSpaceWorkbench, handleStudySpaceChanged, installSpaceSnapshotMirror, loadSpaceWorkbenchEntry,
@@ -697,8 +697,9 @@ it('never falls back to a descriptor when ordinary layout binding fails after a 
 async function relaunchBatch(
   open: typeof launchChat | typeof openChat,
   hide: boolean,
-  surrounded = false,
+  sequence: 'plain' | 'surrounded' | 'trailing move' = 'plain',
 ) {
+  const surrounded = sequence === 'surrounded';
   vi.mocked(invoke).mockImplementation(async name => (name === 'chat_v2_get_session' ? { id: 'temp' } : []) as never);
   state().hydrate([state().windows.a, makeWin({ id: 'b' })], {});
   if (!surrounded) workbenchBus.launch({ typeId: 'chat', instanceKey: 'temp', reason: 'api' });
@@ -708,7 +709,10 @@ async function relaunchBatch(
   };
   const receipt = await workbenchBus.actAgent({
     typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
-    actions: surrounded ? [open, move, change, open, moveAfterOpen] : [move, change, open],
+    actions: [
+      ...(surrounded ? [open] : []), move, change, open,
+      ...(sequence === 'plain' ? [] : [moveAfterOpen]),
+    ],
   }, session);
   expect(receipt.status).toBe('completed');
   expect(receipt.undoDurability).toBe('persistent');
@@ -716,7 +720,7 @@ async function relaunchBatch(
   expect(chat.minimized).toBe(false);
   const token = receipt.undoToken!;
   const expected = [hide ? 'restoreWindow' : 'focusWindow', 'moveWindow'];
-  if (surrounded) expected.unshift('moveWindow');
+  if (sequence !== 'plain') expected.unshift('moveWindow');
   expect(getAgentUndo(token)?.inverse.map(item => item.name)).toEqual(expected);
   return { token, chat };
 }
@@ -729,7 +733,7 @@ for (const open of [launchChat, openChat]) {
         const surrounded = kind === 'two launches';
         const background = kind === 'background restore';
         if (background) setAgentControlMode('background');
-        const { token, chat } = await relaunchBatch(open, kind.includes('restore'), surrounded);
+        const { token, chat } = await relaunchBatch(open, kind.includes('restore'), surrounded ? 'surrounded' : 'plain');
         const foreground = background && open === launchChat ? 'b' : chat.id;
         expect(state().focusStack.at(-1)).toBe(foreground);
         expect(state().windows.a.frame.x).toBe(surrounded ? 500 : 140);
@@ -761,7 +765,7 @@ it('executes a focus inverse when a background launch left a different window fo
 });
 
 it.each(['before', 'synchronous', 'microtask'])('preserves an external edit around a satisfied inverse (%s)', async timing => {
-  const { token } = await relaunchBatch(openChat, false, true);
+  const { token } = await relaunchBatch(openChat, false, 'surrounded');
   const edit = () => state().moveWindow('a', { ...state().windows.a.frame, x: 300 });
   if (timing === 'before') edit();
   const stop = useWindowStore.subscribe((next, previous) => {
@@ -800,3 +804,153 @@ for (const hide of [false, true]) {
     },
   );
 }
+
+for (const open of [launchChat, openChat]) {
+  for (const mode of ['follow', 'background'] as const) {
+    for (const hide of [false, true]) {
+      it.each(['snapshot', 'synchronous', 'microtask'])(
+        `resumes ${hide ? 'restore' : 'focus'} after ${mode} ${open.name} and order compaction (%s)`, async timing => {
+          setAgentControlMode(mode);
+          const { token, chat } = await relaunchBatch(open, hide, timing === 'snapshot' ? 'plain' : 'trailing move');
+          const snapshot = structuredClone(buildSnapshot());
+          const order = snapshot.windows.sort((a, b) => a.zIndex - b.zIndex);
+          expect(order.map(win => win.zIndex)).not.toEqual([10, 11, 12]);
+          if (timing === 'snapshot') {
+            resetAgentUndoJournalForTests();
+            state().hydrate(snapshot.windows, snapshot.tilingRatios ?? {});
+          } else {
+            await saveSpaceWorkbenchEntry({ spaceKey: 'second', snapshot, activeStagePreset: 'freeform-desktop' });
+            let switched: Promise<void> | undefined;
+            const stop = useWindowStore.subscribe((next, previous) => {
+              if (next.windows === previous.windows) return;
+              stop();
+              const change = () => { switched = handleStudySpaceChanged(space('second'), { setDockPinned }); };
+              if (timing === 'synchronous') change();
+              else queueMicrotask(change);
+            });
+            const aborted = await workbenchBus.revertAgentAction(token, session).finally(stop);
+            expect(aborted).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+            await switched;
+            expect(state().windows.a.frame.x).toBe(500);
+            resetAgentUndoJournalForTests();
+            await handleStudySpaceChanged(space('first'), { setDockPinned });
+          }
+          expect(getAgentUndo(token)?.inverse).toHaveLength(2);
+          expect(getAgentUndo(token)?.expectedState).toMatchObject({
+            zOrder: order.map(win => win.id), windowStates: { a: { x: 140 } },
+          });
+          expect(state().windows.a.frame.x).toBe(140);
+          expect(order.map(win => state().windows[win.id].zIndex)).toEqual([10, 11, 12]);
+          expect((await revertAgentUndo(token, session)).reverted).toBe(true);
+          expect(state().windows.a.frame.x).toBe(20);
+          expect(state().windows[chat.id].minimized).toBe(false);
+          expect(state().focusStack.at(-1)).toBe(hide && mode === 'background' && open === launchChat ? 'b' : chat.id);
+          resetAgentUndoJournalForTests();
+          expect(getAgentUndo(token)).toBeNull();
+        },
+      );
+    }
+  }
+}
+
+async function expectOrderConflict(token: string) {
+  const { windows } = state();
+  const pinned = getDockPinned();
+  expect(await revertAgentUndo(token, session)).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+  expect(state().windows).toBe(windows);
+  expect(getDockPinned()).toEqual(pinned);
+  expect(getAgentUndo(token)?.inverse).toHaveLength(2);
+}
+
+it.each(['empty', 'merged'])('only accepts compacted startup snapshots on an empty desktop (%s)', async kind => {
+  const { token, chat } = await relaunchBatch(openChat, false);
+  const snapshot = structuredClone(buildSnapshot());
+  resetAgentUndoJournalForTests();
+  state().hydrate(kind === 'merged' ? [chat] : [], {});
+  state().hydrate(snapshot.windows, snapshot.tilingRatios ?? {}, { preserveExisting: true });
+  expect(state().focusStack).toEqual(['b', 'a', chat.id]);
+  expect(state().focusStack.map(id => state().windows[id].zIndex)).toEqual([10, 11, 12]);
+  if (kind === 'merged') {
+    await expectOrderConflict(token);
+  } else {
+    expect((await revertAgentUndo(token, session)).reverted).toBe(true);
+    expect(state().windows.a.frame.x).toBe(20);
+  }
+});
+
+it.each([
+  'reordered', 'tie', 'fraction', 'invalid', 'missing', 'duplicate', 'unknown', 'invalid id',
+  'title', 'position', 'visibility', 'dock', 'manual renumbering',
+])('rejects an altered restore even after compaction (%s)', async kind => {
+  const { token, chat } = await relaunchBatch(openChat, false);
+  const { windows } = structuredClone(buildSnapshot());
+  const [b, a] = windows.sort((l, r) => l.zIndex - r.zIndex);
+  expect([b.id, a.id]).toEqual(['b', 'a']);
+  if (kind === 'reordered') [a.zIndex, b.zIndex] = [b.zIndex, a.zIndex];
+  if (kind === 'tie') b.zIndex = a.zIndex;
+  if (kind === 'fraction') b.zIndex += 0.5;
+  if (kind === 'invalid') b.zIndex = 0;
+  if (kind === 'missing') Reflect.deleteProperty(b, 'zIndex');
+  if (kind === 'duplicate') windows.push({ ...a });
+  if (kind === 'unknown') b.id = 'unknown';
+  if (kind === 'invalid id') windows.push({ ...a, id: '' });
+  if (kind === 'title') b.title = 'Edited';
+  if (kind === 'position') b.frame.x += 1;
+  if (kind === 'visibility') b.minimized = true;
+  if (kind === 'dock') setDockPinned(['chat']);
+  resetAgentUndoJournalForTests();
+  if (kind === 'manual renumbering') {
+    useWindowStore.setState({
+      windows: Object.fromEntries(windows.map((win, i) => [win.id, { ...win, zIndex: 10 + i }])),
+    });
+  } else {
+    state().hydrate(windows, {});
+  }
+  expect(state().focusStack.at(-1)).toBe(chat.id);
+  await expectOrderConflict(token);
+});
+
+it.each([
+  'tie', 'reversed', 'negative', 'fraction', 'overflow', 'string', 'missing', 'null',
+  'unknown', 'duplicate', 'missing window', 'missing order', 'truncated',
+])('rejects an ambiguous order in the persisted receipt (%s)', async kind => {
+  const { token } = await relaunchBatch(openChat, false);
+  resetAgentUndoJournalForTests();
+  state().hydrate(structuredClone(buildSnapshot()).windows, {});
+  const expected = getAgentUndo(token)!.expectedState;
+  const windows = expected.windowStates as Record<string, Record<string, unknown>>;
+  const b = windows.b;
+  if (kind === 'tie') b.zIndex = windows.a.zIndex;
+  if (kind === 'reversed') [b.zIndex, windows.a.zIndex] = [windows.a.zIndex, b.zIndex];
+  if (kind === 'negative') b.zIndex = -1;
+  if (kind === 'fraction') b.zIndex = 11.5;
+  if (kind === 'overflow') windows[(expected.zOrder as string[])[2]].zIndex = 2000;
+  if (kind === 'string') b.zIndex = '11';
+  if (kind === 'missing') delete b.zIndex;
+  if (kind === 'null') b.zIndex = null;
+  if (kind === 'unknown') windows.unknown = { ...b };
+  if (kind === 'duplicate') (expected.zOrder as string[])[0] = 'a';
+  if (kind === 'missing window') delete windows.b;
+  if (kind === 'missing order') delete expected.zOrder;
+  if (kind === 'truncated') expected.windowsTruncated = true;
+  await expectOrderConflict(token);
+});
+
+it('compares similarly shaped application state exactly even after a window replacement', async () => {
+  const typeId = 'order-test';
+  const execute = vi.fn();
+  const observed = {
+    windowCount: 1, windowsTruncated: false, zOrder: ['a'], windowStates: { a: { zIndex: 10 } },
+  };
+  registerTestApp(typeId, {
+    agentManifest: { ...desktopAgentManifest, observe: () => ({ state: observed }), execute },
+  });
+  state().hydrate([makeWin({ id: 'a', typeId, zIndex: 13 })], {});
+  const { token } = recordAgentUndo({
+    ...session, typeId, windowId: 'old', instanceKey: null, requiredRisk: 'low',
+    expectedRevision: 'old', expectedState: { ...observed, windowStates: { a: { zIndex: 13 } } },
+    inverse: [pin],
+  })!;
+  expect(await revertAgentUndo(token, session)).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+  expect(execute).not.toHaveBeenCalled();
+});

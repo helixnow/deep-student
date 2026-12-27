@@ -1,9 +1,9 @@
 import { actionArgs, stableAgentRef } from '../apps/agentManifestUtils';
 import { getDockPinned } from '../components/DockPinnedStore';
 import { getVirtualAgentManifest } from './agentRuntime';
-import type { AgentActionCall, AgentActionResult, AgentCapability } from './types';
+import type { AgentActionCall, AgentActionResult, AgentCapability, AgentJsonValue } from './types';
 import { useWindowStore } from './windowStore';
-import { matchesLayout } from './workbenchOps';
+import { isWindowId, isWindowZIndex, matchesLayout, WINDOW_Z_BASE } from './workbenchOps';
 
 export function readDesktop() {
   const { spaceId, layoutGeneration, layoutRestoring, windows, tilingRatios, focusStack, desktopSize } = useWindowStore.getState();
@@ -41,6 +41,27 @@ export function captureDesktopAction(before: DesktopRead, capability: AgentCapab
     )) return before;
     return { ...before, ...update.next };
   };
+}
+
+/** Reproduce only hydrate's renumbering. The caller still compares the entire
+ * observation, including the order, every window and the resulting indices. */
+export function compactHydratedState(read: DesktopRead, expected: Record<string, AgentJsonValue>) {
+  const { zOrder, windowStates } = expected;
+  if (!useWindowStore.getState().hasHydratedOrder(read.windows) || expected.windowsTruncated !== false ||
+      !Array.isArray(zOrder) || expected.windowCount !== zOrder.length ||
+      !windowStates || typeof windowStates !== 'object' || Array.isArray(windowStates) ||
+      Object.keys(windowStates).length !== zOrder.length) return;
+  const compact: Record<string, AgentJsonValue> = {};
+  let previous = WINDOW_Z_BASE - 1;
+  for (const [rank, id] of zOrder.entries()) {
+    if (!isWindowId(id) || !Object.hasOwn(windowStates, id)) return;
+    const win = windowStates[id];
+    if (!win || typeof win !== 'object' || Array.isArray(win) ||
+        !isWindowZIndex(win.zIndex) || win.zIndex <= previous) return;
+    previous = win.zIndex;
+    compact[id] = { ...win, zIndex: WINDOW_Z_BASE + rank };
+  }
+  return { ...expected, windowStates: compact };
 }
 
 /** A later launch can already have restored or focused the same window.

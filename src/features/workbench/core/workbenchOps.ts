@@ -8,6 +8,11 @@ export const WINDOW_Z_COMPACT_THRESHOLD = 2000;
 export type WindowId = string & { readonly __windowId: unique symbol };
 export type SpaceId = string & { readonly __spaceId: unique symbol };
 
+export function isWindowZIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) &&
+    value >= WINDOW_Z_BASE && value < WINDOW_Z_COMPACT_THRESHOLD;
+}
+
 export function isWindowId(id: unknown): id is WindowId {
   // The separator belongs to the persisted left:right pair key.
   return typeof id === 'string' && !!id.trim() && !id.includes(':') && !Object.hasOwn(Object.prototype, id);

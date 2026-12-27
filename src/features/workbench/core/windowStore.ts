@@ -13,7 +13,7 @@ import type {
 } from './types';
 import { getActiveTilingPair, pruneTilingRatios } from './tiling';
 import {
-  isWindowId, Sequencer, spaceId, StaleLayoutError, windowId, WINDOW_Z_BASE as Z_BASE,
+  isWindowId, isWindowZIndex, Sequencer, spaceId, StaleLayoutError, windowId, WINDOW_Z_BASE as Z_BASE,
   type LayoutOwner, type LayoutStep, type SpaceId, type WorkbenchEdit, type WorkbenchLayout,
 } from './workbenchOps';
 
@@ -225,6 +225,7 @@ interface WindowStore extends WorkbenchStoreState {
   /** The selected space may still display the outgoing generation until hydration. */
   layoutGeneration: number;
   layoutRestoring: boolean;
+  hasHydratedOrder: (windows: WorkbenchLayout['windows']) => boolean;
   setLayoutSpace: (key: string, restoring?: boolean) => void;
   commitGesture: (id: string, frame: Frame, mode: DisplayMode | null, focus: boolean) => void;
   captureLayoutPublication: Sequencer['capturePublication'];
@@ -241,6 +242,9 @@ interface WindowStore extends WorkbenchStoreState {
 export const useWindowStore = create<WindowStore>((set, get) => {
   const initialSpace = spaceId('__inbox__');
   let history = new Sequencer(initialSpace);
+  // Hydration assigns consecutive indices even to ambiguous snapshots. Only a
+  // complete, unmerged snapshot can establish a strict order for undo replay.
+  const hydratedOrders = new WeakSet<WorkbenchLayout['windows']>();
   let pendingRestoreDesktopSize: Size | null = null;
   let postHydrateHook: (() => void) | null = null;
 
@@ -284,6 +288,7 @@ export const useWindowStore = create<WindowStore>((set, get) => {
     spaceId: initialSpace,
     layoutGeneration: 0,
     layoutRestoring: false,
+    hasHydratedOrder: windows => hydratedOrders.has(windows),
     setLayoutSpace(key, restoring = false) {
       const id = spaceId(key);
       const current = get();
@@ -513,6 +518,10 @@ export const useWindowStore = create<WindowStore>((set, get) => {
             : null,
         };
       });
+      if (incoming === valid && windows.length === Object.keys(map).length &&
+          sorted.every((win, i) => isWindowZIndex(win.zIndex) && (!i || win.zIndex > sorted[i - 1].zIndex))) {
+        hydratedOrders.add(map);
+      }
       history = new Sequencer(beforeHydrate.spaceId);
 
       const focusStack = deriveFocusStack(map);

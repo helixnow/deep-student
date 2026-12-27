@@ -1768,10 +1768,12 @@ async function revertAgentUndoLocked(
   if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
   const revisionMismatch = storedWindowStillMatches
     && observation.revision !== entry.expectedRevision;
-  if (
-    revisionMismatch
-    || stableSerialize(observation.state) !== stableSerialize(entry.expectedState)
-  ) {
+  const liveLayout = hasLiveLayoutUndo(entry);
+  const observedState = stableSerialize(observation.state);
+  const stateMatches = observedState === stableSerialize(entry.expectedState)
+    || (desktop && !liveLayout &&
+        observedState === stableSerialize(reader?.compactHydratedState(desktop, entry.expectedState)));
+  if (revisionMismatch || !stateMatches) {
     return {
       reverted: false,
       undoToken,
@@ -1782,7 +1784,6 @@ async function revertAgentUndoLocked(
       message: `撤销前状态已变化（期望 revision ${entry.expectedRevision}，当前 ${observation.revision}）；为避免覆盖用户新编辑，令牌已保留`,
     };
   }
-  const liveLayout = hasLiveLayoutUndo(entry);
   const checkpoint = (): AgentUndoResult | null => {
     remaining.shift();
     const updated = updateAgentUndo(undoToken, remaining, {
