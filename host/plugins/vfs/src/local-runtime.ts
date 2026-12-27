@@ -79,6 +79,9 @@ export interface LocalRuntime {
   statBig(path: string): Promise<LocalBigStats>;
   open(path: string, flags: string): Promise<LocalAsyncHandle>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
+  /** Desktop only. Capture the external file identity before asynchronous processing. */
+  prepareFileReplacement?(path: string, size: number, sha256: string):
+    (bytes: Uint8Array, assertCurrent: () => void) => Promise<void>;
   /**
    * 读至多 `maxBytes + 1` 字节（多读 1 字节，调用方据此发现文件在读取期间增长），
    * 等价于 `createReadStream(path, { end: maxBytes })` 的全量收集。
