@@ -438,7 +438,8 @@ class InProcessHostBridge {
       pending.resolve({ ok: false, error: reason });
     }
     this.pendingInvokes.clear();
-    for (const [, sink] of this.pendingProtocols) {
+    for (const [id, sink] of this.pendingProtocols) {
+      this.deliverToHost({ kind: 'protocol-cancel', id });
       sink.fail(reason);
     }
     this.pendingProtocols.clear();
@@ -536,7 +537,7 @@ class InProcessHostBridge {
       if (cancelled) return;
       cancelled = true;
       if (this.pendingProtocols.delete(id)) {
-        this.sendMessage({ kind: 'abandon', id, reason: 'window-closed' });
+        this.sendMessage({ kind: 'protocol-cancel', id });
       }
     };
   }

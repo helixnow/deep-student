@@ -132,9 +132,13 @@ export interface ProtocolRequest {
   method: string;
   headers: Record<string, string>;
   body?: Uint8Array;
+  /** Wait for one protocol-ready acknowledgement per non-final data chunk. */
+  flowControl?: 'pull';
 }
 
-export type MainToHost = Handshake | InvokeRequest | InvokeAbandon | FrontendEvent | WindowLifecycle | ProtocolRequest;
+export type ProtocolControl = { kind: 'protocol-ready' | 'protocol-cancel'; id: string };
+
+export type MainToHost = Handshake | InvokeRequest | InvokeAbandon | FrontendEvent | WindowLifecycle | ProtocolRequest | ProtocolControl;
 
 // ---------------------------------------------------------------- Host → main
 

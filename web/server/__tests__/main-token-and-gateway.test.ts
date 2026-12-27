@@ -158,11 +158,10 @@ describe('WebUI query-token 303 redirect and streaming protocol abort cleanup', 
     await inFlight;
 
     expect(gateway.pendingProtocolCount?.()).toBe(0);
-    const abandonMsg = hostCapture.messages.find((m) => m.kind === 'abandon');
-    expect(abandonMsg).toEqual({
-      kind: 'abandon',
+    const cancel = hostCapture.messages.find((m) => m.kind === 'protocol-cancel');
+    expect(cancel).toEqual({
+      kind: 'protocol-cancel',
       id: (protoMsg as { id: string }).id,
-      reason: 'window-closed',
     });
   });
 });

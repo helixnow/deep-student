@@ -23,6 +23,7 @@ import {
   type MainToHost,
   type ProtocolChunk,
   type ProtocolResponse,
+  type ProtocolRequest,
   type ShellRequest,
   type ShellResponse,
   type BackendEvent,
@@ -178,6 +179,12 @@ export class HostSupervisor {
     this.port = port1;
     this.ready = false;
     port1.on('message', (event) => this.onMessage(event.data as HostToMain));
+    port1.on('close', () => {
+      if (this.child !== child || this.port !== port1) return;
+      this.port = null;
+      this.ready = false;
+      this.failInFlight('Desktop Host disconnected');
+    });
     port1.start();
     child.postMessage({ kind: 'connect', protocol: HOST_PROTOCOL_VERSION }, [port2]);
     const handshake: Handshake = { kind: 'handshake', protocol: HOST_PROTOCOL_VERSION, ...this.options.handshake };
@@ -401,14 +408,32 @@ export class HostSupervisor {
     this.send(message);
   }
 
-  protocol(request: { scheme: string; url: string; method: string; headers: Record<string, string>; body?: Uint8Array }, sink: ProtocolSink): void {
-    if (this.unavailableReason !== null) {
-      sink.fail(this.unavailableReason);
+  protocol(request: Omit<ProtocolRequest, 'kind' | 'id'>, sink: ProtocolSink) {
+    if (this.unavailableReason !== null || this.stopping || (this.child && !this.port)) {
+      sink.fail(this.unavailableReason ?? 'Desktop Host disconnected');
       return;
     }
     const id = this.newId('protocol');
     this.pendingProtocols.set(id, sink);
-    this.send({ kind: 'protocol', id, ...request });
+    try { this.send({ kind: 'protocol', id, ...request }); }
+    catch (error) {
+      this.pendingProtocols.delete(id);
+      sink.fail(String(error));
+      return;
+    }
+    return {
+      ready: () => {
+        if (this.pendingProtocols.has(id)) this.send({ kind: 'protocol-ready', id });
+      },
+      cancel: () => {
+        if (!this.pendingProtocols.delete(id)) return;
+        if (!this.ready) {
+          this.queue = this.queue.filter(frame => frame.kind !== 'protocol' || frame.id !== id);
+          return;
+        }
+        this.send({ kind: 'protocol-cancel', id });
+      },
+    };
   }
 
   /** 有序退出：发送 shutdown，等待进程退出，超时后强制结束。 */

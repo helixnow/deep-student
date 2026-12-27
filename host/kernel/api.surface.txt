@@ -499,6 +499,7 @@ interface ProtocolRequestInfo  @stable
   method: string
   headers: Record<string, string>
   body?: Uint8Array | undefined
+  readonly signal?: AbortSignal | undefined
 
 type ProviderId = string
 
