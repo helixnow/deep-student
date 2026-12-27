@@ -173,7 +173,7 @@ describe('S1-01(b)/(c) FinderMoveFolderDialog and quickLookEnricher', () => {
       isMultiSelectMode: true, toggleMultiSelect: blocked, searchQuery: '', setSearchQuery: blocked,
     }, event);
     const move = (target: string | null) => confirmBatchMove({
-      selectedIds: store.getState().selectedIds, moveTargetIds: null, items, clearSelection, setSelectedIds,
+      finderStore: store, selectedIds: store.getState().selectedIds, moveTargetIds: null, items,
       setMoveTargetIds: vi.fn(), setIsBatchProcessing: vi.fn(), canRecordMoveUndo: false, moveUndoSourceFolderId: 'source',
       isMountedRef: { current: true }, t: ((key: string) => key) as SidebarT, handleRefresh: async () => {},
     }, target);

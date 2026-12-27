@@ -4,7 +4,7 @@
  * - `v4/dashboard.<viewport>.<state>.dom.txt`: DOM (plus the mobile top-bar config the page publishes) for
  *   loaded / empty / error / loading data, and the embedded form on desktop.
  * - `dashboard.json`: IPC call shapes per state and a hash of the page's inline stylesheet.
- * - `v4/dashboard.actions.json`: what each button of the loaded desktop dashboard does (navigation callback,
+ * - `v5/dashboard.actions.json`: what each button of the loaded desktop dashboard does (navigation callback,
  *   window events, IPC, downloads, the dialog it opens and what that dialog's buttons do).
  * Data comes from fixed IPC fixtures; the clock is fixed so the weekly report window is stable.
  */
@@ -352,7 +352,7 @@ describe('FE-B8 evidence: dashboard', () => {
         actions[key] = result;
       }
       expect(buttons.length).toBeGreaterThan(0);
-      expectGolden('v4/dashboard.actions.json', { buttons, actions });
+      expectGolden('v5/dashboard.actions.json', { buttons, actions });
       view.unmount();
     } finally {
       URL.createObjectURL = realCreateObjectURL;
