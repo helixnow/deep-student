@@ -6,7 +6,7 @@
  * 与父 `document_tasks.deleted_at`），因此这条不依赖 streaming/LLM 的用例先行移植。
  * 其余 4 条依赖 L02 流式生成面的用例保留 pending。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { AnkiCard, DocumentTask } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { FsrsEnqueueResult } from '../../../../contracts/ipc/generated/L15-review-analytics.ts';
 import type { AnkiGenerationOptions } from '../../../../contracts/ipc/generated/L16-anki.ts';
@@ -14,7 +14,12 @@ import { saveDocumentTaskWithCardsAtomic } from '../repository/anki-cards.ts';
 import { DocumentProcessingService } from '../src/document-processing.ts';
 import {
   DocumentRunRegistry,
+  cancelDocumentProcessing,
   deleteDocumentSessionLifecycle,
+  hasRunningTask,
+  pauseDocumentProcessing,
+  processAllTasksAsync,
+  resumeDocumentProcessing,
   registerRunningTask,
   releaseRunningTask,
   triggerTaskProcessing,
@@ -25,7 +30,9 @@ import {
   testPauseNoEmit,
   testResumeNoEmit,
 } from '../src/enhanced-service.ts';
-import type { StreamingAnkiService } from '../src/streaming-anki.ts';
+import {
+  cancelStreaming, clearCancelSender, isStreaming, registerCancellation, type StreamingAnkiService,
+} from '../src/streaming-anki.ts';
 import { createAnkiTestEnv } from './env.ts';
 
 function task(): DocumentTask {
@@ -356,6 +363,196 @@ describe('crates/dstu-anki/src/enhanced_anki_service.rs::tests', () => {
       } finally {
         releaseRunningTask(handle);
       }
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  it.each(['pause', 'cancel'])('%s stops a claimed retry before it writes Processing', async mode => {
+    const stop = mode === 'pause' ? pauseDocumentProcessing : cancelDocumentProcessing;
+    const env = await createAnkiTestEnv();
+    try {
+      const db = env.storage.database('mistakes');
+      const processor = new DocumentProcessingService(db);
+      const [documentId, tasks] = await processor.processDocumentAndCreateTasks('retry', 'retry', options());
+      const id = tasks[0]!.id;
+      processor.updateTaskStatus(id, 'Failed', 'previous failure');
+      const queued: Array<() => Promise<void>> = [];
+      const generate = vi.fn(async () => {});
+      const deps = {
+        ...depsFor(db, new DocumentRunRegistry(), env.host.ctx.review),
+        generation: { processTaskAndGenerateCardsStream: generate },
+        spawn: (work: () => Promise<void>) => { queued.push(work); },
+      };
+      const window = { emit() {} };
+      await triggerTaskProcessing(deps, id, window);
+      expect(hasRunningTask(id)).toBe(true);
+      await stop(deps, documentId, window);
+      const released = !hasRunningTask(id);
+      await queued[0]!();
+      expect(released).toBe(true);
+      expect(generate).not.toHaveBeenCalled();
+      expect(processor.getTask(id).status).toBe('Failed');
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  it('cancels a retry while it checks the channel and releases a rejected claim', async () => {
+    const env = await createAnkiTestEnv();
+    try {
+      const db = env.storage.database('mistakes');
+      const processor = new DocumentProcessingService(db);
+      const [documentId, tasks] = await processor.processDocumentAndCreateTasks('claim', 'claim', options());
+      const id = tasks[0]!.id;
+      processor.updateTaskStatus(id, 'Truncated', 'retryable');
+      const deps = depsFor(db, new DocumentRunRegistry(), env.host.ctx.review);
+      const generate = vi.fn(async () => {});
+      deps.generation = { processTaskAndGenerateCardsStream: generate };
+      const window = { emit() {} };
+      await Promise.all([
+        triggerTaskProcessing(deps, id, window),
+        cancelDocumentProcessing(deps, documentId, window),
+      ]);
+      expect(generate).not.toHaveBeenCalled();
+      expect(hasRunningTask(id)).toBe(false);
+
+      deps.streaming.isStreaming = async () => { throw new Error('check failed'); };
+      await expect(triggerTaskProcessing(deps, id, window)).rejects.toThrow('check failed');
+      expect(hasRunningTask(id)).toBe(false);
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  it('waits for an already claimed retry before reporting an empty resume complete', async () => {
+    const env = await createAnkiTestEnv();
+    const handle = registerRunningTask('claimed', 'resume-doc');
+    try {
+      const db = env.storage.database('mistakes');
+      const deps = depsFor(db, new DocumentRunRegistry(), env.host.ctx.review);
+      const window = { emit: vi.fn() };
+      const scheduled: Promise<void>[] = [];
+      deps.generation = { async processTaskAndGenerateCardsStream() {} };
+      deps.scheduleRemaining = (tasks, documentId, epoch) => {
+        scheduled.push(processAllTasksAsync(deps, tasks, documentId, epoch, window));
+      };
+      await resumeDocumentProcessing(deps, 'resume-doc', window);
+      expect(window.emit).not.toHaveBeenCalled();
+      releaseRunningTask(handle);
+      await Promise.all(scheduled);
+      expect(window.emit).toHaveBeenCalledTimes(1);
+      expect(window.emit).toHaveBeenCalledWith('anki_generation_event', {
+        DocumentProcessingCompleted: { document_id: 'resume-doc' },
+      });
+    } finally {
+      releaseRunningTask(handle);
+      await env.dispose();
+    }
+  });
+
+  it('releases only the deleted document when listing its tasks fails', async () => {
+    const env = await createAnkiTestEnv();
+    const owned = registerRunningTask('missing-row', 'deleted-doc');
+    const other = registerRunningTask('other-row', 'other-doc');
+    const signal = registerCancellation(owned.taskId, owned.signal);
+    const read = vi.spyOn(DocumentProcessingService.prototype, 'getDocumentTasks')
+      .mockImplementationOnce(() => { throw new Error('list failed'); });
+    try {
+      const db = env.storage.database('mistakes');
+      const deps = depsFor(db, new DocumentRunRegistry(), env.host.ctx.review);
+      deps.streaming = { cancelStreaming, clearCancelSender, isStreaming };
+      await deleteDocumentSessionLifecycle(deps, 'deleted-doc');
+      expect(read).toHaveBeenCalledWith('deleted-doc');
+      expect(owned.signal.aborted).toBe(true);
+      expect(signal.aborted).toBe(true);
+      expect(hasRunningTask(owned.taskId)).toBe(false);
+      expect(await isStreaming(owned.taskId)).toBe(false);
+      expect(other.signal.aborted).toBe(false);
+      expect(hasRunningTask(other.taskId)).toBe(true);
+    } finally {
+      read.mockRestore();
+      await clearCancelSender(owned.taskId, signal);
+      releaseRunningTask(owned);
+      releaseRunningTask(other);
+      await env.dispose();
+    }
+  });
+
+  it('keeps the live run on delete rollback and releases only that document on retry', async () => {
+    const env = await createAnkiTestEnv();
+    const row = task();
+    const handle = registerRunningTask(row.id, row.document_id);
+    const other = registerRunningTask('other-segment', 'other-doc');
+    const stream = registerCancellation(row.id, handle.signal);
+    try {
+      const db = env.storage.database('mistakes');
+      saveDocumentTaskWithCardsAtomic(db, { ...row, status: 'Streaming' }, [card('saved', 'front')]);
+      const deps = depsFor(db, new DocumentRunRegistry(), env.host.ctx.review);
+      deps.streaming = { cancelStreaming, clearCancelSender, isStreaming };
+      const entry = deps.registry.entry(row.document_id);
+      entry.running = true;
+      entry.current_task_id = row.id;
+
+      db.run(`CREATE TEMP TRIGGER reject_session_delete BEFORE DELETE ON document_tasks
+        BEGIN SELECT RAISE(ABORT, 'delete failed'); END`);
+      try {
+        await expect(deleteDocumentSessionLifecycle(deps, row.document_id)).rejects.toThrow();
+      } finally {
+        db.run('DROP TRIGGER reject_session_delete');
+      }
+      expect(entry).toMatchObject({ running: true, paused: false, epoch: 0, current_task_id: row.id });
+      expect(hasRunningTask(row.id)).toBe(true);
+      expect(handle.signal.aborted).toBe(false);
+      expect(stream.aborted).toBe(false);
+      expect(await isStreaming(row.id)).toBe(true);
+      expect(db.pluck('SELECT COUNT(*) FROM anki_cards WHERE id = ?1', ['saved'])).toBe(1);
+
+      await deleteDocumentSessionLifecycle(deps, row.document_id);
+      expect(handle.signal.aborted).toBe(true);
+      expect(await isStreaming(row.id)).toBe(false);
+      expect(deps.registry.get(row.document_id)).toBeUndefined();
+      expect(other.signal.aborted).toBe(false);
+      expect(hasRunningTask(other.taskId)).toBe(true);
+    } finally {
+      await clearCancelSender(row.id, stream);
+      releaseRunningTask(handle);
+      releaseRunningTask(other);
+      await env.dispose();
+    }
+  });
+
+  it('cannot resume or retry deleted rows while cancellation is still draining', async () => {
+    const env = await createAnkiTestEnv();
+    try {
+      const db = env.storage.database('mistakes');
+      const row = task();
+      const id = row.document_id;
+      saveDocumentTaskWithCardsAtomic(db, { ...row, status: 'Streaming' }, []);
+      saveDocumentTaskWithCardsAtomic(db, { ...row, id: 'paused', segment_index: 1, status: 'Paused' }, []);
+      saveDocumentTaskWithCardsAtomic(db, { ...row, id: 'retry', segment_index: 2, status: 'Failed' }, []);
+      const deps = depsFor(db, new DocumentRunRegistry(), env.host.ctx.review);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const cancel = vi.fn(() => gate);
+      deps.streaming.cancelStreaming = cancel;
+      deps.scheduleRemaining = vi.fn();
+      const generate = vi.fn(async () => {});
+      deps.generation = { processTaskAndGenerateCardsStream: generate };
+      const window = { emit() {} };
+      const deleting = deleteDocumentSessionLifecycle(deps, id);
+      try {
+        expect(cancel).toHaveBeenCalledWith(row.id);
+        await resumeDocumentProcessing(deps, id, window);
+        expect(deps.scheduleRemaining).not.toHaveBeenCalled();
+        await expect(triggerTaskProcessing(deps, 'retry', window)).rejects.toMatchObject({ error_type: 'Database' });
+        expect(generate).not.toHaveBeenCalled();
+        deps.registry.entry(id).epoch = 12;
+      } finally {
+        release();
+        await deleting;
+      }
+      expect(deps.registry.get(id)?.epoch).toBe(12);
     } finally {
       await env.dispose();
     }

@@ -569,8 +569,7 @@ export class AnkiGenerationService {
           if (!extracted.ok) {
             input.stats.failed_cards += 1;
             try {
-              const errorCard = await this.stream.createErrorCard(extracted.truncated, input.task.id);
-              emitErrorCard(this.logger, errorCard, input.task.document_id, input.window);
+              await this.saveErrorCard(input, extracted.truncated);
             } catch (error) {
               this.logger.error(`${LOG_PREFIX} 创建错误卡片失败: ${generationErrorMessage(error)}`);
             }
@@ -653,6 +652,15 @@ export class AnkiGenerationService {
     return this.parseAndSave(cardJson, input, clearOcclusion, pendingOcclusionFields);
   }
 
+  private async saveErrorCard(
+    input: Parameters<AnkiGenerationService['runStreamAttempt']>[0],
+    content: string,
+  ): Promise<void> {
+    const card = await this.stream.createErrorCard(content, input.task.id);
+    // 保存返回前可能已删除或重启同一任务，只有本轮仍有效时才能通知前端。
+    if (!input.signal.aborted) emitErrorCard(this.logger, card, input.task.document_id, input.window);
+  }
+
   private async parseAndSave(
     cardJson: string,
     input: Parameters<AnkiGenerationService['runStreamAttempt']>[0],
@@ -712,11 +720,7 @@ export class AnkiGenerationService {
       input.stats.failed_cards += 1;
       this.logger.error(`${LOG_PREFIX} 解析卡片失败: ${message} - 原始JSON: ${cardJson}`);
       try {
-        const errorCard = await this.stream.createErrorCard(
-          errorCardContent(message, cardJson),
-          input.task.id,
-        );
-        emitErrorCard(this.logger, errorCard, input.task.document_id, input.window);
+        await this.saveErrorCard(input, errorCardContent(message, cardJson));
       } catch (createError) {
         this.logger.error(`${LOG_PREFIX} 解析卡片失败且无法创建错误卡: ${generationErrorMessage(createError)}`);
       }
@@ -749,11 +753,7 @@ export class AnkiGenerationService {
           `[ANKI_CARD_DEBUG] 流收尾 wrapper 的最后一张卡在字符串中途截断，降级为错误卡（${Array.from(payload.json).length} 字符）`,
         );
         try {
-          const errorCard = await this.stream.createErrorCard(
-            `卡片在流结束时于字符串中途被截断，内容不完整: ${payload.json}`,
-            input.task.id,
-          );
-          emitErrorCard(this.logger, errorCard, input.task.document_id, input.window);
+          await this.saveErrorCard(input, `卡片在流结束时于字符串中途被截断，内容不完整: ${payload.json}`);
         } catch {
           // Rust :1721-1738 uses if let Ok: insertion failure stays best-effort.
           continue;
@@ -785,8 +785,7 @@ export class AnkiGenerationService {
         if (looksLikeCard) {
           input.stats.failed_cards += 1;
           try {
-            const errorCard = await this.stream.createErrorCard(payload.json, input.task.id);
-            emitErrorCard(this.logger, errorCard, input.task.document_id, input.window);
+            await this.saveErrorCard(input, payload.json);
           } catch {
             // Rust :1804-1806 silently ignores a failed residual error-card insert.
             continue;

@@ -21,6 +21,7 @@
   pointer-events: none;
   user-select: none;
   isolation: isolate;
+  width: max-content;
 }
 
 /* 浅色气泡：迁移期保留的显式主题（CommonTooltip theme="light"）。
@@ -36,7 +37,7 @@
   padding: 6px 8px;
 
   /* 长富文本（数据卡 / 键值行）封顶后仍可滚动，不把气泡撑出视口。 */
-  max-height: min(var(--tt-max-height, 400px), calc(100dvh - 16px));
+  max-height: min(var(--tt-max-height, 400px), var(--tooltip-available-height, calc(100dvh - 16px)));
   overflow: auto;
 
   /* 保留 CommonTooltip 的语义：提示文案内换行生效，不做 nowrap 截断。 */
@@ -65,7 +66,7 @@
 
 .ds-tooltip[data-side="top"] .ds-tooltip-arrow {
   bottom: -4px;
-  left: 50%;
+  left: var(--tooltip-anchor, 50%);
   translate: -50% 0;
   border-right-color: hsl(var(--border) / 40%);
   border-bottom-color: hsl(var(--border) / 40%);
@@ -73,7 +74,7 @@
 
 .ds-tooltip[data-side="bottom"] .ds-tooltip-arrow {
   top: -4px;
-  left: 50%;
+  left: var(--tooltip-anchor, 50%);
   translate: -50% 0;
   border-left-color: hsl(var(--border) / 40%);
   border-top-color: hsl(var(--border) / 40%);
@@ -81,7 +82,7 @@
 
 .ds-tooltip[data-side="left"] .ds-tooltip-arrow {
   right: -4px;
-  top: 50%;
+  top: var(--tooltip-anchor, 50%);
   translate: 0 -50%;
   border-right-color: hsl(var(--border) / 40%);
   border-top-color: hsl(var(--border) / 40%);
@@ -89,7 +90,7 @@
 
 .ds-tooltip[data-side="right"] .ds-tooltip-arrow {
   left: -4px;
-  top: 50%;
+  top: var(--tooltip-anchor, 50%);
   translate: 0 -50%;
   border-left-color: hsl(var(--border) / 40%);
   border-bottom-color: hsl(var(--border) / 40%);

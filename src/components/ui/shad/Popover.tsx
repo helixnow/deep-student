@@ -8,9 +8,11 @@ import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence'
 import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';
 import { isBackTargetActive, isMouseBack } from '@/platform/navigation/backTarget';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useRevealOnResize } from '../app-menu/appMenuFocus';
 import { registerOverlayDismiss } from '../overlayDismiss';
-import { menuBounds, subscribeMenuBounds } from '../menuBounds';
-import { addVisualViewportChangeListener, getVisualViewportSize } from '../visualViewport';
+import { overlaySpace } from '../menuBounds';
+import { alignedEdge, clamp, overlayPortal, trackOverlay } from '../overlayPlacement';
+import { getVisualViewportSize } from '../visualViewport';
 
 interface PopoverContextValue {
   open: boolean;
@@ -160,6 +162,7 @@ export interface PopoverPositionInput {
   contentHeight: number;
   viewportWidth: number;
   viewportHeight: number;
+  horizontalBounds?: { left: number; right: number };
   verticalBounds?: { top: number; bottom: number };
   align: 'start' | 'center' | 'end';
   side: 'top' | 'bottom';
@@ -173,9 +176,6 @@ export interface PopoverPosition {
   translateX: number;
 }
 
-const clampToViewport = (value: number, min: number, max: number) =>
-  Math.min(Math.max(value, min), Math.max(min, max));
-
 /** Resolves placement once, including the case where neither side can fully fit. */
 export function resolvePopoverPosition({
   triggerRect,
@@ -187,19 +187,13 @@ export function resolvePopoverPosition({
   side,
   sideOffset,
   collisionPadding,
+  horizontalBounds = { left: collisionPadding, right: viewportWidth - collisionPadding },
   verticalBounds = { top: collisionPadding, bottom: viewportHeight - collisionPadding },
 }: PopoverPositionInput): PopoverPosition {
-  let anchoredLeft = triggerRect.left;
-  if (align === 'center') {
-    anchoredLeft = triggerRect.left + triggerRect.width / 2 - contentWidth / 2;
-  } else if (align === 'end') {
-    anchoredLeft = triggerRect.right - contentWidth;
-  }
-
-  const left = clampToViewport(
-    anchoredLeft,
-    collisionPadding,
-    viewportWidth - collisionPadding - contentWidth,
+  const left = clamp(
+    alignedEdge(triggerRect.left, triggerRect.right, contentWidth, align),
+    horizontalBounds.left,
+    horizontalBounds.right - contentWidth,
   );
 
   const above = triggerRect.top - contentHeight - sideOffset;
@@ -212,7 +206,7 @@ export function resolvePopoverPosition({
 
   return {
     left,
-    top: clampToViewport(
+    top: clamp(
       anchoredTop,
       verticalBounds.top,
       verticalBounds.bottom - contentHeight,
@@ -229,9 +223,19 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
 ) {
   const ctx = React.useContext(PopoverContext);
   const isMenu = rest.role === 'menu';
-  const useVisualBounds = isMenu || fitToTriggerSide;
-  const [position, setPosition] = React.useState<(PopoverPosition & { maxHeight?: number; origin?: string }) | null>(null);
+  const [position, setPosition] = React.useState<{
+    left: number;
+    top: number;
+    maxWidth?: number;
+    maxHeight?: number;
+    availableWidth: number;
+    availableHeight: number;
+    origin: string;
+  } | null>(null);
   const localContentRef = React.useRef<HTMLDivElement | null>(null);
+
+  // Reopening during the exit animation reuses the panel and its previous dimensions.
+  useRevealOnResize(ctx?.open && position ? localContentRef : undefined, position);
 
   const assignContentRef = React.useCallback((node: HTMLDivElement | null) => {
     localContentRef.current = node;
@@ -245,34 +249,35 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     }
   }, [ctx?.contentRef, forwardedRef]);
 
-  // 计算位置并处理边界碰撞
+  const container = ctx?.containerRef.current;
+  const triggerRef = ctx?.triggerRef;
   const updatePosition = React.useCallback(() => {
-    if (!ctx?.containerRef.current || !localContentRef.current) return;
+    const content = localContentRef.current;
+    const wrapper = ctx?.containerRef.current;
+    if (!content || !wrapper) return;
 
-    const rect = ctx.containerRef.current.getBoundingClientRect();
-    const { width: viewportWidth, height: viewportHeight } = useVisualBounds
-      ? getVisualViewportSize()
-      : { width: window.innerWidth, height: window.innerHeight };
-    const bounds = useVisualBounds ? menuBounds(viewportHeight, collisionPadding) : undefined;
-    let maxHeight = bounds && Math.max(0, bounds.bottom - bounds.top);
-    let placement = side;
-    let height = localContentRef.current.offsetHeight;
-    if (fitToTriggerSide && bounds) {
-      const above = Math.max(0, Math.min(bounds.bottom, rect.top - sideOffset) - bounds.top);
-      const below = Math.max(0, bounds.bottom - Math.max(bounds.top, rect.bottom + sideOffset));
-      if (height > (side === 'top' ? above : below)) placement = above >= below ? 'top' : 'bottom';
-      maxHeight = placement === 'top' ? above : below;
-      height = Math.min(height, maxHeight);
-    }
-
-    // offset* is unaffected by ui-zoom-fade-in scale/translate. Using the
-    // transformed rect here makes overflow collision placement visibly jump.
-    const nextPosition = resolvePopoverPosition({
+    const viewport = getVisualViewportSize();
+    const bounds = overlaySpace(content, viewport, collisionPadding);
+    const trigger = triggerRef?.current;
+    const target = trigger && bounds.rect(trigger);
+    const rect = target?.width ? target : bounds.rect(wrapper);
+    // Use layout dimensions, never the animated zoom transform. A previously
+    // capped panel still needs its full scroll height when the keyboard moves.
+    const width = Math.min(content.offsetWidth, bounds.width);
+    const above = clamp(rect.top - sideOffset - bounds.top, 0, bounds.height);
+    const below = clamp(bounds.bottom - rect.bottom - sideOffset, 0, bounds.height);
+    const room = Math.floor(Math.max(above, below));
+    const desired = Math.max(content.offsetHeight, content.scrollHeight);
+    const preferred = side === 'top' ? above : below;
+    const placement = desired <= preferred ? side : above > below ? 'top' : 'bottom';
+    const availableHeight = Math.floor(placement === 'top' ? above : below);
+    const { left, top } = resolvePopoverPosition({
       triggerRect: rect,
-      contentWidth: localContentRef.current.offsetWidth,
-      contentHeight: height,
-      viewportWidth,
-      viewportHeight,
+      contentWidth: width,
+      contentHeight: Math.min(content.offsetHeight, room),
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      horizontalBounds: bounds,
       verticalBounds: bounds,
       align,
       side: placement,
@@ -280,20 +285,21 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       collisionPadding,
     });
 
-    const origin = fitToTriggerSide
-      ? `${rect.left + rect.width / 2 - nextPosition.left}px ${placement === 'top' ? 'bottom' : 'top'}`
-      : undefined;
-    setPosition((current) => (
-      current
-      && current.left === nextPosition.left
-      && current.top === nextPosition.top
-      && current.maxHeight === maxHeight
+    const anchor = alignedEdge(rect.left, rect.right, 0, align);
+    const origin = `${clamp(anchor - left, 0, width)}px ${placement === 'top' ? 'bottom' : 'top'}`;
+    // Leave narrower caller CSS limits and visible decorations intact unless
+    // the panel actually collides with a viewport edge.
+    const maxWidth = content.offsetWidth >= bounds.width ? bounds.width : undefined;
+    const maxHeight = isMenu || content.offsetHeight >= room ? availableHeight : undefined;
+    setPosition(current => (
+      current && current.left === left && current.top === top
+      && current.maxWidth === maxWidth && current.maxHeight === maxHeight
+      && current.availableWidth === bounds.width && current.availableHeight === availableHeight
       && current.origin === origin
-      && current.translateX === nextPosition.translateX
         ? current
-        : { ...nextPosition, maxHeight, origin }
+        : { left, top, maxWidth, maxHeight, availableWidth: bounds.width, availableHeight, origin }
     ));
-  }, [ctx?.containerRef, align, side, sideOffset, collisionPadding, useVisualBounds, fitToTriggerSide]);
+  }, [ctx?.containerRef, triggerRef, align, side, sideOffset, collisionPadding, isMenu]);
 
   const presence = useMotionPresence(!!ctx?.open, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
@@ -307,117 +313,62 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     }
   }, [presence.mounted]);
 
-  // 初始定位 + 滚动/resize 跟随
   React.useLayoutEffect(() => {
-    if (!ctx?.open || !portal || typeof window === 'undefined') {
-      return;
+    if (!ctx?.open || !portal || !presence.mounted) return;
+    if (!container) {
+      // Initially controlled open: the parent's ref is attached after this
+      // child commits. Measure again once the portal can mount in its owner.
+      const frame = requestAnimationFrame(updatePosition);
+      return () => cancelAnimationFrame(frame);
     }
-
-    // 监听滚动和 resize，让 popover 跟随触发器
-    const handleScroll = () => updatePosition();
-    const handleResize = () => updatePosition();
-    const scrollParents: EventTarget[] = [];
-    let resizeObserver: ResizeObserver | null = null;
-
-    // 若 Portal DOM 已同步就绪，在首帧绘制前立即计算精确坐标，避免首帧猜测高度导致的跳动。
-    updatePosition();
-
-    // Portal 子树的 ref 可能晚于父层 layout effect 就绪，因此在下一帧统一
-    // 连接定位、滚动祖先和尺寸监听。
-    const frameId = requestAnimationFrame(() => {
-      updatePosition();
-
-      const contentNode = localContentRef.current;
-      const triggerNode = ctx.containerRef.current;
-      if (!contentNode || !triggerNode) return;
-
-      scrollParents.push(window);
-      let el: HTMLElement | null = triggerNode;
-      while (el) {
-        if (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth) {
-          scrollParents.push(el);
-        }
-        el = el.parentElement;
-      }
-      scrollParents.forEach((parent) => {
-        parent.addEventListener('scroll', handleScroll, { passive: true });
-      });
-
-      // 折叠、异步内容和字体加载都会改变尺寸；变化后必须重新锚定。
-      if (typeof ResizeObserver !== 'undefined') {
-        resizeObserver = new ResizeObserver(() => updatePosition());
-        resizeObserver.observe(contentNode);
-        resizeObserver.observe(triggerNode);
-      }
-    });
-    window.addEventListener('resize', handleResize, { passive: true });
-    const removeBounds = useVisualBounds ? subscribeMenuBounds(updatePosition) : undefined;
-    const removeViewport = useVisualBounds ? addVisualViewportChangeListener(updatePosition) : undefined;
-
-    return () => {
-      removeBounds?.();
-      removeViewport?.();
-      cancelAnimationFrame(frameId);
-      resizeObserver?.disconnect();
-      scrollParents.forEach((parent) => parent.removeEventListener('scroll', handleScroll));
-      window.removeEventListener('resize', handleResize);
-    };
-  }, [ctx?.open, ctx?.containerRef, portal, updatePosition, useVisualBounds]);
+    const content = localContentRef.current;
+    if (content) return trackOverlay(triggerRef?.current ?? container, content, updatePosition);
+  }, [ctx?.open, portal, presence.mounted, container, triggerRef, updatePosition]);
 
   if (!ctx || !presence.mounted) return null;
 
   // 当通过 portal/fixed 定位渲染时
   if (portal && typeof window !== 'undefined' && ctx.containerRef.current) {
     // Keep dialog-owned popovers inside its focus scope and above its content.
-    // The overlay root is viewport-fixed; the animated dialog itself is not.
-    // A body portal behind the fullscreen top layer cannot receive pointer events.
-    const fullscreen = document.fullscreenElement;
-    const overlayRoot = fullscreen?.contains(ctx.containerRef.current)
-      ? fullscreen
-      : ctx.containerRef.current.closest<HTMLElement>('[data-overlay-container="true"]');
+    const overlayRoot = overlayPortal(ctx.containerRef.current);
     const parentDialog = ctx.containerRef.current.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]');
     const parentZIndex = parentDialog ? Number.parseInt(getComputedStyle(parentDialog).zIndex, 10) || 0 : 0;
-    // 使用计算后的位置，或默认初始位置
-    const rect = ctx.containerRef.current.getBoundingClientRect();
-    const defaultLeft = align === 'center' ? rect.left + rect.width / 2 : align === 'end' ? rect.right : rect.left;
-    const defaultTranslateX = align === 'center' ? -50 : align === 'end' ? -100 : 0;
-    const defaultTop = side === 'top' ? rect.top - sideOffset - 200 : rect.bottom + sideOffset; // 200 是估计的内容高度
-
-    const finalLeft = position?.left ?? defaultLeft;
-    const finalTop = position?.top ?? defaultTop;
-    const finalTranslateX = position?.translateX ?? defaultTranslateX;
-
     const node = (
       <div
         role="dialog"
         data-back-host={ctx.containerId}
         ref={assignContentRef}
-          className={cn(
-            'fixed min-w-[200px] rounded-lg border border-border/40 bg-popover p-1.5 text-sm outline-none shadow-none',
-            presence.exiting ? 'ui-zoom-fade-out' : 'ui-zoom-fade-in',
-            className
-          )}
+        className={cn(
+          'fixed min-w-[min(200px,var(--popover-available-width,200px))] rounded-lg border border-border/40 bg-popover p-1.5 text-sm outline-none shadow-none',
+          presence.exiting ? 'ui-zoom-fade-out' : 'ui-zoom-fade-in',
+          className
+        )}
         data-state={presence.exiting ? 'closed' : 'open'}
         style={{
           position: 'fixed',
           zIndex: Math.max(Z_INDEX.popover, parentZIndex + 1),
-          left: finalLeft,
-          top: finalTop,
-          ...(isMenu ? { maxHeight: position?.maxHeight, overflowY: 'auto' } : {}),
-          ...(fitToTriggerSide && position && {
-            '--popover-available-height': `${position.maxHeight}px`,
+          left: position?.left ?? 0,
+          top: position?.top ?? 0,
+          ...(position && {
             '--ui-zoom-origin': position.origin,
-            overflowY: 'auto',
+            '--popover-available-width': `${position.availableWidth}px`,
+            '--popover-available-height': `${position.availableHeight}px`,
+            '--radix-popover-content-available-height': `${position.availableHeight}px`,
           }),
-          ...(finalTranslateX !== 0 ? { transform: `translateX(${finalTranslateX}%)` } : {}),
           ...style,
+          ...(position?.maxWidth !== undefined && { maxWidth: position.maxWidth }),
+          ...(position?.maxHeight !== undefined && { maxHeight: position.maxHeight }),
+          ...((isMenu || fitToTriggerSide || position?.maxHeight !== undefined) && {
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+          }),
         }}
         {...rest}
         aria-hidden={!ctx.open || rest['aria-hidden']}
         {...(!ctx.open ? ({ inert: '' } as unknown as React.HTMLAttributes<HTMLDivElement>) : {})}
       />
     );
-    return createPortal(node, overlayRoot ?? document.body);
+    return createPortal(node, overlayRoot);
   }
 
   // 回退：不使用 portal 时仍采用绝对定位（可能会被裁剪）

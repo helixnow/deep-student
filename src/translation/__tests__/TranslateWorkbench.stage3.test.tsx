@@ -386,7 +386,8 @@ describe('TranslateWorkbench S3-11 fixes', () => {
         '译文与原文相同，请确认源语言设置',
       );
 
-      // Export Markdown triggers real Blob <a download="*.md"> download in browser/WebUI
+      // Keep the URL mocks installed until the delayed download cleanup has run.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       await act(async () => {
         fireEvent.click(
           screen.getAllByRole('button', { name: 'translation:target_section.export' })[0]!,
@@ -395,6 +396,9 @@ describe('TranslateWorkbench S3-11 fixes', () => {
       expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
       expect(createdDownloads[0]?.download).toMatch(/^translation_\d+\.md$/);
+      await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+      expect(revokeObjectUrlMock).toHaveBeenCalledTimes(1);
+      expect(revokeObjectUrlMock).toHaveBeenCalledWith(createdDownloads[0]?.href);
 
       // Verify local draft snapshot helper persists fr -> ja + sourceText/translatedText roles cleanly
       saveTranslationDraftSnapshot({
@@ -412,6 +416,7 @@ describe('TranslateWorkbench S3-11 fixes', () => {
         translatedText: 'こんにちは世界',
       });
     } finally {
+      vi.useRealTimers();
       appendSpy.mockRestore();
       clickSpy.mockRestore();
       Object.defineProperty(URL, 'createObjectURL', { writable: true, value: originalCreateObjectUrl });

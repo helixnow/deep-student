@@ -200,6 +200,28 @@ describe('shortQualityLabel', () => {
 });
 
 describe('QualityMenu', () => {
+  it('focuses the checked quality without scrolling on open and respects focus moved elsewhere', () => {
+    const options = [{ value: 80, label: '1080P' }, { value: 64, label: '720P' }];
+    const menu = (value: number) => (
+      <>
+        <QualityMenu options={options} value={value} onChange={vi.fn()} />
+        <button>Other control</button>
+      </>
+    );
+    const { rerender } = render(menu(64));
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    fireEvent.click(screen.getByRole('button', { name: /720P/ }));
+    expect(screen.getByRole('menuitemradio', { name: '720P' })).toHaveFocus();
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+
+    const other = screen.getByRole('button', { name: 'Other control' });
+    other.focus();
+    rerender(menu(80));
+    expect(other).toHaveFocus();
+    fireEvent.keyDown(other, { key: 'Escape' });
+    expect(other).toHaveFocus();
+  });
+
   it('shows the current quality and reports a different choice', () => {
     const onChange = vi.fn();
     render(
@@ -224,7 +246,11 @@ describe('QualityMenu', () => {
     // 选当前档不触发
     fireEvent.click(items[1]);
     expect(onChange).not.toHaveBeenCalled();
+    // 退场动画结束前重开，同一浮层尺寸不变，也要重新显示选中项。
+    items[1].scrollIntoView = vi.fn();
     fireEvent.click(trigger);
+    expect(screen.getAllByRole('menuitemradio')[1]).toHaveFocus();
+    expect(items[1].scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
     fireEvent.click(screen.getAllByRole('menuitemradio')[0]);
     expect(onChange).toHaveBeenCalledWith(80);
     expect(trigger).toHaveFocus();

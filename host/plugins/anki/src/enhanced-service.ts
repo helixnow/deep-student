@@ -258,19 +258,12 @@ export function abortRunningTask(taskId: string): boolean {
 /**
  * `EnhancedAnkiService::delete_document_session`
  * （`enhanced_anki_service.rs:901-932`）：
- * epoch 失效 → 取消运行流（失败时 abort 句柄）→ 同事务删库 → 清运行状态/QA tracker。
+ * 与暂停、取消一致，事务失败时保留原调度及取消句柄。
  */
 export async function deleteDocumentSessionLifecycle(
   deps: EnhancedServiceDeps,
   documentId: string,
 ): Promise<void> {
-  const entry = deps.registry.get(documentId);
-  if (entry !== undefined) {
-    entry.paused = true;
-    entry.running = false;
-    entry.epoch += 1;
-  }
-
   const processor = new DocumentProcessingService(deps.db, deps.logger);
   let tasks: DocumentTask[] = [];
   try {
@@ -278,11 +271,14 @@ export async function deleteDocumentSessionLifecycle(
   } catch (error) {
     deps.logger.warn(`获取文档任务失败，删除将继续清理数据库: ${errorText(error)}`);
   }
-  await Promise.all(tasks.map(task => stopTask(deps, task)));
 
+  // 删除和中止在同一同步调用中完成，避免恢复或重试重新领取即将删除的任务。
   deleteDocumentSession(deps.db, documentId, deps.fsrsOwner);
+  invalidateRun(deps.registry.get(documentId));
+  const stopping = stopRuns(deps, documentId, tasks);
   deps.registry.remove(documentId);
   releaseDocumentTracker(documentId);
+  await Promise.all(stopping);
 }
 
 function taskStatusUpdatePayload(task: DocumentTask, status: string): Record<string, unknown> {
@@ -297,16 +293,35 @@ function taskStatusUpdatePayload(task: DocumentTask, status: string): Record<str
   };
 }
 
-// 中止句柄覆盖读取配置、质检、流结束等没有取消通道的阶段。
-// 同步中止全部并发任务，避免等待第一个流时其他任务继续写入。
-async function stopTask(deps: EnhancedServiceDeps, task: DocumentTask): Promise<void> {
-  abortRunningTask(task.id);
-  if (task.status !== 'Processing' && task.status !== 'Streaming') return;
-  try {
-    await deps.streaming.cancelStreaming(task.id);
-  } catch (error) {
-    deps.logger.debug(`取消通道不可用: ${errorText(error)}`);
+function documentRuns(documentId: string): RunningTaskHandle[] {
+  return Array.from(runningTaskHandles.values()).filter(handle => handle.documentId === documentId);
+}
+
+function invalidateRun(entry: DocumentRunState | undefined): void {
+  if (!entry) return;
+  entry.paused = true;
+  entry.running = false;
+  entry.epoch += 1;
+  entry.current_task_id = null;
+}
+
+// 手动重试登记句柄后才写 Processing，删除时也可能读不到任务列表。
+// 以当前文档的运行句柄补齐取消范围，持久化状态仍只更新原先选中的任务。
+function stopRuns(deps: EnhancedServiceDeps, documentId: string, tasks: DocumentTask[]): Promise<void>[] {
+  const streams = new Set<string>();
+  for (const task of tasks) {
+    if (task.status === 'Processing' || task.status === 'Streaming') streams.add(task.id);
+    else abortRunningTask(task.id);
   }
+  for (const handle of documentRuns(documentId)) streams.add(handle.taskId);
+  return Array.from(streams, async id => {
+    abortRunningTask(id);
+    try {
+      await deps.streaming.cancelStreaming(id);
+    } catch (error) {
+      deps.logger.debug(`取消通道不可用: ${errorText(error)}`);
+    }
+  });
 }
 
 // 同步提交状态后再让出执行权，避免后一条继续命令读到暂停前的快照。
@@ -337,12 +352,8 @@ async function stopDocumentTasks(
     throw AppError.database(`更新任务状态失败: ${errorText(error)}`);
   }
 
-  const entry = registry.entry(documentId);
-  entry.paused = true;
-  entry.running = false;
-  entry.epoch += 1;
-  entry.current_task_id = null;
-  const stopping = tasks.map(task => stopTask(deps, task));
+  invalidateRun(registry.entry(documentId));
+  const stopping = stopRuns(deps, documentId, tasks);
   if (status === 'Cancelled') {
     registry.remove(documentId);
     releaseDocumentTracker(documentId);
@@ -377,43 +388,28 @@ export async function resumeDocumentProcessing(
   _window: AnkiEventWindow,
 ): Promise<void> {
   const { registry, logger } = deps;
-  let myEpoch: number;
-  {
-    const entry = registry.entry(documentId);
-    if (entry.running) {
-      entry.paused = false;
-      return;
-    }
-    entry.paused = false;
-    entry.running = true;
-    entry.epoch += 1;
-    myEpoch = entry.epoch;
-  }
+  const entry = registry.entry(documentId);
+  entry.paused = false;
+  if (entry.running) return;
+  entry.running = true;
+  entry.epoch += 1;
+  const myEpoch = entry.epoch;
 
-  const processor = new DocumentProcessingService(deps.db, deps.logger);
+  const processor = new DocumentProcessingService(deps.db, logger);
   let remaining: DocumentTask[];
   try {
     remaining = processor.getDocumentTasks(documentId).filter(
       task => (task.status === 'Paused' || task.status === 'Pending') && !hasRunningTask(task.id),
     );
   } catch (error) {
-    const entry = registry.get(documentId);
-    if (entry !== undefined) {
-      entry.running = false;
-      if (!entry.paused) registry.remove(documentId);
-    }
-    releaseDocumentTracker(documentId);
+    releaseIdle();
     throw error;
   }
   remaining.sort((a, b) => a.segment_index - b.segment_index);
 
-  if (remaining.length === 0) {
-    const entry = registry.get(documentId);
-    if (entry !== undefined) {
-      entry.running = false;
-      if (!entry.paused) registry.remove(documentId);
-    }
-    releaseDocumentTracker(documentId);
+  // 单段重试可能已领取最后一项，交给现有调度器等待句柄释放后再发完成事件。
+  if (!remaining.length && !documentRuns(documentId).length) {
+    releaseIdle();
     try {
       _window.emit(ANKI_GENERATION_EVENT, {
         DocumentProcessingCompleted: { document_id: documentId },
@@ -427,11 +423,16 @@ export async function resumeDocumentProcessing(
   if (deps.scheduleRemaining === undefined || deps.generation === null || deps.generation === undefined) {
     // 恢复语义要求真正重新调度；没有调度端口时按 Configuration 错误暴露，
     // 不能把「未恢复」伪装成成功。
-    const entry = registry.get(documentId);
-    if (entry !== undefined) entry.running = false;
+    entry.running = false;
     throw new Error('流式调度服务不可用：resume_document_processing 无法继续生成');
   }
   deps.scheduleRemaining(remaining, documentId, myEpoch);
+
+  function releaseIdle(): void {
+    entry.running = false;
+    if (!entry.paused) registry.remove(documentId);
+    releaseDocumentTracker(documentId);
+  }
 }
 
 /** `cancel_document_processing`：停止生成，保留任务与已生成卡片。 */
@@ -692,12 +693,13 @@ export async function processAllTasksAsync(
   // 入队并发布完成事件。每次 await 后都要重新确认调度代际和文档归属。
   let repairAttempted = false;
   while (deps.registry.get(documentId) === run && !run.paused && run.epoch === myEpoch) {
-    const concurrent = Array.from(runningTaskHandles.values()).filter(handle => handle.documentId === documentId);
+    const concurrent = documentRuns(documentId);
     if (concurrent.length > 0) {
       await Promise.all(concurrent.map(handle => handle.released.promise));
       continue;
     }
-    if (!repairAttempted) {
+    // 空队列只等待已领取的单段重试。修复和整份入队仅属于实际调度的文档。
+    if (tasks.length > 0 && !repairAttempted) {
       repairAttempted = true;
       try {
         const retryTask = buildRetryTaskForDocument(deps, documentId);
@@ -713,7 +715,7 @@ export async function processAllTasksAsync(
     run.running = false;
     deps.registry.remove(documentId);
     releaseDocumentTracker(documentId);
-    enqueueGeneratedCards(deps, documentId, window);
+    if (tasks.length > 0) enqueueGeneratedCards(deps, documentId, window);
     try {
       window.emit(ANKI_GENERATION_EVENT, {
         DocumentProcessingCompleted: { document_id: documentId },
@@ -922,40 +924,39 @@ export async function triggerTaskProcessing(
     throw AppError.validation('任务状态不是待处理');
   }
 
-  // 防重入：任务已注册运行句柄或取消通道时拒绝重复触发。
-  if (hasRunningTask(taskId) || await deps.streaming.isStreaming(taskId)) {
+  const documentId = task.document_id;
+  if (hasRunningTask(taskId) || (task.status === 'Pending' && deps.registry.get(documentId)?.running)) {
     throw AppError.validation('任务正在处理中，请勿重复触发');
   }
 
-  if (deps.generation === null || deps.generation === undefined) {
-    throw AppError.configuration(
-      'Anki 生成服务不可用：无法执行 process_task_and_generate_cards_stream',
-    );
-  }
-
-  const documentId = task.document_id;
-  const spawn = deps.spawn ?? ((work: () => Promise<void>): void => {
-    void work().catch((error: unknown) => {
+  // 第一次让出执行权前登记，暂停、取消和删除才能中止正在核对通道的重试。
+  const handle = registerRunningTask(taskId, documentId);
+  try {
+    const busy = await deps.streaming.isStreaming(taskId);
+    if (handle.signal.aborted) return;
+    if (busy || runningTaskHandles.get(taskId) !== handle) {
+      throw AppError.validation('任务正在处理中，请勿重复触发');
+    }
+    if (!deps.generation) {
+      throw AppError.configuration(
+        'Anki 生成服务不可用：无法执行 process_task_and_generate_cards_stream',
+      );
+    }
+    const latest = processor.getTask(taskId);
+    if (latest.status !== task.status || latest.updated_at !== task.updated_at) {
+      throw AppError.validation('任务正在处理中，请勿重复触发');
+    }
+    if (handle.waiting) processor.updateTaskStatus(taskId, 'Pending', null);
+    if (deps.spawn) deps.spawn(run);
+    else void run().catch((error: unknown) => {
       deps.logger.error(`后台任务处理失败: ${errorText(error)}`);
     });
-  });
+  } catch (error) {
+    releaseRunningTask(handle);
+    throw error;
+  }
 
-  // isStreaming 让出了执行权。再次核对状态及句柄，从检查到登记之间不再 await。
-  const latest = processor.getTask(taskId);
-  if (hasRunningTask(taskId) || latest.status !== task.status || latest.updated_at !== task.updated_at
-    || (task.status === 'Pending' && deps.registry.get(documentId)?.running)) {
-    throw AppError.validation('任务正在处理中，请勿重复触发');
-  }
-  const handle = registerRunningTask(taskId, documentId);
-  if (handle.waiting) {
-    try {
-      processor.updateTaskStatus(taskId, 'Pending', null);
-    } catch (error) {
-      releaseRunningTask(handle);
-      throw error;
-    }
-  }
-  spawn(async () => {
+  async function run(): Promise<void> {
     try {
       if (handle.waiting) await handle.waiting.promise;
       if (handle.signal.aborted) return;
@@ -990,7 +991,7 @@ export async function triggerTaskProcessing(
     if (allTerminal && deps.registry.get(documentId) === undefined) {
       releaseDocumentTracker(documentId);
     }
-  });
+  }
 }
 
 // ============================================================================

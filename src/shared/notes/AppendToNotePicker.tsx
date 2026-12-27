@@ -11,17 +11,18 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretLeft, CircleNotch, FileText, NotePencil } from '@phosphor-icons/react';
+import { CaretLeft, CaretRight, CircleNotch, FileText, NotePencil } from '@phosphor-icons/react';
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogFooter } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
-import { TouchTarget } from '@/components/ui/TouchTarget';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { TouchTarget, touchTargetCoarseClassName } from '@/components/ui/TouchTarget';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { dstu, folderApi, type DstuNode } from '@/dstu';
+import { listStudySpaceProfiles } from '@/shared/study-space/studySpaceApi';
 import { isInternalMemoryVfsNode } from '../../../contracts/memory-vfs';
 import { cn } from '@/lib/utils';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useImeCompositionGuard } from './imeGuard';
+import { disambiguateTabTitles, type TabTitleInput } from './tabTitleDisambiguation';
 
 /** 可选笔记上限，记忆和系统目录不占名额。 */
 export const APPEND_NOTE_LIST_LIMIT = 50;
@@ -53,6 +54,35 @@ function folderLabelOf(node: DstuNode): string {
   return segments.slice(0, -1).join(' / ');
 }
 
+// Bound space memory may outlive a move or a change to the global memory root.
+async function memoryFolderPaths() {
+  const [config, profiles] = await Promise.all([
+    import('@/api/memoryApi').then(api => api.getMemoryConfig()),
+    listStudySpaceProfiles(),
+  ]);
+  const rootId = config.memoryRootFolderId;
+  if (rootId !== null && (!rootId || !config.memoryRootFolderTitle?.trim())) return undefined;
+  const ids = new Set<string>();
+  if (rootId) ids.add(rootId);
+  for (const profile of profiles) {
+    // Older profile projections omit this field.
+    if ('memoryFolderId' in profile && typeof profile.memoryFolderId === 'string') {
+      const id = profile.memoryFolderId.trim();
+      if (id) ids.add(id);
+    }
+  }
+  const paths = await Promise.all([...ids].map(async id => {
+    const crumbs = await folderApi.getBreadcrumbs(id);
+    if (!crumbs.ok) return undefined;
+    // A purged binding with no folder has no live descendants.
+    if (id !== rootId && crumbs.value.length === 0) return null;
+    if (crumbs.value.at(-1)?.id !== id) return undefined;
+    return crumbs.value.map(({ name }) => name.trim());
+  }));
+  if (paths.includes(undefined)) return undefined;
+  return paths.filter((path): path is string[] => Boolean(path));
+}
+
 export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   open,
   inline,
@@ -69,6 +99,43 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
+  const ime = useImeCompositionGuard();
+  const rootLabel = t('learningHub:finder.folderPicker.root', '根目录');
+  const untitled = t('chatV2:selectionToolbar.saveAsNoteDefaultTitle', '未命名笔记');
+
+  // Only compare eligible namesakes. The distinguishing folder may be in the middle of the path.
+  const folders = React.useMemo(() => {
+    const groups = new Map<string, (TabTitleInput & { time: string; tag: string })[]>();
+    for (const note of notes) {
+      const name = note.name || untitled;
+      const group = groups.get(name) ?? [];
+      const updated = new Date(note.updatedAt);
+      const time = note.updatedAt > 0 && Number.isFinite(updated.getTime()) ? updated.toTimeString().slice(0, 5) : '';
+      const tags = note.metadata?.tags;
+      const tag = Array.isArray(tags) && typeof tags[0] === 'string' ? tags[0].trim() : '';
+      group.push({ key: note.id, title: folderLabelOf(note) || rootLabel, time, tag });
+      groups.set(name, group);
+    }
+    return new Map([...groups.values()].flatMap(group => {
+      const labels = disambiguateTabTitles(group, { compactBudget: 8, prefixHintUnits: 2 });
+      for (const { key, title, time, tag } of group) {
+        const twins = group.filter(item => item.title === title);
+        if (twins.length < 2) continue;
+        // Keep the distinguishing text first, including when the folder itself is truncated.
+        let hint = time;
+        if (tag && tag.length <= 6 && !twins.some(item => item.key !== key && item.tag === tag)) {
+          hint = '「' + tag + '」';
+        } else if (!time || twins.some(item => item.key !== key && item.time === time)) {
+          const suffix = key.slice(-4);
+          const sameSuffix = twins.filter(item => item.key.endsWith(suffix)).map(item => item.key).sort();
+          hint = sameSuffix.length === 1 ? `#${suffix}` : `#${suffix}·${sameSuffix.indexOf(key) + 1}`;
+        }
+        const label = labels.get(key)!;
+        labels.set(key, { ...label, display: `${hint} · ${label.display}`, fullTitle: `${hint} · ${title}` });
+      }
+      return [...labels];
+    }));
+  }, [notes, rootLabel, untitled]);
 
   const load = useCallback(async (search: string) => {
     const seq = ++requestSeqRef.current;
@@ -89,21 +156,9 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     // 只认最后一次请求，丢弃慢返回的旧关键词结果
     if (seq !== requestSeqRef.current) return;
     if (result.ok) {
-      // 记忆笔记（AI 长期记忆）与内部目录不作为追加目标：学习内容追加进去会污染记忆
-      // null 表示未配置，undefined 表示无法确认。只比较完整前缀，允许其他目录下的同名文件夹。
-      const memoryPath = await import('@/api/memoryApi')
-        .then(async ({ getMemoryConfig }) => {
-          const config = await getMemoryConfig();
-          const rootId = config.memoryRootFolderId;
-          if (rootId === null) return null;
-          if (!rootId || !config.memoryRootFolderTitle?.trim()) return undefined;
-          const crumbs = await folderApi.getBreadcrumbs(rootId);
-          if (!crumbs.ok || crumbs.value.at(-1)?.id !== rootId) return undefined;
-          return crumbs.value.map(({ name }) => name.trim());
-        })
-        .catch(() => undefined);
+      const memoryPaths = await memoryFolderPaths().catch(() => undefined);
       if (seq !== requestSeqRef.current) return;
-      if (memoryPath === undefined) {
+      if (memoryPaths === undefined) {
         setError(t('chatV2:selectionToolbar.appendToNoteConfigError', '无法读取记忆目录配置，暂时无法确认哪些笔记可以追加。'));
       } else {
         const eligible = new Map<string, DstuNode>();
@@ -113,7 +168,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
           for (const node of page) {
             if (node.type !== 'note' || isInternalMemoryVfsNode(node)) continue;
             const folders = (node.path ?? '').split('/').filter(Boolean).slice(0, -1);
-            if (memoryPath?.every((name, i) => folders[i]?.trim() === name)) continue;
+            if (memoryPaths.some(path => path.every((name, i) => folders[i]?.trim() === name))) continue;
             eligible.set(node.id, node);
             if (eligible.size === APPEND_NOTE_LIST_LIMIT) break;
           }
@@ -129,6 +184,8 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
           page = next.value;
         }
         setNotes([...eligible.values()]);
+        setIsLoading(false);
+        return eligible;
       }
     } else {
       setError(result.error.toUserMessage());
@@ -141,7 +198,6 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   useEffect(() => {
     if (!open) {
       openedRef.current = false;
-      requestSeqRef.current += 1;
       return;
     }
     const first = !openedRef.current;
@@ -154,6 +210,9 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, query, load]);
 
+  // Leaving the append step must also invalidate a pending confirmation read.
+  React.useLayoutEffect(() => () => { requestSeqRef.current++; }, [open]);
+
   // 📱 内联子屏：Android 返回键 = 回到上一步（目录选择）
   useEffect(() => {
     if (!open || !inline) return;
@@ -164,11 +223,22 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   }, [open, inline, onBack]);
 
   const selected = isLoading ? null : notes.find((note) => note.id === selectedId) ?? null;
+  const selectedFolder = selected && folders.get(selected.id);
 
   const handleConfirm = async (note = selected) => {
     if (!note || isSaving || isLoading || !notes.includes(note)) return;
+    // Directory changes need not emit a resource event. Recheck the same filtered
+    // search and identity before handing the excerpt to the write transaction.
+    const checking = load(query);
     const seq = requestSeqRef.current;
-    const saved = await onConfirm({ id: note.id, name: note.name });
+    const eligible = await checking;
+    if (!eligible || seq !== requestSeqRef.current) return;
+    const current = eligible.get(note.id);
+    if (!current || current.path !== note.path || current.name !== note.name) {
+      setError(t('chatV2:inputBar.resourceChanged', '资料已更改，请重新选择。'));
+      return;
+    }
+    const saved = await onConfirm({ id: current.id, name: current.name });
     if (saved === false && seq === requestSeqRef.current) void load(query);
   };
 
@@ -182,7 +252,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   };
 
   const searchBox = (
-    <div className={cn('shrink-0 pb-2', inline ? 'px-3 pt-2' : 'px-5 pt-1')}>
+    <div className={cn('shrink-0 pb-2 [@media(pointer:coarse)]:pb-0', inline ? 'px-3 pt-2' : 'px-5 pt-1')}>
       <Input
         type="search"
         value={query}
@@ -199,19 +269,55 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
         placeholder={t('chatV2:selectionToolbar.appendToNoteSearchPlaceholder', '搜索笔记标题或内容')}
         aria-label={t('chatV2:selectionToolbar.appendToNoteSearchPlaceholder', '搜索笔记标题或内容')}
         autoFocus={!inline}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onBlur={() => {
+          if (ime.isComposingRef.current) ime.onCompositionEnd();
+        }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && selected && !isComposingKeyEvent(e)) {
-            e.preventDefault();
-            handleConfirm();
-          }
+          if (e.key !== 'Enter' || !selected) return;
+          e.stopPropagation();
+          if (ime.shouldIgnoreKeyEvent(e)) return;
+          e.preventDefault();
+          if (!e.repeat) handleConfirm();
         }}
       />
-      {selected && <p className="truncate px-1 pt-2 text-xs" role="status" title={selected.name}>{selected.name}</p>}
-      {!selected && !query.trim() && (
-        <div className="px-1 pt-2 text-xs text-muted-foreground">
-          {t('chatV2:selectionToolbar.appendToNoteRecent', '最近编辑')}
-        </div>
-      )}
+      <div
+        className={cn(
+          'mt-2 flex min-h-4 min-w-0 items-center px-1 text-xs [@media(pointer:coarse)]:mt-0',
+          touchTargetCoarseClassName,
+        )}
+        role={selected ? 'status' : undefined}
+      >
+        {selected && selectedFolder ? (
+          <details key={selected.id} className="group min-w-0 flex-1">
+            <summary
+              tabIndex={0}
+              aria-label={`${selected.name || untitled} — ${selectedFolder.fullTitle}`}
+              className={cn(
+                'flex cursor-pointer items-center gap-2 rounded-sm focus-visible:ring-2 focus-visible:ring-ring',
+                touchTargetCoarseClassName,
+              )}
+            >
+              <bdi className="min-w-0 flex-1 truncate">{selected.name || untitled}</bdi>
+              <bdi className="max-w-[55%] truncate text-muted-foreground">{selectedFolder.display}</bdi>
+              <CaretRight size={14} aria-hidden="true" className="shrink-0 group-open:rotate-90" />
+            </summary>
+            <div
+              tabIndex={0}
+              className="scroll-area--native max-h-[15dvh] overflow-y-auto overscroll-contain py-1 pr-3 [overflow-wrap:anywhere]"
+              data-selectable="true"
+            >
+              <bdi className="block">{selected.name || untitled}</bdi>
+              <bdi className="block text-muted-foreground">{selectedFolder.fullTitle}</bdi>
+            </div>
+          </details>
+        ) : error && notes.length > 0 ? (
+          <span role="alert" className="text-muted-foreground">{error}</span>
+        ) : !query.trim() && (
+          <span className="text-muted-foreground">{t('chatV2:selectionToolbar.appendToNoteRecent', '最近编辑')}</span>
+        )}
+      </div>
     </div>
   );
 
@@ -220,7 +326,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
       <CircleNotch size={20} className="motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
       <span className="sr-only">{t('common:loading')}</span>
     </div>
-  ) : error ? (
+  ) : error && notes.length === 0 ? (
     <div className="flex flex-col items-center justify-center gap-2 min-h-32 px-5 text-sm text-center">
       <p role="alert" className="text-destructive">{error}</p>
       <DsButton variant="outline" size="sm" onClick={() => void load(query)}>{t('common:retry')}</DsButton>
@@ -240,13 +346,16 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     >
       {notes.map((note) => {
         const isSelected = note.id === selectedId;
-        const folder = folderLabelOf(note);
+        const folder = folders.get(note.id)!;
+        const name = note.name || untitled;
         const date = formatDate(note.updatedAt);
         return (
           <TouchTarget asChild key={note.id}>
             <div
               role="option"
               aria-selected={isSelected}
+              aria-label={[name, folder.fullTitle, date].filter(Boolean).join(' ')}
+              title={`${name} — ${folder.fullTitle}`}
               tabIndex={0}
               data-note-id={note.id}
               className={cn(
@@ -259,17 +368,13 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
               onClick={() => setSelectedId(note.id)}
               onDoubleClick={() => handleConfirm(note)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  if (isSelected) {
-                    handleConfirm(note);
-                  } else {
-                    setSelectedId(note.id);
-                  }
-                } else if (e.key === ' ') {
-                  e.preventDefault();
-                  setSelectedId(note.id);
-                }
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                e.stopPropagation();
+                if (ime.shouldIgnoreKeyEvent(e)) return;
+                e.preventDefault();
+                if (e.repeat) return;
+                if (e.key === 'Enter' && isSelected) handleConfirm(note);
+                else setSelectedId(note.id);
               }}
             >
               <FileText
@@ -277,18 +382,23 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
                 className={cn('shrink-0', isSelected ? 'text-primary' : 'text-muted-foreground')}
               />
               <div className="min-w-0 flex-1">
-                <div className="text-sm truncate">
-                  {note.name || t('chatV2:selectionToolbar.saveAsNoteDefaultTitle', '未命名笔记')}
-                </div>
-                <div className="text-xs text-muted-foreground truncate">
-                  {folder || t('learningHub:finder.folderPicker.root', '根目录')}
-                </div>
+                <div className="text-sm truncate">{name}</div>
+                <bdi className="block text-xs text-muted-foreground truncate">{folder.display}</bdi>
               </div>
               {date && <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{date}</span>}
             </div>
           </TouchTarget>
         );
       })}
+    </div>
+  );
+
+  const results = (
+    <div className={cn(
+      'scroll-area--native min-h-0 overflow-y-auto overscroll-contain',
+      inline ? 'flex-1' : 'mb-3 h-[320px] max-h-[50vh]',
+    )}>
+      {listBody}
     </div>
   );
 
@@ -334,9 +444,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
 
         {searchBox}
 
-        <CustomScrollArea className="flex-1 min-h-0" fullHeight>
-          {listBody}
-        </CustomScrollArea>
+        {results}
 
         <div className="flex items-center justify-end gap-2 border-t border-border/50 px-3 py-2 shrink-0 bg-background pb-[calc(0.5rem+var(--mobile-safe-area-bottom,var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px))))]">
           <div className="mr-auto min-w-0">{backToCreate}</div>
@@ -367,11 +475,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
 
         {searchBox}
 
-        <div className="h-[320px] max-h-[50vh] overflow-hidden mb-3">
-          <CustomScrollArea className="h-full" fullHeight>
-            {listBody}
-          </CustomScrollArea>
-        </div>
+        {results}
 
         <DsDialogFooter>
           <div className="mr-auto min-w-0">{backToCreate}</div>

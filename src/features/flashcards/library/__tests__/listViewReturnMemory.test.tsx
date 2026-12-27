@@ -1,8 +1,9 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnkiLibraryCard, AnkiLibraryListResponse, ListAnkiCardsParams } from '@/types';
 import type { Question } from '@/api/questionBankApi';
+import type { LibraryCardRowProps } from '../LibraryCardRow';
 
 const {
   listAnkiLibraryCardsMock,
@@ -97,16 +98,9 @@ vi.mock('../LibraryCardRow', () => ({
     onSaveEdit,
     onStartReview,
     rowRef,
-  }: {
-    card: AnkiLibraryCard;
-    expanded: boolean;
-    onToggleExpand: (id: string) => void;
-    onSaveEdit: (id: string, patch: { front?: string; back?: string }) => Promise<boolean>;
-    onStartReview: (card: AnkiLibraryCard) => void;
-    rowRef?: (el: HTMLLIElement | null) => void;
-  }) => (
+  }: LibraryCardRowProps) => (
     <li
-      ref={rowRef}
+      ref={(element) => rowRef(card.id, element)}
       tabIndex={-1}
       data-testid={`card-row-${card.id}`}
       data-expanded={expanded ? 'true' : 'false'}
@@ -389,9 +383,10 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
     fireEvent.scroll(viewport);
 
     // Expand card fc-155, save inline edit, verify page 4 + filters + scroll stay intact
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle fc-155' }));
+    const cardRow = () => within(screen.getByTestId('card-row-fc-155'));
+    fireEvent.click(cardRow().getByRole('button', { name: 'Toggle fc-155' }));
     expect(screen.getByTestId('card-editor-fc-155')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Save fc-155' }));
+    fireEvent.click(cardRow().getByRole('button', { name: 'Save fc-155' }));
 
     await waitFor(() => {
       expect(screen.getByText('CRISPR Cas9 locus #155 (edited)')).toBeInTheDocument();
@@ -403,7 +398,7 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
     expect(viewport.scrollTop).toBe(420);
 
     // Launch review from Library card fc-155 -> unmount LibraryScreen -> mount ReviewSessionScreen -> Exit
-    fireEvent.click(screen.getByRole('button', { name: 'Review fc-155' }));
+    fireEvent.click(cardRow().getByRole('button', { name: 'Review fc-155' }));
     await waitFor(() => {
       expect(useFsrsReviewStore.getState().screen).toBe('session');
       expect(useFsrsReviewStore.getState().queue).toHaveLength(1);
@@ -582,6 +577,7 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
       expect(screen.getByTestId('card-row-fc-42')).toHaveAttribute('data-expanded', 'true');
     });
     expect(peekPendingLibraryCardFocus()).toBeNull();
+    expect(screen.getByTestId('card-row-fc-42')).toHaveFocus();
     expect((screen.getByLabelText('搜索卡片') as HTMLInputElement).value).toBe('CRISPR Cas9 locus #42');
     expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
       expect.objectContaining({

@@ -10,6 +10,7 @@ import { fitMenuWidth, menuPortal } from './menuPlacement';
 import {
   AppMenuContext,
   AppMenuSubContext,
+  AppMenuSubLevelContext,
   AppMenuSubLevelProvider,
 } from './appMenuContext';
 import {
@@ -67,9 +68,21 @@ export function AppMenuSubTrigger({
   onClick,
   onKeyDown,
   onMouseEnter,
+  onMouseMove,
+  onMouseLeave,
   ...rest
 }: AppMenuSubTriggerProps) {
   const subCtx = React.useContext(AppMenuSubContext);
+  const openingPoint = React.useContext(AppMenuSubLevelContext)?.openingPoint;
+  const waitingForMove = React.useRef(false);
+  // Ignore layout-induced entry only until the pointer actually leaves its opening point.
+  const stillAtOpen = (event: React.MouseEvent) => {
+    const point = openingPoint?.current;
+    if (!openingPoint || !point) return false;
+    if (event.clientX === point.x && event.clientY === point.y) return true;
+    openingPoint.current = undefined;
+    return false;
+  };
   const triggerId = React.useId();
   const closeSub = subCtx?.closeSub;
   React.useLayoutEffect(() => {
@@ -92,13 +105,23 @@ export function AppMenuSubTrigger({
         className,
       )}
       onMouseEnter={(event) => {
+        waitingForMove.current = false;
         onMouseEnter?.(event);
-        if (event.defaultPrevented) return;
-        if (!disabled) {
-          if (subCtx?.openOnClick) return;
-          subCtx?.hoverSub();
-        }
+        if (event.defaultPrevented || disabled || subCtx?.openOnClick) return;
+        waitingForMove.current = stillAtOpen(event);
+        if (!waitingForMove.current) subCtx?.hoverSub();
       }}
+      onMouseMove={openingPoint ? (event) => {
+        onMouseMove?.(event);
+        if (!waitingForMove.current || event.defaultPrevented || stillAtOpen(event)) return;
+        waitingForMove.current = false;
+        if (!disabled && !subCtx?.openOnClick) subCtx?.hoverSub();
+      } : onMouseMove}
+      onMouseLeave={openingPoint ? (event) => {
+        if (waitingForMove.current) stillAtOpen(event);
+        waitingForMove.current = false;
+        onMouseLeave?.(event);
+      } : onMouseLeave}
       onClick={(event) => {
         if (disabled) return;
         onClick?.(event);

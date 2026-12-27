@@ -111,15 +111,15 @@ export function ChatSessionMaterials({ sessionId, onReturnToMessage }: {
           <Files size={17} />
         </DsButton>
       </PopoverTrigger>
-      <PopoverContent align="end" side="bottom" aria-label={label} className="pointer-events-auto w-80 max-w-[calc(100vw-24px)] p-2">
+      <PopoverContent align="end" side="bottom" aria-label={label} className="pointer-events-auto flex w-80 max-w-[calc(100vw-24px)] flex-col p-2">
         <div className="flex items-center justify-between px-2 py-1 text-sm font-medium">
           {label}<span className="text-xs text-muted-foreground">{items?.length}</span>
         </div>
         {!!items?.length && (
           <input value={query} onChange={e => setQuery(e.target.value)} placeholder={t('page.findMaterial')}
-            aria-label={t('page.findMaterial')} className="my-1 h-8 w-full rounded-md border border-border bg-background px-2 text-xs" />
+            aria-label={t('page.findMaterial')} className="my-1 h-8 w-full shrink-0 rounded-md border border-border bg-background px-2 text-xs" />
         )}
-        <div className="max-h-[min(52vh,22rem)] overflow-y-auto overscroll-contain">
+        <div className="max-h-[min(52vh,22rem)] min-h-[var(--touch-target-size)] overflow-y-auto overscroll-contain">
           {visible?.map(item => {
             const name = item.title || t('contextDef.' + item.kind + '.label', { defaultValue: t('common:untitled') });
             return (

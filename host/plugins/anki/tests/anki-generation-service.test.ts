@@ -10,7 +10,7 @@ import type { AnkiGenerationOptions, FieldExtractionRule__De } from '../../../..
 import type { ApiConfig, LlmAnkiRouting, LLMManager, LlmRawPrompt, LlmStreamingService } from '../../llm/api.ts';
 import { regex as nativeRegex } from '../../../platform/native/regex/index.ts';
 import { decodeAnkiCardRow } from '../src/anki-cards.ts';
-import { cancelStreaming, StreamingAnkiService } from '../src/streaming-anki.ts';
+import { CARD_BUFFER_HARD_LIMIT, cancelStreaming, isStreaming, StreamingAnkiService } from '../src/streaming-anki.ts';
 import { createGenerationService } from '../src/document-pipeline.ts';
 import {
   AnkiGenerationService,
@@ -340,6 +340,95 @@ describe('AnkiGenerationService::process_task_and_generate_cards_stream', () => 
     expect(payloads).toContainEqual(expect.objectContaining({
       GenerationStats: expect.objectContaining({ failed_cards: 1 }),
     }));
+  });
+
+  // 只阻塞落库后的返回，让真实删除、回滚和重建命令精确落在写入与通知之间。
+  async function holdSavedError(task: DocumentTask, content = '{"front":}') {
+    control.handler = async (_body, _label, _opts, onDelta) => {
+      onDelta?.(content);
+      return { content, aborted: false, interrupted: null };
+    };
+    const generation = service();
+    const save = generation.stream.createErrorCard.bind(generation.stream);
+    let inserted!: (id: string) => void;
+    let release!: () => void;
+    const saved = new Promise<string>(resolve => { inserted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    generation.stream.createErrorCard = async (raw, taskId) => {
+      const card = await save(raw, taskId);
+      inserted(card.id);
+      await gate;
+      return card;
+    };
+    const done = generation.processTaskAndGenerateCardsStream(task, windowPort());
+    const id = await Promise.race([saved, done.then(() => { throw new Error('expected an error card'); })]);
+    return { id, async finish() { release(); await done; } };
+  }
+
+  function errorEvents() {
+    return eventsNamed('anki_generation_event').filter(event => 'NewErrorCard' in event);
+  }
+
+  it.each([
+    ['invalid', '{"front":}'],
+    ['residual', '{"front":"unfinished'],
+    ['wrapper', '{"cards":[{"front":"unfinished'],
+    ['overflow', ''],
+  ] as const)('does not publish a deleted %s error card', async (kind, fragment) => {
+    const task = seedTask(`late-${kind}`, `late-task-${kind}`, { output_protocol: 'delimiter' });
+    const db = env.storage.database('mistakes');
+    const old = await holdSavedError(task, fragment || 'x'.repeat(CARD_BUFFER_HARD_LIMIT + 1));
+    try {
+      expect(listCardsForTask(db, task.id).map(row => row.id)).toEqual([old.id]);
+      await env.host.invoke('delete_document_session', { documentId: task.document_id });
+    } finally {
+      await old.finish();
+    }
+    expect(listTasksForDocument(db, task.document_id)).toEqual([]);
+    expect(errorEvents()).toEqual([]);
+    expect(await isStreaming(task.id)).toBe(false);
+  });
+
+  it('publishes the retained error card once when the deletion rolls back', async () => {
+    const task = seedTask('late-rollback', 'late-task-rollback');
+    const db = env.storage.database('mistakes');
+    const run = await holdSavedError(task);
+    try {
+      db.run(`CREATE TEMP TRIGGER fail_late_delete BEFORE DELETE ON document_tasks
+        WHEN OLD.document_id = 'late-rollback' BEGIN SELECT RAISE(ABORT, 'delete failed'); END`);
+      try {
+        await expect(env.host.invoke('delete_document_session', { documentId: task.document_id })).rejects.toMatchObject({ error_type: 'Database' });
+      } finally {
+        db.run('DROP TRIGGER fail_late_delete');
+      }
+      expect(await isStreaming(task.id)).toBe(true);
+    } finally {
+      await run.finish();
+    }
+    expect(listCardsForTask(db, task.id).map(row => row.id)).toEqual([run.id]);
+    expect(errorEvents()).toMatchObject([{ NewErrorCard: { card: { id: run.id } } }]);
+    expect(await isStreaming(task.id)).toBe(false);
+  });
+
+  it.each(['finish', 'cancel'])('leaves a reused task ID under the new stream owner until %s', async mode => {
+    const documentId = `late-reuse-${mode}`;
+    const task = seedTask(documentId, `late-task-reuse-${mode}`);
+    const old = await holdSavedError(task);
+    let next: Awaited<ReturnType<typeof holdSavedError>> | undefined;
+    try {
+      await env.host.invoke('delete_document_session', { documentId });
+      next = await holdSavedError(seedTask(documentId, task.id));
+      await old.finish();
+      expect(errorEvents()).toEqual([]);
+      expect(await isStreaming(task.id)).toBe(true);
+      if (mode === 'cancel') await env.host.invoke('cancel_document_processing', { documentId });
+    } finally {
+      await old.finish();
+      await next?.finish();
+    }
+    expect(await isStreaming(task.id)).toBe(false);
+    expect(errorEvents()).toMatchObject(mode === 'cancel' ? [] : [{ NewErrorCard: { card: { id: next.id } } }]);
+    expect(listCardsForTask(env.storage.database('mistakes'), task.id).map(row => row.id)).toEqual([next.id]);
   });
 
   it('cancellation leaves the task paused for the scheduler and emits no failure event', async () => {

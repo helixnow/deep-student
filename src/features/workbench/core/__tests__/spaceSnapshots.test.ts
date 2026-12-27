@@ -6,6 +6,12 @@ import {
   STUDY_SPACE_CHANGED_EVENT,
   type StudySpaceChangedEventDetail,
 } from '@/shared/study-space/types';
+import {
+  peekPendingChatNavigation,
+  requestChatSessionNavigation,
+  resetChatNavigationHandshakeForTest,
+} from '@/shared/pendingChatNavigation';
+import * as chatApp from '../../apps/chat/register';
 import { appRegistry } from '../appRegistry';
 import {
   WORKBENCH_SNAPSHOT_KEY,
@@ -109,6 +115,75 @@ describe('normalizeSpaceSnapshotKey & readInitialActiveSpaceKey', () => {
       JSON.stringify({ spaceId: 'space_chem' }),
     );
     expect(readInitialActiveSpaceKey()).toBe('space_chem');
+  });
+});
+
+describe('Automatic layout ownership', () => {
+  afterEach(resetChatNavigationHandshakeForTest);
+
+  async function startLayout(isDisposed?: () => boolean) {
+    const started = Promise.withResolvers<void>();
+    const session = Promise.withResolvers<string>();
+    vi.spyOn(chatApp, 'getCurrentChatSessionId').mockImplementationOnce(() => {
+      started.resolve();
+      return session.promise;
+    });
+    const done = handleStudySpaceChanged(
+      makeSpaceEventDetail({ spaceId: 'a', workbenchLayoutPreset: 'split_notes_chat' }),
+      { isDisposed },
+    );
+    await started.promise;
+    return { done, release: () => session.resolve('session-a') };
+  }
+
+  it.each(['during restore', 'after restore', 'back in A'])(
+    'does not let a superseded layout open chat or replace explicit navigation %s',
+    async (order) => {
+      const first = await startLayout();
+      const spaceId = order === 'back in A' ? 'a' : 'b';
+      await saveSpaceWorkbenchEntry({
+        spaceKey: spaceId, activeStagePreset: 'freeform-desktop',
+        snapshot: { version: 1, windows: [makeWin({ id: 'saved', typeId: 'file-preview' })], dockPinned: [], tilingRatios: {} },
+      });
+      const entered = Promise.withResolvers<void>();
+      const checked = Promise.withResolvers<void>();
+      const throughB = spaceId === 'a' && handleStudySpaceChanged(makeSpaceEventDetail({ spaceId: 'b' }));
+      const restore = handleStudySpaceChanged(makeSpaceEventDetail({ spaceId }), {
+        pruneWindows: async windows => {
+          entered.resolve();
+          await checked.promise;
+          return windows;
+        },
+      });
+      try {
+        await entered.promise;
+        if (order === 'after restore') {
+          checked.resolve();
+          await restore;
+        }
+        requestChatSessionNavigation('selected');
+        first.release();
+        await first.done;
+        expect(peekPendingChatNavigation()).toMatchObject({ sessionId: 'selected' });
+        expect(Object.keys(useWindowStore.getState().windows)).toEqual(order === 'after restore' ? ['saved'] : []);
+      } finally {
+        checked.resolve();
+        await Promise.all([throughB, restore]);
+      }
+      expect(Object.keys(useWindowStore.getState().windows)).toEqual(['saved']);
+      expect(getStagePresetState().activeStagePreset).toBe('freeform-desktop');
+    },
+  );
+
+  it.each([true, false])('checks desktop ownership before opening chat (disposed=%s)', async (disposing) => {
+    let disposed = false;
+    const layout = await startLayout(() => disposed);
+    disposed = disposing;
+    layout.release();
+    await layout.done;
+    const apps = Object.values(useWindowStore.getState().windows).map(win => win.typeId).sort();
+    expect(apps).toEqual(disposed ? [] : ['chat', 'notes']);
+    expect(peekPendingChatNavigation()).toEqual(disposed ? null : expect.objectContaining({ sessionId: 'session-a' }));
   });
 });
 

@@ -10,7 +10,8 @@
 import type { Context } from '../../../kernel/api.ts';
 import type { BackgroundTasks } from '../../../platform/diagnostics/api.ts';
 import type { StartupFinalizerRegistration } from '../../../platform/storage/startup-finalizers.ts';
-import type { PdfProcessingService, VfsIndexingApi } from '../api.ts';
+import type { VfsIndexingApi } from '../api.ts';
+import type { PdfProcessingService } from './pdf-service.ts';
 
 export const VFS_INDEX_STARTUP_RECOVERY_FINALIZER = 'vfs-index.startup-recovery';
 const MAX_AUTO_RESUME_CONCURRENCY = 2;
@@ -67,8 +68,10 @@ export interface ResumeScope {
   sleep(ms: number): Promise<void>;
 }
 
+type ResumeService = Pick<PdfProcessingService, 'runningCount' | 'isRunning' | 'isRecoveryPending' | 'startPipeline'>;
+
 export async function resumeRecoveredTasksScoped(
-  pdf: Pick<PdfProcessingService, 'runningCount' | 'isRunning' | 'getStatus' | 'startPipeline'>,
+  pdf: ResumeService,
   fileIds: readonly string[],
   scope: ResumeScope,
   logger?: StartupRecoveryLog,
@@ -83,9 +86,8 @@ export async function resumeRecoveredTasksScoped(
     }
     if (scope.stopped()) return;
     try {
-      // A manual restart might already have completed or been cancelled
-      // while we waited for the startup gate or another processing slot.
-      if (pdf.isRunning(fileId) || pdf.getStatus(fileId)?.stage !== 'pending') continue;
+      // A file can be trashed, reset or manually restarted while waiting for the gate or a slot.
+      if (pdf.isRunning(fileId) || !pdf.isRecoveryPending(fileId)) continue;
       await pdf.startPipeline(fileId, null);
       logger?.info(`[MediaProcessingService] Auto-resumed pipeline for recovered file: ${fileId}`);
     } catch (error) {
@@ -95,7 +97,7 @@ export async function resumeRecoveredTasksScoped(
 }
 
 export interface VfsIndexStartupRecoveryOptions {
-  pdf: PdfProcessingService;
+  pdf: VfsIndexStartupRecoveryDeps['pdf'] & ResumeService;
   indexing: Pick<VfsIndexingApi, 'recoverStuckIndexing'>;
   logger: StartupRecoveryLog;
   /** vfs-index's pre-unbind hooks; the resume loop must stop before `pdf.dispose()` and the owner unbind. */

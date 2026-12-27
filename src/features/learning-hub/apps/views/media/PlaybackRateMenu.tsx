@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Check } from '@phosphor-icons/react';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/shad/Popover';
 import { DsButton } from '@/components/ui/DsButton';
-import { handlePlaybackMenuKeyDown } from './mediaShortcuts';
+import { focusPlaybackMenuSelection, handlePlaybackMenuKeyDown } from './mediaShortcuts';
 import { cn } from '@/utils/cn';
 import { PLAYBACK_RATES } from './useMediaPlayback';
 
@@ -64,6 +64,7 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
         )}
       >
         <div
+          ref={open ? focusPlaybackMenuSelection : null}
           role="menu"
           aria-label={label}
           className="grid gap-0.5 max-sm:grid-cols-3 [@media(max-height:520px)]:grid-cols-3"
@@ -77,11 +78,10 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
               size="sm"
               role="menuitemradio"
               aria-checked={option === rate}
-              autoFocus={option === rate}
               onClick={() => {
+                triggerRef.current?.focus({ preventScroll: true });
                 onRateChange(option);
                 handleOpenChange(false);
-                triggerRef.current?.focus({ preventScroll: true });
               }}
               className={cn(
                 'flex h-auto w-full items-center justify-center !gap-1 rounded-lg !px-1.5 py-1.5 text-xs tabular-nums',

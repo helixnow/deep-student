@@ -10,6 +10,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { BACK_PRIORITY, hasOpenRadixOverlayBesides, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useMobileSubviewChrome } from '@/components/layout';
+import { ResourceName } from '../ResourceName';
 import { TouchTarget } from '@/components/ui/TouchTarget';
 import './finder-animations.css';
 
@@ -88,12 +89,13 @@ function FolderNode({
       <TouchTarget asChild>
         <div
           role="treeitem"
+          aria-label={node.folder.title}
           aria-selected={isSelected && !isExcluded}
           aria-expanded={hasChildren ? isExpanded : undefined}
           aria-disabled={isExcluded || undefined}
           tabIndex={isExcluded ? -1 : 0}
           className={cn(
-            'flex min-w-0 items-center justify-start gap-1.5 py-2 px-2 rounded-md cursor-pointer',
+            'flex w-full min-w-0 items-center justify-start gap-1.5 py-2 px-2 rounded-md cursor-pointer',
             'transition-all duration-150 ease-out',
             'active:scale-[0.99]',
             'focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.35)]',
@@ -101,7 +103,7 @@ function FolderNode({
             !isSelected && !isExcluded && 'hover:bg-[var(--interactive-hover)]',
             isExcluded && 'opacity-40 cursor-not-allowed'
           )}
-          style={{ paddingLeft: `${level * 16 + 12}px` }}
+          style={{ paddingInlineStart: `min(25%, ${level * 16 + 12}px)` }}
           onClick={() => !isExcluded && onSelect(node.folder.id)}
           onKeyDown={(e) => {
             if (isExcluded) return;
@@ -143,7 +145,7 @@ function FolderNode({
           'shrink-0 transition-colors duration-150',
           isSelected ? 'text-primary' : 'text-warning'
         )} />
-          <span className="min-w-0 flex-1 truncate text-sm" title={node.folder.title}>{node.folder.title}</span>
+          <ResourceName name={node.folder.title} title={node.folder.title} className="flex-1 text-sm" />
         </div>
       </TouchTarget>
       {hasChildren && (

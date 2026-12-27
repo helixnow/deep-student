@@ -50,6 +50,7 @@ export function AppMenuOverlayOwnerProvider({ ownerId, children }: AppMenuOverla
 export interface AppMenuSubLevelContextValue {
   activeSubId: string | null;
   hoverDelay: number;
+  openingPoint?: React.MutableRefObject<AppMenuContextValue['position'] | undefined>;
   protectUntil: React.MutableRefObject<number>;
   setActiveSubId: React.Dispatch<React.SetStateAction<string | null>>;
 }
@@ -60,15 +61,22 @@ export const AppMenuSubLevelContext = React.createContext<AppMenuSubLevelContext
 export function AppMenuSubLevelProvider({
   children,
   hoverDelay = 0,
+  contextPoint,
 }: {
   children: React.ReactNode;
   hoverDelay?: number;
+  /** A fitted context menu can appear under its own stationary pointer. */
+  contextPoint?: AppMenuContextValue['position'];
 }) {
   const [activeSubId, setActiveSubId] = React.useState<string | null>(null);
   const protectUntil = React.useRef(0);
+  const openingPoint = React.useRef(contextPoint);
+  React.useLayoutEffect(() => {
+    openingPoint.current = contextPoint;
+  }, [contextPoint]);
   const value = React.useMemo(
-    () => ({ activeSubId, setActiveSubId, hoverDelay, protectUntil }),
-    [activeSubId, hoverDelay],
+    () => ({ activeSubId, setActiveSubId, hoverDelay, protectUntil, openingPoint: contextPoint && openingPoint }),
+    [activeSubId, contextPoint, hoverDelay],
   );
   return (
     <AppMenuSubLevelContext.Provider value={value}>

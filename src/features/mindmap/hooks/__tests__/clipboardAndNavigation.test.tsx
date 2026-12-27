@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useTranslation } from 'react-i18next';
 import { MindMapActiveContext } from '../../MindMapActiveContext';
 import { createMindMapStore, MindMapStoreContext } from '../../store';
+import { useCanvasAssociationMode } from '../../components/mindmap/hooks/useCanvasAssociationMode';
 import { OutlineView } from '../../views/OutlineView';
 import { cutNodesWithSystemClipboard } from '../mindMapClipboardActions';
 import { useMindMapClipboard } from '../useMindMapClipboard';
@@ -85,6 +86,57 @@ describe('clipboard actions across input surfaces', () => {
     expect(document.activeElement).toBe(tab);
     expect(store.getState().document).toBe(before);
     expect(store.getState().focusedNodeId).toBe('a');
+  });
+
+  it('keeps clipboard and association shortcuts off the mobile toolbar', () => {
+    const store = makeStore();
+    const link = store.getState().addAssociation('a', 'b', 'link')!;
+    function Probe() {
+      const ref = useRef<HTMLDivElement>(null);
+      useMindMapKeyboard({ containerRef: ref });
+      useMindMapClipboard();
+      const mode = useCanvasAssociationMode({
+        canvasContainerRef: ref, reactFlowInstance: {} as never, storeApi: store,
+        layoutNodes: [], associations: store.getState().document.associations,
+        focusedNodeId: null, selection: [], associationModeRequest: 0,
+        isCanvasActive: true, reciteMode: false, openAssociationContextMenu: vi.fn(),
+        lastCompositionEndAtRef: useRef(0),
+      });
+      return (
+        <div className="mindmap-container" tabIndex={-1} data-testid="shell">
+          <div ref={ref}>
+            <div className="mm-mobile-node-toolbar" role="toolbar">
+              <button type="button" onClick={() => mode.setSelectedAssociationId(link)}>Action</button>
+            </div>
+            <output>{mode.editingAssociationId ? 'editing' : mode.selectedAssociationId ? 'selected' : 'idle'}</output>
+          </div>
+        </div>
+      );
+    }
+    const { getByRole, getByText, getByTestId } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <Probe />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+    const button = getByRole('button');
+    button.focus();
+    const before = store.getState().document;
+    for (const key of ['c', 'x', 'v', 'l']) {
+      expect(fireEvent.keyDown(button, { key, ctrlKey: true })).toBe(true);
+    }
+    expect(store.getState().clipboard).toBeNull();
+    act(() => store.setState({ selection: [], focusedNodeId: null }));
+    fireEvent.click(button);
+    for (const key of ['Enter', 'F2', 'Delete', 'Backspace']) {
+      expect(fireEvent.keyDown(button, { key })).toBe(true);
+    }
+    expect(getByText('selected')).toBeTruthy();
+    expect(store.getState().document).toBe(before);
+    expect(fireEvent.keyDown(button, { key: 'Escape' })).toBe(false);
+    expect(getByText('idle')).toBeTruthy();
+    expect(document.activeElement).toBe(getByTestId('shell'));
   });
 
   it('uses the same cut when mixing menu and keyboard and returns DOM focus on two undos', async () => {
