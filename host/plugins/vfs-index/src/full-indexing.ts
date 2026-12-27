@@ -177,9 +177,9 @@ export class VfsFullIndexingService {
     resourceId: string,
     folderId: string | null = null,
     progress: EmbeddingProgressCallback | null = null,
-    options?: { recoverOcr: boolean },
+    options?: { recoverOcr: boolean; refreshUnits?: boolean },
   ): Promise<[number, number]> {
-    return this.indexResourceWithOptions(resourceId, folderId, progress, true, undefined, options?.recoverOcr);
+    return this.indexResourceWithOptions(resourceId, folderId, progress, true, undefined, options);
   }
 
   private async indexResourceWithOptions(
@@ -188,8 +188,9 @@ export class VfsFullIndexingService {
     progress: EmbeddingProgressCallback | null,
     refreshCounts: boolean,
     vectorAvailable = this.vectorIndexAvailable(),
-    recoverOcr = true,
+    options?: { recoverOcr: boolean; refreshUnits?: boolean },
   ): Promise<[number, number]> {
+    const { recoverOcr = true, refreshUnits = false } = options ?? {};
     const db = this.db;
     let previewExpanded = false;
     const initialResource = getFullResource(db, resourceId);
@@ -232,7 +233,7 @@ export class VfsFullIndexingService {
     // indexing.rs:2299 re-syncs exams every time. Exam units carry text here
     // (RUST-FIX(RF-W04-exam-unit-canonical-text)), so keep that re-sync explicitly.
     const examResource = initialResource?.resourceType === 'exam';
-    if (!(hasValidUnits && !contentChanged && !hasPendingTextUnit && !previewExpanded
+    if (refreshUnits || !(hasValidUnits && !contentChanged && !hasPendingTextUnit && !previewExpanded
       && !legacyUnpagedPdf && !mediaTranscript && !examResource)) {
       try {
         await this.syncResourceToUnitsAsync(resourceId);

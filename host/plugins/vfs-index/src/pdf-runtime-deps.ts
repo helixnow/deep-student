@@ -38,7 +38,7 @@ export interface PdfOcrProvider {
 /** The subset of the full indexer needed by the vector stage. */
 export interface PdfIndexRunner {
   indexResource(resourceId: string, folderId?: string | null, progress?: null,
-    options?: { recoverOcr: boolean }): Promise<[number, number]>;
+    options?: { recoverOcr: boolean; refreshUnits?: boolean }): Promise<[number, number]>;
 }
 
 export interface PdfRuntimeFile {
