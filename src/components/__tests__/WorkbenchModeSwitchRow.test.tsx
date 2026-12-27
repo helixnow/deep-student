@@ -28,6 +28,8 @@ vi.mock('@/components/UnifiedNotification', () => ({
 }));
 
 import { WorkbenchModeSwitchRow } from '../WorkbenchModeSwitchRow';
+import '@/app/workbench/load';
+import { getWorkbenchHostBridge } from '@/shared/workbenchHost';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   persistWorkbenchModeEnabled,
@@ -79,6 +81,29 @@ describe('WorkbenchModeSwitchRow', () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('browser_close', {}));
     expect(row).toHaveAttribute('aria-checked', 'false');
     expect(workbenchBus.isEnabled()).toBe(false);
+  });
+
+  it('leaves the classic shell active while the host is unavailable and can retry the same switch', async () => {
+    const store = mockSettingsStore({ [MODE_KEY]: 'false' });
+    const changed = vi.fn();
+    onTestFinished(addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, changed));
+    vi.doMock('@/app/workbench/host-runtime', () => { throw new Error('host chunk unavailable'); });
+    try {
+      await expect(persistWorkbenchModeEnabled(true)).resolves.toBe(false);
+      expect(getWorkbenchHostBridge()).toBeNull();
+      expect(store.get(MODE_KEY)).toBe('false');
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(workbenchBus.isEnabled()).toBe(false);
+      expect(changed).not.toHaveBeenCalled();
+      expect(notifyMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('@/app/workbench/host-runtime');
+    }
+    await expect(persistWorkbenchModeEnabled(true)).resolves.toBe(true);
+    expect(getWorkbenchHostBridge()).not.toBeNull();
+    expect(workbenchBus.isEnabled()).toBe(true);
+    expect(store.get(MODE_KEY)).toBe('true');
+    expect(changed).toHaveBeenCalledOnce();
   });
 
   it('显式 false 不被迁移翻转；点击后持久化 true、bus 开启、广播 mode-changed', async () => {

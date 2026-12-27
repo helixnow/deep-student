@@ -66,6 +66,18 @@ export function getWorkbenchHostBridge(): WorkbenchHostBridge | null {
   return bridge;
 }
 
+let loadHost: (() => Promise<void>) | undefined;
+
+/** 壳层提供按需加载入口，设置和菜单可以在启用前重试，无需反向依赖 App。 */
+export function registerWorkbenchHostLoader(loader: () => Promise<void>): void {
+  loadHost = loader;
+}
+
+export async function ensureWorkbenchHost(): Promise<boolean> {
+  if (!bridge) await loadHost?.();
+  return bridge !== null;
+}
+
 export function subscribeWorkbenchHost(listener: () => void): () => void {
   listeners.add(listener);
   return () => {

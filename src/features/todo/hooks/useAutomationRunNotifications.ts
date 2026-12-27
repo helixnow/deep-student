@@ -127,9 +127,10 @@ export function useAutomationRunNotifications(): void {
                   onClick: () => {
                     if (isWorkbenchHostEnabled()) {
                       launchWorkbenchApp({ typeId: 'chat', instanceKey: sessionId, reason: 'api' });
-                      return;
+                    } else {
+                      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
                     }
-                    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
+                    // 已打开的聊天单例只会获得焦点，切换会话仍由页面就绪握手完成。
                     requestChatSessionNavigation(sessionId);
                   },
                 },

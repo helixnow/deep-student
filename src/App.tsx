@@ -144,7 +144,7 @@ import { useAppNavigation } from './app/shell/useAppNavigation';
 import { useClassicToWorkbenchHandoff } from './app/hooks/useClassicToWorkbenchHandoff';
 import { requestLearningHubIntent } from '@/features/learning-hub/navigation/pendingLearningHubIntent';
 
-void loadWorkbenchHost();
+void loadWorkbenchHost().catch(() => { /* 预热失败时由挂载路径重试 */ });
 prewarmWorkbenchDesktop();
 
 // ★ debugLog 别名：将本文件中的 console 调用路由到调试面板，受 debugMasterSwitch 控制

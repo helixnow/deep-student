@@ -17,7 +17,7 @@ vi.mock('@/utils/platform', async (importOriginal) => {
   };
 });
 
-vi.mock('../workbench/load', () => ({
+vi.mock('../../workbench/load', () => ({
   loadWorkbenchHost: vi.fn(async () => {}),
 }));
 
@@ -35,6 +35,7 @@ vi.mock('@/features/settings/components/workbenchMode', () => ({
 
 import { handoffWorkbenchToLegacy, hasDirtyWorkbenchWindows } from '@/shared/workbenchHost';
 import { useWorkbenchMode } from '../useWorkbenchMode';
+import { loadWorkbenchHost } from '../../workbench/load';
 
 const fakeI18n = { t: (k: string) => k } as unknown as I18n;
 
@@ -76,6 +77,15 @@ describe('useWorkbenchMode small WebUI viewport cold start', () => {
       writable: true,
       value: originalInnerWidth,
     });
+  });
+
+  it('keeps the narrow shell available when the host chunk fails to load', async () => {
+    resize(390);
+    vi.mocked(loadWorkbenchHost).mockRejectedValueOnce(new Error('host chunk unavailable'));
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(loadWorkbenchHost).toHaveBeenCalled();
+    expect(result.current.workbenchActive).toBe(false);
   });
 
   it('starts in mobile WebUI (workbenchActive=false) on 390px WebUI viewport', async () => {

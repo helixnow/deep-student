@@ -20,6 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.doUnmock('@/features/workbench/components/WorkbenchDesktop');
+  vi.doUnmock('@/app/workbench/host-runtime');
   window.history.replaceState(null, '', originalUrl);
   localStorage.clear();
 });
@@ -30,4 +31,11 @@ it('does not prewarm the Workbench chunk in the quick-assistant auxiliary window
 
 it('still prewarms the Workbench chunk in the main window (no window parameter)', async () => {
   expect(await countWorkbenchLoadsAt('')).toBe(1);
+}, 120_000);
+
+it('keeps the App module usable when the host preload rejects', async () => {
+  const fail = vi.fn(() => { throw new Error('host chunk unavailable'); });
+  vi.doMock('@/app/workbench/host-runtime', fail);
+  expect(await countWorkbenchLoadsAt('')).toBe(1);
+  expect(fail).toHaveBeenCalled();
 }, 120_000);

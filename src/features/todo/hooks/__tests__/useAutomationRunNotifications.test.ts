@@ -1,13 +1,20 @@
-import { addAppEventListener, APP_EVENTS } from '@/events';
+import { addAppEventListener, APP_EVENTS, type NavigateToSessionDetail } from '@/events';
 import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { installWorkbenchHost, uninstallWorkbenchHost } from '@/app/workbench/host-runtime';
+import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { resetWindowStoreForTests, useWindowStore } from '@/features/workbench/core/windowStore';
+import '@/features/workbench/apps/chat/register';
+import {
+  isChatPageReady,
+  markChatPageReady,
+  peekPendingChatNavigation,
+  resetChatNavigationHandshakeForTest,
+} from '@/shared/pendingChatNavigation';
 
-const { listenMock, showGlobalNotificationMock, workbenchLaunchMock, enabled, navigate } = vi.hoisted(() => ({
+const { listenMock, showGlobalNotificationMock } = vi.hoisted(() => ({
   listenMock: vi.fn(),
   showGlobalNotificationMock: vi.fn(),
-  workbenchLaunchMock: vi.fn(),
-  enabled: vi.fn(),
-  navigate: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -17,13 +24,6 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: (...args: unknown[]) => showGlobalNotificationMock(...args),
 }));
-
-vi.mock('@/shared/workbenchHost', () => ({
-  isWorkbenchHostEnabled: enabled,
-  launchWorkbenchApp: workbenchLaunchMock,
-}));
-
-vi.mock('@/shared/pendingChatNavigation', () => ({ requestChatSessionNavigation: navigate }));
 
 vi.mock('react-i18next', () => {
   const dict: Record<string, string> = {
@@ -57,9 +57,6 @@ describe('useAutomationRunNotifications', () => {
   beforeEach(() => {
     handler = null;
     showGlobalNotificationMock.mockReset();
-    workbenchLaunchMock.mockReset();
-    enabled.mockReset();
-    navigate.mockReset();
     listenMock.mockReset();
     listenMock.mockImplementation(async (_event: string, cb: (e: { payload: AutomationRunCompletedPayload }) => void) => {
       handler = cb;
@@ -67,31 +64,62 @@ describe('useAutomationRunNotifications', () => {
     });
   });
 
-  it.each([true, false])('uses the current shell when the session action is clicked (desktop: %s)', async desktop => {
+  it.each([
+    { desktop: true, ready: true },
+    { desktop: true, ready: false },
+    { desktop: false, ready: false },
+  ])('routes to the requested session in the shell active at click time (%o)', async ({ desktop, ready }) => {
+    installWorkbenchHost();
+    workbenchBus.setEnabled(true);
+    const previous = workbenchBus.launch({ typeId: 'chat', instanceKey: 'session-a', reason: 'api' });
+    expect(previous).toBeTruthy();
+    const launch = vi.spyOn(workbenchBus, 'launch');
     const view = vi.fn();
     const stop = addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, view);
+    let current = 'session-a';
+    const navigate = vi.fn(({ sessionId }: NavigateToSessionDetail) => {
+      if (isChatPageReady()) current = sessionId;
+    });
+    let release = ready ? markChatPageReady() : undefined;
+    const stopNavigation = addAppEventListener(APP_EVENTS.NAVIGATE_TO_SESSION, navigate);
     try {
-      enabled.mockReturnValue(!desktop);
+      workbenchBus.setEnabled(!desktop);
       renderHook(() => useAutomationRunNotifications());
       await vi.waitFor(() => expect(handler).not.toBeNull());
       handler!({ payload: {
-        automationId: 'morning', runId: String(desktop), attempt: 1, status: 'success',
-        sessionId: 'session-a', osNotificationDelivered: false,
+        automationId: 'morning', runId: `${desktop}-${ready}`, attempt: 1, status: 'success',
+        sessionId: 'session-b', osNotificationDelivered: false,
       } });
-      enabled.mockReturnValue(desktop);
+      workbenchBus.setEnabled(desktop);
       showGlobalNotificationMock.mock.calls[0][3].action.onClick();
+      expect(navigate).toHaveBeenCalledTimes(1);
       if (desktop) {
-        expect(workbenchLaunchMock).toHaveBeenCalledWith({ typeId: 'chat', instanceKey: 'session-a', reason: 'api' });
+        expect(launch).toHaveBeenCalledWith({ typeId: 'chat', instanceKey: 'session-b', reason: 'api' });
+        expect(launch.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]);
+        expect(Object.keys(useWindowStore.getState().windows)).toEqual([previous]);
         expect(view).not.toHaveBeenCalled();
-        expect(navigate).not.toHaveBeenCalled();
       } else {
-        expect(workbenchLaunchMock).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
         expect(view.mock.calls[0][0]).toEqual({ view: 'chat-v2' });
-        expect(navigate).toHaveBeenCalledWith('session-a');
         expect(view.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]);
       }
+      if (!ready) {
+        expect(current).toBe('session-a');
+        expect(peekPendingChatNavigation()).toEqual({ kind: 'session', sessionId: 'session-b' });
+        release = markChatPageReady();
+        expect(navigate).toHaveBeenCalledTimes(2);
+      }
+      expect(current).toBe('session-b');
+      expect(peekPendingChatNavigation()).toBeNull();
     } finally {
+      stopNavigation();
+      release?.();
+      resetChatNavigationHandshakeForTest();
       stop();
+      launch.mockRestore();
+      workbenchBus.setEnabled(false);
+      uninstallWorkbenchHost();
+      resetWindowStoreForTests();
     }
   });
 

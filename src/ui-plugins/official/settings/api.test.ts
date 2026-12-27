@@ -47,7 +47,8 @@ describe('settings api: workbenchMode', () => {
   describe('through the settings feature', () => {
     let events: boolean[];
     let dispose: () => void;
-    beforeEach(() => {
+    beforeEach(async () => {
+      await import('@/app/workbench/load');
       events = [];
       dispose = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, (detail) => { events.push(detail.enabled); });
     });

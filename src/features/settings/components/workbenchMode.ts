@@ -16,6 +16,7 @@ import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { ensureWorkbenchHost } from '@/shared/workbenchHost';
 import { provideWorkbenchModeService } from '@/ui-plugins/official/settings/api';
 
 export const WORKBENCH_MODE_SETTING_KEY = 'desktop.workbenchMode';
@@ -121,7 +122,10 @@ async function closeBrowserForDisabledGate(): Promise<void> {
 }
 
 // 先准备事务和总线，再写入偏好。加载失败时保留当前模式和未保存窗口。
-async function loadModeChangeRuntime() {
+async function loadModeChangeRuntime(enabled: boolean) {
+  if (enabled && !(await ensureWorkbenchHost().catch(() => false))) {
+    throw new Error(i18n.t('common:messages.error.load_failed'));
+  }
   const [{ workbenchBus }, { runWorkbenchDeactivationTransaction }, { handoffWorkbenchToLegacyShell }] =
     await Promise.all([
       import('@/features/workbench/core/workbenchBus'),
@@ -134,8 +138,8 @@ async function loadModeChangeRuntime() {
 /**
  * 持久化总开关并按契约广播；失败时通知并返回 false（调用方负责回滚乐观态）。
  */
-export async function persistWorkbenchModeEnabled(enabled: boolean): Promise<boolean> {
-  const runtime = await loadModeChangeRuntime().catch(error => {
+export async function persistWorkbenchModeEnabled(enabled: boolean, onSaved?: () => void): Promise<boolean> {
+  const runtime = await loadModeChangeRuntime(enabled).catch(error => {
     showGlobalNotification('error', getErrorMessage(error));
     return null;
   });
@@ -149,9 +153,7 @@ export async function persistWorkbenchModeEnabled(enabled: boolean): Promise<boo
       precheckOk = (await runtime.runWorkbenchDeactivationTransaction('mode-off')).ok;
     } catch {
       // 事务内部的取消 toast 只在「窗口拒绝关闭」分支发出；promise 意外
-      // reject（canClose 回调抛错等）时内部无任何提示，这里兜底通知一次，
-      // 与 WorkbenchSettingsSection.handleModeChange 的 catch 对齐——否则
-      // 侧边栏 / 品牌菜单入口只会看到开关静默弹回。两分支互斥，无双 toast。
+      // reject（canClose 回调抛错等）时内部无任何提示，这里兜底通知一次。
       showGlobalNotification(
         'info',
         i18n.t('workbench:deactivation.cancelled', {
@@ -168,6 +170,7 @@ export async function persistWorkbenchModeEnabled(enabled: boolean): Promise<boo
     return false;
   }
   setCachedWorkbenchModeEnabled(enabled);
+  onSaved?.();
   if (!enabled) {
     // 焦点上下文交接：持久化成功后、setEnabled(false)/mode-changed 之前——
     // 窗口尚未卸载，采集完整（legacyNavigationMap 头注的调用点契约）。

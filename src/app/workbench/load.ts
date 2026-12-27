@@ -8,13 +8,20 @@
  *
  * 证据与复现命令见 `.reports/lanes/plugin-closeout/W38.md`。
  */
+import { installLegacyWorkbenchNavigation, registerWorkbenchHostLoader } from '@/shared/workbenchHost';
+
 let loading: Promise<void> | null = null;
 
-/** 幂等加载；未加载/移动端时 resolve，不抛错。 */
+/** 并发调用共享一次加载，失败后允许下一次显式请求重试。 */
 export function loadWorkbenchHost(): Promise<void> {
   if (import.meta.env.VITE_DS_PLATFORM === 'mobile') return Promise.resolve();
   loading ??= import('./host-runtime').then(({ installWorkbenchHost }) => {
     installWorkbenchHost();
+    installLegacyWorkbenchNavigation();
+  }).finally(() => {
+    loading = null;
   });
   return loading;
 }
+
+registerWorkbenchHostLoader(loadWorkbenchHost);
