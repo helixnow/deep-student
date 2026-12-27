@@ -300,6 +300,20 @@ describe.each(IMPLEMENTATIONS)('ctx.crypto (%s implementation)', (name, create) 
       }
     });
 
+    it('preserves view bounds and final padding across multiple base64 blocks', () => {
+      const boundary = 48 * 1024;
+      const source = Uint8Array.from({ length: 3 * boundary + 16 }, (_, i) => (i * 17 + 3) & 255);
+      for (const size of [boundary - 1, boundary, boundary + 1, 2 * boundary + 2, 3 * boundary + 3]) {
+        const bytes = source.subarray(7, 7 + size);
+        const standard = Buffer.from(bytes).toString('base64');
+        const url = Buffer.from(bytes).toString('base64url');
+        expect(service.toBase64(bytes)).toBe(standard);
+        expect(service.toBase64(bytes, { padding: false })).toBe(standard.replace(/=+$/, ''));
+        expect(service.toBase64(bytes, { alphabet: 'url' })).toBe(url);
+        expect(service.toBase64(bytes, { alphabet: 'url', padding: true })).toBe(url.padEnd(standard.length, '='));
+      }
+    });
+
     it('base64 decoding is forgiving about whitespace but rejects foreign characters and bad lengths', async () => {
       expect(service.utf8Decode(service.fromBase64(' Zm9v\r\nYmFy\t'))).toBe('foobar');
       await expectCryptoError(() => service.fromBase64('Zm9v!'), 'InvalidEncoding');

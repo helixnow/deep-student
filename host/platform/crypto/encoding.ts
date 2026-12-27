@@ -66,12 +66,23 @@ export function toBase64(bytes: Uint8Array, options: Base64EncodeOptions = {}): 
   const alphabet = options.alphabet ?? 'standard';
   const table = alphabet === 'url' ? URL_SAFE : STANDARD;
   const padding = options.padding ?? alphabet === 'standard';
+  // Flush whole quartets as ASCII blocks so large files do not retain one string per triple.
+  const block = new Uint8Array(Math.min(64 * 1024, 4 * Math.floor(bytes.length / 3)));
   let out = '';
+  let used = 0;
   let i = 0;
   for (; i + 2 < bytes.length; i += 3) {
     const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out += table[n >> 18]! + table[(n >> 12) & 63]! + table[(n >> 6) & 63]! + table[n & 63]!;
+    block[used++] = table.charCodeAt(n >> 18);
+    block[used++] = table.charCodeAt((n >> 12) & 63);
+    block[used++] = table.charCodeAt((n >> 6) & 63);
+    block[used++] = table.charCodeAt(n & 63);
+    if (used === block.length) {
+      out += utf8Decode(block);
+      used = 0;
+    }
   }
+  if (used) out += utf8Decode(block.subarray(0, used));
   const rest = bytes.length - i;
   if (rest === 1) {
     const n = bytes[i]! << 16;
