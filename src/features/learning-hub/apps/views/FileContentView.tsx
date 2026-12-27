@@ -21,6 +21,8 @@ import { CircleNotch } from '@phosphor-icons/react';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 import { invoke } from '@tauri-apps/api/core';
 import { getMediaStreamUrl } from './media/mediaStreamSource';
+import { getMobileMediaBlob } from './media/mobileMediaBlob';
+import type { MediaPlaybackError } from './media/useMediaPlayback';
 import { PreviewProvider, usePreviewContext, type PreviewType } from './PreviewContext';
 import type { ToolbarPreviewType } from './UnifiedPreviewToolbar';
 import { usePdfLoader } from '@/hooks/usePdfLoader';
@@ -80,6 +82,8 @@ import {
   needsBackendTextExtraction,
 } from './textPreviewLoader';
 import {
+  AUDIO_PREVIEW_EXTENSIONS,
+  VIDEO_PREVIEW_EXTENSIONS,
   isLikelyUnsupportedMedia,
   resolveAudioMimeType,
   resolveVideoMimeType,
@@ -106,12 +110,42 @@ const SLOW_DOCUMENT_LOAD_MS = 10_000;
 /**
  * 媒体源描述
  * - stream: filestream:// 自定义协议流式播放（不进内存）
- * - blob:   整文件读入内存后的 blob URL（流式不可用时的回退方案）
+ * - blob:   移动端磁盘文件或小文件兼容回退的对象 URL
  */
 interface MediaSourceState {
   url: string;
   kind: 'stream' | 'blob';
+  sizeBytes?: number;
+  failure?: MediaPlaybackError;
+  retried?: boolean;
+  loadSmallFile?: () => Promise<boolean>;
 }
+
+// A MIME type or an explicit preview mode alone must not authorize an OS file association.
+function externalExtension(name: string, mode: ReturnType<typeof resolveFilePreviewMode>): string | undefined {
+  if (/[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) || name.startsWith('.')) return;
+  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase();
+  if (!ext) return;
+  if (mode === 'audio') return AUDIO_PREVIEW_EXTENSIONS.has(ext) ? ext : undefined;
+  if (mode === 'video') return VIDEO_PREVIEW_EXTENSIONS.has(ext) ? ext : undefined;
+  if (mode === 'text') return ['txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'json'].includes(ext) ? ext : undefined;
+  if (mode === ext && ['docx', 'xlsx', 'pptx', 'epub', 'xmind'].includes(ext)) return ext;
+}
+
+const recoveryStatusClass = [
+  'overflow-y-auto [justify-content:safe_center] [&>*]:shrink-0',
+  '[&_p]:text-muted-foreground [&_p:first-child]:text-foreground [&_p:first-child]:text-base',
+  '[&_[data-preview-action=open-external]]:bg-accent [&_[data-preview-action=open-external]]:text-foreground',
+].join(' ');
+
+const STREAM_RETRY_DELAY_MS = 600;
+const mediaErrorTitles = {
+  timeout: 'learningHub:file.mediaTimeout',
+  network: 'learningHub:file.mediaNetworkError',
+  decode: 'learningHub:file.mediaDecodeFailed',
+  unsupported: 'learningHub:file.mediaUnsupported',
+  media: 'learningHub:file.mediaRenderFailed',
+} as const;
 
 /**
  * 将文件预览模式映射到 PreviewContext 类型
@@ -169,14 +203,12 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   const [base64Content, setBase64Content] = useState<string | null>(null);
   const [mediaSource, setMediaSource] = useState<MediaSourceState | null>(null);
   const [bilibiliLink, setBilibiliLink] = useState<BilibiliLinkDescriptor | null>(null);
-  // filestream 播放失败（协议/解码问题）后置 true，回退到 blob URL 方案
-  const [streamBlocked, setStreamBlocked] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isSlowLoad, setIsSlowLoad] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isPreviewTooLarge, setIsPreviewTooLarge] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [mediaRenderFailed, setMediaRenderFailed] = useState(false);
+  const [isOpening, setIsOpening] = useState(false);
 
   // 从 node 的 metadata 获取文件信息
   const metadata = node.metadata as Record<string, unknown> | undefined;
@@ -304,12 +336,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     setPrevNodeId(node.id);
     setTextContent(null);
     setBase64Content(null);
-    setMediaSource(null); // 旧 blob URL 由 [mediaSource] 清理 effect 释放
+    setMediaSource(null);
     setBilibiliLink(null);
-    setStreamBlocked(false);
     setError(null);
     setIsPreviewTooLarge(false);
-    setMediaRenderFailed(false);
     const nextBookmarks = (node.metadata as Record<string, unknown> | undefined)?.bookmarks as Bookmark[] | undefined;
     setBookmarks(Array.isArray(nextBookmarks) ? nextBookmarks : []);
   }
@@ -394,22 +424,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     setPreviewType(toContextPreviewType(previewMode));
   }, [previewMode, setPreviewType]);
 
-  // Blob URL 生命周期：每次 mediaSource 变化（含卸载）时释放旧 blob URL
-  // （filestream URL 无需释放，由自定义协议按需读取）
-  useEffect(() => {
-    return () => {
-      if (mediaSource?.kind === 'blob') {
-        URL.revokeObjectURL(mediaSource.url);
-      }
-    };
-  }, [mediaSource]);
-
-  // ★ 用于手动重试的计数器（重试时给 filestream 重新一次机会）
   const [retryCount, setRetryCount] = useState(0);
-  const handleRetry = useCallback(() => {
-    setStreamBlocked(false);
-    setRetryCount((c) => c + 1);
-  }, []);
+  const handleRetry = useCallback(() => setRetryCount(c => c + 1), []);
 
   // B 站链接条目：读描述（bvid / 分 P / 时长），交给内嵌播放器
   useEffect(() => {
@@ -433,23 +449,47 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     };
   }, [isBilibiliLink, node.id, retryCount]);
 
-  // ★ 播放器错误：stream 播放失败 → 回退 blob 方案重新加载；blob 也失败 → 错误态
-  const mediaSourceKindRef = useRef<MediaSourceState['kind'] | null>(null);
-  useEffect(() => {
-    mediaSourceKindRef.current = mediaSource?.kind ?? null;
+  // Only the current player may report a failure. A manual retry resolves the source anew.
+  const handleMediaError = useCallback((reason: MediaPlaybackError = 'media') => {
+    setMediaSource(current => current && current === mediaSource
+      ? { ...current, failure: reason }
+      : current);
   }, [mediaSource]);
 
-  const handleMediaError = useCallback(() => {
-    if (mediaSourceKindRef.current === 'stream') {
-      setStreamBlocked(true); // 触发加载 effect 重跑，走 blob 回退
-    } else {
-      setMediaRenderFailed(true);
-    }
-  }, []);
+  const retryStream = mediaSource?.kind === 'stream' && !mediaSource.retried &&
+    (mediaSource.failure === 'timeout' || mediaSource.failure === 'network');
+  useEffect(() => {
+    if (!retryStream) return;
+    const timer = window.setTimeout(() => {
+      // Remount the same approved stream once, without reading the file into memory.
+      setMediaSource(current => current && current === mediaSource
+        ? { ...current, failure: undefined, retried: true }
+        : current);
+    }, STREAM_RETRY_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [mediaSource, retryStream]);
 
+  const smallFileFallback = mediaSource?.failure === 'unsupported' || mediaSource?.failure === 'media'
+    ? mediaSource.loadSmallFile : undefined;
+  useEffect(() => {
+    if (!smallFileFallback) return;
+    const keepOriginalError = () => {
+      setMediaSource(current => current && current === mediaSource
+        ? { ...current, loadSmallFile: undefined }
+        : current);
+    };
+    void smallFileFallback().then(loaded => {
+      if (!loaded) keepOriginalError();
+    }, keepOriginalError);
+  }, [mediaSource, smallFileFallback]);
+
+  const localMedia = (isVideo || isAudio) && !isBilibiliLink;
+  const openExtension = externalExtension(node.name, previewMode);
   // ★ L-008 修复：文件过大时提供"保存到本地"操作
   // 共享双通道（saveResourceToDevice）：blob 直拷贝优先，legacy 内联回退 base64
-  const handleSaveFile = useCallback(async () => {
+  const handleSaveFile = useCallback(async (openAfterSave = !localMedia, sourcePath?: string) => {
+    const limit = getRichPreviewMaxBytes();
+    const maxInlineBytes = (node.size ?? 0) > limit ? 0 : limit;
     setIsSaving(true);
     try {
       const saveResult = await saveResourceToDevice({
@@ -457,17 +497,44 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         fileName: node.name,
         filters: saveFiltersForFileName(node.name),
         notFoundMessage: t('learningHub:file.loadFailed'),
-        openAfterSave: true,
+        openAfterSave,
+        sourcePath,
+        maxInlineBytes: localMedia || !openAfterSave ? maxInlineBytes : undefined,
       });
       if (!saveResult.canceled && saveResult.path) {
         showGlobalNotification('success', t('learningHub:file.savedSuccessfully'));
+        return saveResult.path;
       }
     } catch (err: unknown) {
       showGlobalNotification('error', getErrorMessage(err));
     } finally {
       setIsSaving(false);
     }
-  }, [node.id, node.name, t]);
+  }, [node.id, node.name, node.size, localMedia, t]);
+
+  const handleOpenExternal = async () => {
+    if (!openExtension || !canOpenFilesExternally()) return;
+    setIsOpening(true);
+    try {
+      const path = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
+      // Content-addressed blobs may have no playable file association. Preserve the original
+      // extension on a user-selected copy instead of handing a .bin file to the OS.
+      const target = path && !/\.bin$/i.test(path)
+        ? path
+        : await handleSaveFile(false, path ?? undefined);
+      if (!target) return;
+      const name = target.split(/[/\\]/).pop() ?? '';
+      if (externalExtension(name, previewMode) !== openExtension) {
+        showGlobalNotification('error', t('learningHub:file.externalOpenFailed'));
+        return;
+      }
+      await openFileExternally(target);
+    } catch {
+      showGlobalNotification('error', t('learningHub:file.externalOpenFailed'));
+    } finally {
+      setIsOpening(false);
+    }
+  };
 
   // 加载文件内容
   useEffect(() => {
@@ -559,42 +626,49 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       }
     };
 
+    // The request owns its object URL even when a resource switch prevents a React commit.
+    let objectUrl: string | undefined;
+    const mountMediaBlob = (blob: Blob) => {
+      objectUrl = URL.createObjectURL(blob);
+      setMediaSource({ url: objectUrl, kind: 'blob', sizeBytes: blob.size });
+    };
+    const streamUnavailable = () => setError(t('learningHub:file.mediaSourceUnavailable'));
+
     const loadBinaryContent = async () => {
       const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
       if (!isMounted) return;
 
       if (blobPath) {
-        // ★ 音视频：优先 filestream:// 流式协议（零内存拷贝），
-        //   协议不可用 / check 失败 / 播放失败（streamBlocked）时回退 blob URL
-        if (isAudio || isVideo) {
+        if (localMedia) {
           const mediaMimeType = isAudio
             ? resolveAudioMimeType(mimeType, node.name)
             : resolveVideoMimeType(mimeType, node.name);
-
-          if (!streamBlocked) {
-            const url = await getMediaStreamUrl(blobPath, mediaMimeType);
-            if (!isMounted) return;
-            if (url) {
-              setMediaSource({ url, kind: 'stream' });
-              return;
-            }
-          }
-
-          const mediaFileSize = await invoke<number>('get_file_size', { path: blobPath });
+          const mediaBlob = await getMobileMediaBlob(blobPath, mediaMimeType);
           if (!isMounted) return;
-          if (mediaFileSize > LARGE_FILE_THRESHOLD) {
-            setError(t('learningHub:file.previewTooLarge'));
-            setIsPreviewTooLarge(true);
+          if (mediaBlob) return mountMediaBlob(mediaBlob);
+
+          const url = await getMediaStreamUrl(blobPath, mediaMimeType);
+          if (!isMounted) return;
+          const limit = getRichPreviewMaxBytes();
+          const loadSmallFile = async () => {
+            const size = await invoke<number>('get_file_size', { path: blobPath });
+            if (!isMounted || !Number.isSafeInteger(size) || size <= 0 || size > limit) return false;
+            const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
+            if (!isMounted) return false;
+            mountMediaBlob(new Blob([buffer], { type: mediaMimeType }));
+            return true;
+          };
+          if (url) {
+            // Some shells reject custom protocols even for playable media. Retain one
+            // compatibility fallback only for known small files, checking disk size again.
+            setMediaSource({
+              url, kind: 'stream', sizeBytes: node.size,
+              loadSmallFile: node.size && node.size > 0 && node.size <= limit ? loadSmallFile : undefined,
+            });
             return;
           }
-
-          const mediaBuffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
-          if (!isMounted) return;
-          // ★ 音视频不再另存 base64（无消费方），避免双份内存
-          setMediaSource({
-            url: URL.createObjectURL(new Blob([mediaBuffer], { type: mediaMimeType })),
-            kind: 'blob',
-          });
+          if (typeof node.size === 'number' && node.size > limit) return streamUnavailable();
+          if (!await loadSmallFile() && isMounted) streamUnavailable();
           return;
         }
 
@@ -612,8 +686,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         return;
       }
 
-      // Legacy inline resources have no blob path. Keep the compatibility
-      // fallback, guarded by the database metadata size check above.
+      // Large media must never be materialized as inline base64, even if path resolution failed.
+      if (localMedia && typeof node.size === 'number' && node.size > getRichPreviewMaxBytes()) {
+        return streamUnavailable();
+      }
       let result = await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
         attachmentId: node.id,
         maxBytes: getRichPreviewMaxBytes(),
@@ -624,6 +700,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       // Old small-file uploads wrote an empty inline row without a blob. Try
       // the file-content command (blob-first) before giving up.
       if (!result?.found || !result.content) {
+        // vfs_get_file_content does not accept a byte limit.
+        if (localMedia) return streamUnavailable();
         try {
           const direct = await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
             fileId: node.id,
@@ -638,6 +716,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       if (result?.found && result?.content) {
         const estimatedSize = estimateBase64Size(result.content);
         if (estimatedSize > getRichPreviewMaxBytes()) {
+          if (localMedia) return streamUnavailable();
           setError(t('learningHub:file.previewTooLarge'));
           setIsPreviewTooLarge(true);
           return;
@@ -654,9 +733,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             return;
           }
 
-          // ★ 音视频不再另存 base64；旧 URL 由 [mediaSource] 清理 effect 统一释放
-          setMediaSource({ url: URL.createObjectURL(mediaBlob), kind: 'blob' });
-          return;
+          return mountMediaBlob(mediaBlob);
         }
 
         setBase64Content(result.content);
@@ -667,12 +744,11 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     };
 
     const loadContent = async () => {
-      // 重置状态（切换资源时清除上一个文件的残留；旧 blob URL 由清理 effect 释放）
+      // 重置状态，切换资源时清除上一个文件的残留
       setError(null);
       setIsPreviewTooLarge(false);
       setTextContent(null);
       setBase64Content(null);
-      setMediaRenderFailed(false);
       setMediaSource(null);
 
       // ★ 压缩包：优先加载后端生成的条目清单（zip 导入时写入 extracted_text），
@@ -750,7 +826,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         // 审计修复: 二进制加载失败时设置错误状态（原代码静默吞掉）
         // （loadTextContent 内部自带 try/catch，此处仅捕获二进制加载异常）
         if (isMounted) {
-          setError(getErrorMessage(err));
+          if (localMedia) streamUnavailable();
+          else setError(getErrorMessage(err));
         }
       } finally {
         if (isMounted) {
@@ -768,9 +845,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
     return () => {
       isMounted = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
       window.clearTimeout(slowTimer);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- t 不加入依赖：语言切换不应重新加载文件；retryCount 用于手动重试；streamBlocked 触发流式→blob 回退重载
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- t 不加入依赖：语言切换不应重新加载文件；retryCount 用于手动重试
   }, [
     canPreviewText,
     contentHash,
@@ -784,7 +862,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     node.name,
     node.size,
     retryCount,
-    streamBlocked,
+    localMedia,
   ]);
   const showToolbar = Boolean(needsRichPreview && base64Content && previewType);
 
@@ -811,7 +889,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       onFontChange={setFontScale}
       onZoomReset={resetZoom}
       onFontReset={resetFont}
-      onDownload={handleSaveFile}
+      onDownload={() => { void handleSaveFile(); }}
       isDownloading={isSaving}
       fallback={<div className="flex items-center justify-center h-full"><CircleNotch className="h-6 w-6 animate-spin text-muted-foreground" /></div>}
       rootClassName="bg-background"
@@ -820,32 +898,54 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
   // 渲染内容
   const renderContent = () => {
-    if (error) {
+    if (smallFileFallback) {
+      return <PreviewStatus tone="loading" title={t('learningHub:loading.content')} delayMs={LOADING_INDICATOR_DELAY_MS} />;
+    }
+    if (retryStream) {
+      return <PreviewStatus tone="loading" title={t('learningHub:file.mediaReconnecting')} />;
+    }
+    const failure = mediaSource?.failure;
+    if (error || failure) {
+      const recoverable = localMedia || isPreviewTooLarge;
+      const external = recoverable && openExtension && !isMobilePlatform() && canOpenFilesExternally();
+      const connectionError = failure === 'timeout' || failure === 'network';
+      const description = !localMedia ? undefined
+        : connectionError ? t('learningHub:file.mediaConnectionHint')
+        : !failure ? t('learningHub:file.mediaSourceHint')
+        : failure === 'unsupported' ? t('learningHub:file.mediaUnsupportedHint')
+        : t('learningHub:file.mediaRenderFailedHint');
       return (
         <PreviewStatus
           tone="error"
-          title={error}
-          meta={
-            isPreviewTooLarge && typeof node.size === 'number' && node.size > 0
-              ? `${node.name} · ${formatFileSize(node.size)}`
-              : undefined
-          }
+          className={recoverable ? recoveryStatusClass : undefined}
+          title={failure ? t(mediaErrorTitles[failure]) : error ?? ''}
+          description={description}
+          meta={recoverable
+            ? node.name + (typeof node.size === 'number' && node.size > 0 ? ` · ${formatFileSize(node.size)}` : '')
+            : undefined}
           actions={[
-            ...(isPreviewTooLarge
-              ? [{
-                  id: 'save',
-                  label: t('learningHub:file.saveToDevice'),
-                  onClick: () => { void handleSaveFile(); },
-                  variant: 'primary' as const,
-                  loading: isSaving,
-                }]
-              : []),
+            ...(external ? [{
+              id: 'open-external',
+              label: t(localMedia ? 'learningHub:file.openInPlayer' : 'common:openExternal'),
+              onClick: () => { void handleOpenExternal(); },
+              variant: 'primary' as const,
+              loading: isOpening,
+              disabled: isSaving,
+            }] : []),
             {
               id: 'retry',
               label: t('common:retry'),
               onClick: handleRetry,
-              variant: 'ghost' as const,
+              variant: 'ghost',
             },
+            ...(recoverable ? [{
+              id: 'save',
+              label: t(localMedia ? 'learningHub:file.saveMedia' : 'learningHub:file.saveToDevice'),
+              onClick: () => { void handleSaveFile(); },
+              variant: external ? 'default' as const : 'primary' as const,
+              loading: isSaving,
+              disabled: isOpening,
+            }] : []),
           ]}
         />
       );
@@ -1065,30 +1165,6 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
     // 音视频预览：自定义播放器（流式优先；播放失败时统一错误态）
     if ((isAudio || isVideo) && mediaSource) {
-      if (mediaRenderFailed) {
-        return (
-          <PreviewStatus
-            tone="error"
-            title={t('learningHub:file.mediaRenderFailed')}
-            description={
-              isLikelyUnsupportedMedia(node.name, isAudio ? 'audio' : 'video')
-                ? t('learningHub:file.mediaUnsupportedHint')
-                : t('learningHub:file.mediaRenderFailedHint')
-            }
-            actions={[
-              { id: 'retry', label: t('common:retry'), onClick: handleRetry, variant: 'ghost' },
-              {
-                id: 'save',
-                label: t('learningHub:file.saveToDevice'),
-                onClick: () => { void handleSaveFile(); },
-                variant: 'primary',
-                loading: isSaving,
-              },
-            ]}
-          />
-        );
-      }
-
       const compatibilityHint = isLikelyUnsupportedMedia(node.name, isAudio ? 'audio' : 'video')
         ? t('learningHub:file.mediaUnsupportedWarning')
         : undefined;
@@ -1101,6 +1177,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
           kind={isAudio ? 'audio' : 'video'}
           src={mediaSource.url}
           sourceKind={mediaSource.kind}
+          sourceSizeBytes={mediaSource.sizeBytes}
           resourceId={node.id}
           sourceId={node.sourceId}
           nodePath={node.path}
