@@ -16,7 +16,7 @@ import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { ensureWorkbenchHost } from '@/shared/workbenchHost';
+import { ensureWorkbenchHost, getWorkbenchHostBridge } from '@/shared/workbenchHost';
 import { provideWorkbenchModeService } from '@/ui-plugins/official/settings/api';
 
 export const WORKBENCH_MODE_SETTING_KEY = 'desktop.workbenchMode';
@@ -27,6 +27,21 @@ export interface WorkbenchModeResolveResult {
   enabled: boolean;
   /** 本次调用刚完成「缺失 → true」迁移（含一次性提示） */
   migratedNow: boolean;
+}
+
+// 宿主加载可以被反向请求取代。开始读写后，迁移、保存、交接和广播按顺序完成。
+let modeTail = Promise.resolve();
+interface ModeChange {
+  enabled: boolean;
+  result: Promise<boolean>;
+  observers: Array<() => void> | null; // 保存完成后置空，晚到的同向请求直接通知。
+}
+let pending: ModeChange | undefined;
+
+function inModeOrder<T>(operation: () => Promise<T>): Promise<T> {
+  const result = modeTail.then(operation);
+  modeTail = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 /** 进程内最近一次权威解析/持久化结果；供同步场景读取（无缓存时返回 null） */
@@ -65,7 +80,11 @@ export function setCachedWorkbenchModeEnabled(enabled: boolean): void {
  * 解析学习桌面总开关：显式 true/false 原样返回；键缺失时默认 true，
  * 并写入哨兵（及 mode=true），避免重复迁移。
  */
-export async function resolveWorkbenchModeEnabled(): Promise<WorkbenchModeResolveResult> {
+export function resolveWorkbenchModeEnabled(): Promise<WorkbenchModeResolveResult> {
+  return inModeOrder(readOrMigrateMode);
+}
+
+async function readOrMigrateMode(): Promise<WorkbenchModeResolveResult> {
   try {
     const raw = await getSetting(WORKBENCH_MODE_SETTING_KEY);
     const explicit = parseWorkbenchModeRaw(raw);
@@ -135,15 +154,47 @@ async function loadModeChangeRuntime(enabled: boolean) {
   return { workbenchBus, runWorkbenchDeactivationTransaction, handoffWorkbenchToLegacyShell };
 }
 
-/**
- * 持久化总开关并按契约广播；失败时通知并返回 false（调用方负责回滚乐观态）。
- */
-export async function persistWorkbenchModeEnabled(enabled: boolean, onSaved?: () => void): Promise<boolean> {
-  const runtime = await loadModeChangeRuntime(enabled).catch(error => {
-    showGlobalNotification('error', getErrorMessage(error));
-    return null;
+function notifySaved(onSaved: () => void): void {
+  try {
+    onSaved();
+  } catch (error) {
+    // 观察者异常不能中断已保存的切换。
+    console.warn('[workbenchMode] saved observer failed:', getErrorMessage(error));
+  }
+}
+
+/** 同向请求共享预检和结果；反向请求只能撤销尚未开始保存的切换。 */
+export function persistWorkbenchModeEnabled(enabled: boolean, onSaved?: () => void): Promise<boolean> {
+  if (pending?.enabled === enabled) {
+    const existing = pending;
+    if (onSaved) {
+      if (existing.observers) existing.observers.push(onSaved);
+      else notifySaved(onSaved);
+    }
+    return existing.result;
+  }
+  const result = Promise.resolve().then(async () => {
+    if (pending !== change) return false;
+    const runtime = await loadModeChangeRuntime(enabled).catch(error => {
+      if (pending === change) showGlobalNotification('error', getErrorMessage(error));
+      return null;
+    });
+    if (!runtime || pending !== change) return false;
+    return inModeOrder(() => commitModeChange(change, runtime));
+  }).finally(() => {
+    if (pending === change) pending = undefined;
   });
-  if (!runtime) return false;
+  const change: ModeChange = { enabled, result, observers: onSaved ? [onSaved] : [] };
+  pending = change;
+  return result;
+}
+
+async function commitModeChange(
+  change: ModeChange,
+  runtime: Awaited<ReturnType<typeof loadModeChangeRuntime>>,
+): Promise<boolean> {
+  const { enabled } = change;
+  if (pending !== change || (enabled && !getWorkbenchHostBridge())) return false;
   if (!enabled) {
     // 停用前先走共享停用事务（逐窗 canClose 预检，可取消；single-flight）。
     // 事务 ok 之前不产生任何副作用：不 persist、不动 bus、不派发事件——
@@ -161,7 +212,7 @@ export async function persistWorkbenchModeEnabled(enabled: boolean, onSaved?: ()
         }),
       );
     }
-    if (!precheckOk) return false;
+    if (!precheckOk || pending !== change) return false;
   }
   try {
     await saveSetting(WORKBENCH_MODE_SETTING_KEY, String(enabled));
@@ -170,7 +221,9 @@ export async function persistWorkbenchModeEnabled(enabled: boolean, onSaved?: ()
     return false;
   }
   setCachedWorkbenchModeEnabled(enabled);
-  onSaved?.();
+  const observers = change.observers;
+  change.observers = null;
+  observers?.forEach(notifySaved);
   if (!enabled) {
     // 焦点上下文交接：持久化成功后、setEnabled(false)/mode-changed 之前——
     // 窗口尚未卸载，采集完整（legacyNavigationMap 头注的调用点契约）。

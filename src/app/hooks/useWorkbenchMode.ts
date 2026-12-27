@@ -68,6 +68,8 @@ export function useWorkbenchMode(i18n: I18n) {
       }
     })();
     const dispose = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, (detail) => {
+      // 后到的启动读取不能覆盖已经提交的切换。
+      cancelled = true;
       const enabled = Boolean(detail?.enabled);
       setWorkbenchMode(enabled);
       cacheMode(enabled);

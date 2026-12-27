@@ -7,7 +7,7 @@
  */
 import React from 'react';
 import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest';
-import { addAppEventListener, APP_EVENTS } from '@/events';
+import { addAppEventListener, APP_EVENTS, dispatchAppEvent } from '@/events';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 
 const { invokeMock, notifyMock } = vi.hoisted(() => ({
@@ -29,6 +29,7 @@ vi.mock('@/components/UnifiedNotification', () => ({
 
 import { WorkbenchModeSwitchRow } from '../WorkbenchModeSwitchRow';
 import '@/app/workbench/load';
+import * as mode from '@/features/settings/components/workbenchMode';
 import { getWorkbenchHostBridge } from '@/shared/workbenchHost';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
@@ -162,6 +163,23 @@ describe('WorkbenchModeSwitchRow', () => {
       vi.doUnmock('@/features/workbench/core/deactivationTransaction');
       workbenchBus.setEnabled(false);
     }
+  });
+
+  it('keeps a newer broadcast when the initial read or a rejected optimistic toggle finishes late', async () => {
+    mockSettingsStore({ [MODE_KEY]: 'false' });
+    let release!: (saved: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { release = resolve; });
+    const save = vi.spyOn(mode, 'persistWorkbenchModeEnabled').mockReturnValueOnce(pending);
+    onTestFinished(() => save.mockRestore());
+    render(<WorkbenchModeSwitchRow />);
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: true }));
+    const toggle = await screen.findByRole('switch');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(toggle);
+    expect(save).toHaveBeenCalledWith(false);
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: false }));
+    await act(async () => { release(false); await pending; });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
   });
 
   it('外部 workbench:mode-changed 事件同步行状态', async () => {

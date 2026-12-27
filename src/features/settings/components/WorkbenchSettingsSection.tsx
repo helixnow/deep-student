@@ -26,6 +26,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isImeComposing } from '@/utils/keyboard';
+import { addAppEventListener, APP_EVENTS } from '@/events';
 import { setMaterialTier, type MaterialTierSetting } from '@/features/workbench/core/materialTier';
 import { listWorkbenchShortcuts } from '@/features/workbench/core/shortcuts';
 import {
@@ -235,6 +236,11 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
 
   useEffect(() => {
     let cancelled = false;
+    let modeChanged = false;
+    const stop = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, ({ enabled }) => {
+      modeChanged = true;
+      setMode(enabled);
+    });
     (async () => {
       const read = (key: string) =>
         getSetting(key);
@@ -302,7 +308,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
           .catch(() => null),
       ]);
       if (cancelled) return;
-      setMode(modeResult.enabled);
+      if (!modeChanged) setMode(modeResult.enabled);
       setPerformanceProfile(parseProfile(profileVal));
       setMaterialTierState(parseMaterialTier(tierVal));
       const wp = parsePersistedWallpaper(wallpaperVal, DEFAULT_WALLPAPER);
@@ -354,6 +360,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
     })();
     return () => {
       cancelled = true;
+      stop();
     };
   }, []);
 
@@ -381,7 +388,6 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
 
   const handleModeChange = useCallback((enabled: boolean) => {
     return persistWorkbenchModeEnabled(enabled, () => {
-      setMode(enabled);
       dispatchSettingsChanged(WORKBENCH_SETTING_KEYS.mode, enabled);
     });
   }, []);

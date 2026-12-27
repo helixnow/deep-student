@@ -1,10 +1,10 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WorkbenchSettingsSection } from '@/features/settings/components/WorkbenchSettingsSection';
 import '@/app/workbench/load';
-import { APP_EVENTS, addAppEventListener } from '@/events';
+import { APP_EVENTS, addAppEventListener, dispatchAppEvent } from '@/events';
 // 深路径导入与被测组件保持一致（workbench index 聚合了 chat 等重量级 re-export）
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 
@@ -69,6 +69,17 @@ describe('WorkbenchSettingsSection', () => {
     cleanup();
     workbenchBus.setEnabled(false);
     delete (globalThis as { __DS_PLATFORM__?: unknown }).__DS_PLATFORM__;
+  });
+
+  it('follows committed mode changes while settings are loading and after another entry switches', async () => {
+    settingsStore.set('desktop.workbenchMode', 'true');
+    render(<WorkbenchSettingsSection />);
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: false }));
+    const toggle = await screen.findByRole('switch', { name: '学习桌面（默认）' });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: true }));
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
   });
 
   it('keeps the master switch off and leaves the preference untouched if the host cannot load', async () => {

@@ -76,6 +76,7 @@ import {
 import { SidebarFilterMenu } from '@/features/chat/components/SidebarFilterMenu';
 import { SessionGroupActions } from '@/features/chat/pages/SessionGroupActions';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { APP_EVENTS, addAppEventListener } from '@/events';
 import { readLastActiveSessionId } from '@/shared/chat/sessionStorage';
 import { requestChatSessionNavigation } from '@/shared/pendingChatNavigation';
 import { hasPendingSidebarMove, moveSidebarSession } from '@/api/moveSidebarSession';
@@ -443,39 +444,35 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    void readWorkbenchModeEnabled().then((enabled) => {
+    void readWorkbenchModeEnabled().then(enabled => {
       if (!cancelled) setWorkbenchModeEnabled(enabled);
     });
-    const onModeChanged = (event: Event) => {
-      const enabled = (event as CustomEvent<{ enabled?: boolean }>).detail?.enabled;
-      if (typeof enabled === 'boolean') setWorkbenchModeEnabled(enabled);
-    };
-    window.addEventListener('workbench:mode-changed', onModeChanged);
+    const stop = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, detail => {
+      if (typeof detail?.enabled !== 'boolean') return;
+      cancelled = true;
+      setWorkbenchModeEnabled(detail.enabled);
+    });
     return () => {
       cancelled = true;
-      window.removeEventListener('workbench:mode-changed', onModeChanged);
+      workbenchModePendingRef.current = false;
+      stop();
     };
   }, []);
 
   const handleWorkbenchModeAction = useCallback(async () => {
     if (workbenchModePendingRef.current) return;
-    const previousEnabled = workbenchModeEnabled;
-    const nextEnabled = !previousEnabled;
     workbenchModePendingRef.current = true;
     setIsTogglingWorkbenchMode(true);
     try {
-      const saved = await persistWorkbenchModeEnabled(nextEnabled);
-      if (saved) {
-        setWorkbenchModeEnabled(nextEnabled);
-      } else {
-        setWorkbenchModeEnabled(previousEnabled);
-      }
+      // 所有入口都以提交后的同步广播为准，旧请求的完成回调不能覆盖新值。
+      await persistWorkbenchModeEnabled(!workbenchModeEnabled);
     } catch (error) {
-      setWorkbenchModeEnabled(previousEnabled);
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
-      workbenchModePendingRef.current = false;
-      setIsTogglingWorkbenchMode(false);
+      if (workbenchModePendingRef.current) {
+        workbenchModePendingRef.current = false;
+        setIsTogglingWorkbenchMode(false);
+      }
     }
   }, [workbenchModeEnabled]);
 
