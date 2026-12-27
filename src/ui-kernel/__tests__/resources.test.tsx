@@ -111,6 +111,41 @@ describe('URI resource subscriptions', () => {
     expect(result.current).toMatchObject({ status: 'error', value: undefined });
   });
 
+  it.each(['abort', 'subscriber'])('invalidates every id before reentrant provider registration during %s', async (source) => {
+    const service = kernel.resources;
+    const signals: AbortSignal[] = [];
+    const unrelated = 'ds-resource://study.totals/today';
+    resources.provide('study.totals', () => 4);
+    const unpin = resources.pin(unrelated, new AbortController().signal);
+    const replace = vi.fn(() => {
+      const sibling = service.snapshot(other);
+      resources.provide('study.summary', () => { throw new Error('offline'); });
+      return sibling;
+    });
+    const revoke = resources.provide('study.summary', (id, signal) => {
+      signals.push(signal);
+      if (source === 'abort' && id === 'today') signal.addEventListener('abort', replace, { once: true });
+      return id;
+    });
+    const stop = service.subscribe(uri, () => {
+      if (source === 'subscriber' && service.snapshot(uri).status === 'unavailable') replace();
+    });
+    const release = resources.pin(other, new AbortController().signal);
+    await act(async () => {});
+    expect(service.snapshot(uri)).toEqual({ status: 'ready', value: 'today' });
+    expect(service.snapshot(other)).toEqual({ status: 'ready', value: '本周 #1' });
+    revoke();
+    expect(replace).toHaveReturnedWith({ status: 'unavailable', value: undefined });
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+    expect(service.snapshot(other)).toEqual({ status: 'loading', value: undefined });
+    await act(async () => {});
+    expect(service.snapshot(other)).toMatchObject({ status: 'error', value: undefined });
+    expect(service.snapshot(unrelated)).toEqual({ status: 'ready', value: 4 });
+    unpin();
+    stop();
+    release();
+  });
+
   it('releases pins independently on tab close, manual release, consumer unload and window shutdown', async () => {
     const consumer = await plugin('study.reader');
     const tab = new AbortController();

@@ -45,10 +45,7 @@ export class UiResourceService {
   constructor(readonly signal: AbortSignal) {
     signal.addEventListener('abort', () => {
       this.providers.clear();
-      for (const entry of this.entries.values()) {
-        entry.request?.abort();
-        this.publish(entry, UNAVAILABLE);
-      }
+      this.invalidate();
       this.entries.clear();
     }, { once: true });
   }
@@ -58,13 +55,15 @@ export class UiResourceService {
     if (typeof protocol !== 'string' || !PROTOCOL.test(protocol) || typeof provider !== 'function') throw new TypeError('Invalid resource provider');
     if (this.providers.has(protocol)) throw new Error(`Resource protocol "${protocol}" already registered`);
     this.providers.set(protocol, provider);
-    this.reloadProtocol(protocol);
+    for (const entry of this.entries.values()) {
+      if (entry.protocol === protocol) this.reload(entry);
+    }
     let active = true;
     return () => {
       if (!active) return;
       active = false;
       this.providers.delete(protocol);
-      this.reloadProtocol(protocol);
+      this.invalidate(protocol);
     };
   }
 
@@ -77,7 +76,7 @@ export class UiResourceService {
     if (this.signal.aborted) return () => {};
     let entry = this.entries.get(uri);
     if (!entry) {
-      entry = { ...parseUri(uri), listeners: new Set(), snapshot: LOADING };
+      entry = { ...parseUri(uri), listeners: new Set(), snapshot: UNAVAILABLE };
       this.entries.set(uri, entry);
       this.reload(entry);
     }
@@ -96,22 +95,25 @@ export class UiResourceService {
     if (entry) this.reload(entry);
   }
 
-  private reloadProtocol(protocol: string): void {
+  private invalidate(protocol?: string): void {
+    // 取消回调和订阅者都能同步登记新提供者。先断开全部旧请求并清空快照，再触发任何回调。
+    const retired: Array<[ResourceEntry, AbortController | undefined]> = [];
     for (const entry of this.entries.values()) {
-      if (entry.protocol === protocol) this.reload(entry);
+      if (protocol !== undefined && entry.protocol !== protocol) continue;
+      retired.push([entry, entry.request]);
+      entry.request = undefined;
+      entry.snapshot = UNAVAILABLE;
+    }
+    for (const [entry, request] of retired) {
+      request?.abort();
+      if (entry.snapshot === UNAVAILABLE) this.notify(entry);
     }
   }
 
   private reload(entry: ResourceEntry): void {
     const provider = this.providers.get(entry.protocol);
+    if (!provider) return;
     const previous = entry.request;
-    // 撤销提供者时清掉旧值，禁止跨插件实例继承数据。
-    if (!provider) {
-      entry.request = undefined;
-      this.publish(entry, UNAVAILABLE);
-      previous?.abort();
-      return;
-    }
     const request = new AbortController();
     entry.request = request;
     previous?.abort();
@@ -132,6 +134,10 @@ export class UiResourceService {
 
   private publish(entry: ResourceEntry, snapshot: UiResourceSnapshot<unknown>): void {
     entry.snapshot = Object.freeze(snapshot);
+    this.notify(entry);
+  }
+
+  private notify(entry: ResourceEntry): void {
     for (const listener of [...entry.listeners]) {
       try {
         listener();
