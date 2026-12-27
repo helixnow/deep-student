@@ -47,6 +47,8 @@ import { MobileIsolatedFiles } from './MobileIsolatedFiles';
 import { localizeCloudStorageError, notifyErrorDeduped } from './localizeCloudError';
 import {
   BackupImportDialog,
+  RestoreImpactNotice,
+  RestoreSaveWorkWarning,
   RestoreSyncGuardNotice,
   buildSnapshotAriaLabelMap,
   canConfirmRestoreWithGuard,
@@ -107,7 +109,7 @@ export interface BackupTabProps {
   }) => void;
   onDeleteBackup: (backupId: string) => void;
   onVerifyBackup: (backupId: string) => void;
-  onRestoreBackup: (backupId: string, options?: { allowPendingOverwrite?: boolean }) => void | boolean | 'blocked_closed' | Promise<void | boolean | 'blocked_closed'>;
+  onRestoreBackup: (backupId: string, acknowledgedCount: number | null) => void | boolean | 'blocked_closed' | Promise<void | boolean | 'blocked_closed'>;
   onExportZip: (
     backupId: string,
     compressionLevel: number,
@@ -728,7 +730,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   const [selectedAssetTypes, setSelectedAssetTypes] = useState<BackupAssetType[]>(() => ASSET_TYPES.map(a => a.value));
   const [compressionLevel, setCompressionLevel] = useState(6);
   const [isActionRunning, setIsActionRunning] = useState(false);
-  const [pendingOverwriteAck, setPendingOverwriteAck] = useState(false);
+  const [pendingOverwriteAck, setPendingOverwriteAck] = useState<number | null>(null);
   const restoreBlockedAlertRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (restoreBlockedNotice && !actionType) {
@@ -737,11 +739,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   }, [restoreBlockedNotice, restoreBlockedNoticeSeq, actionType]);
   const effectiveRestoreGuard: RestoreSyncGuardState | undefined =
     restoreSyncGuard ?? (managedSyncPendingNotice ? { kind: 'managed_pending' } : undefined);
-  useEffect(() => {
-    if (actionType !== 'restore' || effectiveRestoreGuard?.kind !== 'pending_changes') {
-      setPendingOverwriteAck(false);
-    }
-  }, [actionType, selectedSnapshot?.path, effectiveRestoreGuard?.kind]);
+  useEffect(() => setPendingOverwriteAck(null), [effectiveRestoreGuard]);
   const checkingRestore = isActionRunning && actionType === 'restore' && !currentJobOperation;
   // 密码会影响 ZIP 中的敏感项，能否整槽恢复以宿主结果为准。
   const [encryptionPassword, setEncryptionPassword] = useState('');
@@ -783,7 +781,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       if (actionType === 'delete') {
         await onDeleteBackup(selectedBackup);
       } else if (actionType === 'restore') {
-        const started = await onRestoreBackup(selectedBackup, { allowPendingOverwrite: pendingOverwriteAck });
+        const started = await onRestoreBackup(selectedBackup, pendingOverwriteAck);
         if (started === false) {
           closeDialog = false;
         }
@@ -805,7 +803,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       if (closeDialog) {
         setSelectedSnapshot(null);
         setActionType(null);
-        setPendingOverwriteAck(false);
+        setPendingOverwriteAck(null);
       }
     }
   };
@@ -898,7 +896,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 恢复入口的前置校验：桌面表格行与移动卡片共用
   const handleRestoreClick = (backup: BackupInfoResponse, triggerEl?: HTMLElement | null) => {
     if (!canRestore(backup)) return;
-    setPendingOverwriteAck(false);
+    setPendingOverwriteAck(null);
     setSelectedSnapshot(backup);
     setActionType('restore');
     const opener = triggerEl ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -1924,7 +1922,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   </p>
                 )}
                 {(!currentSnapshot || listError) && (
-                  <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>
+                  <p role="alert" className={actionType === 'restore' ? 'font-medium text-foreground' : 'text-destructive'}>
+                    {t('data:backup_import.error_get_backup_info')}
+                  </p>
                 )}
                 {actionType === 'export' && currentSnapshot && !isRestorableBackup(currentSnapshot) && (
                   <p role="alert" className="text-warning font-medium">
@@ -1940,19 +1940,12 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     </p>
                     <RestoreSyncGuardNotice
                       guard={effectiveRestoreGuard}
-                      pendingAckChecked={pendingOverwriteAck}
+                      acknowledgedCount={pendingOverwriteAck}
                       onPendingAckChange={setPendingOverwriteAck}
                       onRecheck={onRecheckRestoreSyncGuard}
                     />
-                    <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
-                      {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
-                    </p>
-                    <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
-                    <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
-                    <p>{t('data:governance.restore_dialog_reload_notice')}</p>
-                    <p className="text-warning font-medium">
-                      {t('data:governance.restore_save_work_warning')}
-                    </p>
+                    <RestoreImpactNotice />
+                    <RestoreSaveWorkWarning />
                   </>
                 )}
               </div>
