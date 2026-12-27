@@ -29,7 +29,7 @@ import { usePdfLoader } from '@/hooks/usePdfLoader';
 import { usePdfFocusListener } from './usePdfFocusListener';
 import {
   base64ToBlob,
-  estimateBase64Size,
+  cleanBase64String,
   LARGE_FILE_THRESHOLD,
   uint8ArrayToBase64,
 } from '@/utils/base64FileUtils';
@@ -44,7 +44,7 @@ import { useIsMobile } from '@/hooks/useBreakpoint';
 import { saveFiltersForFileName, saveResourceToDevice } from './saveResourceToDevice';
 import { canOpenFilesExternally, openFileExternally } from '@/utils/systemFileOpener';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { isMobilePlatform } from '@/utils/platform';
+import { isMobilePlatform, isNativeMobileShell, isWebUiShell } from '@/utils/platform';
 
 /**
  * 富文档（docx/xlsx/pptx/epub）在 WebView 内整份解析，且预览组件需要 base64：
@@ -132,10 +132,53 @@ function externalExtension(name: string, mode: ReturnType<typeof resolveFilePrev
   if (mode === ext && ['docx', 'xlsx', 'pptx', 'epub', 'xmind'].includes(ext)) return ext;
 }
 
+interface PreviewReadResult {
+  content: string | null;
+  found: boolean;
+  error?: string;
+}
+
+interface PreviewLimit {
+  size?: number;
+  maxBytes: number;
+}
+
+// A bounded file or attachment read can reject after an earlier, smaller size check.
+function reportedPreviewLimit(message: string, maxBytes: number): PreviewLimit | null {
+  const match = message.match(/(?:文件过大|attachment content exceeds preview limit|attachment file too large): (\d+)/i);
+  const size = Number(match?.[1]);
+  if (Number.isSafeInteger(size) && size > maxBytes) return { size, maxBytes };
+  if (
+    message.includes(`文件过大: 超过读取上限 ${maxBytes} 字节`) ||
+    message.includes(`Attachment grew beyond the ${maxBytes} byte limit while reading`)
+  ) return { maxBytes };
+  return null;
+}
+
+function inlinePreviewBytes(content: string): number {
+  const base64 = cleanBase64String(content);
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.floor(base64.length * 0.75) - padding;
+}
+
+function previewMeta(name: string, size?: number, maxBytes?: number): string {
+  if (!size || size <= 0) return name;
+  const formatted = formatFileSize(size);
+  // A one-byte excess should not read as two identical sizes.
+  const label = maxBytes && formatted === formatFileSize(maxBytes) ? `${size.toLocaleString()} B` : formatted;
+  return `${name} · ${label}`;
+}
+
 const recoveryStatusClass = [
   'overflow-y-auto [justify-content:safe_center] [&>*]:shrink-0',
   '[&_p]:text-muted-foreground [&_p:first-child]:text-foreground [&_p:first-child]:text-base',
   '[&_[data-preview-action=open-external]]:bg-accent [&_[data-preview-action=open-external]]:text-foreground',
+].join(' ');
+
+const previewLimitStatusClass = [
+  recoveryStatusClass,
+  '[&_p:nth-child(2)]:text-balance',
+  '[&_[data-preview-action=save]:only-child]:bg-accent [&_[data-preview-action=save]:only-child]:text-foreground',
 ].join(' ');
 
 const STREAM_RETRY_DELAY_MS = 600;
@@ -206,7 +249,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSlowLoad, setIsSlowLoad] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isPreviewTooLarge, setIsPreviewTooLarge] = useState(false);
+  const [previewLimit, setPreviewLimit] = useState<PreviewLimit | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isOpening, setIsOpening] = useState(false);
 
@@ -339,7 +382,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     setMediaSource(null);
     setBilibiliLink(null);
     setError(null);
-    setIsPreviewTooLarge(false);
+    setPreviewLimit(null);
     const nextBookmarks = (node.metadata as Record<string, unknown> | undefined)?.bookmarks as Bookmark[] | undefined;
     setBookmarks(Array.isArray(nextBookmarks) ? nextBookmarks : []);
   }
@@ -496,13 +539,15 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         nodeId: node.id,
         fileName: node.name,
         filters: saveFiltersForFileName(node.name),
-        notFoundMessage: t('learningHub:file.loadFailed'),
+        notFoundMessage: t(previewLimit ? 'learningHub:file.previewLimitSaveFailed' : 'learningHub:file.loadFailed'),
         openAfterSave,
         sourcePath,
-        maxInlineBytes: localMedia || !openAfterSave ? maxInlineBytes : undefined,
+        maxInlineBytes: previewLimit ? 0 : localMedia || !openAfterSave ? maxInlineBytes : undefined,
       });
       if (!saveResult.canceled && saveResult.path) {
-        showGlobalNotification('success', t('learningHub:file.savedSuccessfully'));
+        showGlobalNotification('success', previewLimit && isWebUiShell()
+          ? t('common:downloadRequested', { name: node.name })
+          : t('learningHub:file.savedSuccessfully'));
         return saveResult.path;
       }
     } catch (err: unknown) {
@@ -510,7 +555,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     } finally {
       setIsSaving(false);
     }
-  }, [node.id, node.name, node.size, localMedia, t]);
+  }, [node.id, node.name, node.size, localMedia, previewLimit, t]);
 
   const handleOpenExternal = async () => {
     if (!openExtension || !canOpenFilesExternally()) return;
@@ -542,11 +587,16 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     if (needsRichPreview && base64Content && isContentDirty('file', node.id)) return;
     let isMounted = true;
 
-    const exceedsTextLimit = (size: number) => {
-      if (!Number.isFinite(size) || size <= LARGE_FILE_THRESHOLD) return false;
-      setError(t('learningHub:file.previewTooLarge'));
-      setIsPreviewTooLarge(true);
+    const maxBytes = canPreviewText ? LARGE_FILE_THRESHOLD : getRichPreviewMaxBytes();
+    const exceedsPreviewLimit = (size: number) => {
+      if (!Number.isFinite(size) || size <= maxBytes) return false;
+      setPreviewLimit({ size, maxBytes });
       return true;
+    };
+    const handleLimitError = (error: unknown) => {
+      const limit = reportedPreviewLimit(getErrorMessage(error), maxBytes);
+      if (limit) setPreviewLimit(limit);
+      return Boolean(limit);
     };
 
     const loadTextContent = async () => {
@@ -557,36 +607,36 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         // 若直接拿来做表格预览会把逗号分隔的 .csv 误判为「制表符分隔」并丢失引号结构。
         if (!needsBackendTextExtraction(node.name)) {
           // 内联回退可能整份读取，先检查已知大小，再按实际字节数兜底。
-          if (typeof node.size === 'number' && exceedsTextLimit(node.size)) return;
+          if (typeof node.size === 'number' && exceedsPreviewLimit(node.size)) return;
           try {
             const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
             if (!isMounted) return;
             if (blobPath) {
               const rawSize = await invoke<number>('get_file_size', { path: blobPath }).catch(() => 0);
               if (!isMounted) return;
-              if (exceedsTextLimit(rawSize)) return;
-              const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
-              if (!isMounted || exceedsTextLimit(buffer.byteLength)) return;
+              if (exceedsPreviewLimit(rawSize)) return;
+              const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath, maxBytes });
+              if (!isMounted || exceedsPreviewLimit(buffer.byteLength)) return;
               content = decodeTextPreviewBytes(new Uint8Array(buffer));
             }
-          } catch {
-            if (!isMounted) return;
+          } catch (err) {
+            if (!isMounted || handleLimitError(err)) return;
             // blob 直读不可用时回退 VFS 原始字节读取
           }
 
           if (content === null) {
             try {
               const direct = node.id.startsWith('att_')
-                ? await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
-                    attachmentId: node.id,
-                    maxBytes: LARGE_FILE_THRESHOLD,
+                ? await invoke<PreviewReadResult>('vfs_get_attachment_content', {
+                    attachmentId: node.id, maxBytes,
                   })
-                : await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
+                : await invoke<PreviewReadResult>('vfs_get_file_content', {
                     fileId: node.id,
                   });
               if (!isMounted) return;
+              if (direct?.error && handleLimitError(direct.error)) return;
               if (direct?.found && typeof direct.content === 'string') {
-                if (exceedsTextLimit(estimateBase64Size(direct.content))) return;
+                if (exceedsPreviewLimit(inlinePreviewBytes(direct.content))) return;
                 content = direct.content.length === 0
                   ? ''
                   : await loadTextPreviewContent({
@@ -597,8 +647,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
                     });
                 if (!isMounted) return;
               }
-            } catch {
-              if (!isMounted) return;
+            } catch (err) {
+              if (!isMounted || handleLimitError(err)) return;
               // 非 file_*/att_* 节点或未注册命令时静默回退 vfs_resolve_resource_refs
             }
           }
@@ -673,15 +723,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         }
 
         const fileSize = await invoke<number>('get_file_size', { path: blobPath });
-        if (!isMounted) return;
-        if (fileSize > getRichPreviewMaxBytes()) {
-          setError(t('learningHub:file.previewTooLarge'));
-          setIsPreviewTooLarge(true);
-          return;
-        }
+        if (!isMounted || exceedsPreviewLimit(fileSize)) return;
 
-        const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
-        if (!isMounted) return;
+        const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath, maxBytes });
+        if (!isMounted || exceedsPreviewLimit(buffer.byteLength)) return;
         setBase64Content(uint8ArrayToBase64(new Uint8Array(buffer)));
         return;
       }
@@ -690,12 +735,17 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       if (localMedia && typeof node.size === 'number' && node.size > getRichPreviewMaxBytes()) {
         return streamUnavailable();
       }
-      let result = await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
-        attachmentId: node.id,
-        maxBytes: getRichPreviewMaxBytes(),
+      let result = await invoke<PreviewReadResult>('vfs_get_attachment_content', {
+        attachmentId: node.id, maxBytes,
       });
 
       if (!isMounted) return;
+      // A refused bounded read must not fall through to the unrestricted legacy command.
+      if (result?.error) {
+        if (localMedia) return streamUnavailable();
+        if (!handleLimitError(result.error)) setError(t('learningHub:file.loadFailed'));
+        return;
+      }
 
       // Old small-file uploads wrote an empty inline row without a blob. Try
       // the file-content command (blob-first) before giving up.
@@ -703,7 +753,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         // vfs_get_file_content does not accept a byte limit.
         if (localMedia) return streamUnavailable();
         try {
-          const direct = await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
+          const direct = await invoke<PreviewReadResult>('vfs_get_file_content', {
             fileId: node.id,
           });
           if (!isMounted) return;
@@ -714,13 +764,9 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       }
 
       if (result?.found && result?.content) {
-        const estimatedSize = estimateBase64Size(result.content);
-        if (estimatedSize > getRichPreviewMaxBytes()) {
-          if (localMedia) return streamUnavailable();
-          setError(t('learningHub:file.previewTooLarge'));
-          setIsPreviewTooLarge(true);
-          return;
-        }
+        const inlineSize = inlinePreviewBytes(result.content);
+        if (localMedia && inlineSize > maxBytes) return streamUnavailable();
+        if (exceedsPreviewLimit(inlineSize)) return;
 
         if (isAudio || isVideo) {
           const mediaMimeType = isAudio
@@ -746,7 +792,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     const loadContent = async () => {
       // 重置状态，切换资源时清除上一个文件的残留
       setError(null);
-      setIsPreviewTooLarge(false);
+      setPreviewLimit(null);
       setTextContent(null);
       setBase64Content(null);
       setMediaSource(null);
@@ -805,17 +851,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         const knownSize = typeof node.size === 'number' ? node.size : null;
         // ★ 音视频不做入口大小拦截：filestream 流式播放不受大小限制，
         //   仅在流式不可用、回退整读内存时再做阈值检查（见 loadBinaryContent）
-        if (
-          needsBinaryPreview &&
-          !isAudio &&
-          !isVideo &&
-          knownSize &&
-          knownSize > getRichPreviewMaxBytes()
-        ) {
-          setError(t('learningHub:file.previewTooLarge'));
-          setIsPreviewTooLarge(true);
-          return;
-        }
+        if (needsBinaryPreview && !localMedia && knownSize !== null && exceedsPreviewLimit(knownSize)) return;
 
         if (needsBinaryPreview) {
           await loadBinaryContent();
@@ -827,7 +863,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         // （loadTextContent 内部自带 try/catch，此处仅捕获二进制加载异常）
         if (isMounted) {
           if (localMedia) streamUnavailable();
-          else setError(getErrorMessage(err));
+          else if (!handleLimitError(err)) setError(getErrorMessage(err));
         }
       } finally {
         if (isMounted) {
@@ -905,24 +941,33 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       return <PreviewStatus tone="loading" title={t('learningHub:file.mediaReconnecting')} />;
     }
     const failure = mediaSource?.failure;
-    if (error || failure) {
-      const recoverable = localMedia || isPreviewTooLarge;
+    if (error || failure || previewLimit) {
+      const recoverable = localMedia || Boolean(previewLimit);
+      // The native mobile shell exposes disk paths for media only. Large documents
+      // cannot be copied through the inline fallback without exceeding the preview budget.
+      const originalOnly = previewLimit && isNativeMobileShell() && !isWebUiShell();
       const external = recoverable && openExtension && !isMobilePlatform() && canOpenFilesExternally();
       const connectionError = failure === 'timeout' || failure === 'network';
-      const description = !localMedia ? undefined
-        : connectionError ? t('learningHub:file.mediaConnectionHint')
-        : !failure ? t('learningHub:file.mediaSourceHint')
-        : failure === 'unsupported' ? t('learningHub:file.mediaUnsupportedHint')
-        : t('learningHub:file.mediaRenderFailedHint');
+      let title = failure ? t(mediaErrorTitles[failure]) : error ?? '';
+      let description: string | undefined;
+      if (previewLimit) {
+        title = t('learningHub:file.previewTooLarge');
+        description = t(originalOnly ? 'learningHub:file.previewLimitOriginalHint' : 'learningHub:file.previewLimitHint', {
+          limit: formatFileSize(previewLimit.maxBytes),
+        });
+      } else if (localMedia) {
+        description = connectionError ? t('learningHub:file.mediaConnectionHint')
+          : !failure ? t('learningHub:file.mediaSourceHint')
+          : failure === 'unsupported' ? t('learningHub:file.mediaUnsupportedHint')
+          : t('learningHub:file.mediaRenderFailedHint');
+      }
       return (
         <PreviewStatus
           tone="error"
-          className={recoverable ? recoveryStatusClass : undefined}
-          title={failure ? t(mediaErrorTitles[failure]) : error ?? ''}
+          className={previewLimit ? previewLimitStatusClass : localMedia ? recoveryStatusClass : undefined}
+          title={title}
           description={description}
-          meta={recoverable
-            ? node.name + (typeof node.size === 'number' && node.size > 0 ? ` · ${formatFileSize(node.size)}` : '')
-            : undefined}
+          meta={recoverable ? previewMeta(node.name, previewLimit ? previewLimit.size : node.size, previewLimit?.maxBytes) : undefined}
           actions={[
             ...(external ? [{
               id: 'open-external',
@@ -932,16 +977,16 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
               loading: isOpening,
               disabled: isSaving,
             }] : []),
-            {
+            ...(previewLimit ? [] : [{
               id: 'retry',
               label: t('common:retry'),
               onClick: handleRetry,
-              variant: 'ghost',
-            },
-            ...(recoverable ? [{
+              variant: 'ghost' as const,
+            }]),
+            ...(recoverable && !originalOnly ? [{
               id: 'save',
-              label: t(localMedia ? 'learningHub:file.saveMedia' : 'learningHub:file.saveToDevice'),
-              onClick: () => { void handleSaveFile(); },
+              label: t(localMedia ? 'learningHub:file.saveMedia' : 'common:saveAs'),
+              onClick: () => { void handleSaveFile(false); },
               variant: external ? 'default' as const : 'primary' as const,
               loading: isSaving,
               disabled: isOpening,
