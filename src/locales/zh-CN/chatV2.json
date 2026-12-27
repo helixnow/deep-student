@@ -707,6 +707,7 @@
     }
   },
   "queue": {
+    "resume": "继续发送队列",
     "inProgress": "正在生成回复",
     "waiting": "{{count}} 条排队中",
     "viewPending": "查看未发送 ({{count}})",

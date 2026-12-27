@@ -12,30 +12,102 @@
  */
 
 import i18n from 'i18next';
+import katex from 'katex';
+import 'katex/contrib/mhchem';
 import { nanoid } from 'nanoid';
 import type { MindMapNode } from '../types';
 
 const MAX_PASTE_DEPTH = 100;
 const MAX_PASTE_NODES = 10000;
+const MAX_CONFLICT_LENGTH = 4096;
+const MAX_CONFLICT_CHARS = 512 * 1024;
 
-/** 判断剪贴板文本是否像 Markdown 列表/标题层级 */
+export interface MarkdownOutline {
+  readonly rawLines: readonly string[];
+  readonly fenced: readonly (FencedLine | undefined)[];
+}
+
+function outlineLines(text: string): string[] {
+  // 空标题与任务仍有分隔空格，公式的尾随空格也要保留至块归属确定。
+  return text.split(/\r\n?|\n/).map(line => line.replace(/\t/g, '    '));
+}
+
+function scanMarkdown(text: string): MarkdownOutline {
+  const rawLines = outlineLines(text);
+  return { rawLines, fenced: markFencedLines(rawLines) };
+}
+
 export function looksLikeMarkdownList(text: string): boolean {
-  const rawLines = text.split(/\r?\n/).map((line) => line.replace(/\t/g, '    '));
-  const fenced = markFencedLines(rawLines);
+  return isList(scanMarkdown(text));
+}
+
+interface PreparedPaste {
+  firstLine: string;
+  markdown: MarkdownOutline;
+}
+
+// 只有大纲输入框会把纯文本首行接到光标处。降级前后共用一次校验预算。
+function* readPaste(text: string, editor?: { html: string }): Generator<void, PreparedPaste | null> {
+  const check = createFormulaCheck();
+  function* scan(source: string) {
+    const rawLines = outlineLines(source);
+    return { rawLines, fenced: yield* scanFences(rawLines, false, check) };
+  }
+
+  const markdown = yield* scan(text);
+  if (isList(markdown)) return { markdown, firstLine: '' };
+  if (!editor) return null;
+  const html = htmlOutlineToMarkdown(editor.html);
+  if (html) return { markdown: yield* scan(html), firstLine: '' };
+  const lines = text.split(/\r\n?|\n/);
+  const first = lines.findIndex(line => line.trim());
+  if (first < 0 || !lines.slice(first + 1).some(line => line.trim())) return null;
+  // 只整理普通行，不能把已识别公式里的空行、行末转义和相对缩进裁掉。
+  if (!markdown.fenced[first]) {
+    const rawLines = markdown.rawLines.slice(first + 1);
+    const fenced = markdown.fenced.slice(first + 1);
+    return {
+      firstLine: lines[first],
+      markdown: { rawLines: rawLines.map((line, i) => fenced[i] ? line : line.trim()), fenced },
+    };
+  }
+  const rest = lines.slice(first + 1).map(line => line.trim()).filter(Boolean).join('\n');
+  return { firstLine: lines[first], markdown: yield* scan(rest) };
+}
+
+/** 普通粘贴同步完成。大量有歧义的公式逐段校验，期间允许浏览器处理输入。 */
+export function prepareMarkdownPaste(text: string, editor?: { html: string; isCurrent: () => boolean }) {
+  const scan = readPaste(text, editor);
+  function advance(): PreparedPaste | null | Promise<PreparedPaste | null> {
+    const deadline = performance.now() + 8;
+    let step = scan.next();
+    while (!step.done) {
+      if (performance.now() >= deadline) {
+        return new Promise<void>(resolve => setTimeout(resolve, 0)).then(() =>
+          editor && !editor.isCurrent() ? null : advance());
+      }
+      step = scan.next();
+    }
+    return step.value;
+  }
+  return advance();
+}
+
+function isList({ rawLines, fenced }: MarkdownOutline): boolean {
   const lines = rawLines.filter((line, index) => !fenced[index] && line.trim().length > 0);
   if (lines.length === 0) return false;
 
   // 单行也识别显式列表项 / 标题（如 `- item`），粘贴为单个节点
   if (lines.length === 1) {
-    return /^\s*(?:[-*+•‣◦]|#{1,6}|\d+[.)])\s+\S/.test(lines[0]);
+    return /^\s*(?:[-*+•‣◦]|#{1,6}|\d+[.)])\s/.test(lines[0]);
   }
 
   let bulletOrHeading = 0;
   let ordered = 0;
   for (const line of lines) {
-    if (/^\s*[-*+•‣◦]\s+\S/.test(line) || /^\s*#{1,6}\s+\S/.test(line)) {
+    if (/^\s*(?:[-*+•‣◦]|#{1,6})\s/.test(line)) {
       bulletOrHeading += 1;
-    } else if (/^\s*\d+[.)]\s+\S/.test(line)) {
+    } else if (/^\s*\d+[.)]\s/.test(line)) {
       ordered += 1;
     }
   }
@@ -44,8 +116,8 @@ export function looksLikeMarkdownList(text: string): boolean {
   if (bulletOrHeading >= 2) return true;
   if (bulletOrHeading >= 1 && lines.some((l) => /^\s{2,}\S/.test(l))) return true;
 
-  // 有序：要求每一行都是列表项（避免「1. 散文\n2. 散文\n续写」误判）
-  if (ordered >= 2 && ordered === lines.length) return true;
+  // 编号后有分隔空格即可为空项，但仍要求每行都是标题或列表项，避免误判带续写的散文。
+  if (ordered + bulletOrHeading === lines.length) return true;
 
   // 纯文本大纲常只有缩进，没有项目符号；要求至少一行顶格、一行缩进。
   const hasRootLine = lines.some((line) => /^\S/.test(line));
@@ -163,7 +235,7 @@ function unescapeContinuationLine(line: string): string {
 
 /** 提取任务列表标记：`[ ] 文本` / `[x] 文本` → { completed, text } */
 function extractTaskMarker(text: string): { text: string; completed?: boolean } {
-  const taskMatch = text.match(/^\[([ xX])\]\s+(.+)$/);
+  const taskMatch = text.match(/^\[([ xX])\]\s(.*)$/);
   if (!taskMatch) return { text };
   return { text: taskMatch[2], completed: taskMatch[1] !== ' ' };
 }
@@ -173,8 +245,88 @@ const OUTLINE_BOUNDARY = /^\s*(?:#{1,6}|[•‣◦]|\d+[.)]|[-+*]\s+\[[ xX]\])(?
 
 type FencedLine = 'code' | 'unclosed' | { mathIndent: string };
 
+// 任务或编号只有在数学环境内才可能是公式行。子题代码示例中的命令不参与配对。
+// 环境名、分组和参数由公式引擎校验。
+function insideMath(lines: string[]): boolean {
+  const ticks = new Map<number, number[]>();
+  let offset = 0;
+  for (const line of lines) {
+    for (const match of line.matchAll(/`+/g)) {
+      const width = match[0].length;
+      const positions = ticks.get(width) ?? [];
+      positions.push(offset + match.index);
+      ticks.set(width, positions);
+    }
+    offset += line.length;
+  }
+  for (const positions of ticks.values()) positions.reverse();
+  offset = 0;
+  let depth = 0;
+  let codeEnd = 0;
+  let crossed = false;
+  for (const line of lines) {
+    if (OUTLINE_BOUNDARY.test(line)) {
+      if (depth <= 0) return false;
+      crossed = true;
+    }
+    for (const { 0: token, index } of line.matchAll(/\\verb(?:\*|(?![a-zA-Z@]))(.).*?\1|\\(?:[a-zA-Z@]+|.)|%.*|`+/g)) {
+      const pos = offset + index;
+      if (pos < codeEnd) continue;
+      if (token === '\\begin') depth++;
+      if (token === '\\end') depth--;
+      if (crossed && token[0] === '`') {
+        const positions = ticks.get(token.length);
+        while (positions?.length && positions.at(-1)! <= pos) positions.pop();
+        const close = positions?.pop();
+        if (close !== undefined) codeEnd = close + token.length;
+      }
+    }
+    offset += line.length;
+  }
+  return depth === 0;
+}
+
+// 仅在简单对齐式及参数为纯字母数字的分式中复用等宽编号的校验结果。
+// 缓存键不参与渲染，首次校验始终使用原始正文。
+function formulaKey(body: string): string {
+  if (!/\d/.test(body)) return body;
+  const plain = body.replace(/\\(?:begin|end)\{aligned\}|\\\\(?!\s*(?:\[|%))|\\[dt]?frac\s*\{[a-zA-Z0-9]+\}\s*\{[a-zA-Z0-9]+\}/g, '');
+  return /[^a-zA-Z0-9 \n%#+&=.,[\]`-]/.test(plain) ? body : body.replace(/\d/g, '0');
+}
+
+function createFormulaCheck() {
+  const checks = new Map<string, boolean>();
+  let remaining = MAX_CONFLICT_CHARS;
+  return (lines: string[]) => {
+    const body = lines.join('\n');
+    const key = formulaKey(body);
+    const cached = checks.get(key);
+    if (cached !== undefined) return cached;
+    if (body.length > remaining || body.includes('$$') || !insideMath(lines)) return false;
+    remaining -= body.length;
+    let valid = false;
+    try {
+      katex.renderToString(body.trim(), {
+        displayMode: true, strict: false, trust: false, throwOnError: true, maxExpand: 1000,
+      });
+      valid = true;
+    } catch {
+      // 无法确认公式时保留子题和完成状态。
+    }
+    checks.set(key, valid);
+    return valid;
+  };
+}
+
 /** 文件导出、层级判断和备注清理共用块边界。未配对的 $$ 不影响后续列表。 */
-export function markFencedLines(lines: string[]): (FencedLine | undefined)[] {
+export function markFencedLines(lines: string[], inNote = false): (FencedLine | undefined)[] {
+  const scan = scanFences(lines, inNote);
+  let step = scan.next();
+  while (!step.done) step = scan.next();
+  return step.value;
+}
+
+function* scanFences(lines: string[], inNote: boolean, checkFormula?: ReturnType<typeof createFormulaCheck>) {
   const fenced = new Array<FencedLine | undefined>(lines.length);
   let open: string | null = null;
   let codeStart = -1;
@@ -192,21 +344,38 @@ export function markFencedLines(lines: string[]): (FencedLine | undefined)[] {
     } else if (line.trim() === '$$') {
       const mathIndent = line.match(/^\s*/)?.[0] ?? '';
       let hasBody = false;
+      const prefix = mathIndent.slice(0, Math.max(0, listIndent) + 2);
+      const body: string[] = [];
+      let size = 0;
+      let crossesOutline = false;
       for (let end = i + 1; end < lines.length; end++) {
         const next = lines[end];
         const value = next.trim();
-        if (!value) continue;
         if (value === '$$') {
-          if (next.trimEnd() === mathIndent + '$$') {
-            fenced.fill({ mathIndent }, i, end + 1);
-            i = end;
+          if (next.trimEnd() !== mathIndent + '$$') break;
+          if (crossesOutline) {
+            yield;
+            checkFormula ??= createFormulaCheck();
+            if (!checkFormula(body)) break;
           }
+          fenced.fill({ mathIndent }, i, end + 1);
+          i = end;
           break;
         }
-        if (OUTLINE_BOUNDARY.test(next)) break;
+        if (!inNote && size <= MAX_CONFLICT_LENGTH) {
+          const content = next.startsWith(prefix) ? next.slice(prefix.length) : next;
+          size += content.length + (body.length ? 1 : 0);
+          if (size <= MAX_CONFLICT_LENGTH) body.push(content);
+        }
+        if (!inNote && OUTLINE_BOUNDARY.test(next)) {
+          if (value.startsWith('#') || next.length - next.trimStart().length < mathIndent.length) break;
+          crossesOutline = true;
+        }
+        if (crossesOutline && size > MAX_CONFLICT_LENGTH) break;
+        if (!value) continue;
         // 列表内的退级项和同级新项不能被未闭合的公式吸收。
         const operator = next.match(/^(\s*)[-+*]\s/);
-        if (operator && listIndent >= 0 &&
+        if (!inNote && operator && listIndent >= 0 &&
           (operator[1].length < mathIndent.length || (!hasBody && operator[1].length <= listIndent))) break;
         // 有正文后才允许用波浪号表示公式间距，不能借用后面节点的代码围栏。
         if (FENCE_RE.test(next) && !(hasBody && /^~{3,}$/.test(value))) break;
@@ -244,14 +413,14 @@ export function stripInlineMarkdown(text: string): { text: string; bold: boolean
 
 /** 清理节点备注行中的 `<br />` 与行内 Markdown 标记，同时完整保留代码围栏与 `$…$` 公式 */
 function cleanNoteLines(lines: string[]): string | undefined {
-  const fenced = markFencedLines(lines);
+  const fenced = markFencedLines(lines, true);
   const cleaned: string[] = [];
   for (const [index, rawLine] of lines.entries()) {
     if (fenced[index]) {
       cleaned.push(rawLine);
       continue;
     }
-    const expanded = rawLine.replace(/<br\s*\/?>/gi, '\n').replace(/\\$/, '');
+    const expanded = rawLine.trimEnd().replace(/<br\s*\/?>/gi, '\n').replace(/\\$/, '');
     let indent = rawLine.match(/^\s*/)?.[0] ?? '';
     for (const seg of expanded.split('\n')) {
       const trimmed = seg.trim();
@@ -263,9 +432,7 @@ function cleanNoteLines(lines: string[]): string | undefined {
   return cleaned.length > 0 ? cleaned.join('\n') : undefined;
 }
 
-function parseMarkdownLines(markdown: string): ParsedLine[] {
-  const rawLines = markdown.split('\n').map((line) => line.replace(/\t/g, '    ').trimEnd());
-  const fenced = markFencedLines(rawLines);
+function parseMarkdownLines({ rawLines, fenced }: MarkdownOutline): ParsedLine[] {
   // 结构判断（标记探测、缩进推断）只看围栏外的行
   const lines = rawLines.filter((_, index) => !fenced[index]);
   const parsed: ParsedLine[] = [];
@@ -279,7 +446,7 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
   const indentSamples: number[] = [];
   for (const line of lines) {
     if (!line) continue;
-    const marked = line.match(/^(\s*)(?:[-*+•‣◦]|\d+[.)])\s+\S/);
+    const marked = line.match(/^(\s*)(?:[-*+•‣◦]|\d+[.)])\s/);
     if (marked) {
       indentSamples.push(marked[1].length);
     } else if (!hasExplicitMarkers) {
@@ -292,7 +459,7 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
     indent <= 0 ? 0 : Math.round(indent / indentUnit);
 
   for (let index = 0; index < rawLines.length; index += 1) {
-    const trimmed = rawLines[index];
+    const raw = rawLines[index];
     const block = fenced[index];
     if (block) {
       if (typeof block === 'object' && parsed.length === 0) {
@@ -300,13 +467,13 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
       }
       // 只去掉公式块随大纲导出时增加的缩进，保留矩阵行内的空格和反斜线。
       const prefix = typeof block === 'object' ? block.mathIndent.slice(0, noteIndent) : '';
-      const line = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+      const line = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
       if (parsed.length > 0) parsed[parsed.length - 1].text += '\n' + line;
       continue;
     }
-    if (!trimmed) continue;
+    if (!raw.trim()) continue;
 
-    const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    const headingMatch = raw.match(/^(#{1,6})\s(.*)$/);
     if (headingMatch) {
       const level = headingMatch[1].length - 1;
       lastHeadingLevel = level;
@@ -315,18 +482,18 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
       continue;
     }
 
-    const listMatch = trimmed.match(/^(\s*)(?:[-*+•‣◦]|\d+[.)])\s+(.+)$/);
+    const listMatch = raw.match(/^(\s*)(?:[-*+•‣◦]|\d+[.)])\s(.*)$/);
     if (listMatch) {
       const indent = listMatch[1].length;
       noteIndent = indent + 2;
       const level = lastHeadingLevel + 1 + indentToLevel(indent);
-      const { text, completed } = extractTaskMarker(listMatch[2]);
+      const { text, completed } = extractTaskMarker(listMatch[2].trimStart() || listMatch[2]);
       parsed.push({ level, text, completed });
       continue;
     }
 
     if (!hasExplicitMarkers) {
-      const indentMatch = trimmed.match(/^(\s*)(.+)$/);
+      const indentMatch = raw.match(/^(\s*)(.+)$/);
       if (indentMatch) {
         parsed.push({
           level: indentToLevel(indentMatch[1].length),
@@ -338,7 +505,7 @@ function parseMarkdownLines(markdown: string): ParsedLine[] {
 
     // 剪贴板用 `> ` 标记备注，正文没有文件导出添加的转义。
     if (parsed.length > 0) {
-      const indentMatch = trimmed.match(/^(\s*)(.+)$/);
+      const indentMatch = raw.match(/^(\s*)(.+)$/);
       if (!indentMatch) continue;
       const [, indent, content] = indentMatch;
       if (content.startsWith('>')) {
@@ -372,8 +539,8 @@ function createNodeFromLine(line: ParsedLine): MindMapNode {
  * 解析 Markdown 列表/标题为节点森林（相对最小缩进归一化）。
  * 不创建虚拟根；返回的数组可直接作为某节点的 children 追加。
  */
-export function markdownListToNodes(md: string): MindMapNode[] {
-  const parsed = parseMarkdownLines(md);
+export function markdownListToNodes(md: string | MarkdownOutline): MindMapNode[] {
+  const parsed = parseMarkdownLines(typeof md === 'string' ? scanMarkdown(md) : md);
   if (parsed.length === 0) return [];
 
   const minLevel = Math.min(...parsed.map((line) => line.level));

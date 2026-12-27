@@ -255,6 +255,8 @@ export interface AgentActionResult extends ActivationResult {
   /** Result-specific postconditions used when the caller did not supply expect. */
   postconditions?: AgentObservationCondition[];
   undo?: AgentUndoDescriptor;
+  /** Local projection of the committed mutation if live observation fails. Never journaled. */
+  committed?: () => AgentObservationPatch;
 }
 
 export interface AgentAppContext {
@@ -265,12 +267,21 @@ export interface AgentAppContext {
   sessionId?: string;
   /** Cooperative bridge cancellation for handlers that can stop in-flight work. */
   signal?: AbortSignal;
+  /** True only when executing an inverse from the undo journal. */
+  reverting?: boolean;
+  /** The batch observed a different revision before it began executing. */
+  rebasedFromRevision?: string;
   /** Present for act only; records a session-memory closure in the existing run ledger. */
   registerUndo?: (invert: () => Promise<void> | void, label: string) => void;
   /** Read-only projection for a desktop replay checkpoint. Never used to authorize actions. */
   desktop?: Readonly<Pick<WorkbenchStoreState, 'windows' | 'focusStack' | 'tilingRatios' | 'desktopSize'> & {
     dockPinned: readonly string[];
   }>;
+  /** Only present during the initial observation of a validated batch. */
+  batch?: {
+    actions: readonly AgentActionCall[];
+    onFinish(cleanup: () => void): void;
+  };
   /** The fresh observation against which an action was validated. */
   observation?: AgentObservation;
 }

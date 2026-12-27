@@ -1,0 +1,1264 @@
+{
+  "entries": [
+    {
+      "file": "src/app/shell/AppShellChrome.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-shell-slot=\"chat-pane\"]:has(+[data-no-drag] [data-shell-window-controls])>[data-chat-right-controls]",
+      "count": 1
+    },
+    {
+      "file": "src/command-palette/styles/command-palette.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".command-palette-container>:not(.command-palette-scroll-area)",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/callout/style.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-callout__content>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/callout/style.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-callout__content>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/tableEnhancements/tableEnhancements.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-table-resizing-active *",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/wikilink/wikilink.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-wikilink-preview__body--rich blockquote>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/wikilink/wikilink.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-wikilink-preview__body--rich blockquote>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/wikilink/wikilink.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-wikilink-preview__body--rich>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/plugins/wikilink/wikilink.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-wikilink-preview__body--rich>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-chrome.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown:has(.ProseMirror[data-block-selected]) .milkdown-toolbar",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-chrome.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-block-menu:not(:has(button[data-active])) button:enabled:where(:not(.app-menu-sub-back)):hover",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-chrome.css",
+      "rule": "has-outside-subject",
+      "selector": ".notes-crepe-shell .milkdown-toolbar:not(:has(:where([data-toolbar-item='highlight'],[data-toolbar-item='cloze']).active)) [data-toolbar-item='recall']",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-chrome.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .milkdown .ProseMirror.ds-block-selecting ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-chrome.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper[data-dragging='true'] .ProseMirror ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown-code-block:has(>.codemirror-host.hidden)>.tools",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(>.codemirror-host.hidden)) .preview",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(>.codemirror-host.hidden)) .preview-divider",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(>.codemirror-host.hidden)) .preview-label",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(>.codemirror-host.hidden)) .preview-panel",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools",
+      "count": 2
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:has(>.codemirror-host.hidden) .tools .tools-button-group button",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden)) .tools .language-button",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden)):hover>.tools",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools .tools-button-group button",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools button",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools button:is(:hover,:focus-visible)",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block:where(:has(>.codemirror-host.hidden))>.tools:has(:focus-visible)",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block[data-preview-tools]:where(:has(>.codemirror-host.hidden))>.tools",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-code.css",
+      "rule": "has-outside-subject",
+      "selector": ".crepe-editor-wrapper .milkdown-code-block[data-preview-tools='below']:where(:has(>.codemirror-host.hidden))>.tools",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "has-outside-subject",
+      "selector": ":where(.milkdown .milkdown-list-item-block)>.list-item:has(>:where(.children>p:first-child .katex) .mfrac)>.label-wrapper",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .milkdown .ProseMirror ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .milkdown .ProseMirror :is(.ProseMirror-selectednode,.selectedCell) ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .ProseMirror>:where(:not(.prosemirror-virtual-cursor))+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .ProseMirror>.milkdown-code-block+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .ProseMirror>blockquote+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper .ProseMirror>pre+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper tr>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper tr>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".dark .crepe-editor-wrapper .milkdown .ProseMirror ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>:where(:not(.prosemirror-virtual-cursor))+.milkdown-code-block",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>:where(:not(.prosemirror-virtual-cursor))+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>:where(:not(.prosemirror-virtual-cursor))+blockquote",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>:where(:not(.prosemirror-virtual-cursor))+pre",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>.milkdown-code-block+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>blockquote+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/crepe/styles/crepe-prose.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".crepe-editor-wrapper .ProseMirror>pre+*",
+      "count": 1
+    },
+    {
+      "file": "src/components/dev/GlobalDebugPanel.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".dstu-dbg-root *",
+      "count": 1
+    },
+    {
+      "file": "src/components/ui/shad/Tooltip.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-tooltip-row>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/components/UnifiedNotification.css",
+      "rule": "has-outside-subject",
+      "selector": ".unified-notification:has(:focus-visible) .unified-notification-text",
+      "count": 2
+    },
+    {
+      "file": "src/features/chat/components/ActivityTimeline/ActivityTimeline.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":where(.activity-timeline-thinking-peek) .thinking-chain-content:last-child .markdown-content>*:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/ActivityTimeline/ActivityTimeline.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":where(.chat-v2 .message.assistant .message-content) .activity-timeline+.block-renderer .markdown-content>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/ActivityTimeline/ActivityTimeline.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".activity-timeline-thinking-peek .thinking-chain-content:last-child>*:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/BlockingApprovalBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 :where([data-composer-panel-anchor]):has([data-slot=\"external-approval\"])>div[data-slot=\"blocking-interaction\"]:has([data-slot=\"tool-approval\"] input)",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/BlockingApprovalBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 :where([data-composer-panel-anchor]):has([data-slot=\"tool-approval\"]):has([data-slot=\"external-approval\"])>div:is([data-slot=\"composer-inline-panel\"],[data-slot=\"blocking-interaction\"])",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/BlockingApprovalBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 [data-composer-panel-anchor]:has([data-slot=\"external-approval\"]) [data-slot=\"tool-approval\"]>div:has(input)",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/MobileComposer.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 .chat-composer-motion-frame--docked:has(.mobile-composer)>div",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/MobileComposer.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".mobile-composer [data-slot=\"composer-body\"]>:not([data-slot=\"composer-text-viewport\"])",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/components/input-bar/ThinkingDepthSlider.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".tds-root *",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 .chat-composer-motion-frame--docked:has(.chat-queued-messages) [data-slot=\"composer-text-viewport\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 .chat-composer-motion-frame--docked:has(.chat-queued-messages)>div",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 [data-composer-panel-anchor]:has([data-slot=\"external-approval\"]) [data-slot=\"composer-body\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-active-chat-search],[data-chat-jump-visible]) [data-slot=\"composer-body\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-active-chat-search]) .chat-composer-motion-frame--docked",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-active-chat-search]) .chat-composer-motion-frame--docked :is(.unified-input-docked,[data-composer-panel-anchor])",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-active-chat-search]) .chat-queue-slot:has(.chat-queued-messages)",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-active-chat-search]) [data-slot=\"composer-body\"]",
+      "count": 2
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked:has(.chat-queued-messages) :is(.unified-input-docked,[data-composer-panel-anchor])",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked:has(.chat-queued-messages) [data-slot=\"composer-body\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat-beautify.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has([data-chat-jump-visible]) [data-slot=\"composer-body\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 [data-slot=\"message-list\"]:has([data-slot=\"message-touch-action-bar\"][data-open=\"true\"]) [data-slot=\"message-list-scroll-to-bottom\"]",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2:has(.unified-input-docked[data-keyboard-active=\"true\"]) .chat-message-list-bottom-clearance",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "has-outside-subject",
+      "selector": "body:has(.chat-v2 textarea:focus) [data-mobile-shell='header']",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.dark .chat-v2 .message-selectable-area ::-moz-selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.dark .chat-v2 .message-selectable-area ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 .message-selectable-area ::-moz-selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 .message-selectable-area ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 .message-selectable-area .code-block-header *",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".dark .chat-v2 .message-selectable-area ::-moz-selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/chat.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".dark .chat-v2 .message-selectable-area ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/flowtoken-patched.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".flowtoken-markdown pre *",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/flowtoken-patched.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ft-code-content pre *",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 .code-block:not(.code-block-inner):has(code:only-child) code",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "has-outside-subject",
+      "selector": ".chat-v2 .markdown-content .code-block:not(.code-block-inner,:has(br),:has(.hljs-ln)) code",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "has-outside-subject",
+      "selector": ".katex-display .katex-html:has(>.tag)>span:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "has-outside-subject",
+      "selector": ".katex-display .katex-html:has(>.tag)>span.tag",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 .markdown-content>*:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/markdown.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 .markdown-content>*:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/motion.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 *",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/motion.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 *::after",
+      "count": 1
+    },
+    {
+      "file": "src/features/chat/styles/motion.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".chat-v2 *::before",
+      "count": 1
+    },
+    {
+      "file": "src/features/flashcards/flashcards.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-fc-summary-stats:has(>:nth-child(4)) .wb-fc-summary-stat",
+      "count": 1
+    },
+    {
+      "file": "src/features/flashcards/library/library.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".fc-lib-csv-preview>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/flashcards/library/library.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".fc-lib-screen:not([data-single-scroll])>:not(.wb-fc-list)",
+      "count": 1
+    },
+    {
+      "file": "src/features/media-studio/components/MediaStudyPage.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-media-study] [data-media-study-tab=\"ask\"] [data-testid=\"contextual-mini-chat\"]>div:has(>button) button",
+      "count": 1
+    },
+    {
+      "file": "src/features/media-studio/components/MediaStudyPage.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-media-study] [role=\"group\"]:has(>audio)>div",
+      "count": 1
+    },
+    {
+      "file": "src/features/media-studio/components/MediaStudyPage.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-media-study]:has([data-transcript-select-toggle][aria-pressed=\"true\"]) [data-media-study-toolbar]",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/components/mindmap/touch-location-bar.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-content-stage:has(.mm-search-popover) .mm-touch-location",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/components/mindmap/touch-location-bar.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-content-stage:has(.mm-touch-location)>.mm-format-dock",
+      "count": 2
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-canvas.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".mm-exporting *",
+      "count": 2
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-mobile.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-document-column:has(>.mm-mobile-preview-panel) :is(.mm-format-dock,.mm-canvas-touch-actions,.mm-canvas-minimap,.mm-mobile-node-toolbar:not(.mm-title-toolbar))",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-mobile.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-mobile-toolbar-panel-viewport div:has(>.mm-mobile-format-btn)>.w-px",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-overlays.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-content-stage:has(.mm-association-hint)>.mm-format-dock",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-overlays.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-content-stage:has(.mm-canvas-breadcrumb)>.mm-format-dock",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-overlays.css",
+      "rule": "has-outside-subject",
+      "selector": ".mm-content-stage:has(.mm-search-popover,.mm-dragging)>.mm-format-dock",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/modules/mm-overlays.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-mm-touch] .mm-document-column:has(.mm-touch-editing)>.mm-export-progress",
+      "count": 1
+    },
+    {
+      "file": "src/features/mindmap/styles/node-edge-enhancements.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".mm-exporting *",
+      "count": 1
+    },
+    {
+      "file": "src/features/notes/components/MobileEditorToolbar.css",
+      "rule": "has-outside-subject",
+      "selector": "body:has(.notes-crepe-shell :is(.ProseMirror,.notes-document-title):focus) [data-mobile-shell='header']",
+      "count": 1
+    },
+    {
+      "file": "src/features/notes/components/NoteFloatingToc.css",
+      "rule": "has-outside-subject",
+      "selector": ".notes-crepe-shell:has(.notes-document-header[data-notes-full-width='true']) .notes-floating-toc",
+      "count": 1
+    },
+    {
+      "file": "src/features/notes/styles/note-active-recall.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-recall-masked:not(.ds-recall-revealed) *",
+      "count": 1
+    },
+    {
+      "file": "src/features/notes/styles/notes-editor-chrome.css",
+      "rule": "has-outside-subject",
+      "selector": ".app-menu-content:has(.notes-page-actions) .notes-page-actions",
+      "count": 1
+    },
+    {
+      "file": "src/features/pdf/styles/enhanced-pdf.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-pdf__toolbar--top>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/pdf/styles/enhanced-pdf.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-pdf__toolbar--top>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/pdf/styles/enhanced-pdf.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-pdf__toolbar>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/pdf/styles/enhanced-pdf.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ds-pdf__toolbar>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/pomodoro/styles/pomodoro-panel.css",
+      "rule": "has-outside-subject",
+      "selector": ":has([data-todo-quick-add]:focus)+.pomodoro-panel-root [data-collapse-on-quick-add]",
+      "count": 1
+    },
+    {
+      "file": "src/features/pomodoro/styles/pomodoro-panel.css",
+      "rule": "unkeyed-sibling",
+      "selector": ":has([data-todo-quick-add]:focus)+.pomodoro-panel-root [data-collapse-on-quick-add]",
+      "count": 1
+    },
+    {
+      "file": "src/features/sandbox/components/SandboxWorkbenchSurface.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "[data-chat-right-controls] .sandbox-chat-toolbar>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-ai-dashboard-body [data-layout-mode]:has(>[data-block-type='table'])>[data-block-type='chart']",
+      "count": 2
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-ai-dashboard-body [data-layout-mode]:has(>[data-block-type='table'])>[data-block-type='list']",
+      "count": 2
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-ai-dashboard-body [data-layout-mode]:has(>[data-block-type='table'])>[data-block-type='review-calendar']",
+      "count": 2
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-ai-dashboard-body .generative-ui-panel>*+*",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-ai-dashboard-body .generative-ui-root>*+*",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".wb-ai-dashboard-body .generative-ui-panel>*+*",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/ai-dashboard/AiDashboardAppWindow.css",
+      "rule": "unkeyed-sibling",
+      "selector": ".wb-ai-dashboard-body .generative-ui-root>*+*",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/notes/notes-backlinks-extras.css",
+      "rule": "has-outside-subject",
+      "selector": ".notes-backlinks-panel-link:has(.notes-backlinks-panel-context)>svg",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/preview/FilePreviewAppWindow.css",
+      "rule": "has-outside-subject",
+      "selector": "body:has([data-file-preview-printing]) *",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/preview/FilePreviewAppWindow.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "[data-file-preview-printing] [data-file-preview-content] *",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/apps/preview/FilePreviewAppWindow.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "body:has([data-file-preview-printing]) *",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/CompactWindowStrip.css",
+      "rule": "has-outside-subject",
+      "selector": ":root:has([data-wb-compact='true'][data-focused]) .mobile-editor-toolbar:not([data-keyboard-open='true']):not([data-collapsed='true'])",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAgendaWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-agenda-widget :focus-visible",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAgendaWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-agenda-widget *",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAgendaWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-agenda-widget *::after",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAgendaWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-agenda-widget *::before",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAiBriefingWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-ai-briefing-widget *",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAiBriefingWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-ai-briefing-widget *::after",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/DesktopAiBriefingWidget.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-ai-briefing-widget *::before",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/WindowShell.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-window:has(>:where(.wb-titlebar)[data-wb-title-seamless])>[data-wb-window-content]",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/WindowShell.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-window[data-display-mode='maximized']:has(>[data-wb-title-seamless])>[data-wb-window-content]",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/WindowTitleBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-title-app-slot:has([data-chat-panel-full])>.wb-title-center",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/components/WindowTitleBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-titlebar.wb-title-bar:has(.wb-title-return-chat) :is(.wb-title-center,.wb-title-app-slot)",
+      "count": 2
+    },
+    {
+      "file": "src/features/workbench/components/WindowTitleBar.css",
+      "rule": "has-outside-subject",
+      "selector": ".wb-titlebar.wb-title-bar:has([data-wb-resource-sidebar-toggle],[data-wb-chat-sidebar-toggle],[data-wb-sys-drawer-handle]) .wb-title-center",
+      "count": 3
+    },
+    {
+      "file": "src/features/workbench/components/WindowTitleBar.css",
+      "rule": "has-outside-subject",
+      "selector": "[data-wb-app-tabs='browser']:has([data-wb-browser-tab-strip]) .wb-title-center",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/styles/workbench.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-empty-icons>:nth-child(1)",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/styles/workbench.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-empty-icons>:nth-child(2)",
+      "count": 1
+    },
+    {
+      "file": "src/features/workbench/styles/workbench.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".wb-empty-icons>:nth-child(3)",
+      "count": 1
+    },
+    {
+      "file": "src/quick-assistant/quick-assistant.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 1
+    },
+    {
+      "file": "src/quick-assistant/quick-assistant.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".qa-answer>:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/quick-assistant/quick-assistant.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".qa-answer>:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.theme-transitioning *",
+      "count": 2
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.theme-transitioning *::after",
+      "count": 2
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.theme-transitioning *::before",
+      "count": 2
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".modern-viewer-toolbar>*:first-child",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/app.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".modern-viewer-toolbar>*:last-child",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/deep-student.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/deep-student.css",
+      "rule": "global-universal",
+      "selector": "*::after",
+      "count": 1
+    },
+    {
+      "file": "src/shared/styles/deep-student.css",
+      "rule": "global-universal",
+      "selector": "*::before",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/cursors.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".code-block *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/cursors.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "[data-selectable=\"true\"] *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/cursors.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "pre *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 2
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar-corner",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar-thumb",
+      "count": 3
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar-thumb:active",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar-thumb:hover",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*::-webkit-scrollbar-track",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*:focus-within",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*:focus-within::-webkit-scrollbar-thumb",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*:hover",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/scrollbars.css",
+      "rule": "global-universal",
+      "selector": "*:hover::-webkit-scrollbar-thumb",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "global-universal",
+      "selector": "::-moz-selection",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "global-universal",
+      "selector": "::selection",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.dark ::-moz-selection",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":root.dark ::selection",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".cm-editor *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".code-block *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".code-block-wrapper *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".crepe-editor-wrapper *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".docx-preview-wrapper *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".katex *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".katex-display *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".markdown-body *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".markdown-content *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".message-content *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".message-selectable-area *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".milkdown *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".pptx-content-wrapper *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".prose *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".ProseMirror *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".react-pdf__Page__textContent *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".select-none *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".select-text *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".xlsx-container *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "[data-selectable=\"true\"] *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "code *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/native-feel/selection.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": "pre *",
+      "count": 1
+    },
+    {
+      "file": "src/styles/prose-lite.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ".prose :where(:first-child):not(:where(.not-prose,.not-prose *))",
+      "count": 1
+    },
+    {
+      "file": "src/styles/tailwind.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 2
+    },
+    {
+      "file": "src/styles/tailwind.css",
+      "rule": "global-universal",
+      "selector": "*::after",
+      "count": 1
+    },
+    {
+      "file": "src/styles/tailwind.css",
+      "rule": "global-universal",
+      "selector": "*::before",
+      "count": 1
+    },
+    {
+      "file": "src/styles/typography.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":lang(zh-CN)",
+      "count": 1
+    },
+    {
+      "file": "src/styles/typography.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":lang(zh-Hans)",
+      "count": 1
+    },
+    {
+      "file": "src/styles/typography.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":lang(zh)",
+      "count": 1
+    },
+    {
+      "file": "src/styles/typography.css",
+      "rule": "unkeyed-costly-subject",
+      "selector": ":where(:lang(zh)):where(pre,code,kbd,samp,input,textarea,.font-mono,.cm-editor,.katex,svg,canvas,[contenteditable=\"true\"],[style*=\"monospace\"],pre *,code *,kbd *,samp *,.font-mono *,.cm-editor *,.katex *,svg *,[contenteditable=\"true\"] *,[style*=\"monospace\"] *)",
+      "count": 1
+    },
+    {
+      "file": "src/styles/ui-motion.css",
+      "rule": "global-universal",
+      "selector": "*",
+      "count": 1
+    },
+    {
+      "file": "src/styles/ui-motion.css",
+      "rule": "global-universal",
+      "selector": "*::after",
+      "count": 1
+    },
+    {
+      "file": "src/styles/ui-motion.css",
+      "rule": "global-universal",
+      "selector": "*::before",
+      "count": 1
+    }
+  ]
+}

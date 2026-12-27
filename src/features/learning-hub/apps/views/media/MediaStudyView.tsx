@@ -47,6 +47,7 @@ import {
 import { cn } from '@/utils/cn';
 import { base64ToBlob, dstu, type DstuNode } from '@/dstu';
 import { useIsMobile } from '@/hooks/useBreakpoint';
+import { useReserveNotificationTop } from '@/hooks/useNotificationPlacement';
 import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -286,6 +287,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   const hasPreviewToolbarSlots = Boolean(usePreviewToolbarSlots());
   const tintDark = useMediaTintDarkTheme();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  useReserveNotificationTop(rootRef, isActive && sourceKind != null);
   const [shellMenuState, setShellMenuState] = useState<{
     saveCollapsed: boolean;
     canSave: boolean;

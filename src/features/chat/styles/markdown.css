@@ -768,7 +768,7 @@
   margin-bottom: calc((var(--chat-md-heading-bottom-gap) + 0.35rem) * 0.5);
 }
 
-.chat-v2 .markdown-content > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):has(+ .table-wrapper) + .table-wrapper {
+.chat-v2 .markdown-content > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) + .table-wrapper {
   margin-top: calc(var(--chat-md-table-gap) * 0.675);
 }
 
@@ -793,38 +793,46 @@
   overflow-y: hidden;
   padding-bottom: 6px;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+/* Non-auto standard properties override the WebKit thumb, including global hover styles. */
+@supports selector(::-webkit-scrollbar) {
+  .markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }
 
 /* Always-visible thin horizontal scrollbar thumb when wide tables or display KaTeX overflow,
    extending the canonical .scroll-area--native fallback so users never mistake overflow for hard clipping. */
-.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar,
-.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar {
+.markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native::-webkit-scrollbar {
   height: 8px;
 }
 
-.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-track,
-.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-track {
+.markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
-.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
+.markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
-.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover,
-.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover {
+.markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native::-webkit-scrollbar-thumb:hover {
   background-color: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
-.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active,
-.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active {
+.markdown-content :is(.table-scroll-area, .math-scroll-area).scroll-area--native::-webkit-scrollbar-thumb:active {
   background-color: var(--scrollbar-thumb-active);
   background-clip: padding-box;
 }
@@ -1680,8 +1688,6 @@
   -webkit-overflow-scrolling: touch;
   padding-top: 0.35em;
   padding-bottom: 0.45em;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 /* 行内长公式防撑破：限制最大宽度为容器 100% 并允许横向滚动，避免窄屏溢出视口；

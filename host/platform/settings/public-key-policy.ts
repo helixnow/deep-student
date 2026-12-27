@@ -5,8 +5,7 @@
  * Portable (zero Node imports) so both Desktop (`index.ts`) and Mobile (`mobile.ts`) share the exact
  * same allowlist + denylist policy.
  */
-import { CommandError } from '../../kernel/core.ts';
-import { AppError } from '../errors/api.ts';
+import { AppError, CommandError } from '../../kernel/error-model.ts';
 
 /**
  * Keys managed exclusively by dedicated SSOT IPC commands (`cloud_storage_*`, OAuth, internal secrets)

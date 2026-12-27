@@ -707,6 +707,7 @@
     }
   },
   "queue": {
+    "resume": "Resume queue",
     "inProgress": "Reply in progress",
     "waiting": "{{count}} queued",
     "viewPending": "View unsent ({{count}})",

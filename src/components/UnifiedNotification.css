@@ -405,7 +405,7 @@
   }
 
   /* Keep the player's back and background-play controls available after saving an excerpt. */
-  body:has([data-media-source-kind]:not([inert] *, [aria-hidden="true"] *)) .notification-container {
+  .notification-container[data-top-reserved] {
     --notif-bottom: max(calc(72px + var(--mobile-safe-area-bottom, 0px)), calc(12px + var(--notif-inset)));
 
     top: auto;

@@ -21,7 +21,7 @@ import { isMobilePlatform, isAndroid, isWebUiShell } from '../utils/platform';
 import { openLink } from '../utils/urlOpener';
 import { showGlobalNotification } from '../components/UnifiedNotification';
 import i18n from '@/i18n';
-import type { PluginUpdateImpact } from '../../host/kernel/core';
+import type { PluginUpdateImpact } from '../../host/kernel/plugin-manager-types';
 import { readShellPlatform } from '../ui-kernel/services/shell-platform';
 
 async function confirmPluginUpdateImpact(version: string): Promise<boolean> {

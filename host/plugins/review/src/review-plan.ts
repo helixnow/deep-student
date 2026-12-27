@@ -13,6 +13,7 @@ import {
 } from '../../vfs-repos/api.ts';
 import type { MasteryService } from '../api.ts';
 import { eventConcept } from '../repository/mastery.ts';
+import { withAvailableDueCounts } from '../repository/review-plan-stats.ts';
 import { utcNow } from './clock.ts';
 import { errorText } from './errors.ts';
 import { addLocalDays, localDateKey } from './local-date.ts';
@@ -654,14 +655,14 @@ export class ReviewPlanService {
   getReviewStats(examId: string | null): ReviewStats {
     return withContext(
       `Failed to get review stats for exam_id=${debugOption(examId)}`,
-      () => this.repos.reviewPlans.getStats(this.db, examId),
+      () => withAvailableDueCounts(this.db, this.repos.reviewPlans.getStats(this.db, examId)),
     );
   }
 
   refreshReviewStats(examId: string | null): ReviewStats {
     return withContext(
       `Failed to refresh review stats for exam_id=${debugOption(examId)}`,
-      () => this.repos.reviewPlans.refreshStats(this.db, examId),
+      () => withAvailableDueCounts(this.db, this.repos.reviewPlans.refreshStats(this.db, examId)),
     );
   }
 

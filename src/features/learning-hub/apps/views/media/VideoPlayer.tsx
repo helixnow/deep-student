@@ -7,7 +7,8 @@
  * 全屏、快捷键（J K L / 空格 / ← → / M / F）、缓冲指示、首帧未就绪防黑块闪烁、单击暂停 / 双击全屏。
  */
 
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import './VideoPlayer.css';
 import {
@@ -53,10 +54,21 @@ const DOUBLE_TAP_ZONE = 0.35;
 const SEEK_FLASH_MS = 650;
 
 const HIDE_CONTROLS_DELAY_MS = 2500;
+const supportsContainerQueries = globalThis.CSS?.supports?.('container-type: size');
 /** 低于该宽度（px）采用紧凑间距并隐藏低频循环按钮 */
 const COMPACT_PLAYER_WIDTH = 520;
 /** 仅低于该极窄宽度（px）才收起 ±10s 与静音/音量，兼顾 390px 触屏零溢出与 440–520px 默认分屏直接操作 */
 const ULTRA_NARROW_PLAYER_WIDTH = 420;
+
+function fallbackLayout(width: number, height: number, hasQualityMenu: boolean, scale = 1) {
+  // 放大字号时为按钮和菜单留位，缩小时仍保留触屏最小宽度。
+  const available = width / Math.max(1, scale) - (hasQualityMenu ? 80 : 0);
+  return {
+    controls: available < ULTRA_NARROW_PLAYER_WIDTH ? 'minimal' : available < COMPACT_PLAYER_WIDTH ? 'compact' : 'full',
+    spacing: width < 340 ? 'tight' : width < 400 ? 'narrow' : 'normal',
+    hideCenter: height > 0 && height < 180,
+  };
+}
 
 export interface VideoPlayerProps {
   src: string;
@@ -94,7 +106,7 @@ export interface VideoPlayerProps {
 
 /** 视频悬浮控制条上的图标按钮统一样式（白色系 overlay；触屏 ≥44px 触控目标） */
 const overlayButtonClass =
-  'h-8 w-8 text-white hover:bg-[var(--overlay-control-hover)] hover:text-white [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11';
+  'h-8 w-8 text-white hover:bg-[var(--overlay-control-hover)] hover:text-white [@media(pointer:coarse)]:!size-[var(--touch-target-size)]';
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   src,
@@ -581,33 +593,83 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const VolumeIcon = muted || volume === 0 ? SpeakerX : volume < 0.5 ? SpeakerLow : SpeakerHigh;
   const controlsVisible = showControls || controlsFocused || !isPlaying;
   const displayedCurrentTime = pendingSeek ?? currentTime;
+  const showInlineHint = Boolean(compatibilityHint) && !isFullscreen && !(captionsVisible && currentTime > 0);
+  const captionWithHint = showInlineHint && captionsVisible;
+  const showCenterPlay = !isPlaying && isReady && !isBuffering && !captionsVisible && !showInlineHint;
   const firstFrameVisible = isFirstFrameReady || isReady;
 
-  // 分屏自适应：440–520px 紧凑排版保留 ±10s 与静音/音量；仅 < 380px 极窄视口才收起次级按钮
-  const [containerWidth, setContainerWidth] = useState(0);
-  useEffect(() => {
+  // 支持容器查询时，旋转和分屏直接按本次布局排版。旧 WebView 才需要手动量取宽高。
+  const hasQualityMenu = Boolean(quality?.options.length);
+  const [layout, setLayout] = useState(() => fallbackLayout(0, 0, hasQualityMenu));
+  useLayoutEffect(() => {
+    if (supportsContainerQueries) return;
     const el = containerRef.current;
     if (!el) return;
-    if (el.clientWidth > 0) {
-      setContainerWidth(el.clientWidth);
-    }
+    const root = document.documentElement;
+    let box: DOMRectReadOnly = el.getBoundingClientRect();
+    const measure = () => fallbackLayout(
+      box.width,
+      box.height,
+      hasQualityMenu,
+      parseFloat(root.style.getPropertyValue('--font-size-scale')) || 1,
+    );
+    let current = measure();
+    setLayout(current);
     if (typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      if (!box.width) return;
+      const next = measure();
+      if (
+        next.controls === current.controls &&
+        next.spacing === current.spacing &&
+        next.hideCenter === current.hideCenter
+      ) return;
+      // 只在跨越断点时同步更新布局，避免旋转后先绘制上一档按钮。
+      current = next;
+      flushSync(() => setLayout(next));
+    };
     const ro = new ResizeObserver(([entry]) => {
-      const width = entry?.contentRect.width ?? 0;
-      if (width > 0) {
-        setContainerWidth(width);
-      }
+      if (!entry) return;
+      box = entry.contentRect;
+      update();
     });
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    // 单独调整应用字号时外框尺寸不变。避免观察布局更新会改变高度的控制条。
+    const fontObserver = new MutationObserver(update);
+    fontObserver.observe(root, { attributes: true, attributeFilter: ['style'] });
+    return () => {
+      ro.disconnect();
+      fontObserver.disconnect();
+    };
+  }, [hasQualityMenu]);
 
-  // 清晰度选项还需一枚带文字的按钮，先给它留位再决定是否收起次级控件。
-  const hasQualityMenu = Boolean(quality?.options.length);
-  const controlsWidth = containerWidth - (hasQualityMenu ? 80 : 0);
-  const isCompact = containerWidth > 0 && controlsWidth < COMPACT_PLAYER_WIDTH;
-  const isUltraNarrow = containerWidth > 0 && controlsWidth < ULTRA_NARROW_PLAYER_WIDTH;
-  const stackTimes = isCompact && (!isUltraNarrow || hasQualityMenu);
+  // 按字号和清晰度菜单占位展开次级按钮。时码独占进度条旁的空间，不挤占按钮行。
+  const isCompact = !supportsContainerQueries && layout.controls !== 'full';
+  const isUltraNarrow = !supportsContainerQueries && layout.controls === 'minimal';
+  const tightSpacing = !supportsContainerQueries && layout.spacing !== 'normal';
+  const secondaryControls = supportsContainerQueries && (hasQualityMenu
+    ? 'hidden @[33rem]/media-video:inline-flex'
+    : 'hidden @[26.25rem]/media-video:inline-flex');
+  const loopControl = supportsContainerQueries && (hasQualityMenu
+    ? 'hidden @[38rem]/media-video:inline-flex'
+    : 'hidden @[32.5rem]/media-video:inline-flex');
+
+  // 旧 WebView 仅在音量条打开时量取空位。静音键占 48px，滑杆最少 44px，两端各留 26px。
+  const volumeSpaceRef = useRef<HTMLDivElement>(null);
+  const [sideVolumeWidth, setSideVolumeWidth] = useState(0);
+  useLayoutEffect(() => {
+    const space = volumeSpaceRef.current;
+    if (supportsContainerQueries || !volumeOpen || !space) return;
+    const update = () => {
+      const width = space.clientWidth;
+      setSideVolumeWidth(width >= 144 ? width - 48 : 0);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(space);
+    return () => observer.disconnect();
+  }, [volumeOpen]);
 
   // 点击音量组外部时自动收起已展开的音量滑块
   const handleVolumeOutsidePointerDown = useCallback((event: Event) => {
@@ -667,9 +729,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // 画面字幕避让底部控制条：控制条可见时按其实际高度把 cue 底边放到它上方，
   // 隐藏时回落到画面底部附近（手机上控制条占画面比例远大于桌面，固定百分比必然重叠）
   const controlsBarRef = useRef<HTMLDivElement>(null);
+  const hintRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const video = mediaRef.current;
     const bar = controlsBarRef.current;
+    const hint = captionWithHint ? hintRef.current : null;
     if (!video || !bar) return;
     const tracks = video.textTracks;
     const boundTracks = new Set<TextTrack>();
@@ -678,14 +742,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (!videoRect.height) return;
       // 从进度条顶端算起（控制条上沿是透明渐变垫高区，不计入避让高度）
       const controlsTop = (bar.firstElementChild ?? bar).getBoundingClientRect().top;
-      const occupied = controlsVisible ? Math.max(0, videoRect.bottom - controlsTop) : 0;
-      const line = Math.max(50, Math.min(94, Math.floor(100 * (1 - occupied / videoRect.height)) - 2));
-      for (const track of boundTracks) {
+      // 百分比行号按字幕框可移动的高度计算，按 ::cue 字号为两行字幕留位。
+      const widthBasedSize = videoRect.width * 0.035;
+      const fontSize = Math.min(22, Math.max(12, hint ? Math.min(widthBasedSize, videoRect.height * 0.075) : widthBasedSize));
+      const travel = Math.max(1, videoRect.height - 2 * fontSize * 1.25);
+      // Leave space for native cue padding and the outline above the track.
+      const occupied = Math.max(0, videoRect.bottom - controlsTop) + 8;
+      // 首帧的兼容性提示可能换行。字幕按实际提示高度避让，避免互相遮挡。
+      const firstLine = hint ? Math.ceil(100 * (hint.offsetHeight + 3) / travel) : 2;
+      const line = controlsVisible ? Math.min(94, Math.max(firstLine, Math.floor(100 * (1 - occupied / travel)))) : 94;
+      for (const track of tracks ? Array.from(tracks) : []) {
+        if (!boundTracks.has(track)) continue;
         for (const cue of Array.from(track.cues ?? []) as VTTCue[]) {
           // Updating a cue can itself schedule another cuechange.
           if (cue.size !== 92) cue.size = 92;
+          if (cue.line !== line) {
+            cue.line = line;
+            // 部分内核会缓存暂停后重新开启的字幕框。仅在活动字幕换位时重置行定位，
+            // 不切换轨道模式，也不在下一次 cuechange 重复刷新。
+            if (video.paused && track.mode === 'showing' && track.activeCues?.[0] === cue && !cue.snapToLines) {
+              cue.snapToLines = true;
+            }
+          }
           if (cue.snapToLines) cue.snapToLines = false;
-          if (cue.line !== line) cue.line = line;
           if (cue.lineAlign !== 'end') cue.lineAlign = 'end';
         }
       }
@@ -712,13 +791,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(apply);
     ro?.observe(video);
     ro?.observe(bar);
+    if (hint) ro?.observe(hint);
     return () => {
       ro?.disconnect();
       tracks?.removeEventListener?.('addtrack', onAddTrack);
       tracks?.removeEventListener?.('removetrack', onRemoveTrack);
       for (const track of boundTracks) unbindTrack(track);
     };
-  }, [mediaRef, controlsVisible]);
+  }, [mediaRef, controlsVisible, captionWithHint]);
 
   return (
     <div
@@ -733,7 +813,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onMouseLeave={handleMouseLeave}
       className={cn(
         'group media-video-player relative flex h-full flex-col overflow-hidden bg-black outline-none',
-        'focus-visible:ring-2 focus-visible:ring-ring/40',
+        'focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-30',
+        'focus-visible:after:shadow-[inset_0_0_0_2px_black,inset_0_0_0_4px_white]',
         !controlsVisible && 'cursor-none',
       )}
     >
@@ -750,6 +831,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         data-first-frame-ready={firstFrameVisible ? 'true' : 'false'}
         className={cn(
           'media-study-video absolute inset-0 h-full w-full object-contain transition-opacity duration-150 motion-reduce:transition-none',
+          captionWithHint && '[&::cue]:!text-[clamp(12px,min(3.5cqw,7.5cqh),22px)]',
           firstFrameVisible ? 'opacity-100' : 'opacity-0',
         )}
         onLoadedData={() => setIsFirstFrameReady(true)}
@@ -798,11 +880,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* 顶部信息条：仅全屏或有兼容性告警时展示，避免内嵌播放时顶部黑渐变遮挡课件标题 */}
-      {(isFullscreen || Boolean(compatibilityHint)) && (
+      {/* 内嵌视频开始播放字幕后，给短横屏的字幕让出顶部空间。 */}
+      {(isFullscreen || showInlineHint) && (
         <div
+          ref={hintRef}
           className={cn(
-            'pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/60 to-transparent px-4 pb-8 pt-3',
+            'pointer-events-none absolute inset-x-0 top-0 z-10',
+            isFullscreen
+              ? 'bg-gradient-to-b from-black/80 via-black/70 via-[calc(100%-2rem)] to-transparent px-4 pb-8 pt-3'
+              : 'bg-black/75 px-2 py-0.5',
             'transition-opacity duration-150 motion-reduce:transition-none',
             controlsVisible ? 'opacity-100' : 'opacity-0',
           )}
@@ -811,7 +897,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <p className="truncate text-sm font-medium text-white/90">{fileName}</p>
           )}
           {compatibilityHint && (
-            <p className="mt-0.5 text-xs text-warning">{compatibilityHint}</p>
+            <p className={cn('text-xs text-amber-200', isFullscreen ? 'mt-0.5' : 'leading-tight')}>{compatibilityHint}</p>
           )}
         </div>
       )}
@@ -824,7 +910,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* 字幕课暂停后保留画面点按与底栏播放，不用中央图标盖住停下阅读的句子。 */}
-      {!isPlaying && isReady && !isBuffering && !(captionsVisible && currentTime > 0) && (
+      {showCenterPlay && (
         <button
           type="button"
           aria-label={t('learningHub:mediaPreview.play')}
@@ -833,9 +919,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             containerRef.current?.focus({ preventScroll: true });
             togglePlay();
           }}
-          className="media-video-center-play absolute inset-0 z-10 flex cursor-pointer items-center justify-center outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+          className={cn(
+            'media-video-center-play absolute inset-0 z-10 flex cursor-pointer items-center justify-center pb-[16px] outline-none',
+            '[&:focus-visible>span]:ring-2 [&:focus-visible>span]:ring-black [&:focus-visible>span]:ring-offset-2 [&:focus-visible>span]:ring-offset-white',
+          )}
+          style={supportsContainerQueries ? undefined : {
+            display: layout.hideCenter ? 'none' : undefined,
+            bottom: 'max(0px, calc(280px - 100%))',
+          }}
         >
-          <span data-wb-blur-surface className="ui-rise-in flex h-16 w-16 items-center justify-center rounded-full bg-white/15 backdrop-blur-sm transition-colors duration-150 hover:bg-white/25 motion-reduce:transition-none">
+          <span data-wb-blur-surface className="ui-rise-in flex size-[min(4rem,64px)] items-center justify-center rounded-full bg-black/60 ring-1 ring-inset ring-white/25 backdrop-blur-sm transition-colors duration-150 hover:bg-black/70 motion-reduce:transition-none">
             <Play size={28} weight="fill" className="ml-1 text-white" aria-hidden="true" />
           </span>
         </button>
@@ -850,28 +943,56 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           if (!event.currentTarget.contains(event.relatedTarget)) setControlsFocused(false);
         }}
         className={cn(
-          'absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/70 via-black/35 to-transparent pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-10',
-          isCompact ? 'px-2' : 'px-4',
+          'pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-b from-transparent via-black/65 from-[calc(2.5rem+12px)] via-[calc(2.5rem+24px)] to-black/85 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] pt-10',
+          tightSpacing && layout.spacing === 'tight' ? 'px-[max(4px,0.25rem)]' : isCompact ? 'px-2' : 'px-4',
+          '@max-[519px]/media-video:px-2 @max-[339px]/media-video:px-[max(4px,0.25rem)]',
           'transition-opacity duration-150 motion-reduce:transition-none',
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0',
+          // 渐变留白可能覆盖短横屏中央播放键，只有进度条和按钮行接收触控。
+          controlsVisible ? 'opacity-100 [&>*]:pointer-events-auto' : 'opacity-0',
         )}
       >
-        <MediaScrubber
-          currentTime={displayedCurrentTime}
-          duration={duration}
-          bufferedEnd={bufferedEnd}
-          disabled={!isReady}
-          appearance="overlay"
-          ariaLabel={t('learningHub:mediaPreview.progress')}
-          onSeek={seekManually}
-          markers={scrubberMarkers}
-          highlightRanges={scrubberHighlights}
-          // A second decoder can compete for range requests on large or unmeasured sources.
-          previewSrc={sourceSizeBytes && sourceSizeBytes > 0 && sourceSizeBytes <= LARGE_FILE_THRESHOLD ? src : undefined}
-          previewCrossOrigin={crossOrigin}
-        />
+        <div className={cn(
+          '[&_button:focus-visible]:z-20 [&_button:focus-visible]:ring-2 [&_:focus-visible]:ring-white [&_:focus-visible]:ring-offset-2 [&_:focus-visible]:ring-offset-black',
+          'flex min-w-0 flex-wrap items-center @max-[519px]/media-video:gap-x-0.5 @max-[399px]/media-video:gap-x-0',
+          '[@media(pointer:coarse)]:[&_button[aria-haspopup=menu]]:!min-w-[var(--touch-target-size)]',
+          '[@media(pointer:coarse)]:[&>button]:max-h-[var(--touch-target-size)]',
+          '@max-[399px]/media-video:[&_[data-media-quality]]:!px-1',
+          tightSpacing ? 'gap-x-0 [&_[data-media-quality]]:!px-1' : isCompact ? 'gap-x-0.5' : 'gap-x-1',
+        )}>
+          <MediaScrubber
+            className="min-w-0 flex-1"
+            currentTime={displayedCurrentTime}
+            duration={duration}
+            bufferedEnd={bufferedEnd}
+            disabled={!isReady}
+            appearance="overlay"
+            ariaLabel={t('learningHub:mediaPreview.progress')}
+            onSeek={seekManually}
+            markers={scrubberMarkers}
+            highlightRanges={scrubberHighlights}
+            // A second decoder can compete for range requests on large or unmeasured sources.
+            previewSrc={sourceSizeBytes && sourceSizeBytes > 0 && sourceSizeBytes <= LARGE_FILE_THRESHOLD ? src : undefined}
+            previewCrossOrigin={crossOrigin}
+          />
+          <span
+            className={cn(
+              'ml-1 shrink-0 whitespace-nowrap rounded bg-black/65 text-center font-mono tabular-nums text-white/90',
+              isCompact ? 'text-2xs' : 'text-xs @max-[519px]/media-video:text-2xs',
+              isCompact && 'flex flex-col',
+              supportsContainerQueries && 'flex min-w-[8ch] flex-col @[32.5rem]/media-video:block @[32.5rem]/media-video:min-w-[19ch]',
+            )}
+          >
+            {formatMediaTime(displayedCurrentTime)}
+            <span className="text-white/80">
+              <span className={cn(
+                isCompact && 'sr-only',
+                supportsContainerQueries && 'sr-only @[32.5rem]/media-video:not-sr-only',
+              )}> / </span>
+              {isReady ? formatMediaTime(duration) : '--:--'}
+            </span>
+          </span>
+          <div className="h-1 basis-full" aria-hidden="true" />
 
-        <div className={cn('mt-1.5 flex min-w-0 items-center', isCompact ? 'gap-0.5' : 'gap-1')}>
           <DsButton
             variant="ghost"
             size="sm"
@@ -905,7 +1026,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 aria-keyshortcuts="J"
                 onClick={() => triggerCumulativeSeek(-SKIP_SECONDS)}
                 disabled={!isReady}
-                className={cn(overlayButtonClass, 'shrink-0')}
+                className={cn(overlayButtonClass, 'shrink-0', secondaryControls)}
               >
                 <ArrowCounterClockwise size={16} aria-hidden="true" />
               </DsButton>
@@ -919,88 +1040,81 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 aria-keyshortcuts="L"
                 onClick={() => triggerCumulativeSeek(SKIP_SECONDS)}
                 disabled={!isReady}
-                className={cn(overlayButtonClass, 'shrink-0')}
+                className={cn(overlayButtonClass, 'shrink-0', secondaryControls)}
               >
                 <ArrowClockwise size={16} aria-hidden="true" />
               </DsButton>
             </>
           )}
 
-          <span
-            className={cn(
-              'shrink-0 whitespace-nowrap font-mono tabular-nums text-white/90',
-              stackTimes && 'flex flex-col text-center',
-              isCompact ? 'ml-1 text-2xs' : 'ml-1.5 text-xs',
-            )}
-          >
-            {formatMediaTime(displayedCurrentTime)}
-            <span className="text-white/70">
-              <span className={stackTimes ? 'sr-only' : undefined}> / </span>
-              {isReady ? formatMediaTime(duration) : '--:--'}
-            </span>
-          </span>
-
-          <div className="min-w-0 flex-1" />
-
-          {/* 音量：支持 hover、点击与键盘聚焦展开滑杆，默认分屏及触屏均可直接调节 */}
-          {!isUltraNarrow && (
-            <div
-              ref={volumeGroupRef}
-              onBlur={handleVolumeGroupBlur}
-              onPointerEnter={(event) => {
-                if (event.pointerType === 'mouse') setVolumeOpen(true);
-              }}
-              onPointerLeave={(event) => {
-                if (
-                  event.pointerType === 'mouse' &&
-                  !volumeGroupRef.current?.contains(document.activeElement)
-                ) {
-                  setVolumeOpen(false);
-                }
-              }}
-              data-volume-open={volumeOpen ? 'true' : 'false'}
-              className="relative flex shrink-0 items-center"
-            >
-              <DsButton
-                variant="ghost"
-                size="sm"
-                iconOnly
-                aria-label={
-                  muted
-                    ? t('learningHub:mediaPreview.unmute')
-                    : t('learningHub:mediaPreview.mute')
-                }
-                aria-expanded={volumeOpen}
-                title={
-                  muted
-                    ? t('learningHub:mediaPreview.unmute')
-                    : t('learningHub:mediaPreview.mute')
-                }
-                onPointerDown={handleVolumeButtonPointerDown}
-                onFocus={handleVolumeButtonFocus}
-                onClick={handleVolumeButtonClick}
-                className={overlayButtonClass}
-              >
-                <VolumeIcon size={16} aria-hidden="true" />
-              </DsButton>
+          {/* 按按钮行的剩余宽度放置音量条，优先与静音键并排。 */}
+          <div ref={volumeSpaceRef} className="@container/volume flex min-w-0 flex-1 justify-end">
+            {/* 音量：支持 hover、点击与键盘聚焦展开滑杆，默认分屏及触屏均可直接调节 */}
+            {!isUltraNarrow && (
               <div
-                data-testid="video-volume-slider-wrap"
-                className={cn(
-                  'absolute bottom-full left-1/2 z-10 -translate-x-1/2 rounded-lg bg-black/80 px-3 py-2',
-                  volumeOpen ? 'flex' : 'hidden',
-                )}
+                ref={volumeGroupRef}
+                onBlur={handleVolumeGroupBlur}
+                onPointerEnter={(event) => {
+                  if (event.pointerType === 'mouse') setVolumeOpen(true);
+                }}
+                onPointerLeave={(event) => {
+                  if (
+                    event.pointerType === 'mouse' &&
+                    !volumeGroupRef.current?.contains(document.activeElement)
+                  ) {
+                    setVolumeOpen(false);
+                  }
+                }}
+                data-volume-open={volumeOpen ? 'true' : 'false'}
+                className={cn('relative flex shrink-0 items-center', secondaryControls)}
               >
-                <Slider
-                  value={[muted ? 0 : volume]}
-                  max={1}
-                  step={0.05}
-                  onValueChange={handleVolumeSlider}
-                  aria-label={t('learningHub:mediaPreview.volume')}
-                  className="h-8 !w-24"
-                />
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  aria-label={
+                    muted
+                      ? t('learningHub:mediaPreview.unmute')
+                      : t('learningHub:mediaPreview.mute')
+                  }
+                  aria-expanded={volumeOpen}
+                  title={
+                    muted
+                      ? t('learningHub:mediaPreview.unmute')
+                      : t('learningHub:mediaPreview.mute')
+                  }
+                  onPointerDown={handleVolumeButtonPointerDown}
+                  onFocus={handleVolumeButtonFocus}
+                  onClick={handleVolumeButtonClick}
+                  className={overlayButtonClass}
+                >
+                  <VolumeIcon size={16} aria-hidden="true" />
+                </DsButton>
+                <div
+                  data-testid="video-volume-slider-wrap"
+                  style={sideVolumeWidth ? { maxWidth: sideVolumeWidth } : undefined}
+                  className={cn(
+                    'absolute z-10 items-center rounded-lg bg-black/80 px-3',
+                    // 触屏滑块两侧的透明命中区不能延伸到静音键。
+                    '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:px-[26px]',
+                    // 横屏有空间时沿按钮行展开，不挡住进度条和暂停阅读的字幕。
+                    sideVolumeWidth ? 'right-full' : 'bottom-full right-1/2 translate-x-1/2 py-2',
+                    '@[144px]/volume:bottom-auto @[144px]/volume:right-full @[144px]/volume:translate-x-0 @[144px]/volume:py-0 @[144px]/volume:max-w-[calc(100cqw-48px)]',
+                    volumeOpen ? 'flex' : 'hidden',
+                  )}
+                >
+                  <Slider
+                    value={[muted ? 0 : volume]}
+                    max={1}
+                    step={0.05}
+                    onValueChange={handleVolumeSlider}
+                    aria-label={t('learningHub:mediaPreview.volume')}
+                    className="h-8 min-w-0 !w-24 [@media(pointer:coarse)]:[&_[role=slider]]:size-[12px]"
+                  />
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {extraControls}
 
@@ -1029,7 +1143,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               aria-pressed={loop}
               title={t('learningHub:mediaPreview.loop')}
               onClick={toggleLoop}
-              className={cn(overlayButtonClass, loop && 'bg-[var(--overlay-control-hover)]')}
+              className={cn(overlayButtonClass, loopControl, loop && 'bg-[var(--overlay-control-hover)]')}
             >
               <Repeat size={16} aria-hidden="true" />
             </DsButton>

@@ -40,7 +40,7 @@ async function openTodosToday(workbench: boolean): Promise<void> {
       typeId: 'todo',
       instanceKey: '',
       action: 'showView',
-      payload: { view: 'today' },
+      payload: { view: 'today', fromTodayReview: true },
       fallbackLaunch: { typeId: 'todo', reason: 'api' },
     });
     return;

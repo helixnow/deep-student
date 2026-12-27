@@ -104,12 +104,12 @@
 }
 
 /* 根级块间距：8（原临时 class space-y-2） */
-.generative-ui-compact > * + * {
+.generative-ui-compact > div:not(:first-child) {
   margin-block-start: var(--generative-ui-space-2);
 }
 
 /* 标题与描述微间距：4 */
-.generative-ui-compact > :where(div:has(> h3)) > * + * {
+.generative-ui-compact > .generative-ui-heading > h3 + p {
   margin-block-start: var(--generative-ui-space-1);
 }
 

@@ -8,6 +8,7 @@
  */
 import { Blob as NodeBlob } from 'node:buffer';
 import JSZip from 'jszip';
+import katex from 'katex';
 import { describe, expect, it, vi } from 'vitest';
 
 // 让 i18n 文案确定可断言（合成根标题 / 空导图等）。
@@ -239,6 +240,310 @@ describe('importFromMarkdown (aligned with paste parser, B5)', () => {
       expect(fromFile.note).toBe(nodes[0].note);
     }
     expect(notes).toEqual([note, note, note]);
+  });
+
+  it('retains empty headings, tasks and note-only items across files and plain clipboard copies', async () => {
+    const note = '$$\nx + y\n$$';
+    const children: MindMapNode[] = [
+      { id: 'a', text: '', note, children: [{ id: 'a1', text: '子项', children: [] }] },
+      { id: 'b', text: '', completed: true, note, children: [] },
+      { id: 'c', text: '', completed: false, children: [] },
+      { id: 'd', text: '   ', note, children: [] },
+      { id: 'e', text: '[x]', children: [] },
+      { id: 'f', text: '末题', children: [] },
+    ];
+    const outline = (nodes: MindMapNode[]) => nodes.map(node =>
+      [node.text, node.completed, node.note, node.children.map(child => child.text)]);
+    let file = doc({ id: 'root', text: '', children });
+    let copied = children;
+    for (let round = 0; round < 2; round++) {
+      file = await importFromFile(makeFile([exportToMarkdown(file)], 'outline.md'));
+      copied = await readClipboardOutline({ 'text/plain': nodesToMarkdown(copied) });
+      expect(file.root.text).toBe('');
+      expect(outline(file.root.children)).toEqual(outline(children));
+      expect(outline(copied)).toEqual(outline(children));
+    }
+    const blank = await readClipboardOutline({ 'text/plain': '- ' });
+    expect(blank.map(node => node.text)).toEqual(['']);
+    expect(markdownListToNodes('- [x]\n- [ ]').map(node => node.text)).toEqual(['[x]', '[ ]']);
+  });
+
+  it.each(['+ [x] c &= d', '  - [X] c &= d', '+ [ ] c &= d', '1. 2 &= d'])(
+    'preserves aligned rows, escaped spaces and the next task around %s', async row => {
+      const note = ['$$', '\\begin{aligned}', 'u &= v \\\\  ', row + '\\ ', '\\end{aligned}', '$$'].join('\n');
+      const source = ['# 复习', '- 公式', ...note.split('\n').map(line => '  ' + line), '- [x] 下一题'].join('\r\n');
+      const expected = [{ text: '公式', note, children: [] }, { text: '下一题', completed: true }];
+      expect(buildMindmapFromNoteMarkdown(source, '复习')?.root.children).toMatchObject(expected);
+      let file = importFromMarkdown(source);
+      for (let round = 0; round < 2; round++) {
+        const copied = await readClipboardOutline({ 'text/plain': nodesToMarkdown(file.root.children) });
+        expect(copied).toMatchObject(expected);
+        file = await importFromFile(makeFile([exportToMarkdown(file)], 'outline.md'));
+        expect(file.root.children).toMatchObject(expected);
+      }
+    },
+  );
+
+  const begin = '\\begin{aligned}';
+  const end = '\\end{aligned}';
+
+  async function expectFormula(lines: string[]) {
+    const note = ['$$', ...lines, '$$'].join('\n');
+    const source = ['- 公式', ...note.split('\n').map(line => '  ' + line), '- [x] 下一题'].join('\r\n');
+    const expected = [{ text: '公式', note, children: [] }, { text: '下一题', completed: true }];
+    const nodes = importFromMarkdown(source).root.children;
+    expect(nodes).toMatchObject(expected);
+    expect(await readClipboardOutline({ 'text/plain': source })).toMatchObject(expected);
+    expect(markdownListToNodes(exportNodesToMarkdown(nodes))).toMatchObject(expected);
+    expect(await readClipboardOutline({ 'text/plain': nodesToMarkdown(nodes) })).toMatchObject(expected);
+  }
+
+  async function expectChild(start: string, item: string, extra: string, text: string, note: unknown) {
+    const lines = [
+      '- 草稿', '  $$', '  ' + begin, '  u &= ' + start, '  ' + item,
+      ...(extra ? extra.split('\n').map(line => '    ' + line) : []), '  $$', '  z', '  $$', '- 末项',
+    ];
+    const expected = [{ text: '草稿', children: [{ text, note, completed: true }] }, { text: '末项' }];
+    for (const separator of ['\n', '\r\n']) {
+      const source = lines.join(separator);
+      expect(importFromMarkdown(source).root.children).toMatchObject(expected);
+      expect(await readClipboardOutline({ 'text/plain': source })).toMatchObject(expected);
+      expect(buildMindmapFromNoteMarkdown(source, '复习')?.root.children).toMatchObject(expected);
+    }
+  }
+
+  it.each([
+    [begin, 'u &= \\begin{aligned}\np &= q\n\\end{aligned}', '+ [x] c &= d', end],
+    [begin, 'u &= \\begin{aligned}p &= q\\end{aligned}', '1. c &= d', '\\end{aligned}.'],
+    [begin, 'u &= \\begin {aligned}p &= q\\end{aligned}', '+ [ ] c &= d', '\\end {aligned}'],
+    [begin, 'u &= \\begin\n{aligned}p &= q\\end{aligned}', '+ [x] c &= d', end],
+    [begin, 'u &= v', '+ [x] c &= d', '\\end\n{aligned}'],
+    ['% a formula\n' + begin, 'u &= v', '+ [x] c &= d', end],
+    ['\\displaystyle ' + begin, 'u &= v', '+ [x] c &= d', end],
+    [begin, 'u &= v\n' + end + '\\quad ' + begin + '\na &= b', '+ [x] c &= d', end],
+    [begin, 'u &= \\text{press the ` key}', '+ [x] c &= d', end],
+    [begin, 'u &= v', '+ [x] c &= \\texttt{`}', end],
+    [begin, 'u &= \\verb|`|', '+ [x] c &= d', end],
+    [begin, 'u &= \\verb|\\end{aligned}|', '+ [x] c &= d', end],
+    [begin, 'u &= \\verb*!\\begin{aligned}!', '+ [x] c &= d', end],
+    [begin, 'u &= v', '+ [x] c &= d % `', end + ' \\text{`}'],
+    [begin, 'u &= v', '+ [x] c &= d \\verb|`|', end + ' \\text{`}'],
+    [begin, 'u &= v', '+ [x] c &= d \\text{\\`a}', end + ' \\text{`}'],
+    ['\\begin{aligned% name\n}', 'u &= v', '+ [x] c &= d', end],
+    [begin, 'u &= v', '+ [x] c &= d', '\\end{aligned% name\n}'],
+    [begin, 'u &= \\begin{ali% name\ngned}a &= b\n' + end, '+ [x] c &= d', end],
+    [begin, 'u &= \\frac{' + begin + 'v &= w' + end + '}{b}', '+ [x] c &= d', end],
+  ])('keeps task-shaped rows in alignment %s %s %s %s', async (start, inner, row, close) => {
+    await expectFormula([start, inner, '\\\\', row, close]);
+  });
+
+  it.each([
+    '\\begin{aligned}\na &= b\n\\end{aligned}',
+    '\\begin{aligned}a &= b\\end{aligned}',
+    '\\begin {aligned}a &= b\\end{aligned}',
+    '\\begin\n{aligned}\na &= b\n\\end{aligned}',
+    '\\begin % continued\n{aligned}a &= b\\end{aligned}',
+    '\\begin{aligned% name\n}a &= b\n\\end{aligned}',
+    '\\begin{ali% name\ngned}a &= b\\end{aligned}',
+    '% \\end{aligned}',
+    '\\\\end{aligned}',
+  ])('does not close an unfinished outer alignment with a child note containing %s', async inner => {
+    await expectChild('v \\\\', '- [x] 子题', inner, '子题', inner + '\n$$\nz\n$$');
+  });
+
+  it.each([
+    '\\frac{a}{\n+ [x] c}',
+    '\\text{press\n+ [x] ` key}',
+    '\\text{press\n+ [x] `x` key}',
+    '\\text{press\n+ [x] ` key or `` key}',
+    '\\text{press\n+ [x] ` key} % `',
+    '\\text{press\n+ [x] ` key} + \\verb|`|',
+    '\\text{press\n+ [x] ` key} + \\text{\\`a}',
+  ])(
+    'keeps a continued grouped formula in its note for %s', async expression => {
+      await expectFormula([begin, 'u &= ' + expression, end]);
+    },
+  );
+
+  const literal = '解释 `\\end{aligned}`';
+  const placeholder = '解释占位符 {`\\end{aligned}`}';
+  it('keeps a child inside an unfinished grouped formula when its example names the open environment', () => {
+    const source = ['- 草稿', '  $$', '  {' + begin, '  u &= v \\\\', '  - [x] ' + literal, '  }', '  $$', '  z', '  $$'];
+    expect(markdownListToNodes(source.join('\n'))[0].children).toMatchObject([
+      { text: '解释 ' + end, completed: true, note: '}\n$$\nz\n$$' },
+    ]);
+  });
+
+  it.each([
+    ['- [x]', 'v \\\\', literal, '解释 ' + end],
+    ['- [x]', 'v \\\\', 'Explain $\\verb|\\end{aligned}|$', 'Explain $\\verb|\\end{aligned}|$'],
+    ['- [x]', 'v \\\\', '解释 $\\verb!\\end{aligned}!$', '解释 $\\verb!\\end{aligned}!$'],
+    ['- [x]', '\\frac{a}{', literal, '解释 ' + end],
+    ['- [x]', '\\sqrt{', literal, '解释 ' + end],
+    ['- [x]', 'v \\\\', placeholder, '解释占位符 {' + end + '}'],
+    ['- [x]', '\\frac{a}{', '补上 `b}' + end + '`', '补上 b}' + end],
+    ['* [x]', '\\sqrt{', '补上 ``x}' + end + '``', '补上 `x}' + end + '`'],
+    ['1. [X]', '\\frac{a}{\\sqrt{', '补上 `x}}' + end + '`', '补上 x}}' + end],
+    ['1) [x]', '\\frac{a}{', '补上 `b}` 和 `' + end + '`', '补上 b} 和 ' + end],
+  ])('ignores a literal in a child title or note after %s %s in %s', async (marker, start, code, plain) => {
+    await expectChild(start, marker + ' ' + code, '', plain, '$$\nz\n$$');
+    await expectChild(start, marker + ' 子题', code, '子题', plain + '\n$$\nz\n$$');
+  });
+
+  it('matches equal-width code spans across child note lines', () => {
+    const source = [
+      '- 草稿', '  $$', '  ' + begin, '  u &= \\frac{a}{', '  - [x] 子题',
+      '    补上 ``b}`', '    ' + end + '``', '  $$', '  z', '  $$', '- 末项',
+    ].join('\n');
+    expect(markdownListToNodes(source)[0].children).toMatchObject([
+      { text: '子题', completed: true, note: expect.stringContaining(end) },
+    ]);
+  });
+
+  it.each([
+    ['- [x]', 'v \\\\', '`' + end + ' % end`'],
+    ['* [x]', '\\frac{a}{', '``b}' + end + '% end``'],
+    ['1. [x]', 'v \\\\', '`' + end + ' \\`'],
+    ['1) [X]', 'v \\\\', '`' + end + ' \\verb|`'],
+    ['- [x]', 'v \\\\', '\\` then `' + end + ' % end`'],
+    ['* [X]', 'v \\\\', '\\``' + end + '`'],
+    ['- [x]', 'v \\\\', '`example\n' + end + ' % end`'],
+  ])('keeps TeX syntax literal inside the code span %s %s %s', async (marker, start, code) => {
+    await expectChild(start, marker + ' Proof #1', 'Add ' + code, 'Proof #1', expect.stringContaining(end));
+  });
+
+  it.each([
+    ['- [x]', 'Proof #1', '`'],
+    ['* [x]', 'Proof #2', ' % end`'],
+    ['1. [X]', 'Proof #3', '`'],
+    ['1) [x]', 'Proof #4', ' % end`'],
+    ['- [x]', 'Proof \\` #5', '`'],
+    ['- [x]', 'Proof \\badcontrol', '`'],
+  ])('keeps a checked child when a percent sign precedes its multiline code span %s %s', async (marker, text, tail) => {
+    const extra = 'Add 100% `example\n' + end + tail;
+    await expectChild('v \\\\', marker + ' ' + text, extra, text, extra + '\n$$\nz\n$$');
+  });
+
+  it.each(['Proof', '证明', '\\#1', '\\verb|#1|', '\\def\\foo#1{#1}\\foo d'])(
+    'preserves a supported formula when code and math overlap in %s', async text => {
+      await expectFormula([begin, 'u &= v \\\\', '- [x] ' + text, '  Add 100% `example', '  ' + end + '`']);
+    },
+  );
+
+  it.each([
+    ['- [x]', 'Proof #1', 'Add ' + end],
+    ['- [x]', 'Proof #1: add ' + end, ''],
+    ['1. [X]', 'Proof #1', 'Add ' + end],
+    ['- [x]', 'Proof #1', 'Add <code>' + end + '</code>'],
+    ['- [x]', 'Proof #1', 'Add **' + end + '**'],
+    ['- [x]', 'Proof #1', '> ' + end],
+    ['- [x]', 'Proof #1', 'Add $' + end + '$'],
+    ['- [x]', 'Proof #1', 'Complete `u` with ' + end],
+    ['- [x]', '例题 #2 的推导还缺什么？', '在最后一行补上 ' + end + '。'],
+    ['* [X]', 'Complete exercise #12', 'Missing closing command: ' + end],
+    ['- [x]', 'Proof #1', 'Add `' + end],
+    ['- [x]', 'Check step #2', 'Put the following line at the end:\n  ' + end],
+    ['- [x]', 'Proof #1', 'Check 100% of the rows\nClose with ' + end],
+  ])('keeps a task when its title or note completes an invalid alignment %s %s %s', async (marker, text, extra) => {
+    await expectChild('v \\\\', marker + ' ' + text, extra, text, expect.stringContaining(extra ? end : '$$\nz\n$$'));
+  });
+
+  it('does not reuse validation across different macro parameters', () => {
+    const block = (n: number) => [
+      '- 公式', '  $$', '  ' + begin, '  u &= v \\\\', '  - [x] \\def\\foo#' + n + '{#' + n + '}\\foo d', '  ' + end, '  $$',
+    ].join('\n');
+    for (const order of [[1, 2], [2, 1]]) {
+      const nodes = markdownListToNodes(order.map(block).join('\n'));
+      expect(nodes.map(node => node.children[0]?.completed)).toEqual(order.map(n => n === 2 ? true : undefined));
+    }
+  });
+
+  const revision = (id: number) => 'Revision ' + String(id).padStart(4, '0') + ' at';
+  function conflictBody(index: number, valid: boolean, length: number) {
+    const lines = [
+      '  ' + begin, '  u &= v \\\\', '  - [x] Proof' + (valid ? '' : ' #1'),
+      '    ' + revision(index) + ' 100% `example', '    ' + end + '`',
+    ];
+    lines[3] += 'x'.repeat(length - lines.join('\n').length - 1);
+    return ['- 草稿' + index, '  $$', ...lines, '  $$', '  z', '  $$'].join('\n');
+  }
+
+  it.each([4095, 4096, 4097])('keeps tasks and formulas across the raw length threshold at %i', async length => {
+    for (const valid of [false, true]) {
+      const source = conflictBody(0, valid, length) + '\n- 末项';
+      const children = valid ? [] : [{ text: 'Proof #1', completed: true, note: expect.stringContaining(end) }];
+      const expected = [{ text: '草稿0', children }, { text: '末项' }];
+      expect(importFromMarkdown(source).root.children).toMatchObject(expected);
+      expect(await readClipboardOutline({ 'text/plain': source })).toMatchObject(expected);
+      expect(buildMindmapFromNoteMarkdown(source, '复习')?.root.children).toMatchObject(expected);
+    }
+  });
+
+  it.each([true, false])('keeps every item in either order in a large batch with valid math = %s', valid => {
+    const render = vi.spyOn(katex, 'renderToString');
+    try {
+      const ids = Array.from({ length: 4096 }, (_, i) => i);
+      for (let round = 0; round < 2; round++) {
+        const nodes = markdownListToNodes(ids.map(id => conflictBody(id, valid, 159)).join('\n'));
+        expect(nodes).toHaveLength(ids.length);
+        expect(nodes.every(({ text, note, children }, i) => text === '草稿' + ids[i] && (valid
+          ? !children.length && note?.includes(revision(ids[i]))
+          : children[0]?.completed && children[0].note?.startsWith(revision(ids[i]))))).toBe(true);
+        expect(render).toHaveBeenCalledTimes(round + 1);
+        expect(render.mock.calls[round][0]).toContain(revision(ids[0]) + ' 100%');
+        ids.reverse();
+      }
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  it('validates the entire formula unless it exceeds the available budget', () => {
+    const render = vi.spyOn(katex, 'renderToString');
+    try {
+      const formula = [begin, '+ [x] c &= d', end].join('\n');
+      const source = ['- 公式', '  $$', ...formula.split('\n').map(line => '  ' + line), '  $$'].join('\n');
+      expect(markdownListToNodes(source)[0].children).toEqual([]);
+      expect(render.mock.calls[0][0]).toBe(formula);
+      render.mockImplementationOnce(() => { throw new Error('Unavailable'); });
+      expect(markdownListToNodes(source)[0].children[0]?.completed).toBe(true);
+      for (const long of ['x'.repeat(16384), '\\frac{1}{2}'.repeat(512)]) {
+        expect(markdownListToNodes(source.replace('c &= d', long))[0].children[0]?.completed).toBe(true);
+      }
+      expect(render).toHaveBeenCalledTimes(2);
+      render.mockClear();
+      const items = Array.from({ length: 140 }, (_, i) => conflictBody(i, false, 4000).replace('Proof', '\\frac{a+1}{2}'));
+      const nodes = markdownListToNodes(items.join('\n'));
+      expect(nodes).toHaveLength(items.length);
+      expect(nodes.every(node => node.children[0]?.completed)).toBe(true);
+      expect(render.mock.calls.length).toBeLessThan(items.length);
+      const checked = render.mock.calls.reduce((sum, [body]) => sum + body.length, 0);
+      expect(checked).toBeGreaterThan(512 * 1024 - 4096);
+      expect(checked).toBeLessThanOrEqual(512 * 1024);
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  it.each([
+    ['1) \n2) [x] 已做', [{ text: '' }, { text: '已做', completed: true }]],
+    ['1. [x] 已做\n2. ', [{ text: '已做', completed: true }, { text: '' }]],
+    ['# 复习\n1. \n2. [x] 已做', [{ text: '' }, { text: '已做', completed: true }]],
+  ] as const)('pastes empty numbered items and tasks just like a file in %s', async (source, expected) => {
+    expect(importFromMarkdown(source).root.children).toMatchObject(expected);
+    const pasted = await readClipboardOutline({ 'text/plain': source });
+    expect(pasted).toMatchObject(source.startsWith('#') ? [{ text: '复习', children: expected }] : expected);
+  });
+
+  it('keeps a real task after an incomplete alignment and a literal list inside a quoted equation', () => {
+    const raw = ['- 草稿', '  $$', '  \\begin{aligned}', '  a &= b \\\\', '  - [x] 子题', '  $$', '  x', '  $$'];
+    expect(markdownListToNodes(raw.join('\n'))[0].children).toMatchObject([
+      { text: '子题', completed: true, note: '$$\nx\n$$' },
+    ]);
+    const note = ['$$', 'a \\\\', '+ [x] b', '$$'].join('\n');
+    const nodes = [{ id: 'a', text: '公式', note, children: [] }];
+    expect(markdownListToNodes(nodesToMarkdown(nodes))[0].note).toBe(note);
+    expect(markdownListToNodes(exportNodesToMarkdown(nodes))[0].note).toBe(note);
   });
 
   it('preserves matrix rows through repeated file and plain clipboard round trips', async () => {

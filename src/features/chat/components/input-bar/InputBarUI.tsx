@@ -15,6 +15,7 @@ import {
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsButton } from '@/components/ui/DsButton';
+import { recordComposerEdit } from '@/shared/chat/composerEdits';
 import { supportsDesktopControl } from '@/utils/platform';
 import { DesktopPanel } from './DesktopPanel';
 import type { InputBarUIProps } from './types';
@@ -50,13 +51,13 @@ import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { addChatEventListener, CHAT_EVENTS } from '@/events/chat';
-import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { watchComposerFocus } from '../../utils/watchComposerFocus';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
 import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
 import { useKeyboardInset, useIsKeyboardShown, isEditableElement } from '@/hooks/useKeyboardHeight';
 import { setComposerDockHeight } from '@/hooks/useComposerDockHeight';
-import { ComposerTextarea } from './ComposerTextarea';
+import { ComposerTextarea, type ComposerTextareaProps } from './ComposerTextarea';
 import { ComposerToolbar } from './ComposerToolbar';
 import { AttachmentPanelBody } from './AttachmentPanelBody';
 import { INPUT_BAR_CONFIG } from './inputBarConfig';
@@ -109,7 +110,9 @@ const COMPOSER_OVERLAY_OWNER_ID = 'input-bar-composer';
 const COMPOSER_OWNED_OVERLAY_SELECTOR = '[data-app-menu-id]';
 
 export interface InputBarUIExtendedProps extends InputBarUIProps {
+  compositionRef?: ComposerTextareaProps['compositionRef'];
   queueLength?: number;
+  onResumeQueue?: (isComposerReady: () => boolean) => Promise<void>;
   collapsedQueueControl?: React.ReactNode;
   allowSteer?: boolean;
   onSteerSend?: () => void | Promise<void>;
@@ -119,10 +122,12 @@ export interface InputBarUIExtendedProps extends InputBarUIProps {
 
 const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   inputValue,
+  compositionRef,
   canSend,
   queueEnabled = false,
   queueFull = false,
   queueLength = 0,
+  onResumeQueue,
   collapsedQueueControl,
   allowSteer = true,
   canSubmit,
@@ -291,6 +296,11 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     };
   }, [hasSessionDraft]);
 
+  const commitComposerEdit = useCallback((value: string) => {
+    recordComposerEdit(sessionId);
+    onInputChange(value);
+  }, [sessionId, onInputChange]);
+
   const attPipeline = useComposerAttachmentPipeline({
     t,
     sessionId,
@@ -298,7 +308,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     isReady,
     isMobile,
     inputValue,
-    onInputChange,
+    onInputChange: commitComposerEdit,
     setComposerCaretPos,
     textareaRef,
     dropZoneRef,
@@ -391,6 +401,20 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     effectiveCanSubmit,
   ]);
   const disabledSend = sendAvailability.disabled;
+  // Keep empty Enter disabled. Only a deliberate press on the primary button
+  // can resume a queue, including one that has no room for another submission.
+  const canResume = Boolean(onResumeQueue && queueEnabled && !showStop && canSend && effectiveCanSubmit &&
+    isComposerEmpty && !inputValue && !missingApiKey && !disabledReason && !isCompactingContext &&
+    !pendingContextRefs?.some(ref => !ref.isSticky) && !pdfPageRefs?.pages.length &&
+    !attPipeline.hasUploadingAttachments && !attPipeline.hasProcessingMedia && !blockingAttachmentInfo);
+  // Removing a paste pill can restore the same button while its old check is pending.
+  const resumeVersion = useRef(0);
+  React.useLayoutEffect(() => () => { resumeVersion.current += 1; }, [canResume]);
+  const resumeQueue = canResume && onResumeQueue ? () => {
+    const version = resumeVersion.current;
+    void onResumeQueue(() => resumeVersion.current === version && !!textareaRef.current?.isConnected &&
+      !textareaRef.current.value && !pastedPillsRef.current.length);
+  } : undefined;
   const sendBlockedReason = useMemo(
     () => resolveSendBlockedReason(t, sendAvailability.code, {
       externalReason: disabledReason,
@@ -565,7 +589,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     targetId: sessionId ? `chat-v2-input:${sessionId}` : 'chat-v2-input',
     textareaRef,
     inputValue,
-    onInputChange,
+    onInputChange: commitComposerEdit,
     afterInsert: slashAndSend.adjustTextareaHeight,
     disabled: isStreaming || !!disabledReason,
     t,
@@ -837,22 +861,15 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
       };
       const frame = requestAnimationFrame(retry);
       const timer = window.setTimeout(retry, 0);
-      const onFocus = (event: FocusEvent) => {
-        if (event.target !== shell) cancel();
-      };
       const cancel = () => {
         if (cancelPending !== cancel) return;
         cancelPending = undefined;
         cancelAnimationFrame(frame);
         window.clearTimeout(timer);
-        unregisterListeners();
+        stopWatching();
       };
-      const unregisterListeners = registerEventEntries([
-        { target: 'document', type: 'focusin', listener: onFocus as EventListener, options: true },
-        { target: 'document', type: 'pointerdown', listener: cancel, options: true },
-        { target: 'document', type: 'keydown', listener: cancel, options: true },
-      ]);
       cancelPending = cancel;
+      const stopWatching = watchComposerFocus(shell, cancel);
     });
     return () => {
       cancelPending?.();
@@ -1154,9 +1171,14 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                 activeParentCommand={slashAndSend.skillSlash.activeParentCommand}
                 suggestions={slashAndSend.skillSlash.suggestions}
                 selectedIndex={slashAndSend.skillSlash.selectedIndex}
-                onSelect={(index) => slashAndSend.applySkillSlashSelection(index, 'click')}
+                onSelect={(index) => {
+                  if (slashAndSend.applySkillSlashSelection(index, 'click')) recordComposerEdit(sessionId);
+                }}
                 onSelectedIndexChange={slashAndSend.skillSlash.setSelectedIndex}
-                onStepOutSubpicker={slashAndSend.handleStepOutSlashSubpicker}
+                onStepOutSubpicker={() => {
+                  if (slashAndSend.skillSlash.activeParentCommand) recordComposerEdit(sessionId);
+                  slashAndSend.handleStepOutSlashSubpicker();
+                }}
               />
             </React.Suspense>
           )}
@@ -1170,7 +1192,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                 query={modelMentionState.query}
                 onSelect={(model) => {
                   const result = modelMentionActions.selectSuggestion(model);
-                  onInputChange(result.value);
+                  commitComposerEdit(result.value);
                   setComposerCaretPos(result.caret);
                   const textarea = textareaRef.current;
                   if (textarea) {
@@ -1446,6 +1468,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           </div>
 
           <ComposerTextarea
+            compositionRef={compositionRef}
             sessionId={sessionId}
             textareaRef={textareaRef}
             ghostRef={ghostRef}
@@ -1473,7 +1496,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           />
         </div>
 
-        {disabledSend && sendBlockedInlineHint && (
+        {!resumeQueue && disabledSend && sendBlockedInlineHint && (
           <div
             data-testid="send-blocked-inline-hint"
             role="status"
@@ -1559,6 +1582,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           canAbort={canAbort}
           onStop={slashAndSend.handleStop}
           onSend={slashAndSend.handleSend}
+          onResumeQueue={resumeQueue}
           disabledSend={disabledSend}
           sendBlockedReason={sendBlockedReason}
         />

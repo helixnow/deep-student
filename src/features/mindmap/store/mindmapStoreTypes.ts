@@ -19,6 +19,7 @@ import type {
   MindMapViewType,
   ExcerptIntakeMode,
 } from '../types';
+import type { MarkdownOutline } from '../utils/pasteMarkdown';
 import type { SearchOptions } from '../utils/searchFilter';
 import type { ReciteReviewItem, ReciteSessionLog } from '../utils/reciteStats';
 import type { ExcerptDragPayload, SemanticAnchor } from '@/ui-kernel/contracts/interop';
@@ -585,11 +586,12 @@ export interface MindMapStoreState {
    * @param options.position 'child'（默认）贴为 targetId 的子节点；
    * 'sibling-after' 贴到 targetId 之后的同级位置（targetId 为根时回退为 child）。
    * @param options.currentText 同一事务内先把 targetId 标题更新为该值（未保存草稿）。
+   * @param options.trailingText 将选区后的文字随本次粘贴一起拆到独立节点。
    */
   pasteMarkdownChildren: (
     targetId: string,
-    markdown: string,
-    options?: { currentText?: string; position?: 'child' | 'sibling-after' },
+    markdown: string | MarkdownOutline,
+    options?: { currentText?: string; trailingText?: string; position?: 'child' | 'sibling-after' },
   ) => void;
 
   // 保存

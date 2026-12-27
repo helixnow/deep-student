@@ -11,6 +11,7 @@
  * 语音插入与聚焦控制等父级逻辑都依赖这些 refs。
  */
 
+import { recordComposerEdit } from '@/shared/chat/composerEdits';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isAndroid } from '@/utils/platform';
 import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
@@ -26,6 +27,7 @@ export interface ComposerTextareaProps {
   ghostRef: React.RefObject<HTMLDivElement | null>;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 
+  compositionRef?: React.MutableRefObject<{ submitted?: string } | null>;
   sessionId?: string;
   inputValue: string;
   /** 已解析的占位符（父级完成 i18n 回退） */
@@ -74,6 +76,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   textareaRef,
   ghostRef,
   viewportRef,
+  compositionRef,
   sessionId,
   inputValue,
   placeholder,
@@ -102,7 +105,8 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   // Keep keyboard focus on session switches, but never carry the old composition across.
   useLayoutEffect(() => {
     isComposingRef.current = false;
-  }, [sessionId]);
+    return () => { if (compositionRef) compositionRef.current = null; };
+  }, [sessionId, compositionRef]);
   // The browser can expose the IME candidate before firing input. Reapplying a
   // controlled value on focus or layout changes would erase that pending text.
   useLayoutEffect(() => {
@@ -239,21 +243,34 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
           aria-label={placeholder}
           defaultValue={initialDraft}
           onCompositionStart={() => {
+            if (compositionRef) compositionRef.current = {};
+            recordComposerEdit(sessionId);
             isComposingRef.current = true;
             clearCompositionEndGrace();
           }}
           onCompositionUpdate={() => {
+            if (compositionRef) compositionRef.current ??= {};
+            recordComposerEdit(sessionId);
             isComposingRef.current = true;
             clearCompositionEndGrace();
           }}
           onCompositionEnd={(e) => {
             isComposingRef.current = false;
-            const composedTarget = e.target as HTMLTextAreaElement;
+            const composedTarget = e.currentTarget;
+            // The send button can clear the draft before the IME finishes. Ignore
+            // only that unchanged candidate, keeping later input and new sessions.
+            const sent = compositionRef?.current?.submitted;
+            if (compositionRef) compositionRef.current = null;
+            const echo = sent !== undefined && sent === composedTarget.value;
+            const value = echo ? inputValue : composedTarget.value;
+            // Some IMEs commit without an input event. Sync React's value tracking so
+            // restoring the pre-composition text (including clearing) fires onChange.
+            composedTarget.value = value;
             // Safari/WebKit/Linux IME/CDP：确认 Enter 的 keydown 可能晚于 compositionend 到达，
             // 用 150ms 窗口拦截该确认 Enter，避免误触发送或插入多余换行
             compositionJustEndedRef.current = true;
             compositionEndedAtRef.current = getMonotonicNowMs();
-            lastComposedValueRef.current = composedTarget.value;
+            lastComposedValueRef.current = value;
             if (compositionEndTimerRef.current !== null) {
               clearTimeout(compositionEndTimerRef.current);
             }
@@ -261,12 +278,20 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
               clearCompositionEndGrace();
             }, IME_COMPOSITION_END_GRACE_MS);
             // 合成结束时用最终值同步 store，确保不丢字
-            onInputChange(composedTarget.value);
+            if (!echo) {
+              recordComposerEdit(sessionId);
+              onInputChange(value);
+            }
             onCaretPosChange(composedTarget.selectionStart);
+            modelMentionActions?.updateCursorPosition(composedTarget.selectionStart);
             adjustTextareaHeight();
             scrollCaretIntoView();
           }}
           onChange={(e) => {
+            if (compositionRef?.current?.submitted !== undefined && compositionRef.current.submitted !== e.target.value) {
+              compositionRef.current = {};
+            }
+            recordComposerEdit(sessionId);
             // compositionend 之后若用户产生了新的文本变更（与刚提交的候选词不同），立即解除宽限期
             if (
               !isComposingRef.current &&
@@ -344,6 +369,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
               if (e.key === 'Enter' || e.key === 'Tab') {
                 const trigger: SlashApplyTrigger = e.key === 'Tab' ? 'tab' : 'enter';
                 if (applySkillSlashSelection(undefined, trigger)) {
+                  recordComposerEdit(sessionId);
                   e.preventDefault();
                   return;
                 }
@@ -377,6 +403,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
                 const result = modelMentionActions.confirmSelection();
                 if (result) {
                   e.preventDefault();
+                  recordComposerEdit(sessionId);
                   onInputChange(result.value);
                   onCaretPosChange(result.caret);
                   // 光标精确回到 mention 起点（不再粗暴移到末尾）

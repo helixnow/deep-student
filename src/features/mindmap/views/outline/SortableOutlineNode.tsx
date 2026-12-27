@@ -39,6 +39,7 @@ import type { MindMapDescriptionPreview, MindMapKeymap } from '../../utils/mindm
 import { NodeRefList } from '../../components/shared/NodeRefCard';
 import { NodeSourcePills } from '../../components/shared/NodeSourcePills';
 import { BlankedText } from '../../components/shared/BlankedText';
+import { OutlineNote } from './OutlineNote';
 import { InlineLatex } from '../../components/shared/InlineLatex';
 import { containsLatex } from '../../utils/renderLatex';
 import { findNodeById } from '../../utils/node/find';
@@ -59,10 +60,7 @@ import {
   countDescendants,
   type OutlineSelectionRange,
 } from '../../utils/outlineCaret';
-import {
-  htmlOutlineToMarkdown,
-  looksLikeMarkdownList,
-} from '../../utils/pasteMarkdown';
+import { prepareMarkdownPaste } from '../../utils/pasteMarkdown';
 import {
   BASE_PADDING,
   LEVEL_INDENT,
@@ -455,7 +453,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   isEditingRef.current = isEditing;
   const isEditingNoteRef = useRef(isEditingNote);
   isEditingNoteRef.current = isEditingNote;
-  const skipNextBlurCommitRef = useRef(false);
+  const skipTitleCommitRef = useRef(false);
   /** 兄弟调序 DOM 移动期间锁住编辑态，防止浏览器在重排 DOM 时触发瞬态 blur 卸载编辑器 */
   const preserveEditingAcrossMoveRef = useRef(false);
   /** 统一 100ms 尾随 Enter + rAF IME 组合输入守卫（防 120Hz WebKit 选词回车误拆行） */
@@ -581,7 +579,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     const targetNodeId = node.id;
     const commit = (finish = false) => {
       const state = storeApi.getState();
-      if (isEditingRef.current && !skipNextBlurCommitRef.current) {
+      if (isEditingRef.current && !skipTitleCommitRef.current) {
         const raw = localTextRef.current ?? '';
         const committed = raw.trim() === '' ? '' : raw;
         const liveNode = findNodeById(state.document.root, targetNodeId);
@@ -598,6 +596,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       }
       if (finish) {
         // 撤销/重做后该行仍可能留在原位，不能让旧输入框在下次失焦时复写历史。
+        skipTitleCommitRef.current = true;
         isEditingRef.current = false;
         isEditingNoteRef.current = false;
         setIsEditing(false);
@@ -620,10 +619,9 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     if (!isFocused) {
       if (isEscaped) setIsEscaped(false);
       if (isEditing && !preserveEditingAcrossMoveRef.current) {
-        if (!skipNextBlurCommitRef.current) {
+        if (!skipTitleCommitRef.current) {
           commitText();
         }
-        skipNextBlurCommitRef.current = false;
         isEditingRef.current = false;
         setIsEditing(false);
       }
@@ -690,8 +688,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
 
   // 多选时退出标题/备注编辑，避免与批量快捷键冲突
   useEffect(() => {
-    if (multiSelectBlocksEdit && isEditing) {
-      commitText();
+    if (multiSelectBlocksEdit && isEditing && isEditingRef.current) {
+      if (!skipTitleCommitRef.current) commitText();
       isEditingRef.current = false;
       setIsEditing(false);
     }
@@ -871,7 +869,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       if (hasUncommittedText) {
         commitText(localText);
       }
-      skipNextBlurCommitRef.current = true;
+      skipTitleCommitRef.current = true;
       setIsEditing(false);
       const store = storeApi.getState();
       if (redoKey) {
@@ -984,7 +982,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       const leftText = effectiveText.slice(0, offset);
       localTextRef.current = leftText;
       setLocalText(leftText);
-      skipNextBlurCommitRef.current = true;
+      skipTitleCommitRef.current = true;
       setIsEditing(false);
 
       if (offset === 0) {
@@ -1043,7 +1041,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       if (!isRoot && e.key === 'Backspace' && start === 0 && end === 0) {
         e.preventDefault();
         clearOutlineGoalColumn();
-        skipNextBlurCommitRef.current = true;
+        skipTitleCommitRef.current = true;
         setIsEditing(false);
         const result = mergeWithPrevious(
           node.id,
@@ -1225,7 +1223,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       clearOutlineGoalColumn();
       setLocalText(node.text || '');
       localTextRef.current = node.text || '';
-      skipNextBlurCommitRef.current = true;
+      skipTitleCommitRef.current = true;
       setIsEscaped(true);
       setIsEditing(false);
       inputRef.current?.blur();
@@ -1292,58 +1290,43 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     imeGuard,
   ]);
 
-  /**
-   * 粘贴语义（E01 C0.2）
-   */
-  const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const plainText = e.clipboardData.getData('text/plain');
-    const htmlText = e.clipboardData.getData('text/html');
-    const structuredText = looksLikeMarkdownList(plainText)
-      ? plainText
-      : htmlOutlineToMarkdown(htmlText);
-
+  const pasteVersion = useRef(0);
+  const handlePaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const version = ++pasteVersion.current;
     const target = e.currentTarget;
-    const start = target.selectionStart ?? localText.length;
-    const end = target.selectionEnd ?? start;
-    const left = localText.slice(0, start);
-    const right = localText.slice(end);
-
-    let forestMarkdown = structuredText;
-    let currentTextOverride: string | null = null;
-    if (!structuredText) {
-      const lines = plainText.replace(/\r\n?/g, '\n').split('\n');
-      const nonEmpty = lines.filter((l) => l.trim().length > 0);
-      if (nonEmpty.length <= 1) return;
-      currentTextOverride = left + nonEmpty[0];
-      forestMarkdown = nonEmpty
-        .slice(1)
-        .map((l) => l.trim())
-        .join('\n');
-    }
-    if (!forestMarkdown) return;
-
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const original = storeApi.getState().document;
+    const isCurrent = () => pasteVersion.current === version && inputRef.current === target &&
+      globalThis.document.activeElement === target && storeApi.getState().document === original &&
+      target.value === localText && target.selectionStart === start && target.selectionEnd === end;
+    const result = prepareMarkdownPaste(e.clipboardData.getData('text/plain'), {
+      html: e.clipboardData.getData('text/html'), isCurrent,
+    });
+    if (!result) return;
     e.preventDefault();
-    clearOutlineGoalColumn();
-    skipNextBlurCommitRef.current = true;
-    setIsEditing(false);
+    const prepared = result instanceof Promise ? await result : result;
+    if (!prepared || (result instanceof Promise && !isCurrent())) return;
 
-    if (right.length > 0) {
-      const leftPart = currentTextOverride ?? left;
-      const baseText = leftPart + right;
-      localTextRef.current = leftPart;
-      setLocalText(leftPart);
-      splitNode(node.id, leftPart.length, baseText);
-      pasteMarkdownChildren(node.id, forestMarkdown, { position: 'sibling-after' });
-    } else {
-      const committed = currentTextOverride ?? left;
-      localTextRef.current = committed;
-      setLocalText(committed);
-      pasteMarkdownChildren(node.id, forestMarkdown, {
+    const committed = localText.slice(0, start) + prepared.firstLine;
+    // 切换选中行时浏览器可同步触发失焦，旧草稿不能覆盖已插入的题头。
+    skipTitleCommitRef.current = true;
+    try {
+      pasteMarkdownChildren(node.id, prepared.markdown, {
         position: 'sibling-after',
         currentText: committed,
+        trailingText: localText.slice(end),
       });
+    } finally {
+      // 拒绝粘贴时仍须允许原草稿失焦保存。
+      if (storeApi.getState().document === original) skipTitleCommitRef.current = false;
     }
-  }, [localText, node.id, pasteMarkdownChildren, splitNode, clearOutlineGoalColumn]);
+    if (storeApi.getState().document === original) return;
+    clearOutlineGoalColumn();
+    setIsEditing(false);
+    localTextRef.current = committed;
+    setLocalText(committed);
+  }, [localText, node.id, pasteMarkdownChildren, clearOutlineGoalColumn, storeApi]);
 
   const returnToTitle = () => {
     if (inputRef.current) inputRef.current.focus();
@@ -1376,6 +1359,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   };
 
   const handleEditorChangeText = useCallback((next: string) => {
+    skipTitleCommitRef.current = false;
     localTextRef.current = next;
     setLocalText(next);
     // 桌面阅读时也会聚焦标题。只有真正输入后才需要拦住外部刷新。
@@ -1385,7 +1369,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
 
   const handleEditorFocus = useCallback(() => {
     // 撤销、拆分等卸载旧输入框时可能不会派发 blur，跳过提交仅对旧编辑会话有效。
-    skipNextBlurCommitRef.current = false;
+    skipTitleCommitRef.current = false;
     isEditingRef.current = true;
     setIsEditing(true);
   }, []);
@@ -1398,11 +1382,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     if (imeGuard.isComposingKeyEvent({})) imeGuard.onCompositionEnd();
     isEditingRef.current = false;
     setIsEditing(false);
-    if (skipNextBlurCommitRef.current) {
-      skipNextBlurCommitRef.current = false;
-      return;
-    }
-    commitText();
+    if (!skipTitleCommitRef.current) commitText();
   }, [commitText, imeGuard]);
 
   const indentLevel = isRoot ? 0 : level;
@@ -1863,7 +1843,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             title={descriptionPreview === 'first-line' ? node.note : undefined}
           >
             {containsLatex(node.note) || !showTextHighlight ? (
-              <InlineLatex text={node.note} />
+              <OutlineNote text={node.note} firstLine={descriptionPreview === 'first-line'} />
             ) : (
               <SearchHighlightedText text={node.note} query={searchQuery} enabled />
             )}

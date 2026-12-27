@@ -7,7 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
-import { type BackendEvent, clearBridgeState, clearEventContext } from '../../core/middleware/eventBridge';
+import { type BackendEvent, clearBridgeState, clearEventContext, isEventProcessed } from '../../core/middleware/eventBridge';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import type { LoadMessagesPageResponseType, TauriAdapterHost } from './adapterHost';
 import { STREAM_COMPLETE_SETTLE_DELAY_MS } from './streamLifecycle';
@@ -100,12 +100,21 @@ export function handleVariantRetryEvent(host: TauriAdapterHost, event: BackendEv
   const state = host.getCurrentState();
   const lock = state.messageOperationLock;
   if (event.sessionId && event.sessionId !== host.sessionId) return true;
-  if (lock?.operation === 'retry' && !lock.expectedFollowingIds && lock.messageId === state.currentStreamingMessageId) {
+  if (lock?.operation === 'retry' && !lock.expectedFollowingIds) {
     if (event.messageId && event.messageId !== lock.messageId) return true;
     if (streamGeneration !== undefined) {
       const previous = host.lastStreamGenerationByMessageId.get(lock.messageId);
       if (previous !== undefined && streamGeneration < previous) return true;
-      if (event.type === 'variant_start') host.lastStreamGenerationByMessageId.set(lock.messageId, streamGeneration);
+      const start = event.type === 'variant_start' && lock.messageId === state.currentStreamingMessageId;
+      const end = event.type === 'variant_end' && event.phase === 'end' && event.status;
+      if ((start || end) && event.sequenceId !== undefined && lock.acceptVariantEvent) {
+        if (isEventProcessed(host.sessionId, event.sequenceId)) return true;
+        const accepted = lock.acceptVariantEvent(variantId, streamGeneration);
+        // A peer start advances the session counter but cannot admit this retry.
+        if (start || accepted) host.lastStreamGenerationByMessageId.set(lock.messageId, streamGeneration);
+        return !accepted;
+      }
+      if (start) host.lastStreamGenerationByMessageId.set(lock.messageId, streamGeneration);
     }
     return false;
   }
@@ -168,10 +177,27 @@ function variantRetryRequest(host: TauriAdapterHost, messageId: string, ids: str
       || !ids.every(id => state.streamingVariantIds.has(id))))) {
       throw { code: 'CANCELLED' };
     }
-    // The host's sequence counter is session-wide. Discard the old queues,
-    // but keep processed ids so a late replay cannot replace a retried answer.
-    clearBridgeState(sessionId);
-    clearEventContext(sessionId);
+  }
+
+  begin();
+  // The host's sequence counter is session-wide. Discard the old queues,
+  // but keep processed ids so a late replay cannot replace a retried answer.
+  clearBridgeState(sessionId);
+  clearEventContext(sessionId);
+
+  function dispatch() {
+    begin();
+    // A buffered terminal can be replayed before its sequence has been
+    // processed. All siblings of this dispatch share one newer generation.
+    let admitted: number | undefined;
+    lock?.dispatchVariantRetry?.(generation => {
+      if (!current()) return false;
+      if (admitted !== undefined) return generation === admitted;
+      const previous = host.lastStreamGenerationByMessageId.get(messageId);
+      if (previous !== undefined && generation <= previous) return false;
+      admitted = generation;
+      return true;
+    });
   }
 
   // The retry IPC returns no selected id. The transaction preserves a peer's
@@ -199,7 +225,7 @@ function variantRetryRequest(host: TauriAdapterHost, messageId: string, ids: str
       console.warn(LOG_PREFIX, 'Cannot verify saved variants:', getErrorMessage(readError));
     }
   }
-  return { begin, current, readResult };
+  return { dispatch, current, readResult };
 }
 
 /**
@@ -237,7 +263,7 @@ export async function executeRetryVariant(
       }
     }
 
-    retry.begin();
+    retry.dispatch();
     await invoke('chat_v2_retry_variant', {
       sessionId: host.sessionId,
       messageId,
@@ -286,7 +312,7 @@ export async function executeRetryAllVariants(
     );
     await host.applyRuntimeModelSelection(options);
 
-    retry.begin();
+    retry.dispatch();
     await invoke('chat_v2_retry_variants', {
       sessionId: host.sessionId,
       messageId,

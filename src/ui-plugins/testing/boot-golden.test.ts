@@ -1,7 +1,7 @@
 // @vitest-environment node
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { observeBoot, type BootCase } from './boot-entry-harness';
 import { UiKernel, BUILTIN_SLOTS } from '../../ui-kernel/kernel';
 import { installOfficialUiPlugins } from '../official/install';
@@ -22,13 +22,31 @@ export const bootCases: Record<string, BootCase> = {
   assistant: { entry: 'main', search: '?window=quick-assistant' },
 };
 
+function registeredChatApps(kernel: UiKernel) {
+  return ['chat', 'chat-session'].filter((id) => kernel.registries.workbenchApps.get(id)?.typeId === id);
+}
+
 describe('actual boot entry behavior before/after UI kernel wiring', () => {
   for (const [name, input] of Object.entries(bootCases)) {
-    it(name, async () => {
+    it(name, async ({ onTestFinished }) => {
+      if (input.nativeMobile) {
+        vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+        onTestFinished(() => { vi.unstubAllGlobals(); });
+      }
       const kernels: UiKernel[] = [];
       const providers: UiKernel[] = [];
       const file = path.resolve(`src/ui-plugins/testing/__golden__/boot/${name}.json`);
-      const actual = await observeBoot(input, (kernel) => kernels.push(kernel), (kernel) => providers.push(kernel));
+      let chatAppsAtRender: string[] | undefined;
+      const actual = await observeBoot(input, (kernel) => {
+        kernels.push(kernel);
+        onTestFinished(async () => {
+          await kernel.dispose();
+          expect(registeredChatApps(kernel)).toEqual([]);
+        });
+      }, (kernel) => {
+        providers.push(kernel);
+        chatAppsAtRender = registeredChatApps(kernel);
+      });
       // Only the full application provides the lazy image viewer. Preserve both
       // children and their order, and keep the viewer module out of the boot trace.
       const expected = JSON.parse(fs.readFileSync(file, 'utf8'), (_key, node) => {
@@ -50,7 +68,12 @@ describe('actual boot entry behavior before/after UI kernel wiring', () => {
       expect(kernels).toHaveLength(expectedKernel ? 1 : 0);
       expect(providers).toEqual(kernels);
       if (expectedKernel) {
+        if (input.nativeMobile) expect(kernels[0].platform.kind).toBe('mobile');
+        const desktop = kernels[0].platform.kind === 'desktop' && import.meta.env.VITE_DS_PLATFORM !== 'mobile';
+        expect(kernels[0].errors.list('dstu.ui.workbench')).toEqual([]);
+        expect(chatAppsAtRender).toEqual(desktop ? ['chat', 'chat-session'] : []);
         const reference = new UiKernel(memoryRegistryAdapters());
+        onTestFinished(() => reference.dispose());
         await installOfficialUiPlugins(reference);
         expect(kernels[0].list()).toEqual(reference.list());
         for (const { name } of BUILTIN_SLOTS) {
@@ -58,8 +81,6 @@ describe('actual boot entry behavior before/after UI kernel wiring', () => {
           expect(metadata(kernels[0])).toEqual(metadata(reference));
           expect(metadata(kernels[0]).every((entry) => entry.origin === 'builtin')).toBe(true);
         }
-        await reference.dispose();
-        await kernels[0].dispose();
       }
     });
   }

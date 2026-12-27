@@ -473,16 +473,12 @@
   cursor: pointer;
 }
 
-/* Checked task items: muted ink + strikethrough */
+/* The editor marks checked items and their ancestors. Native lists use the checkbox state. */
 :where(.crepe-editor-wrapper) .task-list-item:has(input[type='checkbox']:checked),
-:where(.crepe-editor-wrapper) .milkdown-list-item-block li:has(.label.checked) .children {
-  color: hsl(var(--muted-foreground));
-  text-decoration: line-through;
-}
-
-:where(.crepe-editor-wrapper) .task-list-item:has(input[type='checkbox']:checked) > *,
-:where(.crepe-editor-wrapper) .milkdown-list-item-block li:has(.label.checked) .children > *,
-:where(.crepe-editor-wrapper) .milkdown-list-item-block li:has(.label.checked) .children :is(p, span) {
+:where(.crepe-editor-wrapper) .task-list-item > input[type='checkbox']:checked ~ :is(p, span, div, label),
+.crepe-editor-wrapper .milkdown-list-item-block[data-has-checked='true'] li .children,
+.crepe-editor-wrapper .milkdown-list-item-block[data-has-checked='true'] li .children > *,
+.crepe-editor-wrapper .milkdown-list-item-block[data-has-checked='true'] li .children :is(p, span) {
   color: hsl(var(--muted-foreground));
   text-decoration: line-through;
 }

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { lazy } from 'react';
 import { ImagePreviewContext } from '../../dstu/editors/imagePreviewContext';
+import { appRegistry } from '../../features/workbench/core/appRegistry';
 import type { UiKernel } from '../../ui-kernel/kernel';
 import { createHostUiKernel } from '../../ui-kernel/bootstrap';
 import * as appKernel from '../../ui-kernel/app-kernel';
@@ -29,6 +30,7 @@ export interface BootCase {
 
 export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel) => void, onProvider?: (kernel: UiKernel) => void) {
   const trace: unknown[][] = [];
+  let kernelBoot: Promise<UiKernel> | undefined;
   const pendingTimers: (() => void)[] = [];
   const storage = new Map<string, string>();
   type Listener = (...args: unknown[]) => unknown;
@@ -154,7 +156,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
   }).outputText;
   const requireModule = (id: string) => {
     if (id === './app/createAppUiKernel') {
-      // Execute the real production assembly with inert registry/IPC boundaries.
+      // Use the workbench registry that receives built-in app contributions during boot.
       const exports: any = {};
       const bootstrap = ts.transpileModule(fs.readFileSync(path.resolve('src/app/createAppUiKernel.ts'), 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -170,14 +172,16 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
           eventRegistry: { register: () => () => {} },
           modeRegistry: { register: () => () => {} },
         },
-        '../features/workbench/core/appRegistry': { appRegistry: { get: () => undefined } },
+        '../features/workbench/core/appRegistry': { appRegistry },
         './pluginWorkshop': {},
         '../features/plugin-manager/production': {},
       };
       vm.runInNewContext(bootstrap, { exports, require: (key: string) => dependencies[key] ?? {} });
       return { createAppUiKernel: async () => {
         if (input.timing) trace.push(['kernel.start']);
-        const kernel = await exports.createAppUiKernel();
+        const loading: Promise<UiKernel> = exports.createAppUiKernel();
+        kernelBoot = loading;
+        const kernel = await loading;
         onKernel?.(kernel);
         return kernel;
       } };
@@ -212,6 +216,10 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
   });
   vm.runInContext(compiled, context, { filename: entry });
   await input.timing?.advance();
-  for (let i = 0; i < 12; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 12; i++) {
+    // Cold feature imports can outlive the event-loop turns used to drain the entry.
+    if (kernelBoot) await kernelBoot;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   return JSON.parse(JSON.stringify({ trace, demo: Boolean(window.__DS_DEMO_SHELL__) }));
 }

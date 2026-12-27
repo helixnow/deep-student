@@ -11,7 +11,7 @@ import type { BlankRange, MindMapNode, NodeId } from '../../types';
 import { createNode } from './create';
 import { findNodeWithParent } from './find';
 import { insertNode } from './move';
-import { mergeRanges, remapRangesAfterTextEdit, validateRanges } from './blankRanges';
+import { mergeRanges, remapRangesAfterTextEdit, splitBlankRanges, validateRanges } from './blankRanges';
 
 /** 与 store 一致：把「以已提交文本为基」的挖空区间重映射到草稿文本 */
 function resolveDraftBlankRanges(node: MindMapNode, draftText: string): BlankRange[] {
@@ -23,26 +23,6 @@ function resolveDraftBlankRanges(node: MindMapNode, draftText: string): BlankRan
 
 function shiftBlankRanges(ranges: BlankRange[], delta: number): BlankRange[] {
   return ranges.map((range) => ({ start: range.start + delta, end: range.end + delta }));
-}
-
-/** 按拆分点把区间切分到左右两半（跨界区间被切成两段） */
-function splitBlankRanges(
-  ranges: BlankRange[],
-  offset: number,
-): { left: BlankRange[]; right: BlankRange[] } {
-  const left: BlankRange[] = [];
-  const right: BlankRange[] = [];
-  for (const range of ranges) {
-    if (range.end <= offset) {
-      left.push({ ...range });
-    } else if (range.start >= offset) {
-      right.push({ start: range.start - offset, end: range.end - offset });
-    } else {
-      if (range.start < offset) left.push({ start: range.start, end: offset });
-      right.push({ start: 0, end: range.end - offset });
-    }
-  }
-  return { left, right };
 }
 
 export interface SplitNodeResult {

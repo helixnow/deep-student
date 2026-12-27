@@ -60,6 +60,50 @@ let activeBridge: AgentMeshHostBridge | null = null;
 let snapshotReader: ReturnType<typeof createSnapshotReader> | undefined;
 let optimisticThreadSeq = 0;
 
+type ReplyIdentity = Pick<MeshThreadState, 'chatSessionId' | 'userMessageId' | 'assistantMessageId'>;
+const localReplies = new Map<string, ReplyIdentity>();
+
+// Older hosts may omit either message ID. Every identity they do provide
+// must agree before a snapshot can update the current reply.
+export function matchesThreadReply(owner: ReplyIdentity, update: Partial<ReplyIdentity>) {
+  return (!update.chatSessionId || update.chatSessionId === owner.chatSessionId)
+    && (!update.userMessageId || !owner.userMessageId || update.userMessageId === owner.userMessageId)
+    && (!update.assistantMessageId || !owner.assistantMessageId || update.assistantMessageId === owner.assistantMessageId);
+}
+
+function projectThreadUpdate(thread: MeshThreadState | null): MeshThreadState | undefined {
+  if (!thread) return;
+  const owner = localReplies.get(thread.threadId);
+  if (owner && !matchesThreadReply(owner, thread)) return;
+  const previous = useAgentMeshStore.getState().threads[thread.threadId];
+  // Once the local turn ends, a new host turn may supply just one ID.
+  // Don't carry the previous turn's other ID or native flag into it.
+  const prior = previous && matchesThreadReply(owner ?? thread, previous) ? previous : undefined;
+  return {
+    ...thread,
+    assistantMessageId: owner?.assistantMessageId ?? thread.assistantMessageId ?? prior?.assistantMessageId,
+    userMessageId: owner?.userMessageId ?? thread.userMessageId ?? prior?.userMessageId,
+    nativeTimelineAttached: thread.nativeTimelineAttached ?? prior?.nativeTimelineAttached,
+    prompt: thread.prompt ?? prior?.prompt,
+  };
+}
+
+function projectSessionThreads(chatSessionId: string, rows: unknown[]) {
+  const threads = new Map<string, MeshThreadState>();
+  for (const row of rows) {
+    const thread = projectThreadUpdate(normalizeHostThreadState(row));
+    if (thread?.chatSessionId === chatSessionId) threads.set(thread.threadId, thread);
+  }
+  // A full snapshot may predate a local start. Preserve only live replies
+  // missing from the list, so an empty list still removes retired rows.
+  const current = useAgentMeshStore.getState().threads;
+  for (const [id, owner] of localReplies) {
+    if (owner.chatSessionId !== chatSessionId || threads.has(id)) continue;
+    if (current[id] && matchesThreadReply(owner, current[id])) threads.set(id, current[id]);
+  }
+  return Array.from(threads.values());
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -271,6 +315,9 @@ function normalizeHostThreadState(raw: unknown): MeshThreadState | null {
     revertedAt: typeof rawRevertedAt === 'number' ? rawRevertedAt : undefined,
     humanControlled: Boolean(rec.humanControlled),
     timelineMode,
+    ...(typeof rec.userMessageId === 'string' && rec.userMessageId && { userMessageId: rec.userMessageId }),
+    ...(typeof rec.assistantMessageId === 'string' && rec.assistantMessageId && { assistantMessageId: rec.assistantMessageId }),
+    ...(typeof rec.nativeTimelineAttached === 'boolean' && { nativeTimelineAttached: rec.nativeTimelineAttached }),
     errorMessage: typeof rec.errorMessage === 'string' ? rec.errorMessage : undefined,
     createdAt: toEpochMs(rec.createdAt, now),
     updatedAt: toEpochMs(rec.updatedAt, now),
@@ -489,11 +536,7 @@ function normalizeHostSessionSnapshot(
       rec.workspaceBinding !== undefined
         ? normalizeHostBinding(rec.workspaceBinding, chatSessionId)
         : undefined,
-    threads: Array.isArray(rec.threads)
-      ? rec.threads
-          .map(normalizeHostThreadState)
-          .filter((t): t is MeshThreadState => t?.chatSessionId === chatSessionId)
-      : undefined,
+    threads: Array.isArray(rec.threads) ? projectSessionThreads(chatSessionId, rec.threads) : undefined,
     peerExchanges: Array.isArray(rec.peerExchanges)
       ? rec.peerExchanges
           .map(normalizeHostPeerExchange)
@@ -682,39 +725,36 @@ export async function setWorkspaceBinding(
   }
 }
 
-export async function startTurn(input: StartExternalTurnRequest): Promise<MeshThreadState | null> {
+export async function startTurn(input: StartExternalTurnRequest, turn?: AbortSignal): Promise<MeshThreadState | null> {
   if (!activeBridge?.startTurn) {
     return null;
   }
   const response = await activeBridge.startTurn(input);
-  if (!response) {
-    optimisticThreadSeq += 1;
-    const fallbackId = `ext-thread-${Date.now()}-${optimisticThreadSeq}`;
-    const created = buildDefaultThreadRecord(fallbackId, input);
-    useAgentMeshStore.getState().upsertThread(created);
-    return created;
+  if (turn?.aborted) return null;
+  const threadId = response?.threadId ?? `ext-thread-${Date.now()}-${++optimisticThreadSeq}`;
+  const raw = response && 'chatSessionId' in response && 'status' in response
+    ? response
+    : response && 'thread' in response ? response.thread : undefined;
+  // A successful start can carry the preceding turn's cached snapshot.
+  // Accept the new binding without relabelling that old text or terminal state.
+  const snapshot = raw && (!raw.threadId || raw.threadId === threadId) && matchesThreadReply(input, raw)
+    ? normalizeHostThreadState(raw) ?? raw
+    : undefined;
+  const started = buildDefaultThreadRecord(threadId, input, snapshot);
+  if (response && raw !== response && 'nativeTimelineAttached' in response &&
+      typeof response.nativeTimelineAttached === 'boolean') {
+    started.nativeTimelineAttached = response.nativeTimelineAttached;
   }
-  if ('chatSessionId' in response && 'status' in response) {
-    const normalizedPartial = normalizeHostThreadState(response) ?? response;
-    const full = buildDefaultThreadRecord(response.threadId, input, normalizedPartial);
-    useAgentMeshStore.getState().upsertThread(full);
-    return full;
+  if (turn && (started.assistantMessageId || started.userMessageId)) {
+    const { chatSessionId, userMessageId, assistantMessageId } = started;
+    const owner = { chatSessionId, userMessageId, assistantMessageId };
+    localReplies.set(threadId, owner);
+    turn.addEventListener('abort', () => {
+      if (localReplies.get(threadId) === owner) localReplies.delete(threadId);
+    }, { once: true });
   }
-  const rawThread = 'thread' in response ? response.thread : undefined;
-  const nativeTimelineAttached =
-    typeof response === 'object' &&
-    response !== null &&
-    'nativeTimelineAttached' in response
-      ? Boolean((response as { nativeTimelineAttached?: boolean }).nativeTimelineAttached)
-      : undefined;
-  const normalizedPartial =
-    (rawThread ? normalizeHostThreadState(rawThread) : null) ?? rawThread;
-  const normalized = buildDefaultThreadRecord(response.threadId, input, {
-    ...normalizedPartial,
-    ...(nativeTimelineAttached !== undefined ? { nativeTimelineAttached } : {}),
-  });
-  useAgentMeshStore.getState().upsertThread(normalized);
-  return normalized;
+  useAgentMeshStore.getState().upsertThread(started);
+  return started;
 }
 
 export async function steerTurn(input: SteerExternalTurnRequest): Promise<boolean> {
@@ -979,14 +1019,8 @@ export function applyAgentMeshBackendEvent(event: AgentMeshBackendEvent): void {
     case 'thread_updated':
     case 'thread_upserted':
     case 'turn_started': {
-      const existing = store.threads[event.thread?.threadId];
-      const normalized = normalizeHostThreadState(event.thread) ?? event.thread;
-      if (normalized) {
-        store.upsertThread({
-          ...normalized,
-          prompt: normalized.prompt ?? existing?.prompt,
-        });
-      }
+      const normalized = projectThreadUpdate(normalizeHostThreadState(event.thread) ?? event.thread);
+      if (normalized) store.upsertThread(normalized);
       break;
     }
     case 'thread_delta': {

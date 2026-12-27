@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_EVENTS, addAppEventListener, dispatchAppEvent } from '@/events';
+import { useTodoStore } from '@/features/todo/stores/useTodoStore';
 import { takePendingTodoToday, usePendingTodoToday } from '@/events/todoNavigation';
 
 const { launch, isEnabled, activateDetailed, openDueNotesReview, flashcards } = vi.hoisted(() => ({
@@ -95,14 +96,20 @@ describe('openTodayReviewTarget', () => {
     expect(navigations).toEqual([]);
   });
 
-  it('activates the Todo Today smart view on the study desktop', async () => {
+  it('requests the complete Today queue without changing filters if delivery fails', async () => {
+    const before = useTodoStore.getState();
+    activateDetailed.mockResolvedValueOnce({ delivered: false, result: { handled: false } });
     isEnabled.mockReturnValue(true);
     openTodayReviewTarget('todos');
+    expect(useTodoStore.getState()).toBe(before);
     await flush();
+    expect(useTodoStore.getState()).toBe(before);
+    expect(usePendingTodoToday.getState()).toBeNull();
+    expect(launch).not.toHaveBeenCalled();
     expect(activateDetailed).toHaveBeenCalledWith(expect.objectContaining({
       typeId: 'todo',
       action: 'showView',
-      payload: { view: 'today' },
+      payload: { view: 'today', fromTodayReview: true },
       fallbackLaunch: expect.objectContaining({ typeId: 'todo' }),
     }));
     expect(navigations).toEqual([]);

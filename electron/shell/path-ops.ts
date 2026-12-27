@@ -3,7 +3,7 @@
  * （`normalize_path` / `normalize_path_no_absolute` / `join` / `normalize` / `dirname` / `extname` /
  * `basename` / `is_absolute` / `resolve`）与 Rust `std::path::Path` 的组件语义。
  */
-import type { ShellPlatform } from './tauri-config.ts';
+export type ShellPlatform = 'darwin' | 'win32' | 'linux';
 
 type Component =
   | { kind: 'prefix'; text: string }

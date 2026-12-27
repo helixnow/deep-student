@@ -15,7 +15,7 @@ import { sameMessageIds } from '../message/messageItemUtils';
 import { useShallow } from 'zustand/react/shallow';
 import { invoke } from '@tauri-apps/api/core';
 import * as InputBarUIModule from './InputBarUI';
-import { useInputBarV2 } from './useInputBarV2';
+import { useInputBarV2, watchSubmission } from './useInputBarV2';
 
 const getGlobalSessionDraftLru = () =>
   'globalSessionDraftLru' in InputBarUIModule
@@ -74,7 +74,6 @@ import {
   probeAgents,
   resolveAgentDisplayName,
   resolveCliAvailableModels,
-  selectActiveExternalThreadForSession,
   selectSelectedCliForSession,
   selectSelectedCliModelForSession,
   useAgentMeshStore,
@@ -87,7 +86,7 @@ import { useRecentChatModels } from '../../hooks/useRecentChatModels';
 import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
 import type { StudyScopeChipProps } from './StudyScopeChip';
-import { resolveComposerRoute } from './resolveComposerRoute';
+import { resolveComposerRoute, selectComposerThread } from './resolveComposerRoute';
 import { usePdfPageRefs } from './usePdfPageRefs';
 import { useBrowserInputBridge } from './useBrowserInputBridge';
 import { useBrowserTabsAttachment } from './useBrowserTabsAttachment';
@@ -1024,7 +1023,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       sessionId ? meshState.sessionThreadOrder[sessionId] : undefined,
     );
     const activeExternalThread = useAgentMeshStore((meshState) =>
-      selectActiveExternalThreadForSession(meshState, sessionId),
+      selectComposerThread(store, meshState),
     );
     const selectedCliAgentId = useAgentMeshStore((meshState) =>
       selectSelectedCliForSession(meshState, sessionId),
@@ -1360,6 +1359,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     // 从 Store 订阅状态和 Actions
     const {
       // 状态
+      compositionRef,
       canSend,
       canSubmit,
       queueLength,
@@ -1370,6 +1370,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       // Actions
       setInputValue,
       sendMessage,
+      resumeQueue,
       steerMessage,
       abortStream,
       addAttachment,
@@ -2159,20 +2160,29 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     ]);
 
     // 普通提交和打断共用同一份发送前快照。技能激活期间仍允许编辑、清空和切换会话。
+    const pendingActivation = useRef<ReturnType<typeof watchSubmission> | null>(null);
+    React.useLayoutEffect(() => () => {
+      pendingActivation.current?.cancel();
+      pendingActivation.current = null;
+    }, [store]);
     const submitWithSkillPrefix = useCallback(async (submit: () => Promise<void>) => {
       const draft = store.getState();
       const parsed = parseLeadingSkillCommands(draft.inputValue);
       if (parsed.skillIds.length > 0) {
-        const signal = draft.getSendSignal?.();
-        for (const skillId of parsed.skillIds) {
-          if (activeSkillIds.includes(skillId)) continue;
-          const activated = await activateSkill(skillId);
-          const current = store.getState();
-          if (
-            !activated || signal?.aborted || prevSessionIdRef.current !== draft.sessionId ||
-            current.sessionId !== draft.sessionId || current.inputValue !== draft.inputValue ||
-            current.attachments !== draft.attachments || current.pendingContextRefs !== draft.pendingContextRefs
-          ) return;
+        if (pendingActivation.current?.isCurrent()) return;
+        pendingActivation.current?.cancel();
+        const request = watchSubmission(store);
+        pendingActivation.current = request;
+        try {
+          if (!request.isCurrent()) return;
+          for (const skillId of parsed.skillIds) {
+            if (activeSkillIds.includes(skillId)) continue;
+            const activated = await activateSkill(skillId);
+            if (!activated || !request.isCurrent()) return;
+          }
+        } finally {
+          request.cancel();
+          if (pendingActivation.current === request) pendingActivation.current = null;
         }
         // 纯激活命令只清除已处理的前缀。
         draft.setInputValue(parsed.rest);
@@ -2376,8 +2386,10 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         attachments={attachments}
         panelStates={panelStates}
         // 回调
+        compositionRef={compositionRef}
         onInputChange={setInputValue}
         onSend={sendMessageWithSkillCommands}
+        onResumeQueue={selectedAgents.length || selectedModels.length ? undefined : resumeQueue}
         onSteerSend={steerMessageWithSkillCommands}
         onAbort={abortStream}
         onAddAttachment={addAttachment}

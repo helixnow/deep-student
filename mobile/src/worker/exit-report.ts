@@ -6,17 +6,9 @@
  */
 import type { HostTransport } from '../../../host/kernel/serve.ts';
 import { webMessagePortTransport } from '../../../host/kernel/transports.ts';
+import type { WorkerExitReport } from '../worker-exit.ts';
 
-export interface WorkerExitReport {
-  kind: 'dstu-worker-exit';
-  code: number;
-}
-
-export function isWorkerExitReport(data: unknown): data is WorkerExitReport {
-  return typeof data === 'object' && data !== null
-    && (data as { kind?: unknown }).kind === 'dstu-worker-exit'
-    && typeof (data as { code?: unknown }).code === 'number';
-}
+export { isWorkerExitReport, type WorkerExitReport } from '../worker-exit.ts';
 
 /**
  * kernel 结束会话的两条路径都是 `transport.close()` 后紧接 `exit(code)`（host/kernel/serve.ts）；

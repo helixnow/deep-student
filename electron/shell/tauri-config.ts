@@ -7,9 +7,10 @@
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ShellPlatform } from './path-ops.ts';
 import { decodeWindowConfig } from './window-config.ts';
 
-export type ShellPlatform = 'darwin' | 'win32' | 'linux';
+export type { ShellPlatform } from './path-ops.ts';
 
 /** Tauri `WindowConfig` 中本外壳会读取的字段（camelCase），由 `decodeWindowConfig` 校验并归一化后产生。 */
 export interface TauriWindowConfig {

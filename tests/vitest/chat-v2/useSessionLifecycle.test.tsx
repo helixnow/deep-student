@@ -1,4 +1,5 @@
 import React from 'react';
+import { addChatEventListener, CHAT_EVENTS } from '@/events/chat';
 import { act, render, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSessionLifecycle, type UseSessionLifecycleDeps } from '@/features/chat/pages/useSessionLifecycle';
@@ -159,8 +160,7 @@ describe('useSessionLifecycle hidden draft creation', () => {
         initialProps: 'initial',
       });
       const observed: unknown[] = [];
-      const listen = (event: Event) => observed.push((event as CustomEvent).detail);
-      window.addEventListener('CHAT_V2_FOCUS_INPUT', listen);
+      const stopListening = addChatEventListener(CHAT_EVENTS.FOCUS_INPUT, event => observed.push(event.detail));
       const frame = vi.spyOn(window, 'requestAnimationFrame');
       const timer = vi.spyOn(window, 'setTimeout');
       const cancel = vi.spyOn(window, 'cancelAnimationFrame');
@@ -202,7 +202,7 @@ describe('useSessionLifecycle hidden draft creation', () => {
       } finally {
         hook.unmount();
         button.remove();
-        window.removeEventListener('CHAT_V2_FOCUS_INPUT', listen);
+        stopListening();
         frame.mockRestore();
         timer.mockRestore();
         cancel.mockRestore();

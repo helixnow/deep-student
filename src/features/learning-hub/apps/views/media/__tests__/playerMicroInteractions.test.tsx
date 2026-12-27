@@ -282,13 +282,19 @@ describe('playerMicroInteractions controllers & component integration', () => {
 
     it('keeps the play control reachable without masking paused captions', () => {
       const props = { src: 'blob:lecture.mp4', fileName: 'lecture.mp4', onError: vi.fn() };
-      const { container, rerender } = render(<VideoPlayer {...props} captionsVisible />);
+      const { container, rerender } = render(<VideoPlayer {...props} />);
       const video = container.querySelector('video')!;
       Object.defineProperty(video, 'duration', { configurable: true, value: 40 });
       fireEvent.loadedMetadata(video);
       fireEvent.loadedData(video);
-      const center = () => container.querySelector('button.absolute.inset-0');
+      const center = () => container.querySelector('.media-video-center-play');
       expect(center()).not.toBeNull();
+      rerender(<VideoPlayer {...props} captionsVisible />);
+      expect(center()).toBeNull();
+      const play = container.querySelector('button[aria-keyshortcuts="K"]')!;
+      expect(play).toBeEnabled();
+      fireEvent.click(play);
+      expect(video.play).toHaveBeenCalledTimes(1);
       video.currentTime = 16;
       fireEvent.timeUpdate(video);
       expect(center()).toBeNull();
@@ -531,7 +537,8 @@ describe('keyboard and pointer playback controls', () => {
       list.dispatchEvent(Object.assign(new Event(type), { track }));
     };
     const nextCue = () => track.dispatchEvent(new Event('cuechange'));
-    return { video, unmount, measure, cue, writes, change, nextCue };
+    const detach = () => tracks.delete(track);
+    return { video, unmount, measure, cue, writes, change, nextCue, detach };
   }
 
   it('keeps one caption positioner when an asynchronous track outlives repeated control fades', async () => {
@@ -572,6 +579,19 @@ describe('keyboard and pointer playback controls', () => {
     expect(measure).not.toHaveBeenCalled();
   });
 
+  it('skips a detached track while its removetrack event is pending', () => {
+    const { change, detach, measure, writes, nextCue } = renderWithTracks();
+    change('addtrack');
+    detach();
+    measure.mockReturnValue(new DOMRect(0, -300, 640, 360));
+    writes.mockClear();
+    nextCue();
+    expect(writes).not.toHaveBeenCalled();
+    change('removetrack');
+    change('addtrack');
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
   it('repairs other cue settings without rewriting a stable line', () => {
     const { cue, change, writes, nextCue } = renderWithTracks();
     change('addtrack');
@@ -595,11 +615,13 @@ describe('keyboard and pointer playback controls', () => {
     fireEvent.keyDown(slider, { key: 'ArrowLeft' });
     act(() => vi.advanceTimersByTime(3000));
     expect(slider).toHaveFocus();
-    expect.soft(slider.parentElement).not.toHaveClass('opacity-0');
+    const controls = slider.closest('.opacity-100, .opacity-0');
+    expect(controls).toHaveClass('opacity-100');
+    expect(slider.closest('.opacity-0')).toBeNull();
     expect(slider).toHaveAttribute('aria-valuetext', '1:30:00 / 2:00:00');
     act(() => slider.blur());
     act(() => vi.advanceTimersByTime(3000));
-    expect(slider.parentElement).toHaveClass('opacity-0');
+    expect(controls).toHaveClass('opacity-0');
   });
 
   it('ignores secondary clicks, a second finger and motion after losing capture', () => {

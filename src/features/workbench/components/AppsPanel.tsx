@@ -9,7 +9,7 @@
  *
  * 开合状态见 appsPanelStore（openAppsPanel / closeAppsPanel）。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChatCenteredText,
@@ -385,6 +385,13 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   // A vanished selection must not make Enter launch an unrelated app or file.
   const activeIndex = selectedId === null ? 0 : items.findIndex((item) => item.id === selectedId);
   const loading = dstuState.loading || chatState.loading || Boolean(invalidated);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const desktop = dialogRef.current?.closest('[data-wb-desktop]');
+    desktop?.setAttribute('data-wb-launcher-active', '');
+    return () => desktop?.removeAttribute('data-wb-launcher-active');
+  }, [open]);
+
   // 开合：退场动画 + 重置搜索
   useEffect(() => {
     if (open) {

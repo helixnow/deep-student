@@ -529,6 +529,8 @@ export interface ChatStore {
     messageId: string;
     operation: 'retry' | 'edit' | 'delete' | 'resend';
     expectedFollowingIds?: string[];
+    dispatchVariantRetry?(ownsGeneration: (generation: number) => boolean): void;
+    acceptVariantEvent?(variantId: string, generation: number): boolean;
   } | null;
 
   // ========== 🆕 工具审批请求（❌ 不持久化，文档 29 P1-3） ==========
@@ -679,12 +681,20 @@ export interface ChatStore {
   /** 将队列项标记为「已引导」，出队后传播到 user message 的 `_meta.steered` */
   markSteered(id: string): void;
 
-  /** 自动出队下一项（满足 canDequeue 时执行） */
-  maybeDequeue(): Promise<void>;
+  /** Stop 暂停后续出队，引导等主动打断仍走 abortStream。 */
+  stopAndPauseQueue(interruptExternal?: () => Promise<boolean>): Promise<void>;
+  /** 仅返回当前允许由空输入框显式续发的队首。 */
+  getResumableQueueHead(): QueuedMessage | undefined;
+  /** 传入原队首对象时显式续发，过期的操作不会发送替换项。 */
+  maybeDequeue(resumeHead?: QueuedMessage): Promise<void>;
 
   /** A cancelled close reuses the store but must not revive a pending send. */
   setSessionClosing(closing: boolean): void;
   getSendSignal(): AbortSignal;
+  /** Ends with this turn, including when a retry will reuse its message ID. */
+  getTurnSignal(): AbortSignal;
+  /** Changes only on confirmed Stop. A normal finish still permits a pending draft submission. */
+  getQueueStopGeneration(): number;
 
   /**
    * 🔧 P0 定时器竞态修复（内部清理接口）：

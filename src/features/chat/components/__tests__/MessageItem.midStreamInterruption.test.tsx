@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { MessageItem } from '../MessageItem';
 import { createChatStore } from '../../core/store/createChatStore';
 import type { Block } from '../../core/types/block';
@@ -121,6 +122,28 @@ describe('MessageItem mid-stream interruption banner and in-place continue', () 
     await waitFor(() => {
       expect(continueCallback).toHaveBeenCalledWith('msg_cut', undefined);
     });
+  });
+
+  it.each([true, false])('reports a rejected continuation only while it is current (stopped: %s)', async stopped => {
+    const store = createChatStore('sess_continue');
+    const state = store.getState();
+    await state.sendMessageWithIds('question', [], 'question', 'answer');
+    state.createBlockWithId('answer', 'content', 'partial');
+    state.updateBlock('partial', { content: 'Partial answer', status: 'running' });
+    state.completeStream('error', 'Interrupted');
+    let reject!: (error: Error) => void;
+    const pending = new Promise<void>((_, fail) => { reject = fail; });
+    state.setContinueMessageCallback(() => pending);
+    render(<MessageItem store={store} messageId="answer" isLatest />);
+    fireEvent.click(screen.getByTestId('chat-continue-generation'));
+    expect(store.getState().continuation?.phase).toBe('requested');
+    if (stopped) {
+      await act(async () => { await state.stopAndPauseQueue(); });
+      expect(store.getState().lastStreamOutcome).toBe('cancelled');
+    }
+    await act(async () => { reject(new Error('Continuation failed')); });
+    expect(showGlobalNotification).toHaveBeenCalledTimes(stopped ? 0 : 1);
+    if (!stopped) expect(showGlobalNotification).toHaveBeenCalledWith('error', 'Continuation failed', expect.any(String));
   });
 
   it('shows one reconnect status while an empty block receives its first text', () => {

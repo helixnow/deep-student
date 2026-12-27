@@ -960,11 +960,10 @@
   min-height: 0;
 }
 
+/* 保留虚拟列表的完整高度，避免列布局把滚动范围压缩到已挂载的几行。 */
 .ds-thumbnails-content-viewport {
   padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
 }
 
 .ds-thumbnail-item {
@@ -1406,14 +1405,10 @@
 }
 
 @container (width >= 541px) {
-  .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
+  .ds-pdf__jump-pill:has(~ .ds-pdf__main > .ds-pdf__sidebar--open) {
     left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
     max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
   }
-}
-
-.ds-pdf__search-bar ~ .ds-pdf__jump-pill {
-  top: calc(var(--ds-pdf-toolbar-h) + var(--ds-pdf-search-h) + 8px);
 }
 
 .ds-pdf-viewer.chrome-hidden .ds-pdf__jump-pill {
@@ -2629,7 +2624,6 @@
 
 .ds-pdf__mobile-panel .ds-thumbnails-content-viewport {
   padding: 12px 16px calc(12px + var(--ds-pdf-safe-bottom));
-  display: block;
 }
 
 .ds-pdf__mobile-panel .ds-outline-content-viewport {
@@ -2985,7 +2979,7 @@
   overscroll-behavior: contain;
 }
 
-.ds-pdf__capture-result-body > * + * {
+.ds-pdf__capture-result-body > :is(div, textarea, p):not(:first-child) {
   margin-top: 6px;
 }
 
@@ -3282,12 +3276,14 @@
   width: 100%;
   height: auto;
   border-radius: 4px;
-  background: hsl(var(--background));
+  background: var(--pinned-image-background, hsl(var(--background)));
+  filter: var(--pinned-image-filter, none);
 }
 
-.ds-pdf-viewer:has(.ds-pdf__content.dark-reading) .ds-pdf__pinned-img {
-  background: hsl(220deg 13% 16%);
-  filter: invert(0.93) hue-rotate(180deg);
+/* Keep the reading palette local to the pinned cards, outside the page canvas. */
+.ds-pdf__pinned-layer:has(~ .ds-pdf__main > .ds-pdf__content.dark-reading) {
+  --pinned-image-background: hsl(220deg 13% 16%);
+  --pinned-image-filter: invert(0.93) hue-rotate(180deg);
 }
 
 @media (pointer: coarse) {
@@ -3602,10 +3598,6 @@
   .ds-pdf__jump-pill {
     left: 8px;
     max-width: calc(100% - 16px);
-  }
-
-  .ds-pdf-viewer:has(.ds-pdf__search-bar) .ds-pdf__jump-pill {
-    top: calc(var(--ds-pdf-toolbar-h) + var(--ds-pdf-search-h) + 12px);
   }
 
   .ds-pdf__ref-preview-card {

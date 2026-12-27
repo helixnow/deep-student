@@ -104,6 +104,20 @@ describe('appsPanelStore', () => {
 });
 
 describe('AppsPanel', () => {
+  it('reserves commands only in the owning desktop until close or unmount', () => {
+    const panel = render(<div data-wb-desktop><AppsPanel /></div>);
+    const desktop = panel.container.firstElementChild!;
+    act(openAppsPanel);
+    expect(desktop).toHaveAttribute('data-wb-launcher-active');
+    act(closeAppsPanel);
+    expect(desktop).not.toHaveAttribute('data-wb-launcher-active');
+    expect(screen.getByTestId('wb-apps-panel')).toHaveAttribute('data-wb-apps-open', 'false');
+    act(openAppsPanel);
+    expect(desktop).toHaveAttribute('data-wb-launcher-active');
+    panel.unmount();
+    expect(desktop).not.toHaveAttribute('data-wb-launcher-active');
+  });
+
   it('打开后仅列出可独立启动的 registry 应用', () => {
     render(<AppsPanel />);
     expect(screen.queryByTestId('wb-apps-panel')).toBeNull();

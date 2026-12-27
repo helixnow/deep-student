@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback, startTransition } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { invalidateComposerUndo, reserveComposerWrite, watchComposerEdits } from '@/shared/chat/composerEdits';
 import { appendToChatDraft } from '../utils/appendToChatDraft';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -47,6 +48,8 @@ import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { requestLearningHubIntent } from '@/features/learning-hub/navigation/pendingLearningHubIntent';
 import {
   type ChatSearchTarget,
+  claimNavigationPrefill,
+  getNavigationPrefillWrite,
   invalidatePendingChatNavigation,
   invalidatePendingChatPrefill,
   markChatPageReady,
@@ -73,6 +76,33 @@ function previewOrigin(detail?: ChatPreviewSource): ChatPreviewSource {
   if (!detail?.sourceMessageId) return {};
   const { sourceMessageId, sourceSessionId, sourceWindowId } = detail;
   return { sourceMessageId, sourceSessionId, sourceWindowId };
+}
+
+// Keep excerpts separate from a pending replacement. An edit in either
+// window cancels the replacement, but excerpts still belong after the draft.
+type DraftInput = {
+  replacement?: string;
+  write?: ReturnType<typeof getNavigationPrefillWrite>;
+  excerpts?: string;
+};
+
+function mergeDraftInput(previous: DraftInput | undefined, next: DraftInput): DraftInput {
+  if (!previous || next.replacement) return next;
+  return {
+    ...previous,
+    // A replacement and its excerpts are one write. Pure appends keep the last excerpt's order.
+    write: previous.replacement ? previous.write : next.write,
+    excerpts: [previous.excerpts, next.excerpts].filter(Boolean).join('\n\n'),
+  };
+}
+
+function deferDraftInput(sessionId: string, input: DraftInput) {
+  const edits = input.replacement ? watchComposerEdits(input.write) : undefined;
+  return (): DraftInput => {
+    const edited = edits?.has(sessionId);
+    edits?.dispose();
+    return edited ? { excerpts: input.excerpts, write: input.write } : input;
+  };
 }
 
 export interface UseChatPageEventsDeps {
@@ -126,13 +156,22 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   }, []);
   const currentSessionIdRef = useRef(currentSessionId);
   currentSessionIdRef.current = currentSessionId;
+  // This page can reveal a destination before React commits it. The manager's
+  // selection alone cannot identify a replacement sent to this page.
+  const revealedInputSession = useRef<{ id: string; mode?: string; epoch?: number } | null>(null);
+  React.useLayoutEffect(() => { revealedInputSession.current = null; }, [currentSessionId]);
   const contextPreview = useRef<AbortController | null>(null);
   const pendingNavigation = useRef<{
     sessionId: string;
     epoch: number | undefined;
-    input?: ChatV2SetInputDetail;
+    takeInput?: () => DraftInput;
   } | null>(null);
-  useEffect(() => () => { pendingNavigation.current = null; }, []);
+  const finishNavigation = useCallback(() => {
+    const pending = pendingNavigation.current;
+    pendingNavigation.current = null;
+    return pending?.takeInput?.();
+  }, []);
+  useEffect(() => () => { finishNavigation(); }, [finishNavigation]);
   const [messageTarget, setMessageTarget] = useState<(ChatSearchTarget & { sessionId: string }) | null>(null);
 
   useEffect(() => {
@@ -234,74 +273,106 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   // 会话管理器先于 React 切换。等待恢复的资料只跟随其目标会话。
   const waitingForDraft = useRef<{
     sessionId: string;
-    content: string;
+    takeInput: () => DraftInput;
     placeholderScope?: string | null;
     unsubscribe?: () => void;
   } | null>(null);
   const stopWaiting = useCallback(() => {
-    waitingForDraft.current?.unsubscribe?.();
+    const pending = waitingForDraft.current;
     waitingForDraft.current = null;
+    pending?.unsubscribe?.();
+    return pending?.takeInput();
   }, []);
-  const deliverInput = useCallback((detail: ChatV2SetInputDetail, verified?: ChatSession) => {
-    const { content, handoff, appendToDraft } = detail ?? {};
-    if (!content || handoff || isInitialLoadingRef.current) return;
+  // Switching away permanently retires a delayed write, even on a round trip.
+  // A local placeholder has no subscription and still hands off to its real draft.
+  useEffect(() => sessionManager.subscribe(event => {
+    const waiting = waitingForDraft.current;
+    if (event.type === 'current-session-changed' && waiting?.unsubscribe && waiting.sessionId !== event.sessionId) {
+      stopWaiting();
+    }
+  }), [stopWaiting]);
+  const deliverInput = useCallback((input: DraftInput, verified?: { id: string; mode?: string }) => {
+    if ((!input.replacement && !input.excerpts) || isInitialLoadingRef.current) return;
 
-    const selectedId = appendToDraft ? sessionManager.getCurrentSessionId() : null;
+    if (!input.write) input = { ...input, write: reserveComposerWrite() };
+    const selectedId = input.replacement ? null : sessionManager.getCurrentSessionId();
     const store = verified
       ? sessionManager.getOrCreate(verified.id, { mode: verified.mode })
       : selectedId ? sessionManager.get(selectedId) : getCurrentStore();
     if (!store) return;
     invalidatePendingChatPrefill();
-    const pending = waitingForDraft.current;
     const { sessionId, sessionMetadata } = store.getState();
-    const next = appendToDraft && pending && pending.sessionId === sessionId
-      ? `${pending.content}\n\n${content}`
-      : content;
-    stopWaiting();
-    if (appendToDraft && isLocalDraftPlaceholder(sessionId)) {
+    if (input.replacement && input.write?.wasEdited?.(sessionId)) {
+      if (!input.excerpts) return;
+      input = { excerpts: input.excerpts, write: input.write };
+    }
+    const waiting = waitingForDraft.current;
+    const restoring = waiting?.sessionId === sessionId && !!waiting.unsubscribe;
+    const previous = stopWaiting();
+    const next = mergeDraftInput(waiting?.sessionId === sessionId ? previous : undefined, input);
+    if (!next.replacement && isLocalDraftPlaceholder(sessionId)) {
       // A failed startup has no adapter. Only the real draft in the same
       // space can take over this request after retry or a late create.
       waitingForDraft.current = {
-        sessionId, content: next, placeholderScope: getHiddenDraftSessionScope(sessionMetadata),
+        sessionId, takeInput: deferDraftInput(sessionId, next),
+        placeholderScope: getHiddenDraftSessionScope(sessionMetadata),
       };
       return;
     }
-    const apply = () => {
+    const apply = ({ replacement, write, excerpts }: DraftInput) => {
       const state = store.getState();
-      if (appendToDraft) appendToChatDraft(state, next);
-      else state.setInputValue(content);
+      if (replacement) {
+        state.setInputValue(excerpts ? [replacement, excerpts].join('\n\n') : replacement);
+      } else if (excerpts) {
+        appendToChatDraft(state, excerpts);
+      }
+      if (replacement || store.getState().inputValue !== state.inputValue) {
+        write?.notifyWrite(sessionId);
+        invalidateComposerUndo(sessionId);
+      }
     };
     // On retry the store publishes the restored data just before it clears
     // the load error. Keep the request until both updates have arrived.
     const ready = () => store.getState().isDataLoaded && getAdapterErrorFlag(sessionId)?.code !== 'session_load_failed';
-    if ((appendToDraft || verified) && isTauriRuntimeAvailable() && !ready()) {
+    if ((input.excerpts || verified || restoring) && isTauriRuntimeAvailable() && !ready()) {
+      const takeInput = deferDraftInput(sessionId, next);
       waitingForDraft.current = {
         sessionId,
-        content: next,
+        takeInput,
         unsubscribe: store.subscribe(() => {
-          if (!ready()) return;
-          stopWaiting();
-          if (sessionManager.getCurrentSessionId() === sessionId && sessionManager.peek(sessionId) === store) apply();
+          if (waitingForDraft.current?.takeInput !== takeInput || !ready()) return;
+          const draft = stopWaiting();
+          if (draft && sessionManager.getCurrentSessionId() === sessionId && sessionManager.peek(sessionId) === store) {
+            apply(draft);
+          }
         }),
       };
     } else {
-      apply();
+      apply(next);
     }
   }, [getCurrentStore, stopWaiting]);
 
-  const handleSetInput = useCallback((detail: ChatV2SetInputDetail) => {
-    if (!detail?.content || detail.handoff || isInitialLoadingRef.current) return;
+  const handleSetInput = useCallback((detail: ChatV2SetInputDetail, event?: Event, inheritedWrite?: DraftInput['write']) => {
+    if (typeof detail?.content !== 'string' || !detail.content || detail.handoff || isInitialLoadingRef.current) return;
+    const write = inheritedWrite ?? (event && getNavigationPrefillWrite(event)) ?? reserveComposerWrite();
+    const input = detail.appendToDraft ? { excerpts: detail.content, write } : { replacement: detail.content, write };
     // 验证期间 React 和 sessionManager 仍指向旧会话。仅在同一次导航通过后交付选文。
     const pending = pendingNavigation.current;
     if (pending && pending.epoch === selectionEpochRef?.current) {
-      const previous = pending.input;
-      pending.input = detail.appendToDraft && previous
-        ? { ...previous, content: `${previous.content}\n\n${detail.content}` }
-        : detail;
+      if (event) claimNavigationPrefill(event);
+      pending.takeInput = deferDraftInput(pending.sessionId, mergeDraftInput(pending.takeInput?.(), input));
       invalidatePendingChatPrefill();
       return;
     }
-    deliverInput(detail);
+    const revealed = revealedInputSession.current;
+    const verified = revealed && revealed.epoch === selectionEpochRef?.current ? revealed : undefined;
+    if (event) {
+      const pageId = currentSessionIdRef.current;
+      if (verified || waitingForDraft.current || (pageId && pageId !== sessionManager.getCurrentSessionId())) {
+        claimNavigationPrefill(event);
+      }
+    }
+    deliverInput(input, verified);
   }, [deliverInput, selectionEpochRef]);
 
   const handleNavigateToSession = useCallback(async (e: Event) => {
@@ -324,10 +395,11 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     const request = {
       sessionId: sid,
       epoch,
-      input: previous?.sessionId === sid && previous.epoch === epoch ? previous.input : undefined,
+      takeInput: previous?.sessionId === sid && previous.epoch === epoch ? previous.takeInput : undefined,
     };
+    if (!request.takeInput) finishNavigation();
     pendingNavigation.current = request;
-    const reveal = () => {
+    const reveal = (mode?: string) => {
       onBeforeSessionReveal?.();
       // 切换会话时把目标与新视图一起提交。原地定位则等待当前列表就绪，
       // 保留查找词和失败回退，避免两个入口重复滚动。
@@ -337,12 +409,15 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         setCurrentSessionId(sid);
         if (target?.messageId) setMessageTarget({ ...target, sessionId: sid });
       }
+      revealedInputSession.current = currentSessionIdRef.current === sid
+        ? null
+        : { id: sid, mode, epoch: selectionEpochRef?.current };
     };
     // ensureActiveChatSession 已完成读取与选中，这个事件只同步现有视图。
     if (syncOnly && sessionManager.getCurrentSessionId() === sid && sessionManager.has(sid)) {
-      pendingNavigation.current = null;
+      const input = finishNavigation();
       reveal();
-      if (request.input) deliverInput(request.input);
+      if (input) deliverInput(input, { id: sid });
       return;
     }
 
@@ -352,14 +427,14 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       session = await invoke<ChatSession | null>('chat_v2_get_session', { sessionId: sid });
     } catch (error) {
       if (pendingNavigation.current !== request) return;
-      pendingNavigation.current = null;
+      finishNavigation();
       if (request.epoch !== selectionEpochRef?.current) return;
       console.warn('[ChatV2Page] Failed to verify navigation target session:', getErrorMessage(error));
       showGlobalNotification('error', t('page.openSessionFailed'));
       return;
     }
     if (pendingNavigation.current !== request) return;
-    pendingNavigation.current = null;
+    const input = finishNavigation();
     if (request.epoch !== selectionEpochRef?.current) return;
     if (!session || session.id !== sid || session.persistStatus === 'deleted') {
       showGlobalNotification('warning', t('notes:reference.session_not_found', { defaultValue: 'Session not found' }));
@@ -371,12 +446,12 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       });
       return;
     }
-    reveal();
-    if (request.input) deliverInput(request.input, session);
+    reveal(session.mode);
+    if (input) deliverInput(input, session);
     if (isHiddenDraftSession(session)) return;
     const found = session;
     setSessions((prev) => (prev.some((item) => item.id === found.id) ? prev : [found, ...prev]));
-  }, [deliverInput, onBeforeSessionReveal, selectionEpochRef, setCurrentSessionId, setSessions, t]);
+  }, [deliverInput, finishNavigation, onBeforeSessionReveal, selectionEpochRef, setCurrentSessionId, setSessions, t]);
 
   useEventRegistry([
     {
@@ -390,7 +465,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       listener: (event: Event) => {
         const { action, sessionId } = (event as CustomEvent).detail ?? {};
         if (!sessionId || (action !== 'session-deleted' && action !== 'session-archived')) return;
-        if (pendingNavigation.current?.sessionId === sessionId) pendingNavigation.current = null;
+        if (pendingNavigation.current?.sessionId === sessionId) finishNavigation();
         if (sessionManager.getCurrentSessionId() !== sessionId) return;
 
         // The sidebar may already be verifying the next conversation. Close
@@ -401,7 +476,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         if (pending && pending.epoch === epoch) pending.epoch = selectionEpochRef?.current;
       },
     },
-  ], [handleNavigateToSession, selectionEpochRef, setCurrentSessionId]);
+  ], [finishNavigation, handleNavigateToSession, selectionEpochRef, setCurrentSessionId]);
 
   // ★ 注册 OpenResourceHandler，让 openResource() 可以在 Chat V2 中工作
   useEffect(() => {
@@ -851,7 +926,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         }
         const prefill = takeNewSessionPrefill();
         if (!prefill) invalidatePendingChatNavigation();
-        pendingNavigation.current = null;
+        finishNavigation();
         hasTriedAutoCreate.current = true;
         onBeforeSessionReveal?.();
         if (prefill) return createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined, prefill);
@@ -1015,16 +1090,17 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   useEffect(() => {
     const pending = waitingForDraft.current;
     if (!pending || pending.sessionId === currentSessionId) return;
-    stopWaiting();
-    if (pending.placeholderScope && currentSessionId
+    const input = stopWaiting();
+    if (input?.excerpts && pending.placeholderScope && currentSessionId
       && sessionManager.getCurrentSessionId() === currentSessionId
       && getStoredDraftSessionId(pending.placeholderScope) === currentSessionId) {
-      handleSetInput({ content: pending.content, appendToDraft: true });
+      handleSetInput({ content: input.excerpts, appendToDraft: true }, undefined, input.write);
     }
   }, [currentSessionId, handleSetInput, stopWaiting]);
 
   useEffect(() => {
-    const unsubscribe = addTypedEventListener<ChatV2SetInputDetail>('CHAT_V2_SET_INPUT', handleSetInput);
+    // Claim before the workbench's bubble listener, regardless of mount order.
+    const unsubscribe = addTypedEventListener<ChatV2SetInputDetail>('CHAT_V2_SET_INPUT', handleSetInput, true);
     return () => {
       stopWaiting();
       unsubscribe();

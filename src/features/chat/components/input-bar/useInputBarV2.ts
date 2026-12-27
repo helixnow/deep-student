@@ -5,10 +5,10 @@
  * 遵循 SSOT 原则：UI 只订阅 Store，不直接修改状态。
  */
 
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useStore, type StoreApi } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
-import { resolveComposerRoute } from './resolveComposerRoute';
+import { bindComposerThread, resolveComposerRoute, selectComposerThread } from './resolveComposerRoute';
 import type { ChatStore } from '../../core/types/store';
 import { COMPOSER_PANEL_KEYS, type AttachmentMeta, type PanelStates, type PdfProcessingStatus } from '../../core/types/common';
 import { QUEUE_HARD_CAP, RetiredDraftError } from '../../core/types/queue';
@@ -33,13 +33,14 @@ import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsMo
 import { clearComposerDraft } from '@/shared/chat/composerDraftStorage';
 import { generateId } from '../../core/store/createChatStore';
 import { consumeSubmittedContext } from '../../core/store/attachmentBlobUtils';
+import { watchSendPreparation } from '../../core/store/queueActions';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
 import {
   agentMeshHost,
   isAgentMeshHostConnected,
+  matchesThreadReply,
   normalizeAgentHandle,
   resolveAgentDisplayName,
-  selectActiveExternalThreadForSession,
   selectSelectedCliEffortForSession,
   selectSelectedCliForSession,
   selectSelectedCliModelForSession,
@@ -48,6 +49,44 @@ import {
   type MeshThreadState,
 } from '@/features/agent-mesh';
 import { agentMentionLabel, type AgentMentionItem } from './useModelMentionAutocomplete';
+
+// Editing and restoring identical text must not revive a pending click. Only
+// watch the draft until it is handed off, then keep the ordinary send lock.
+export function watchSubmission(store: StoreApi<ChatStore>) {
+  const draft = store.getState();
+  return watchSendPreparation(store, draft, current =>
+    current.inputValue === draft.inputValue && current.attachments === draft.attachments &&
+    current.pendingContextRefs === draft.pendingContextRefs);
+}
+
+async function ensureChatReady(isCurrent?: () => boolean) {
+  const readiness = await resolveChatReadiness();
+  if (isCurrent && !isCurrent()) return false;
+  if (!readiness.ok && !keepsTurnsWithoutChatModel()) {
+    const shouldOpenModels = readiness.cta === 'OPEN_SETTINGS_MODELS';
+    showGlobalNotification(
+      'warning',
+      readiness.message || i18n.t('chatV2:readiness.not_ready'),
+      undefined,
+      shouldOpenModels
+        ? {
+            action: {
+              label: i18n.t('chatV2:modelPicker.goToSettings'),
+              onClick: triggerOpenSettingsModels,
+            },
+          }
+        : undefined,
+    );
+    if (shouldOpenModels) triggerOpenSettingsModels();
+    return false;
+  }
+
+  // 自动分配模型的提示通知
+  if (readiness.code === 'MODEL2_AUTO_ASSIGNED' && readiness.message) {
+    showGlobalNotification('info', readiness.message);
+  }
+  return true;
+}
 
 let sessionDraftLruClearer: ((sessionId: string) => void) | null = null;
 
@@ -105,12 +144,13 @@ export function useInputBarV2(
   // 使用 ref 保持回调的最新引用，避免闭包陈旧问题
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const compositionRef = useRef<{ submitted?: string } | null>(null);
   const activeStore = useRef(store);
   activeStore.current = store;
   // 发送重入保护：sendMessage 在真正落库/入队前有多个 await（readiness、模型能力查询），
   // 期间快速连按 Enter / 连点发送会并发进入，队列模式下会把同一内容重复入队
   // 切换会话会复用输入栏。上一会话的在途请求不能阻止新会话发送，也不能替它解锁。
-  const sendingStores = useRef(new WeakSet<StoreApi<ChatStore>>());
+  const pendingSends = useRef(new Map<StoreApi<ChatStore>, ReturnType<typeof watchSubmission>>());
   // 🔧 订阅合并：使用单个聚合选择器 + shallow 比较
   const {
     sessionId,
@@ -120,6 +160,7 @@ export function useInputBarV2(
     sessionStatus,
     queueLength,
     permissionPresetSyncing,
+    resumeHead,
   } = useStore(
     store,
     useShallow((s) => ({
@@ -130,13 +171,34 @@ export function useInputBarV2(
       sessionStatus: s.sessionStatus,
       queueLength: s.queuedMessages?.length ?? 0,
       permissionPresetSyncing: s.permissionPresetSyncing ?? false,
+      resumeHead: options?.queueEnabled ? s.getResumableQueueHead?.() : undefined,
     }))
   );
 
+  // Different sessions can finish independently. A replacement for the same
+  // session owns the shared draft, even if the old view is shown again later.
+  useLayoutEffect(() => {
+    for (const [owner, send] of pendingSends.current) {
+      if (owner !== store && owner.getState().sessionId === sessionId) {
+        send.cancel();
+        pendingSends.current.delete(owner);
+      }
+    }
+  }, [store, sessionId]);
+  useLayoutEffect(() => {
+    const sends = pendingSends.current;
+    return () => {
+      for (const send of sends.values()) send.cancel();
+      sends.clear();
+    };
+  }, []);
+
   const activeExternalThread = useAgentMeshStore((meshState) =>
-    selectActiveExternalThreadForSession(meshState, sessionId),
+    selectComposerThread(store, meshState),
   );
   const isExternalRunning = Boolean(activeExternalThread);
+  const selectedCli = useAgentMeshStore(s => selectSelectedCliForSession(s, sessionId));
+  const maintenance = useSystemStatusStore(s => s.maintenanceMode);
 
   // ========== 派生状态 ==========
 
@@ -169,16 +231,59 @@ export function useInputBarV2(
     [store]
   );
 
+  // A retry can reuse the head, and removing the head can keep the same turn.
+  // Retire a click when its button disappears, even if that item returns later.
+  const canResume = resumeHead && !maintenance && !isExternalRunning && !selectedCli;
+  const pendingResume = useRef<{ isCurrent: () => boolean; cancel: () => void } | null>(null);
+  useLayoutEffect(() => () => {
+    pendingResume.current?.cancel();
+    pendingResume.current = null;
+  }, [store, resumeHead, canResume]);
+  const resume = useCallback(async (isComposerReady: () => boolean) => {
+    if (!resumeHead || pendingResume.current?.isCurrent()) return;
+    pendingResume.current?.cancel();
+    const state = store.getState();
+    const turn = state.getTurnSignal();
+    const ownsHead = (current: ChatStore) => current.getResumableQueueHead() === resumeHead;
+    const preparation = watchSendPreparation(store, state, ownsHead);
+    const isCurrent = () => {
+      const mesh = useAgentMeshStore.getState();
+      return activeStore.current === store && !!optionsRef.current?.queueEnabled && !turn.aborted &&
+        preparation.isCurrent() && !pendingSends.current.get(store)?.isCurrent() &&
+        !selectComposerThread(store, mesh) &&
+        !selectSelectedCliForSession(mesh, sessionId) &&
+        !optionsRef.current.getSelectedSessionCli?.() && ownsHead(store.getState()) && isComposerReady();
+    };
+    const request = { isCurrent, cancel: preparation.cancel };
+    pendingResume.current = request;
+    try {
+      if (isCurrent() && await ensureChatReady(isCurrent) && isCurrent()) {
+        preparation.handOff();
+        void store.getState().maybeDequeue(resumeHead);
+      }
+    } finally {
+      request.cancel();
+      if (pendingResume.current === request) pendingResume.current = null;
+    }
+  }, [store, sessionId, resumeHead]);
+  const resumeQueue = canResume ? resume : undefined;
+
   // 发送消息
   const sendMessage = useCallback(async () => {
-    if (activeStore.current !== store || sendingStores.current.has(store)) {
-      return;
-    }
-    sendingStores.current.add(store);
+    const pending = pendingSends.current.get(store);
+    if (activeStore.current !== store || pending?.isCurrent()) return;
+    pending?.cancel();
+    const state = store.getState();
+    const composition = compositionRef.current;
+    const request = watchSubmission(store);
+    const { isCurrent } = request;
+    pendingSends.current.set(store, request);
     try {
       await sendMessageInner();
     } finally {
-      sendingStores.current.delete(store);
+      // An earlier receipt can arrive while the next draft is checking readiness.
+      request.cancel();
+      if (pendingSends.current.get(store) === request) pendingSends.current.delete(store);
     }
 
     async function sendMessageInner() {
@@ -187,9 +292,6 @@ export function useInputBarV2(
       showGlobalNotification('warning', i18n.t('common:maintenance.blocked_chat_send', '维护模式下无法发送消息，请稍后再试。'));
       return;
     }
-
-    const state = store.getState();
-    const signal = state.getSendSignal?.();
 
     const resolveEffectiveSessionCli = (
       targetOpts: UseInputBarV2Options | undefined,
@@ -211,10 +313,7 @@ export function useInputBarV2(
       );
     };
 
-    const liveExternalBeforeGuard = selectActiveExternalThreadForSession(
-      useAgentMeshStore.getState(),
-      state.sessionId,
-    );
+    const liveExternalBeforeGuard = selectComposerThread(store);
     // 守卫检查
     // ★ B5 修复：所有 early-return 路径统一给出可见反馈（与注入模式守卫一致），
     // 竞态下用户点发送不再「无声失败」
@@ -258,63 +357,35 @@ export function useInputBarV2(
       return;
     }
 
-    const initialOpts = optionsRef.current;
-    const precheckAgents = initialOpts?.getSelectedAgents ? initialOpts.getSelectedAgents() : [];
-    const precheckModels = initialOpts?.getSelectedModels ? initialOpts.getSelectedModels() : [];
-    const precheckSessionCli = resolveEffectiveSessionCli(initialOpts, state.sessionId);
-    const liveExternalThread = selectActiveExternalThreadForSession(
-      useAgentMeshStore.getState(),
-      state.sessionId,
-    );
-    const { isSingleExternalFastPath: isDirectSingleExternalTurn } =
-      resolveComposerRoute(precheckAgents, precheckModels, precheckSessionCli);
+    // The getters follow the visible composer. Capture the destination and
+    // page selection before waiting, so another session cannot redirect this send.
+    const opts = optionsRef.current;
+    const selectedAgents = opts?.getSelectedAgents?.() ?? [];
+    const selectedModels = opts?.getSelectedModels?.() ?? [];
+    const sessionCli = resolveEffectiveSessionCli(opts, state.sessionId);
+    const {
+      explicitExternalAgent,
+      isSessionCliEngineTurn,
+      isSingleExternalFastPath,
+      isMultiAgentCoordinatorRoute,
+      isSwarmBroadcastFastPath,
+    } = resolveComposerRoute(selectedAgents, selectedModels, sessionCli);
+    const pdfRefTags = opts?.buildPdfRefTags?.() || '';
+    const selectedPagesSnapshot = pdfRefTags
+      ? opts?.getSelectedPagesContext?.(isSingleExternalFastPath) ?? null
+      : null;
+    const liveExternalThread = selectComposerThread(store);
     const isQueueForRunningExternal =
       Boolean(liveExternalThread) &&
-      precheckAgents.length === 0 &&
-      precheckModels.length === 0 &&
+      selectedAgents.length === 0 &&
+      selectedModels.length === 0 &&
       typeof state.enqueueMessage === 'function';
 
-    if (!isDirectSingleExternalTurn && !isQueueForRunningExternal) {
-      const readiness = await resolveChatReadiness();
-      if (!readiness.ok && !keepsTurnsWithoutChatModel()) {
-        const shouldOpenModels = readiness.cta === 'OPEN_SETTINGS_MODELS';
-        showGlobalNotification(
-          'warning',
-          readiness.message || i18n.t('chatV2:readiness.not_ready'),
-          undefined,
-          shouldOpenModels
-            ? {
-                action: {
-                  label: i18n.t('chatV2:modelPicker.goToSettings'),
-                  onClick: triggerOpenSettingsModels,
-                },
-              }
-            : undefined,
-        );
-        if (shouldOpenModels) triggerOpenSettingsModels();
-        return;
-      }
-
-      // 自动分配模型的提示通知
-      if (readiness.code === 'MODEL2_AUTO_ASSIGNED' && readiness.message) {
-        showGlobalNotification('info', readiness.message);
-      }
+    if (!isSingleExternalFastPath && !isQueueForRunningExternal) {
+      if (!(await ensureChatReady(isCurrent))) return;
     }
 
-    // While the composer still shows the draft, never submit edits made
-    // after the click. Leave the new version intact for review.
-    const draftChanged = () => {
-      // A separate session may continue sending, but a replacement with the same ID
-      // owns the shared draft keys as soon as the previous store is retired.
-      if (signal?.aborted || (activeStore.current !== store &&
-          activeStore.current.getState().sessionId === state.sessionId)) return true;
-      const current = store.getState();
-      if (current.inputValue === state.inputValue && current.attachments === state.attachments &&
-          current.pendingContextRefs === state.pendingContextRefs) return false;
-      showGlobalNotification('info', i18n.t('chatV2:inputBar.sendGuard.draftChanged'));
-      return true;
-    };
-    if (draftChanged()) return;
+    if (!isCurrent()) return;
     const latestState = store.getState();
     const currentAttachments = latestState.attachments;
     const effectiveAttachments = currentAttachments;
@@ -324,11 +395,9 @@ export function useInputBarV2(
     
     // ========== 多变体支持（chips 模式） ==========
     const content = latestState.inputValue.trim(); // 输入内容已是纯文本（不含 @模型）
-    const opts = optionsRef.current;
     
     // 🔧 Feature Flag：检查多模型选择是否启用
     const multiModelSelectEnabled = isMultiModelSelectEnabled();
-    const selectedModels = opts?.getSelectedModels ? opts.getSelectedModels() : undefined;
     
     // 🔧 Chip 模式：从 getSelectedModels 获取选中的模型
     // 🚩 当 enableMultiModelSelect 为 false 时，仍允许单模型覆盖，但不触发 parallel
@@ -506,26 +575,10 @@ export function useInputBarV2(
     // ========== PDF 页码引用注入 ==========
     // 如果用户选中了 PDF 页码，在消息末尾追加引用标签，并将所选页面的正文快照静默挂入本轮上下文
     let finalContent = content;
-    const pdfRefTags = opts?.buildPdfRefTags?.() || '';
 
     if (pdfRefTags) {
       finalContent = content ? `${content}\n${pdfRefTags}` : pdfRefTags;
     }
-
-    // ========== 智能体 @agent / 会话 CLI 引擎路由决策 ==========
-    const selectedAgents = opts?.getSelectedAgents ? opts.getSelectedAgents() : [];
-    const sessionCli = resolveEffectiveSessionCli(opts, latestState.sessionId);
-    const {
-      explicitExternalAgent,
-      isSessionCliEngineTurn,
-      isSingleExternalFastPath,
-      isMultiAgentCoordinatorRoute,
-      isSwarmBroadcastFastPath,
-    } = resolveComposerRoute(selectedAgents, selectedModels, sessionCli);
-
-    const selectedPagesSnapshot = pdfRefTags
-      ? opts?.getSelectedPagesContext?.(isSingleExternalFastPath) ?? null
-      : null;
 
     if (isMultiAgentCoordinatorRoute) {
       const handles = selectedAgents.map((agent) => `@${agent.agentHandle}`).join(', ');
@@ -548,11 +601,12 @@ export function useInputBarV2(
         const { prepareCliSelections } = await import('../../context/messageSelections');
         externalSelections = await prepareCliSelections(pendingContextRefs ?? [], selectedPagesSnapshot);
       } catch {
+        if (!isCurrent()) return;
         showGlobalNotification('warning', i18n.t('agentMesh:handoff.missing'));
         return;
       }
       const current = store.getState();
-      if (draftChanged() || current.sessionId !== latestState.sessionId ||
+      if (!isCurrent() || current.sessionId !== latestState.sessionId ||
           current.pendingContextRefs !== latestState.pendingContextRefs || current.sessionStatus !== latestState.sessionStatus ||
           (opts?.buildPdfRefTags?.() ?? '') !== pdfRefTags) return;
     }
@@ -571,9 +625,11 @@ export function useInputBarV2(
             title: selectedPagesSnapshot.sourceName,
           },
         });
-        if (draftChanged()) return;
+        if (!isCurrent()) return;
+        request.handOff();
         latestState.addContextRef(pageRef);
       } catch (error) {
+        if (!isCurrent()) return;
         showGlobalNotification('error', i18n.t('chatV2:selectionRef.failed'), getErrorMessage(error));
         return;
       }
@@ -583,6 +639,7 @@ export function useInputBarV2(
     // 1) 避免异步 prep 期间 debounce 又把正文写回 sessionStorage
     // 2) 首条消息 empty→docked remount 或页面刷新时不会把已发送内容恢复进输入框
     // 附件和引用在本地提交时按发送前的快照清理。
+    if (!isCurrent()) return;
     const submitted = store.getState();
     const willEnqueue = shouldQueue(submitted);
     if (willEnqueue && (submitted.queuedMessages?.length ?? 0) >= QUEUE_HARD_CAP) {
@@ -608,11 +665,14 @@ export function useInputBarV2(
         current.setInputValue(submitted.inputValue);
       }
     };
+    request.handOff();
     clearComposerDraft(latestState.sessionId);
     opts?.onClearDraft?.(latestState.sessionId);
     if (latestState.sessionId) {
       sessionDraftLruClearer?.(latestState.sessionId);
     }
+    // Only the composition present at send time can echo this handoff.
+    if (composition && submitted.inputValue) composition.submitted = submitted.inputValue;
     latestState.setInputValue('');
 
     try {
@@ -626,6 +686,7 @@ export function useInputBarV2(
           mentions: ['all'],
         });
         releaseSubmittedContext();
+        if (!isCurrent() || activeStore.current !== store) return;
         if (pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
@@ -634,10 +695,7 @@ export function useInputBarV2(
       }
 
       // ── 运行中的外部 CLI 会话：继续输入自动进入 QueuedMessageStack（支持一键 Steer 纠偏） ──
-      const currentExternalThread = selectActiveExternalThreadForSession(
-        useAgentMeshStore.getState(),
-        latestState.sessionId,
-      );
+      const currentExternalThread = selectComposerThread(store);
       if (
         currentExternalThread &&
         selectedAgents.length === 0 &&
@@ -649,7 +707,7 @@ export function useInputBarV2(
           (r) => r.isSticky !== true,
         );
         latestState.enqueueMessage(finalContent, allAttachments, nonStickyRefs);
-        if (pdfRefTags && opts?.clearPdfPageRefs) {
+        if (activeStore.current === store && pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
         return;
@@ -686,6 +744,8 @@ export function useInputBarV2(
         const assistantMessageId = generateId('msg');
 
         const latestBeforeCommit = store.getState();
+        const turn = latestBeforeCommit.getTurnSignal?.();
+        const ownsReply = () => !turn?.aborted && store.getState().currentStreamingMessageId === assistantMessageId;
         let createdNativeMessages = false;
         const createdUserBlockIds: string[] = [];
 
@@ -699,6 +759,7 @@ export function useInputBarV2(
             assistantMessageId,
             pendingContextRefs ?? [],
           );
+          if (!ownsReply()) return;
           createdNativeMessages = true;
 
           const postCommitState = store.getState();
@@ -734,7 +795,7 @@ export function useInputBarV2(
         }
 
         const rollbackNativeTurn = () => {
-          if (createdNativeMessages) {
+          if (createdNativeMessages && ownsReply()) {
             store.setState((s) => {
               const nextMap = s.messageMap instanceof Map ? new Map(s.messageMap) : s.messageMap;
               if (nextMap instanceof Map) {
@@ -765,6 +826,7 @@ export function useInputBarV2(
           if (!binding && latestState.sessionId) {
             binding = await agentMeshHost.getWorkspaceBinding(latestState.sessionId);
           }
+          if (turn?.aborted) return;
           const cwd = binding?.rootPath ?? '';
           const promptForExternal = externalSelections?.text
             ? `${externalSelections.text}\n\n${finalContent}`
@@ -791,7 +853,7 @@ export function useInputBarV2(
             pdfRefTags: pdfRefTags || undefined,
             pdfContext: selectedPagesSnapshot,
             contextRefs: externalSelections?.refs,
-          });
+          }, turn);
         } catch (startErr) {
           rollbackNativeTurn();
           throw startErr;
@@ -810,10 +872,15 @@ export function useInputBarV2(
           return;
         }
 
+        if (startedThread && turn && createdNativeMessages) {
+          bindComposerThread(store, startedThread, turn);
+        }
+
         // Mock / 非原生事件桥回退：当宿主未返回 nativeTimelineAttached === true 时，
         // 在助手消息上创建内容块并镜像 useAgentMeshStore 状态更新直至终态。
-        if (startedThread && startedThread.nativeTimelineAttached !== true && createdNativeMessages) {
+        if (startedThread && startedThread.nativeTimelineAttached !== true && createdNativeMessages && ownsReply()) {
           const targetThreadId = startedThread.threadId;
+          const owner = { chatSessionId: targetSessionId, assistantMessageId, userMessageId };
           let contentBlockId: string | null = null;
           const curStore = store.getState();
           if (typeof curStore.createBlock === 'function') {
@@ -847,8 +914,15 @@ export function useInputBarV2(
           let settled = false;
           let unsubscribeMirror: (() => void) | null = null;
 
+          const detachMirror = () => {
+            settled = true;
+            unsubscribeMirror?.();
+            unsubscribeMirror = null;
+            turn?.removeEventListener('abort', detachMirror);
+          };
           const syncMirroredThread = (thread: MeshThreadState) => {
-            if (settled) return;
+            if (settled || !matchesThreadReply(owner, thread)) return;
+            if (!ownsReply() || thread.nativeTimelineAttached) return detachMirror();
             const s = store.getState();
             if (contentBlockId && thread.assistantText !== lastMirroredText) {
               if (typeof s.updateBlock === 'function') {
@@ -876,10 +950,8 @@ export function useInputBarV2(
               thread.status === 'stopped' ||
               thread.status === 'failed'
             ) {
-              settled = true;
-              unsubscribeMirror?.();
-              unsubscribeMirror = null;
-
+              detachMirror();
+              if (!ownsReply()) return;
               const terminalStore = store.getState();
               if (contentBlockId) {
                 if (thread.status === 'failed') {
@@ -894,7 +966,7 @@ export function useInputBarV2(
                 }
               }
 
-              if (typeof terminalStore.completeStream === 'function') {
+              if (ownsReply() && typeof terminalStore.completeStream === 'function') {
                 const reason =
                   thread.status === 'failed'
                     ? 'error'
@@ -903,11 +975,10 @@ export function useInputBarV2(
                       : 'success';
                 terminalStore.completeStream(reason, thread.errorMessage);
               }
-              if (store.getState().sessionStatus !== 'idle') {
-                store.setState({
-                  sessionStatus: 'idle',
-                  currentStreamingMessageId: null,
-                });
+              // The idle subscription may already have advanced the queue.
+              if (turn?.aborted) return;
+              if (ownsReply()) {
+                store.setState({ sessionStatus: 'idle', currentStreamingMessageId: null });
               }
 
               const afterSettle = store.getState();
@@ -922,6 +993,7 @@ export function useInputBarV2(
             }
           };
 
+          turn?.addEventListener('abort', detachMirror, { once: true });
           const initialThread =
             useAgentMeshStore.getState().threads[targetThreadId] ?? startedThread;
           syncMirroredThread(initialThread);
@@ -929,19 +1001,13 @@ export function useInputBarV2(
           if (!settled) {
             unsubscribeMirror = useAgentMeshStore.subscribe((meshState) => {
               const latestThread = meshState.threads[targetThreadId];
-              if (!latestThread) return;
-              if (latestThread.nativeTimelineAttached === true) {
-                settled = true;
-                unsubscribeMirror?.();
-                unsubscribeMirror = null;
-                return;
-              }
-              syncMirroredThread(latestThread);
+              if (latestThread) syncMirroredThread(latestThread);
             });
           }
         }
 
         releaseSubmittedContext();
+        if (!isCurrent() || activeStore.current !== store) return;
         if (pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
@@ -983,7 +1049,7 @@ export function useInputBarV2(
       }
 
       // The composer may have been reused for another session during send.
-      if (activeStore.current !== store) return;
+      if (!isCurrent() || activeStore.current !== store) return;
       // ★ 发送成功后清除 PDF 页码选择
       if (pdfRefTags && opts?.clearPdfPageRefs) {
         opts.clearPdfPageRefs();
@@ -1004,28 +1070,35 @@ export function useInputBarV2(
   }, [store, queueEnabled]);
 
   // 中断流式（含外部 CLI 活跃回合）
-  const abortStream = useCallback(async () => {
+  const abortStream = useCallback(async (intent: 'stop' | 'steer' = 'stop') => {
     const state = store.getState();
-    const externalThread = selectActiveExternalThreadForSession(
-      useAgentMeshStore.getState(),
-      state.sessionId,
-    );
+    const externalThread = selectComposerThread(store);
     if (externalThread) {
-      await agentMeshHost.interruptTurn({
-        threadId: externalThread.threadId,
-        chatSessionId: state.sessionId || externalThread.chatSessionId,
-      });
-      if (!externalThread.nativeTimelineAttached && store.getState().sessionStatus === 'streaming') {
-        if (typeof store.getState().completeStream === 'function') {
-          store.getState().completeStream('cancelled');
+      const turn = state.getTurnSignal();
+      const interrupt = async () => {
+        const accepted = await agentMeshHost.interruptTurn({
+          threadId: externalThread.threadId,
+          chatSessionId: state.sessionId || externalThread.chatSessionId,
+        });
+        const current = store.getState();
+        const latest = useAgentMeshStore.getState().threads[externalThread.threadId];
+        if (turn.aborted || current.currentStreamingMessageId !== state.currentStreamingMessageId ||
+            current.sessionStatus !== 'streaming' || current.getSendSignal().aborted) return accepted;
+        if (!accepted) {
+          showGlobalNotification('warning', i18n.t('agentMesh:inlineCard.stopFailed'));
+          return false;
         }
-        if (store.getState().sessionStatus === 'streaming') {
-          store.setState({
-            sessionStatus: 'idle',
-            currentStreamingMessageId: null,
-          });
+        // A native timeline owns its terminal event, even if it took over
+        // while the stop was in flight. Only settle this same mirrored turn.
+        if (!externalThread.nativeTimelineAttached && !latest?.nativeTimelineAttached &&
+            latest?.status === 'stopped' && matchesThreadReply(externalThread, latest) && (!latest.assistantMessageId ||
+              latest.assistantMessageId === current.currentStreamingMessageId)) {
+          current.completeStream('cancelled');
         }
-      }
+        return true;
+      };
+      if (intent === 'stop') await state.stopAndPauseQueue(interrupt);
+      else await interrupt();
       return;
     }
 
@@ -1036,20 +1109,18 @@ export function useInputBarV2(
     }
 
     try {
-      await state.abortStream();
+      if (queueEnabled && intent === 'stop') await state.stopAndPauseQueue();
+      else await state.abortStream();
     } catch (error: unknown) {
       console.error('[useInputBarV2] Abort stream failed:', error);
       throw error;
     }
-  }, [store]);
+  }, [store, queueEnabled]);
 
   // 抢占打断并发送（Steer）
   const steerMessage = useCallback(async () => {
     const state = store.getState();
-    const externalThread = selectActiveExternalThreadForSession(
-      useAgentMeshStore.getState(),
-      state.sessionId,
-    );
+    const externalThread = selectComposerThread(store);
     if (externalThread && state.inputValue.trim()) {
       const previousInput = state.inputValue;
       const steerText = previousInput.trim();
@@ -1086,8 +1157,10 @@ export function useInputBarV2(
 
     if (queueEnabled) {
       const prevQueueLen = state.queuedMessages?.length ?? 0;
+      const stopGeneration = state.getQueueStopGeneration?.();
       await sendMessage();
       const postSendState = store.getState();
+      if (postSendState.getQueueStopGeneration?.() !== stopGeneration) return;
       const queue = postSendState.queuedMessages ?? [];
       if (queue.length <= prevQueueLen) {
         return;
@@ -1099,7 +1172,7 @@ export function useInputBarV2(
       }
       if (store.getState().sessionStatus === 'streaming') {
         try {
-          await abortStream();
+          await abortStream('steer');
         } catch (err) {
           console.error('[useInputBarV2] abort during steer failed:', err);
         }
@@ -1111,7 +1184,7 @@ export function useInputBarV2(
     }
 
     if (state.sessionStatus === 'streaming' && state.canAbort()) {
-      await abortStream();
+      await abortStream('steer');
     }
     await sendMessage();
   }, [store, queueEnabled, sendMessage, abortStream]);
@@ -1194,6 +1267,7 @@ export function useInputBarV2(
   return useMemo(
     () => ({
       // 状态
+      compositionRef,
       inputValue,
       canSend,
       canSubmit,
@@ -1206,6 +1280,7 @@ export function useInputBarV2(
       // Actions
       setInputValue,
       sendMessage,
+      resumeQueue,
       steerMessage,
       abortStream,
       addAttachment,
@@ -1226,6 +1301,7 @@ export function useInputBarV2(
       panelStates,
       setInputValue,
       sendMessage,
+      resumeQueue,
       steerMessage,
       abortStream,
       addAttachment,

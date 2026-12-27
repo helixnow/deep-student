@@ -47,20 +47,6 @@ function releaseVariantBlocks(draft: Draft<ChatStoreState>, message: Draft<Messa
   message.blockIds = message.blockIds.filter(id => !removed.has(id));
 }
 
-function beginVariant(draft: Draft<ChatStoreState>, message: Draft<Message>, variant: Draft<Variant>, incomingId?: string) {
-  // The host only resets the previous reply after validation and asynchronous preparation.
-  // A block may reach the bridge before variant_start. Reset once, at the first evidence of admission.
-  if (variant.status === 'pending') {
-    const oldIds = variant.blockIds.filter(id => id !== incomingId);
-    variant.blockIds = [];
-    delete variant.error;
-    delete variant.usage;
-    releaseVariantBlocks(draft, message, oldIds);
-  }
-  variant.status = 'streaming';
-  draft.streamingVariantIds.add(variant.id);
-}
-
 function selectVariant(message: Draft<Message>, id: string | undefined) {
   message.activeVariantId = id;
   const modelId = message.variants?.find(v => v.id === id)?.modelId;
@@ -187,6 +173,7 @@ export function createVariantStoreActions(
     messageId: string;
     originals: Map<string, Variant>;
     stopped: Set<string>;
+    started?: boolean;
     settled: boolean;
     result?: BackendMessageForRestore;
     writeError?: string;
@@ -194,6 +181,23 @@ export function createVariantStoreActions(
   }
 
   let currentRetry: VariantRetry | undefined;
+
+  function beginVariant(draft: Draft<ChatStoreState>, message: Draft<Message>, variant: Draft<Variant>, incomingId?: string) {
+    // The host only resets the previous reply after validation and asynchronous preparation.
+    // A block may reach the bridge before variant_start. Reset once, at the first evidence of admission.
+    if (variant.status === 'pending') {
+      if (currentRetry?.messageId === message.id && currentRetry.originals.has(variant.id)) {
+        currentRetry.started = true;
+      }
+      const oldIds = variant.blockIds.filter(id => id !== incomingId);
+      variant.blockIds = [];
+      delete variant.error;
+      delete variant.usage;
+      releaseVariantBlocks(draft, message, oldIds);
+    }
+    variant.status = 'streaming';
+    draft.streamingVariantIds.add(variant.id);
+  }
 
   function recoverSelection(state: Draft<ChatStoreState>, msg: Draft<Message>) {
     const variants = msg.variants ?? [];
@@ -353,9 +357,27 @@ export function createVariantStoreActions(
         : '';
       modePlugin.onSendMessage(state, userContent);
     }
-    const lock = { messageId, operation: 'retry' as const };
+    const stopGeneration = state.getQueueStopGeneration();
     const originals = new Map(targets.map(v => [v.id, v]));
     const attempt: VariantRetry = { messageId, originals, stopped: new Set(), settled: false };
+    const timestamp = state.messageMap.get(messageId)?.timestamp;
+    let ownsGeneration: ((generation: number) => boolean) | undefined;
+    const lock = {
+      messageId, operation: 'retry' as const,
+      dispatchVariantRetry(owns: (generation: number) => boolean) { ownsGeneration = owns; },
+      acceptVariantEvent(variantId: string, generation: number) {
+        if (currentRetry !== attempt) return false;
+        const original = originals.get(variantId);
+        const reply = getState().messageMap.get(messageId);
+        const target = reply?.variants?.find(v => v.id === variantId);
+        if (!original || !target || reply?.timestamp !== timestamp || target.createdAt !== original.createdAt
+          || !ownsGeneration?.(generation)) return false;
+        // Stop can clear the streaming id before an end-only reservation reaches
+        // the bridge. Remember admission without clearing the previous text.
+        attempt.started = true;
+        return true;
+      },
+    };
     currentRetry = attempt;
     set(batchUpdate(draft => {
       draft.messageOperationLock = lock;
@@ -374,7 +396,8 @@ export function createVariantStoreActions(
       attempt.settled = getState().currentStreamingMessageId === messageId;
     } catch (error) {
       const cancelled = getErrorDetails(error).code === 'CANCELLED';
-      if (getState().messageOperationLock === lock) {
+      const stopped = state.getQueueStopGeneration() !== stopGeneration;
+      if (!stopped && getState().messageOperationLock === lock) {
         const detail = getErrorMessage(error);
         if (attempt.result && getState().currentStreamingMessageId === messageId) {
           attempt.settled = true;
@@ -408,10 +431,12 @@ export function createVariantStoreActions(
             draft.lastStreamOutcome = outcome;
           }
         }));
-        if (getState().currentStreamingMessageId === messageId) getState().completeStream(outcome, detail);
+        if (currentRetry === attempt && getState().currentStreamingMessageId === messageId) {
+          getState().completeStream(outcome, detail);
+        }
         syncSelection(messageId);
       }
-      if (cancelled) return;
+      if (cancelled || (stopped && !attempt.started && !attempt.result)) return;
       throw error;
     } finally {
       if (currentRetry === attempt && !attempt.settled) currentRetry = undefined;

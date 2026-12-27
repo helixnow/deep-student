@@ -210,6 +210,105 @@ describe('ReviewPlanService with the real repository', () => {
     expect(service.getDueReviews('e1', null).plans).toHaveLength(0);
   });
 
+  it('counts only playable due questions across deletion, exam restore and midnight', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, service } = setup();
+    const questions = new QuestionRepo();
+    db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+      SELECT 'e2', 'Exam 2', status, 'tmp_e2', metadata_json, preview_json, created_at, updated_at FROM exam_sheets WHERE id = 'e1'`);
+    const plans = [service.createReviewPlan('q1', 'e1')];
+    for (const examId of ['e1', 'e1', 'e2']) {
+      const question = questions.createQuestion(db, { exam_id: examId, content: 'Practice' });
+      plans.push(service.createReviewPlan(question.id, examId));
+    }
+    expect(service.getReviewStats(null)).toMatchObject({ total_plans: 4, due_today: 4, overdue_count: 0 });
+    questions.deleteQuestion(db, 'q1');
+    expect(service.getReviewStats('e1')).toMatchObject({ total_plans: 3, due_today: 2 });
+    expect(service.getReviewStats(null).due_today).toBe(3);
+
+    // A synced exam tombstone can arrive before its questions.
+    db.run("UPDATE exam_sheets SET deleted_at = updated_at WHERE id = 'e1'");
+    expect(service.refreshReviewStats('e1').due_today).toBe(0);
+    expect(service.getReviewStats(null).due_today).toBe(1);
+    db.run("UPDATE exam_sheets SET deleted_at = NULL WHERE id = 'e1'");
+    expect(service.refreshReviewStats('e1').due_today).toBe(2);
+    questions.batchDeleteQuestions(db, plans.slice(1, 3).map(plan => plan.question_id));
+    vi.setSystemTime(new Date(NOW).setHours(24, 0, 0, 0));
+    expect(service.getReviewStats('e1')).toMatchObject({ total_plans: 3, due_today: 0, overdue_count: 0 });
+    expect(service.refreshReviewStats(null)).toMatchObject({ total_plans: 4, due_today: 1, overdue_count: 1 });
+    expect(plans.map(plan => service.getPlan(plan.id))).toEqual(plans);
+  });
+
+  it('counts a moved question again only when it can be rated against the original plan', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, repo } = setup();
+    const questions = new QuestionRepo();
+    const service = new ReviewPlanService(db, { questions, reviewPlans: repo });
+    const plan = service.createReviewPlan('q1', 'e1');
+    db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+      SELECT 'e2', 'Exam 2', status, 'tmp_e2', metadata_json, preview_json, created_at, updated_at FROM exam_sheets WHERE id = 'e1'`);
+    ensureV5TargetDatabaseTables(db);
+    function moveQuestion(examId: string) {
+      const data = getRecordData(db, 'questions', 'q1', 'id');
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Missing question');
+      const stamp = new Hlc(BigInt(Date.now()), 1).toString();
+      const change = { table_name: 'questions', database_name: 'vfs', record_id: 'q1', operation: 'Update' as const,
+        data: { ...data, exam_id: examId, updated_at: new Date().toISOString() }, changed_at: stamp, source_device_id: 'peer' };
+      const payload = mergeKnownRowWithUnknownVault(db, change, { hlc: stamp, dev: 'peer' });
+      expect(applyIncomingRowV5(db, { ...change, data: payload.data }, payload.versions)).toBe(true);
+      expect(questions.getQuestion(db, 'q1')?.exam_id).toBe(examId);
+    }
+    const rate = () => service.processReviewWithExpected(plan.id, 5, null, null, plan.updated_at,
+      questions.getQuestion(db, 'q1')!.updated_at);
+    vi.setSystemTime(NOW + DAY);
+    moveQuestion('e2');
+    expect(rate).toThrow(/REVIEW_CONFLICT/);
+    expect(service.getReviewStats(null)).toMatchObject({ total_plans: 1, due_today: 0, overdue_count: 0 });
+    expect(service.refreshReviewStats('e1').due_today).toBe(0);
+    expect(service.getReviewStats('e2').due_today).toBe(0);
+    expect(service.getPlan(plan.id)).toEqual(plan);
+    vi.setSystemTime(NOW + DAY + 1_000);
+    moveQuestion('e1');
+    expect(service.getReviewStats(null)).toMatchObject({ total_plans: 1, due_today: 1, overdue_count: 1 });
+    expect(rate().passed).toBe(true);
+  });
+
+  it('excludes missing questions but keeps readable legacy questions without an exam row', () => {
+    const { db, service, repo } = setup();
+    db.exec('PRAGMA foreign_keys = OFF');
+    const questions = new QuestionRepo();
+    db.run("UPDATE questions SET exam_id = 'legacy' WHERE id = 'q1'");
+    service.createReviewPlan('q1', 'legacy');
+    repo.createPlan(db, { question_id: 'missing', exam_id: 'legacy' });
+    expect(questions.getQuestion(db, 'q1')).not.toBeNull();
+    expect(questions.getQuestion(db, 'missing')).toBeNull();
+    expect(service.getReviewStats('legacy')).toMatchObject({ total_plans: 2, due_today: 1 });
+  });
+
+  it('still respects timed learning steps and suspension alongside hidden due plans', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, service } = setup();
+    const questions = new QuestionRepo();
+    const timed = service.createReviewPlan('q1', 'e1');
+    service.processReview(timed.id, 0, null, null);
+    const hidden = questions.createQuestion(db, { exam_id: 'e1', content: 'hidden' });
+    service.createReviewPlan(hidden.id, 'e1');
+    questions.deleteQuestion(db, hidden.id);
+    const paused = questions.createQuestion(db, { exam_id: 'e1', content: 'paused' });
+    service.suspendPlan(service.createReviewPlan(paused.id, 'e1').id);
+    expect(service.getReviewStats(null)).toMatchObject({ due_today: 0, next_refresh_in_ms: 60_000, suspended_count: 1 });
+    db.run("UPDATE review_plans SET fsrs_plan_revision = 'obsolete' WHERE id = ?1", [timed.id]);
+    expect(service.getReviewStats(null).due_today).toBe(1);
+    db.run('UPDATE review_plans SET fsrs_plan_revision = updated_at WHERE id = ?1', [timed.id]);
+    vi.setSystemTime(NOW + 60_000);
+    expect(service.getReviewStats(null)).toMatchObject({ due_today: 1, overdue_count: 0 });
+    vi.setSystemTime(new Date(NOW).setHours(24, 0, 0, 0));
+    expect(service.getReviewStats(null)).toMatchObject({ due_today: 1, overdue_count: 1 });
+  });
+
   it('migrates a legacy SM-2 row on its next review without touching other rows', () => {
     const { db, repo, service } = setup();
     const created = service.createReviewPlan('q1', 'e1');
