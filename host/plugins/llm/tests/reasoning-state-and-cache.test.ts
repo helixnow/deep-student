@@ -307,7 +307,7 @@ describe('PR-15-1: cross-provider thought_signature stateScope isolation (Gemini
       } as never,
       { streamEvent: 'evt_scope', sink: { emit: () => undefined } } as never,
       'req_1',
-      { consumePendingCancel: async () => false, clearCancelStream: async () => undefined },
+      { consumePendingCancel: async () => false },
       new AbortController().signal,
       collector as never,
       scope,

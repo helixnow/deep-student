@@ -94,9 +94,9 @@ it('uses the official Responses wire format and only replays approved sources an
       const response = await fetch(endpoint, { method: 'POST', body: JSON.stringify(prepared.request.body) });
       const collector = stream.create({ streamEvent: input.streamEvent, requestId: 'test', sink: input.sink,
         requireTerminalSuccess: true, isCodex: false });
-      await readModel2(response, prepared, input, 'test', { consumePendingCancel: async () => false, clearCancelStream: async () => {} },
+      const read = await readModel2(response, prepared, input, 'test', { consumePendingCancel: async () => false },
         new AbortController().signal, collector);
-      return collector.snapshot();
+      return { ...collector.snapshot(), error: read.error };
     };
     frames = [
       { type: 'response.output_text.delta', delta: 'Unreviewed' },
@@ -119,7 +119,9 @@ it('uses the official Responses wire format and only replays approved sources an
       { type: 'response.output_text.delta', delta: 'Unreviewed' },
       { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [] } },
     ];
-    await expect(request()).rejects.toMatchObject({ message: 'DeepSeek 内容安全审核未通过，未显示回复' });
+    await expect(request()).resolves.toMatchObject({
+      error: { code: 'PROVIDER_ERROR', message: 'DeepSeek 内容安全审核未通过，未显示回复' },
+    });
     expect(posted[1]).toMatchObject({ input: expect.arrayContaining([signed]) });
     expect(emitted.some(event => event.name.endsWith('_safety_blocked'))).toBe(true);
     input.context.deepseek_web_tools_disabled = true;

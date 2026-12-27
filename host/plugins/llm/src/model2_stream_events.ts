@@ -65,6 +65,11 @@ class Collector implements Model2EventCollector {
           this.state.ended = true;
           this.emit('_safety_blocked', event.value, '发送安全阻断事件失败', 'error');
           const provider = object(event.value)?.type === 'provider_error';
+          const details = object(object(event.value)?.details);
+          const status = details?.status ?? details?.status_code ?? details?.code;
+          if (provider && (typeof status === 'number' || typeof status === 'string') && /^[45]\d{2}$/.test(String(status))) {
+            this.state.failureStatus = Number(status);
+          }
           this.emit('_error', { type: provider ? 'provider_error' : 'safety_error',
             message: provider ? 'LLM provider reported a stream failure' : 'Request blocked due to safety policies',
             details: event.value }, '发送安全错误事件失败', 'error');

@@ -10,6 +10,7 @@ import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared
 import { ChatV2Error, type ChatV2Emitter, type MessageSources, type SharedContext } from '../../chat/api.ts';
 import {
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, llmErrorCode,
+  runStreamAttempts, type LlmFailure, type LlmStreamTerminal, type StreamRoute,
   type LLMManager, type LlmStreamEvents, type LlmStreamHooks, type StandardModel2Output,
 } from '../../llm/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
@@ -40,8 +41,6 @@ import {
 } from './compaction-outcome.ts';
 
 export type TurnLog = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
-export const LLM_MAX_RETRIES = 2;
-export const LLM_RETRY_DELAY_MS = 1000;
 
 export const errorMessage = (error: unknown): string => error instanceof Error ? error.message
   : error !== null && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
@@ -51,6 +50,8 @@ export const errorDetails = (error: unknown): unknown =>
   error !== null && typeof error === 'object' && 'details' in error ? (error as { details: unknown }).details : null;
 
 export function llmErrorCodeOf(error: unknown): string | null {
+  if (error !== null && typeof error === 'object' && 'code' in error
+    && (error.code === LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED || error.code === LLM_ERROR_CODE_COMPACTION_REQUIRED)) return error.code;
   const details = errorDetails(error);
   return details == null ? null : llmErrorCode({ details } as Parameters<typeof llmErrorCode>[0]);
 }
@@ -378,20 +379,21 @@ export type StreamRoundTiming = { durationMs: number; firstTokenMs: number | nul
 export type StreamRoundOutcome<T = StandardModel2Output> =
   | { kind: 'ok'; value: T; timing: StreamRoundTiming }
   | { kind: 'cancelled'; timing: StreamRoundTiming }
-  | { kind: 'error'; error: unknown; timing: StreamRoundTiming };
+  | { kind: 'error'; source: 'provider'; error: LlmFailure; timing: StreamRoundTiming }
+  | { kind: 'error'; source: 'local'; error: unknown; timing: StreamRoundTiming };
 
 export interface StreamRoundExecutionParams<T = StandardModel2Output> {
   streamEvents: LlmStreamEvents; llm: LLMManager; streamEvent: string; hooks: LlmStreamHooks; activity: StreamActivity;
   cancellation: AbortSignal | null;
   idleConfig: { idleMs: number; firstTokenMs: number; cancelOnIdle: boolean };
   hasOutput(): boolean; hasPartialText(): boolean; beforeAttempt(): void;
-  startStream(abandoned: AbortSignal): Promise<T>;
+  startStream(abandoned: AbortSignal, route: StreamRoute): Promise<LlmStreamTerminal<T>>;
   cancelUpstream?(): void | Promise<void>;
   flushOnFailure?(): void; resetForRetry(): void;
-  onTransientRetry?(retry: number, maxRetries: number, delayMs: number, error: unknown): void;
+  onTransientRetry?(retry: number, maxRetries: number, delayMs: number, error: LlmFailure): void;
   onOutputSuppressedRetry?(): void; onRetrySucceeded?(retry: number): void;
   checkOuterCancelled?(): void; onTiming?(timing: StreamRoundTiming): void;
-  maxRetries?: number; retryDelayMs?: number;
+  maxRetries?: number; retryDelayMs?: number; maxDelayMs?: number;
 }
 
 /** Shared provider stream execution with `StreamHooksGuard`, `runStreamWithWatchdog`, and pre-output transient retry. */
@@ -399,82 +401,71 @@ export async function executeStreamWithRetry<T = StandardModel2Output>(
   params: StreamRoundExecutionParams<T>,
 ): Promise<StreamRoundOutcome<T>> {
   const { streamEvents, llm, streamEvent, hooks, activity, cancellation, idleConfig } = params;
-  const maxRetries = params.maxRetries ?? LLM_MAX_RETRIES;
-  const retryDelayMs = params.retryDelayMs ?? LLM_RETRY_DELAY_MS;
   const guard = new StreamHooksGuard(streamEvents, llm, streamEvent, hooks);
   streamEvents.registerStreamHooks(streamEvent, hooks);
-
-  const runOnce = async (): Promise<{ kind: 'ok'; value: T } | { kind: 'cancelled' } | { kind: 'error'; error: unknown }> => {
-    const outcome = await runStreamWithWatchdog({
-      cancellation, start: params.startStream,
-      cancelUpstream: params.cancelUpstream ?? (() => {
+  const roundStarted = performance.now();
+  let dispatched = false;
+  let timeout: StreamTimeoutError | undefined;
+  let timing: StreamRoundTiming;
+  let terminal: LlmStreamTerminal<T> | { kind: 'local'; error: unknown };
+  try {
+    terminal = await runStreamAttempts<T>({
+      signal: cancellation, maxRetries: params.maxRetries, baseDelayMs: params.retryDelayMs,
+      maxDelayMs: params.maxDelayMs, hasOutput: params.hasOutput, onRetry: params.onTransientRetry,
+    }, async (route, retry) => {
+      dispatched = false;
+      timeout = undefined;
+      if (retry > 0) {
         streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
-        return llm.requestCancelStream(streamEvent);
-      }),
-      activity, idleLimitMs: idleConfig.idleMs, firstTokenLimitMs: idleConfig.firstTokenMs,
-      totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idleConfig.cancelOnIdle,
+        params.resetForRetry();
+        streamEvents.registerStreamHooks(streamEvent, hooks);
+      }
+      params.beforeAttempt();
+      dispatched = true;
+      const outcome = await runStreamWithWatchdog({
+        cancellation, start: abandoned => params.startStream(abandoned, route),
+        cancelUpstream: params.cancelUpstream ?? (() => {
+          streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
+          return llm.requestCancelStream(streamEvent);
+        }),
+        activity, idleLimitMs: idleConfig.idleMs, firstTokenLimitMs: idleConfig.firstTokenMs,
+        totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idleConfig.cancelOnIdle,
+      });
+      params.checkOuterCancelled?.();
+      if (outcome.kind === 'cancelled') return { kind: 'aborted' };
+      if (outcome.kind !== 'completed') {
+        params.flushOnFailure?.();
+        timeout = new StreamTimeoutError(outcome, params.hasPartialText());
+        if (!isRetryableLlmError(timeout)) throw timeout;
+        return { kind: 'error', error: { code: 'STREAM_TIMEOUT', message: timeout.message, requestId: route.requestId } };
+      }
+      if (!outcome.outcome.ok) {
+        params.flushOnFailure?.();
+        throw outcome.outcome.error;
+      }
+      const result = outcome.outcome.value;
+      if (result.kind === 'error') params.flushOnFailure?.();
+      if (result.kind === 'ok' && retry > 0) params.onRetrySucceeded?.(retry);
+      return result;
     });
     params.checkOuterCancelled?.();
-    if (outcome.kind === 'cancelled') return { kind: 'cancelled' };
-    if (outcome.kind !== 'completed') {
-      params.flushOnFailure?.();
-      return { kind: 'error', error: new StreamTimeoutError(outcome, params.hasPartialText()) };
-    }
-    if (outcome.outcome.ok === false) {
-      params.flushOnFailure?.();
-      return { kind: 'error', error: outcome.outcome.error };
-    }
-    return { kind: 'ok', value: outcome.outcome.value };
-  };
-
-  const roundStarted = performance.now();
-  let attemptResult: { kind: 'ok'; value: T } | { kind: 'cancelled' } | { kind: 'error'; error: unknown };
-  let timing: StreamRoundTiming = { durationMs: 0, firstTokenMs: null };
-  try {
-    params.beforeAttempt();
-    try { attemptResult = await runOnce(); }
-    catch (error) { params.checkOuterCancelled?.(); attemptResult = { kind: 'error', error }; }
+    if (terminal.kind === 'error' && params.hasOutput()) params.onOutputSuppressedRetry?.();
+  } catch (error) {
+    // Permission and history checks precede dispatch. No request exists to account for.
+    if (!dispatched) throw error;
     params.checkOuterCancelled?.();
-
-    if (attemptResult.kind === 'error') {
-      if (params.hasOutput()) {
-        params.onOutputSuppressedRetry?.();
-      } else if (llmErrorCodeOf(attemptResult.error) !== LLM_ERROR_CODE_COMPACTION_REQUIRED) {
-        for (let retry = 1; retry <= maxRetries; retry += 1) {
-          if (cancellation?.aborted) {
-            params.checkOuterCancelled?.();
-            attemptResult = { kind: 'cancelled' };
-            break;
-          }
-          if (llmErrorCodeOf(attemptResult.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED
-            || !isRetryableLlmError(attemptResult.error)) break;
-          const delay = retryDelayMs * (1 << (retry - 1));
-          params.onTransientRetry?.(retry, maxRetries, delay, attemptResult.error);
-          if (await sleepCancellable(delay, cancellation)) {
-            params.checkOuterCancelled?.();
-            attemptResult = { kind: 'cancelled' };
-            break;
-          }
-          streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
-          params.resetForRetry();
-          streamEvents.registerStreamHooks(streamEvent, hooks);
-          params.beforeAttempt();
-          try { attemptResult = await runOnce(); }
-          catch (error) { params.checkOuterCancelled?.(); attemptResult = { kind: 'error', error }; }
-          params.checkOuterCancelled?.();
-          if (attemptResult.kind === 'ok') { params.onRetrySucceeded?.(retry); break; }
-          if (attemptResult.kind === 'cancelled') break;
-          if (params.hasOutput()) { params.onOutputSuppressedRetry?.(); break; }
-        }
-      }
-    }
-    await guard.cleanup();
+    terminal = { kind: 'local', error };
   } finally {
     timing = activity.timingSince(roundStarted);
-    params.onTiming?.(timing);
     await guard.cleanup();
+    params.onTiming?.(timing);
   }
-  return { ...attemptResult, timing };
+  if (terminal.kind === 'local') return { kind: 'error', source: 'local', error: terminal.error, timing };
+  if (terminal.kind === 'aborted') return { kind: 'cancelled', timing };
+  if (terminal.kind === 'error') return timeout
+    ? { kind: 'error', source: 'local', error: timeout, timing }
+    : { ...terminal, source: 'provider', timing };
+  return { ...terminal, timing };
 }
 
 /** Shared compaction-required & `input_guard` overflow recovery transition. */

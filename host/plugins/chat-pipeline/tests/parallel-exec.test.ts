@@ -106,8 +106,11 @@ describe('parallel_exec_tests.rs', () => {
     expect(PARALLEL_TOOL_CONCURRENCY).toBeLessThanOrEqual(6);
   });
   it('empty_llm_response_is_retryable', () => {
-    expect(isRetryableLlmError('模型返回空响应，请重试')).toBe(true);
-    expect(isRetryableLlmError('provider returned an empty response')).toBe(true);
+    expect(isRetryableLlmError({ code: 'EMPTY_RESPONSE', message: '模型返回空响应，请重试' })).toBe(true);
+    expect(isRetryableLlmError({ code: 'RATE_LIMIT', status: 429, message: '速率限制(429)' })).toBe(true);
+    expect(isRetryableLlmError({ code: 'SERVER_ERROR', status: 502, message: '模型二API服务端错误: HTTP 502' })).toBe(true);
+    expect(isRetryableLlmError('provider returned an empty response')).toBe(false);
+    expect(isRetryableLlmError(new Error('connection reset (status: 502)'))).toBe(false);
     expect(isRetryableLlmError('invalid request: missing model')).toBe(false);
   });
   it('annotate_without_retries_is_untouched', () => {

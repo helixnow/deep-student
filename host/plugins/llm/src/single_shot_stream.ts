@@ -19,6 +19,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import type { ApiConfig, LlmCallerType } from '../api.ts';
 import type { JsonValue, ProviderAdapter } from '../../llm-providers/api.ts';
 import { redactSensitiveText } from '../../../platform/log/redact.ts';
+import { parseRetryAfterMs } from './routing.ts';
 import { logWarn } from './logging.ts';
 import {
   asObject, emptyAccumulated, intoCompletion, isAppErrorLike, parseCompleteBody, readBodyLimited, readSseBody, truncateUtf8,
@@ -40,7 +41,6 @@ export const DEFAULT_TOTAL_TIMEOUT_MS = 20 * 60_000;
 export const DEFAULT_NONSTREAM_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_MAX_STREAM_BYTES = 32 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
-const RETRY_AFTER_CAP_MS = 60_000;
 
 /** Timeouts / limits / retry budget for {@link runSingleShot}. */
 export interface SingleShotOptions {
@@ -191,14 +191,6 @@ function headerValue(headers: Record<string, string | undefined>, name: string):
   return null;
 }
 
-function parseRetryAfter(response: SingleShotResponse): number | null {
-  const raw = headerValue(response.headers, 'retry-after');
-  if (raw === null) return null;
-  const seconds = Number(raw.trim());
-  if (!Number.isInteger(seconds)) return null;
-  return seconds * 1_000;
-}
-
 function isJsonContentType(response: SingleShotResponse): boolean {
   const raw = headerValue(response.headers, 'content-type');
   if (raw === null) return false;
@@ -339,7 +331,7 @@ export async function runSingleShot(
       const response = sent.response;
       try {
       if (response.status < 200 || response.status >= 300) {
-        const retryAfterMs = parseRetryAfter(response);
+        const retryAfterMs = parseRetryAfterMs(headerValue(response.headers, 'retry-after')) ?? null;
         const read = await readBodyLimited(
           response, label, MAX_ERROR_BODY_BYTES, deadline, opts.cancel, true,
         );
@@ -404,9 +396,8 @@ export async function runSingleShot(
       opts.backoffBaseMs * 2 ** Math.min(retries - 1, 16),
       opts.backoffMaxMs,
     );
-    const delay = failure.retryAfterMs === null
-      ? backoff
-      : Math.min(failure.retryAfterMs, RETRY_AFTER_CAP_MS);
+    const delay = failure.retryAfterMs ?? backoff;
+    if (delay > opts.backoffMaxMs || delay > 0x7fff_ffff) throw failure.error;
     const completed = await sleep(delay, opts.cancel);
     if (!completed) throw cancelledError(label);
   }

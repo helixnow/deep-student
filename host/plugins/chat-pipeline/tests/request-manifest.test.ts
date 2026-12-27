@@ -88,7 +88,7 @@ describe('manifest contents', () => {
 });
 
 describe('port wrapper', () => {
-  const output = { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false };
+  const output = { kind: 'ok' as const, value: { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false } };
   const port = (): LlmModel2Streaming & { calls: UnifiedModel2StreamInput[] } => {
     const calls: UnifiedModel2StreamInput[] = [];
     return { calls, callUnifiedModel2Stream: async value => { calls.push(value); return output; },

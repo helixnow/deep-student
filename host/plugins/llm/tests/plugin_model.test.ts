@@ -1,6 +1,6 @@
 /** `pluginModel`: the narrow model entry for community / workshop plugins (docs/plugins/SDK.md §3.5). */
 import { describe, expect, it, vi } from 'vitest';
-import type { StandardModel2Output } from '../api.ts';
+import type { StandardModel2Output, LlmStreamTerminal } from '../api.ts';
 import {
   PLUGIN_MODEL_MAX_CONCURRENT, PLUGIN_MODEL_MAX_IMAGES, PLUGIN_MODEL_MAX_PROMPT_CHARS, PLUGIN_MODEL_MAX_SYSTEM_CHARS, createPluginModelService,
 } from '../src/plugin_model.ts';
@@ -89,7 +89,7 @@ describe('pluginModel images and streaming', () => {
     const hooks = new Map<string, { onContentChunk?(text: string): void }>();
     const callUnifiedModel2Stream = vi.fn(async (input: { streamEvent: string; taskContext: string | null; systemPromptOverride?: string | null }) => {
       for (const piece of ['特征', '向量']) hooks.get(input.streamEvent)!.onContentChunk!(piece);
-      return output('特征向量');
+      return { kind: 'ok', value: output('特征向量') };
     });
     const events = {
       registerStreamHooks: vi.fn((name: string, h: { onContentChunk?(text: string): void }) => { hooks.set(name, h); }),
@@ -108,11 +108,11 @@ describe('pluginModel images and streaming', () => {
 
   it('cancels a stream through the llm manager when the caller aborts', async () => {
     const cancel = vi.fn(async () => {});
-    let finish!: (value: StandardModel2Output) => void;
+    let finish!: (value: LlmStreamTerminal) => void;
     const service = createPluginModelService({
       rawPrompt: { callModel2RawPromptOpts: vi.fn() },
       streaming: {
-        model2: { callUnifiedModel2Stream: () => new Promise<StandardModel2Output>((resolve) => { finish = resolve; }) } as never,
+        model2: { callUnifiedModel2Stream: () => new Promise<LlmStreamTerminal>((resolve) => { finish = resolve; }) } as never,
         events: { registerStreamHooks: vi.fn(), unregisterStreamHooksIfOwner: vi.fn() }, cancel,
       },
     });
@@ -120,7 +120,7 @@ describe('pluginModel images and streaming', () => {
     const pending = service.stream({ prompt: 'x' }, { signal: controller.signal });
     controller.abort();
     expect(cancel).toHaveBeenCalledOnce();
-    finish(output('', true));
+    finish({ kind: 'aborted' });
     await expect(pending).rejects.toThrow('PLUGIN_MODEL_CANCELLED');
   });
 

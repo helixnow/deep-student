@@ -581,7 +581,7 @@ export interface ChatPipelineService extends ChatPipelineExecution {
   planParallelSegments(flags: readonly boolean[]):
     [boolean, { start: number; end: number }][];
   isTransientToolError(error: string): boolean;
-  isRetryableLlmError(error: string): boolean;
+  isRetryableLlmError(error: unknown): boolean;
   annotateAutoRetry(info: ToolResultInfo, retries: number): ToolResultInfo;
   pinToolResultToBlock(info: ToolResultInfo, logicalBlockId: string): ToolResultInfo;
   buildRunScopedStreamEvent(sessionId: string, scopeId: string, runId: string,

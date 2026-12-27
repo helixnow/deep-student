@@ -1,7 +1,8 @@
 import { AppError } from '../../../platform/errors/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
-import type { ApiConfig, FailoverPolicy, ParamOverrides } from '../api.ts';
+import type { ApiConfig, FailoverPolicy, LlmFailure, LlmStreamTerminal, ParamOverrides } from '../api.ts';
 import { AUTH_MODE_NONE, AUTH_MODE_OPENAI_CODEX_OAUTH } from './protocol.ts';
+import { delay } from './delay.ts';
 import { logWarn } from './logging.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import { createWebCrypto } from '../../../platform/crypto/web.ts';
@@ -65,9 +66,33 @@ export function classifyLlmError(error: AppError): LlmErrorClass {
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 0 || status >= 2 ** 64) return 'RetryableTransient';
   if (status === 429) return 'RateLimited';
   if (status === 401) return 'AuthFailed';
-  if (status === 403) return ['invalid api key', 'invalid_api_key', 'invalid credential', 'invalid signature', 'authentication failed'].some(x => lower.includes(x)) ? 'AuthFailed' : 'NonRetryable';
+  if (status === 403) return invalidCredentials(lower) ? 'AuthFailed' : 'NonRetryable';
   if (status === 408 || (status >= 500 && status <= 599)) return 'RetryableTransient';
   return 'NonRetryable';
+}
+
+function invalidCredentials(message: string): boolean {
+  return ['invalid api key', 'invalid_api_key', 'invalid credential', 'invalid signature', 'authentication failed']
+    .some(x => message.toLowerCase().includes(x));
+}
+
+export function httpFailureCode(status: number, body: string): LlmFailure['code'] {
+  if (status === 429) return 'RATE_LIMIT';
+  if (status === 401 || (status === 403 && invalidCredentials(body))) return 'AUTH_FAILED';
+  if (status === 408) return 'REQUEST_TIMEOUT';
+  if (status >= 500 && status <= 599) return 'SERVER_ERROR';
+  if ([400, 413, 422].includes(status) && providerBodyIndicatesContextWindow(body)) return 'CONTEXT_WINDOW_EXCEEDED';
+  return 'HTTP_ERROR';
+}
+
+/** Parse delay-seconds or an HTTP date. Reject decimal / signed numbers before Date.parse. */
+export function parseRetryAfterMs(header: string | null, now = Date.now()): number | undefined {
+  const value = header?.trim();
+  if (!value) return;
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, Number.MAX_SAFE_INTEGER);
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[ ,].*\d{2}:\d{2}:\d{2}(?: GMT| \d{4})$/i.test(value)) return;
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.max(0, date - now);
 }
 
 export class CooldownTable {
@@ -208,24 +233,12 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
-/**
- * 带 failover 的统一调用驱动（routing.rs:581 `run_with_failover`）：
- * 1. 主模型未冷却 key → 同 provider 内 key 轮换 → fallback 链模型；
- * 2. 只有被打标为「建立阶段」的可重试错误才推进候选；
- * 3. 429 先做同候选短退避重试一次（若 attempt 内部不自带）；
- * 4. 发生切换时向前端 emit `llm-failover` 事件。
- */
-export async function runWithFailover<T>(
-  runtime: FailoverRuntime,
-  run: FailoverRun,
-  primary: ApiConfig,
-  attempt: (config: ApiConfig, establishRetries: number) => Promise<T>,
-): Promise<T> {
+async function preparePlan(runtime: FailoverRuntime, run: Omit<FailoverRun, 'attemptsHandle429Internally'>, primary: ApiConfig) {
   let policy: FailoverPolicy;
   try {
     policy = await runtime.getFailoverPolicy();
   } catch (error) {
-    if (!(error instanceof Error)) throw error;
+    if (run.scenario === 'ChatMain' || !(error instanceof Error)) throw error;
     policy = defaultPolicy();
   }
 
@@ -245,14 +258,9 @@ export async function runWithFailover<T>(
     return copy;
   };
 
-  // OAuth 是单一受管传输，不参与 API-key 轮换或模型 fallback。
-  if (isAuthMode(primary, AUTH_MODE_OPENAI_CODEX_OAUTH)) {
-    return attempt(applyOverrides(primary), ESTABLISH_RETRIES_WITHOUT_FALLBACK);
-  }
-
-  // 总开关关闭时完全绕过 key 轮换、冷却与模型 fallback，保持单模型旧行为。
-  if (!policy.enabled) {
-    return attempt(applyOverrides(primary), ESTABLISH_RETRIES_WITHOUT_FALLBACK);
+  // OAuth and disabled policies use one fixed model, with no rotation or cooldown.
+  if (isAuthMode(primary, AUTH_MODE_OPENAI_CODEX_OAUTH) || !policy.enabled) {
+    return { single: true as const, config: () => applyOverrides(primary) };
   }
 
   // 1. 候选模型集：主模型 +（允许时的）fallback 链
@@ -264,7 +272,7 @@ export async function runWithFailover<T>(
       try {
         all = await runtime.getApiConfigs();
       } catch (error) {
-        if (!(error instanceof Error)) throw error;
+        if (run.scenario === 'ChatMain' || !(error instanceof Error)) throw error;
       }
       for (const target of chain) {
         if (models.some((model) => model.id === target)) continue;
@@ -291,9 +299,6 @@ export async function runWithFailover<T>(
   const plan = buildAttemptPlan(metas, cooldowns, now());
   if (plan.length === 0) throw AppError.configuration('没有可用的模型候选（Failover 计划为空）');
 
-  const establishRetries = plan.length > 1
-    ? ESTABLISH_RETRIES_WITH_FALLBACK
-    : ESTABLISH_RETRIES_WITHOUT_FALLBACK;
   const emit = (kind: string, previous: ApiConfig, next: ApiConfig, reason: string, attemptNumber: number): void => {
     runtime.emit?.(FAILOVER_EVENT_NAME, {
       task: run.task,
@@ -311,15 +316,41 @@ export async function runWithFailover<T>(
     });
   };
 
+  const config = (index: number) => {
+    const planned = plan[index]!;
+    const copy = applyOverrides(models[planned.modelIdx]!);
+    copy.apiKey = keySets[planned.modelIdx]?.[planned.keyIdx] ?? '';
+    return copy;
+  };
+  return { single: false as const, config, policy, plan, cooldowns, emit, models };
+}
+
+/**
+ * 带 failover 的统一调用驱动（routing.rs:581 `run_with_failover`）：
+ * 1. 主模型未冷却 key → 同 provider 内 key 轮换 → fallback 链模型；
+ * 2. 只有被打标为「建立阶段」的可重试错误才推进候选；
+ * 3. 429 先做同候选短退避重试一次（若 attempt 内部不自带）；
+ * 4. 发生切换时向前端 emit `llm-failover` 事件。
+ */
+export async function runWithFailover<T>(
+  runtime: FailoverRuntime,
+  run: FailoverRun,
+  primary: ApiConfig,
+  attempt: (config: ApiConfig, establishRetries: number) => Promise<T>,
+): Promise<T> {
+  const route = await preparePlan(runtime, run, primary);
+  if (route.single) return attempt(route.config(), ESTABLISH_RETRIES_WITHOUT_FALLBACK);
+  const { policy, plan, cooldowns, emit, models } = route;
+  const establishRetries = plan.length > 1
+    ? ESTABLISH_RETRIES_WITH_FALLBACK
+    : ESTABLISH_RETRIES_WITHOUT_FALLBACK;
   let index = 0;
   let retried429OnCurrent = false;
   let pendingSwitch: { modelIdx: number; reason: string } | null = null;
 
   for (;;) {
     const planned = plan[index]!;
-    const model = models[planned.modelIdx]!;
-    const config = applyOverrides(model);
-    config.apiKey = keySets[planned.modelIdx]?.[planned.keyIdx] ?? '';
+    const config = route.config(index);
 
     // 切换通知：自动 fallback 是临时状态，不持久化
     if (pendingSwitch !== null) {
@@ -362,5 +393,89 @@ export async function runWithFailover<T>(
     pendingSwitch = { modelIdx: planned.modelIdx, reason: shortReason(error, cls) };
     index += 1;
     retried429OnCurrent = false;
+  }
+}
+
+export function isRetryableStreamFailure(failure: Pick<LlmFailure, 'code'>): boolean {
+  switch (failure.code) {
+    case 'NETWORK': case 'RATE_LIMIT': case 'SERVER_ERROR': case 'REQUEST_TIMEOUT':
+    case 'STREAM_INTERRUPTED': case 'STREAM_TIMEOUT': case 'EMPTY_RESPONSE':
+      return true;
+    default: return false;
+  }
+}
+
+/** One private plan per round. Credentials must never be serialized with a request. */
+export class StreamRoute {
+  #route?: Awaited<ReturnType<typeof preparePlan>>;
+  #index = 0;
+  readonly #deferredKeys = new Set<string>();
+  requestId = '';
+
+  async select(runtime: FailoverRuntime, run: Omit<FailoverRun, 'attemptsHandle429Internally'>, primary: ApiConfig) {
+    this.#route ??= await preparePlan(runtime, run, primary);
+    return this.#route.config(this.#index);
+  }
+
+  /** Update cooldowns even on the final attempt. Never rotate an auth failure across models. */
+  next(error: LlmFailure): (() => void) | undefined {
+    const route = this.#route;
+    if (!route || route.single) return;
+    const { plan, models, cooldowns, policy } = route;
+    const from = plan[this.#index]!;
+    const auth = error.code === 'AUTH_FAILED';
+    if (auth || error.code === 'RATE_LIMIT') cooldowns.setFor(from.cooldownKey, policy.keyCooldownSecs * 1000);
+    if (auth || error.code === 'RATE_LIMIT' || (error.providerRetryAfterMs ?? 0) > 0) this.#deferredKeys.add(from.cooldownKey);
+    if (!auth && !isRetryableStreamFailure(error)) return;
+    for (let i = this.#index + 1; i < plan.length; i++) {
+      const to = plan[i]!;
+      if (auth && from.modelIdx !== to.modelIdx) return;
+      if (this.#deferredKeys.has(to.cooldownKey) || cooldowns.isCooling(to.cooldownKey)) continue;
+      return () => {
+        this.#index = i;
+        route.emit(from.modelIdx === to.modelIdx ? 'key_rotation' : 'model_fallback',
+          models[from.modelIdx]!, models[to.modelIdx]!, error.code, i + 1);
+      };
+    }
+  }
+}
+
+interface StreamRetryOptions {
+  signal?: AbortSignal | null;
+  maxRetries?: number;
+  maxDelayMs?: number;
+  baseDelayMs?: number;
+  hasOutput?(): boolean;
+  onRetry?(retry: number, maximum: number, delayMs: number, failure: LlmFailure): void;
+}
+
+/** The same budget pays for every retry, whether on this key, another key or a fallback model. */
+export async function runStreamAttempts<T>(
+  options: StreamRetryOptions, attempt: (route: StreamRoute, retry: number) => Promise<LlmStreamTerminal<T>>,
+): Promise<LlmStreamTerminal<T>> {
+  const route = new StreamRoute();
+  const { signal, maxRetries = 2, baseDelayMs = 1000, maxDelayMs = 30_000 } = options;
+  const maximum = Number.isSafeInteger(maxRetries) ? Math.max(0, maxRetries) : 0;
+  for (let count = 0; ; count++) {
+    if (signal?.aborted) return { kind: 'aborted' };
+    route.requestId = globalThis.crypto.randomUUID();
+    const result = await attempt(route, count);
+    if (signal?.aborted) return { kind: 'aborted' };
+    if (result.kind !== 'error') return result;
+    const { error } = result;
+    const advance = route.next(error);
+    if (count >= maximum || options.hasOutput?.() || (!advance && !isRetryableStreamFailure(error))) return result;
+    const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(count, 16));
+    const wait = advance ? Math.min(maxDelayMs, rateLimitFailoverJitterMs())
+      : error.providerRetryAfterMs ?? Math.ceil(backoff * (0.5 + Math.random() * 0.5));
+    if (!Number.isFinite(wait) || wait < 0 || wait > maxDelayMs || wait > 0x7fff_ffff) return result;
+    options.onRetry?.(count + 1, maximum, wait, error);
+    try { await delay(wait, undefined, { signal: signal ?? undefined }); }
+    catch (cause) {
+      if (signal?.aborted) return { kind: 'aborted' };
+      throw cause;
+    }
+    if (signal?.aborted) return { kind: 'aborted' };
+    advance?.();
   }
 }

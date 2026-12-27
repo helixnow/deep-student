@@ -35,7 +35,7 @@ describe('llm_manager/model2_pipeline.rs', () => {
     const tools = vi.fn();
     const completed = vi.fn();
     const sink = { emit: vi.fn() };
-    const manager = { consumePendingCancel: async () => false, clearCancelStream: vi.fn(async () => {}) };
+    const manager = { consumePendingCancel: async () => false };
     const data = (delta: unknown) => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
     const read = async (requestId: string, body: string, stop: boolean) => {
       const controller = new AbortController();
@@ -75,7 +75,6 @@ describe('llm_manager/model2_pipeline.rs', () => {
     expect(chunks).toEqual(['partial', 'continued']);
     expect(tools).toHaveBeenCalledOnce();
     expect(completed).toHaveBeenCalledWith('continued', null);
-    expect(manager.clearCancelStream).toHaveBeenCalledTimes(2);
   });
 
   it('responses_eof_without_trailing_newline_keeps_terminal_events', () => {

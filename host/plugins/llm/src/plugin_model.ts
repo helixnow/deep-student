@@ -190,8 +190,9 @@ async function streamModel2(streaming: PluginModelStreaming, log: ((message: str
       }],
       sink: { emit() {} }, streamEvent, disableTools: true, systemPromptOverride: system === '' ? null : system,
     });
-    if (output.cancelled || signal.aborted) throw new Error('PLUGIN_MODEL_CANCELLED: the request was cancelled');
-    return output.assistant_message || received;
+    if (output.kind === 'aborted' || signal.aborted) throw new Error('PLUGIN_MODEL_CANCELLED: the request was cancelled');
+    if (output.kind === 'error') throw new Error(output.error.message);
+    return output.value.assistant_message || received;
   } finally {
     signal.removeEventListener('abort', cancel);
     streaming.events.unregisterStreamHooksIfOwner(streamEvent, hooks);
