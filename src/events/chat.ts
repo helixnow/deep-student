@@ -11,6 +11,7 @@ import { addTypedEventListener, dispatchTypedEvent } from './registry';
  * 聊天事件名称常量
  */
 export const CHAT_EVENTS = {
+  FOCUS_INPUT: 'CHAT_V2_FOCUS_INPUT',
   /** 流式完成事件 */
   STREAM_COMPLETE: 'CHAT_STREAM_COMPLETE',
   /** 保存完成事件 */
@@ -109,6 +110,12 @@ export interface ManualSaveCompletePayload {
  * 类型化的事件映射
  */
 export interface ChatEventMap {
+  [CHAT_EVENTS.FOCUS_INPUT]: CustomEvent<{
+    sessionId: string;
+    windowId?: string;
+    /** The draft owner has already scheduled and checked this attempt. */
+    immediate?: boolean;
+  } | undefined>;
   [CHAT_EVENTS.STREAM_COMPLETE]: CustomEvent<StreamCompletePayload>;
   [CHAT_EVENTS.SAVE_COMPLETE]: CustomEvent<SaveCompletePayload>;
   [CHAT_EVENTS.TEST_DELETE_MESSAGE]: CustomEvent<DeleteMessagePayload>;

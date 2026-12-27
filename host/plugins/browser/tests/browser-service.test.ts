@@ -39,6 +39,7 @@ describe('browser runtime service (service.rs state machine)', () => {
     expect(state.label).toBe('browser-content');
     expect(surface.present).toBe(true);
     expect(surface.created?.title).toBe('Example');
+    expect(surface.created).toMatchObject({ browserSessionId: state.id });
     expect(surface.created?.initializationScript).toContain(state.id);
     const nonce = /var nonce = "([0-9a-f]{32})"/.exec(surface.created?.initializationScript ?? '')?.[1];
     expect(nonce).toMatch(/^[0-9a-f]{32}$/);
@@ -51,6 +52,22 @@ describe('browser runtime service (service.rs state machine)', () => {
     expect(surface.present).toBe(false);
     expect(service.getState(null)).toBeNull();
     expect(events.map(entry => entry.event)).toContain('browser:closed');
+  });
+
+  it('revokes a one-time grant only on the first matching page completion', async () => {
+    const { service, surface } = harness();
+    const origin = 'http://localhost:5173';
+    const revokeLocalAccess = vi.fn(async () => true);
+    Object.assign(surface, { revokeLocalAccess });
+    expect(await service.grantLocalAccess(origin, 'once')).toMatchObject({ ok: true });
+    await service.openSession({ url: origin + '/start' });
+
+    surface.callbacks!.pageFinished('invalid');
+    surface.callbacks!.pageFinished('http://localhost:5174/other');
+    expect(revokeLocalAccess).not.toHaveBeenCalled();
+    surface.callbacks!.pageFinished(origin + '/final');
+    surface.callbacks!.pageFinished(origin + '/next');
+    expect(revokeLocalAccess.mock.calls).toEqual([[origin]]);
   });
 
   it('preserves a fast first load without publishing a session before creation succeeds', async () => {
@@ -387,6 +404,36 @@ describe('browser runtime service (service.rs state machine)', () => {
     expect(events.map(entry => entry.event)).toContain('browser:navigation-blocked');
   });
 
+  it('keeps a native staged filename in the task locator and the raw path in the receipt', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'browser-dl-locator-'));
+    cleanup.push(root);
+    const { service } = harness({ artifactRoot: async () => root });
+    const { id } = await service.openSession({ url: 'https://1.1.1.1/', fromAgent: true, chatSessionId: 'task' });
+    const name = 'a1b2c3d4-paper.pdf';
+    const savePath = join(root, 'browser-downloads', name);
+    const relativePath = `browser-downloads/${name}`;
+    const result = await service.onDownloadRequested(id, OPEN_URL, 'paper.pdf', savePath);
+    expect(result).toEqual({ allow: true, path: savePath });
+    expect(service.listTaskDownloads('task')).toMatchObject([{
+      filename: name, relativePath, locator: `runtime://artifacts/${relativePath}`,
+      objectHandle: { locator: { rootId: 'artifacts', relativePath } },
+    }]);
+  });
+
+  it('never flattens nested or neighboring paths into a staged filename', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'browser-dl-names-'));
+    cleanup.push(root);
+    const { service } = harness({ artifactRoot: async () => root });
+    const { id } = await service.openSession({ url: 'https://1.1.1.1/', fromAgent: true, chatSessionId: 'task' });
+    for (const suffix of ['-other/paper.pdf', '/nested/paper.pdf', '/nested/../paper.pdf', '/nested\\paper.pdf']) {
+      const savePath = `${root}/browser-downloads${suffix}`;
+      const result = await service.onDownloadRequested(id, OPEN_URL, 'paper.pdf', savePath);
+      expect(result).toEqual({ allow: true, path: savePath });
+      const row = service.listDownloads(id).at(-1)!;
+      expect(row.relativePath).toBe(`browser-downloads/${row.id.slice(3, 11)}-paper.pdf`);
+    }
+  });
+
   it('tracks download ownership, hashes completed files, and lists by session', async () => {
     const root = await mkdtemp(join(tmpdir(), 'browser-download-'));
     cleanup.push(root);
@@ -600,7 +647,7 @@ describe('browser runtime service (service.rs state machine)', () => {
       const rootReady = new Promise<string>(resolve => { resolveRoot = resolve; });
       const policies: Array<{ agentOwned: boolean; artifactDir: string | null }> = [];
       const { service, surface } = harness({
-        artifactRoot: async () => rootReady,
+        artifactRoot: async () => policies.length ? rootReady : root,
       });
       Object.assign(surface, {
         setDownloadPolicy: async (policy: { agentOwned: boolean; artifactDir: string | null }) => {
@@ -617,10 +664,9 @@ describe('browser runtime service (service.rs state machine)', () => {
       surface.callbacks?.downloadStarted?.('https://example.com/fast.txt', 'fast.txt', stagedPath);
       surface.callbacks?.downloadFinished?.('https://example.com/fast.txt', stagedPath, true);
 
-      // Now create the file and resolve artifactRoot
-      resolveRoot(root);
-      await flush();
+      // The native file exists before the delayed registration resumes.
       await writeFile(stagedPath, 'fast-bytes');
+      resolveRoot(root);
       await vi.waitFor(() => {
         const items = service.listDownloads(opened.id);
         expect(items).toHaveLength(1);
@@ -932,7 +978,10 @@ describe('browser runtime service (service.rs state machine)', () => {
       expect(userTabFacts?.visitedUrls).toContain('https://course.example.edu/notes');
 
       // Three-signal composite page stability waiter via waitFor({ loadState: 'stable' })
+      const waitFor = vi.fn().mockRejectedValueOnce(new Error('load state unavailable'));
+      Object.assign(surface, { waitFor });
       const stability = await service.waitFor(opened.id, { loadState: 'stable', timeoutMs: 1_500 }) as Record<string, unknown>;
+      expect(waitFor).toHaveBeenCalledWith({ loadState: 'domcontentloaded', timeoutMs: 1_500 });
       expect(stability.stable).toBe(true);
       expect(stability.timedOut).toBe(false);
 

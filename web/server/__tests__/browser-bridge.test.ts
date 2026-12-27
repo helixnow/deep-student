@@ -112,6 +112,11 @@ class TestCdpSocket implements RemoteCdpWebSocketLike {
     this.readyState = 3;
   }
 
+  disconnect(): void {
+    this.close();
+    for (const listener of this.listeners.get('close') ?? []) listener({});
+  }
+
   emitMessage(payload: Record<string, unknown>): void {
     const serialized = JSON.stringify(payload);
     for (const listener of this.listeners.get('message') ?? []) {
@@ -856,6 +861,116 @@ describe('WebBrowserBridge', () => {
       await bridge.dispose();
     });
 
+    it.each(['disconnect', 'destroy'] as const)('settles pending downloads once on %s without deleting files', async mode => {
+      const root = mkdtempSync(join(tmpdir(), 'ds-bridge-pending-'));
+      const socket = new TestCdpSocket();
+      const finished: unknown[] = [];
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        quarantineRootDir: root,
+        reconnect: { enabled: false },
+        surfaceFactory: opts => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => socket }),
+        onNativeEvent: (event, payload) => {
+          if (event === BROWSER_DOWNLOAD_FINISHED_EVENT) finished.push(payload);
+        },
+      });
+      const url = 'https://example.com/paper.pdf';
+      const open = (browserSessionId: string) =>
+        bridge.handleShellRequest('browser.createContentWindow', { url: 'about:blank', browserSessionId });
+      const begin = (guid: string) => {
+        socket.emitMessage({ method: 'Browser.downloadWillBegin', params: { guid, url, suggestedFilename: 'paper.pdf' } });
+        writeFileSync(join(root, guid), guid);
+      };
+      const complete = (guid: string) =>
+        socket.emitMessage({ method: 'Browser.downloadProgress', params: { guid, state: 'completed' } });
+      try {
+        await open('first');
+        begin('done');
+        complete('done');
+        begin('old');
+        await open('second');
+        begin('new');
+        if (mode === 'disconnect') socket.disconnect();
+        expect(await bridge.handleShellRequest('browser.destroyContentWindow', {})).toBe(true);
+        complete('old');
+        complete('new');
+        await bridge.dispose();
+        expect(finished).toEqual([
+          expect.objectContaining({ nativeDownloadId: 'done', success: true }),
+          ...['old', 'new'].map((nativeDownloadId, index) => expect.objectContaining({
+            nativeDownloadId, url, browserSessionId: index === 0 ? 'first' : 'second',
+            state: 'interrupted', success: false, path: null, savePath: null,
+          })),
+        ]);
+        for (const guid of ['done', 'old', 'new']) expect(readFileSync(join(root, guid), 'utf8')).toBe(guid);
+        expect(socket.sent.some(entry => entry.method === 'Browser.cancelDownload')).toBe(false);
+      } finally {
+        await bridge.dispose();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps quarantine cleanup and late receipts with the download that started them', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'ds-bridge-downloads-'));
+      const socket = new TestCdpSocket();
+      const finished: unknown[] = [];
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        quarantineRootDir: root,
+        surfaceFactory: opts => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => socket }),
+        onNativeEvent: (event, payload) => {
+          if (event === BROWSER_DOWNLOAD_FINISHED_EVENT) finished.push(payload);
+        },
+      });
+      const url = 'https://example.com/paper.pdf';
+      const filename = 'paper.pdf';
+      const open = (browserSessionId: string) =>
+        bridge.handleShellRequest('browser.createContentWindow', { url: 'about:blank', browserSessionId });
+      const begin = (guid: string) => {
+        socket.emitMessage({ method: 'Browser.downloadWillBegin', params: { guid, url, suggestedFilename: filename } });
+        const path = `${root}/${guid}`;
+        writeFileSync(path, guid);
+        return path;
+      };
+      const cancel = (savePath: string) =>
+        bridge.handleShellRequest('browser.cancelDownload', { url, filename, savePath });
+      const progress = (guid: string, state: string, filePath?: string) =>
+        socket.emitMessage({ method: 'Browser.downloadProgress', params: { guid, state, filePath } });
+      try {
+        await open('first');
+        const first = begin('first-file');
+        const second = begin('second-file');
+        expect(await cancel(second)).toEqual({ cancelled: true });
+        expect(socket.sent.filter(m => m.method === 'Browser.cancelDownload').map(m => m.params?.guid))
+          .toEqual(['second-file']);
+        expect(existsSync(first)).toBe(true);
+        expect(existsSync(second)).toBe(false);
+        progress('second-file', 'completed');
+        progress('first-file', 'completed');
+        expect(await cancel(first)).toEqual({ cancelled: false });
+        progress('unknown', 'canceled', first);
+        progress('first-file', 'canceled', first);
+        expect(finished).toHaveLength(2);
+        begin('mismatch');
+        progress('mismatch', 'canceled', first);
+        expect(readFileSync(first, 'utf8')).toBe('first-file');
+        expect(finished.at(-1)).toMatchObject({ success: false, path: null, savePath: null });
+
+        const late = begin('late');
+        await open('second');
+        expect(await cancel(late)).toEqual({ cancelled: false });
+        progress('late', 'completed');
+        expect(finished).toHaveLength(4);
+        expect(finished.at(-1)).toMatchObject({
+          nativeDownloadId: 'late', browserSessionId: 'first', path: late, success: true,
+        });
+        expect(readFileSync(late, 'utf8')).toBe('late');
+      } finally {
+        await bridge.dispose();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('integrates setDownloadPolicy quarantine, download-started/finished events, popup tab-opened, and videoControl/captureVideoMoment', async () => {
       const tempRoot = mkdtempSync(join(tmpdir(), 'ds-bridge-quarantine-'));
       try {
@@ -1001,6 +1116,7 @@ describe('WebBrowserBridge', () => {
         expect(nativeEvents).toContainEqual({
           event: BROWSER_DOWNLOAD_STARTED_EVENT,
           payload: {
+            nativeDownloadId: 'dl-pdf-100',
             url: 'https://ocw.mit.edu/notes.pdf',
             filename: 'notes.pdf',
             savePath: `${artifactBase}-quarantine/dl-pdf-100`,
@@ -1010,6 +1126,7 @@ describe('WebBrowserBridge', () => {
         expect(nativeEvents).toContainEqual({
           event: BROWSER_DOWNLOAD_FINISHED_EVENT,
           payload: expect.objectContaining({
+            nativeDownloadId: 'dl-pdf-100',
             url: 'https://ocw.mit.edu/notes.pdf',
             filename: 'notes.pdf',
             path: `${artifactBase}-quarantine/dl-pdf-100`,
@@ -1160,6 +1277,7 @@ describe('WebBrowserBridge', () => {
         expect(existsSync(oversizedFile)).toBe(false);
         const finishedEvt = nativeEvents.find((e) => e.event === BROWSER_DOWNLOAD_FINISHED_EVENT);
         expect(finishedEvt?.payload).toMatchObject({
+          nativeDownloadId: 'guid-oversized', path: null, savePath: null,
           url: 'https://cdn.example.com/huge.pdf',
           success: false,
           state: 'size_exceeded',

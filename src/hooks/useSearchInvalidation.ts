@@ -1,5 +1,5 @@
 import { useCallback, useRef, useSyncExternalStore } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { DSTU_FOLDER_CHANGE_EVENT } from '@/dstu/folderEvents';
 import { toTypedEventListener } from '@/events/registry';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
@@ -23,7 +23,7 @@ const INDEX_CHANGES = new Set([
  */
 export function useSearchInvalidation(
   { sessions = false, files = false, flashcards = false }: SearchSources,
-  shownEvent?: string,
+  subscribeShown?: (onShown: () => void) => Promise<UnlistenFn>,
 ) {
   const revision = useRef(INITIAL_REVISION);
   const subscribe = useCallback((notify: () => void) => {
@@ -76,10 +76,10 @@ export function useSearchInvalidation(
           if (INDEX_CHANGES.has(event.payload?.type)) refreshFiles();
         }),
       );
-      if (shownEvent) subscriptions.push(listen(DSTU_FOLDER_CHANGE_EVENT, refreshFiles));
+      if (subscribeShown) subscriptions.push(listen(DSTU_FOLDER_CHANGE_EVENT, refreshFiles));
     }
     if (flashcards) subscriptions.push(listen('fsrs://changed', () => invalidate({ flashcards: true })));
-    if (shownEvent) subscriptions.push(listen(shownEvent, refreshAll));
+    if (subscribeShown) subscriptions.push(subscribeShown(refreshAll));
 
     const nativeStops = subscriptions.map(subscription => subscription.catch(() => undefined));
     return () => {
@@ -87,7 +87,7 @@ export function useSearchInvalidation(
       stops.forEach(stop => stop());
       nativeStops.forEach(stop => { void stop.then(unlisten => unlisten?.()); });
     };
-  }, [sessions, files, flashcards, shownEvent]);
+  }, [sessions, files, flashcards, subscribeShown]);
 
   return useSyncExternalStore(subscribe, () => revision.current, () => INITIAL_REVISION);
 }

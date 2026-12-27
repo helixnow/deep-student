@@ -150,6 +150,68 @@ describe('useSessionLifecycle hidden draft creation', () => {
     useSessionListStore.getState().setSnapshot([], false);
   });
 
+  it.each(['active', 'unmount', 'after-frame', 'switch', 'return', 'replace', 'other-focus'])(
+    'owns both draft focus attempts across %s', async action => {
+      vi.useFakeTimers();
+      const epoch = { current: 0 };
+      const deps = createDeps({ selectionEpochRef: epoch });
+      const hook = renderHook((id: string) => useSessionLifecycle({ ...deps, currentSessionId: id }), {
+        initialProps: 'initial',
+      });
+      const observed: unknown[] = [];
+      const listen = (event: Event) => observed.push((event as CustomEvent).detail);
+      window.addEventListener('CHAT_V2_FOCUS_INPUT', listen);
+      const frame = vi.spyOn(window, 'requestAnimationFrame');
+      const timer = vi.spyOn(window, 'setTimeout');
+      const cancel = vi.spyOn(window, 'cancelAnimationFrame');
+      const clear = vi.spyOn(window, 'clearTimeout');
+      const button = document.body.appendChild(document.createElement('button'));
+      const create = async (id: string) => {
+        createSessionWithDefaultsMock.mockResolvedValueOnce(buildDraftSession(id, id));
+        await act(async () => { await hook.result.current.createSession(id); });
+        expect(deps.setCurrentSessionId).toHaveBeenLastCalledWith(id);
+        sessionManagerGetCurrentSessionIdMock.mockReturnValue(id);
+        hook.rerender(id);
+      };
+      try {
+        await create('first');
+        const frameId = frame.mock.results.at(-1)?.value;
+        const timerId = timer.mock.results[timer.mock.calls.findIndex(([, ms]) => ms === 120)]?.value;
+        expect(frameId).toBeDefined();
+        expect(timerId).toBeDefined();
+        if (action === 'after-frame' || action === 'other-focus') act(() => { vi.advanceTimersByTime(32); });
+        if (action === 'other-focus') button.focus();
+        if (action === 'unmount' || action === 'after-frame') hook.unmount();
+        if (action === 'return') epoch.current += 2;
+        if (action === 'switch') {
+          hook.rerender('second');
+          hook.rerender('first');
+        }
+        if (action === 'replace') await create('second');
+        if (['unmount', 'after-frame', 'switch', 'replace'].includes(action)) {
+          expect(cancel).toHaveBeenCalledWith(frameId);
+          expect(clear).toHaveBeenCalledWith(timerId);
+        }
+        act(() => { vi.advanceTimersByTime(200); });
+        const first = { sessionId: 'first', immediate: true };
+        const second = { sessionId: 'second', immediate: true };
+        if (action === 'active') expect(observed).toEqual([first, first]);
+        else if (action === 'replace') expect(observed).toEqual([second, second]);
+        else if (action === 'after-frame' || action === 'other-focus') expect(observed).toEqual([first]);
+        else expect(observed).toEqual([]);
+      } finally {
+        hook.unmount();
+        button.remove();
+        window.removeEventListener('CHAT_V2_FOCUS_INPUT', listen);
+        frame.mockRestore();
+        timer.mockRestore();
+        cancel.mockRestore();
+        clear.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('does not create another session while the current session is a hidden draft', async () => {
     const deps = createDeps({ currentSessionId: 'sess_draft_1' });
     let api: ReturnType<typeof useSessionLifecycle> | null = null;

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+import { CHAT_EVENTS, dispatchChatEvent } from '@/events/chat';
 import { invoke } from '@tauri-apps/api/core';
 import { buildFileAccept } from '@/utils/fileAccept';
 import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
@@ -73,18 +74,6 @@ const emitSessionListUpdated = () => {
   window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
 };
 
-const requestChatInputFocus = (sessionId: string) => {
-  const emitFocus = () => {
-    if (sessionManager.getCurrentSessionId() !== sessionId) return;
-    window.dispatchEvent(new CustomEvent('CHAT_V2_FOCUS_INPUT', {
-      detail: { sessionId },
-    }));
-  };
-
-  requestAnimationFrame(emitFocus);
-  window.setTimeout(emitFocus, 120);
-};
-
 export interface UseSessionLifecycleDeps {
   currentSessionId: string | null;
   currentSessionIdRef?: React.MutableRefObject<string | null>;
@@ -118,6 +107,77 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
 
   const fallbackEarlyNewSessionIntentRef = useRef(false);
   const earlyNewSessionIntentRef = deps.earlyNewSessionIntentRef ?? fallbackEarlyNewSessionIntentRef;
+
+  const pendingFocus = useRef<{ sessionId?: string; cancel: () => void } | null>(null);
+  useLayoutEffect(() => {
+    const request = pendingFocus.current;
+    if (request?.sessionId && request.sessionId !== currentSessionId) request.cancel();
+  }, [currentSessionId]);
+  useLayoutEffect(() => () => pendingFocus.current?.cancel(), []);
+
+  const prepareInputFocus = useCallback((signal?: AbortSignal) => {
+    pendingFocus.current?.cancel();
+    // ChatV2Page owns the main chat surface. A detached window may show the very same session.
+    const main = document.querySelector('[data-wb-chat-app]');
+    const active = document.querySelector('[data-wb-window-id][data-focused="true"] [data-wb-chat-session]');
+    const surface = main ?? (active?.closest('[data-wb-chat-session-window]') ? null : active);
+    const shell = surface?.closest<HTMLElement>('[data-wb-window-id]');
+    let frame: number | undefined;
+    let timer: number | undefined;
+    const cancel = () => {
+      if (pendingFocus.current !== request) return;
+      pendingFocus.current = null;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      if (timer !== undefined) window.clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      document.removeEventListener('focusin', onFocus, true);
+      document.removeEventListener('pointerdown', cancel, true);
+      document.removeEventListener('keydown', cancel, true);
+    };
+    // WindowShell moves focus to its root on activation. Any other focus change wins,
+    // including the first successful attempt and a control subsequently dismissed.
+    const onFocus = (event: FocusEvent) => {
+      if (event.target !== shell) cancel();
+    };
+    const request: { sessionId?: string; cancel: () => void } = { cancel };
+    pendingFocus.current = request;
+    signal?.addEventListener('abort', cancel, { once: true });
+    document.addEventListener('focusin', onFocus, true);
+    document.addEventListener('pointerdown', cancel, true);
+    document.addEventListener('keydown', cancel, true);
+
+    return {
+      schedule(sessionId: string) {
+        if (pendingFocus.current !== request) return;
+        request.sessionId = sessionId;
+        // Selecting the new draft itself advances the epoch.
+        const epoch = selectionEpochRef.current;
+        const attempt = () => {
+          if (pendingFocus.current !== request) return;
+          if (signal?.aborted || selectionEpochRef.current !== epoch || sessionManager.getCurrentSessionId() !== sessionId
+            || (main && !main.isConnected) || (shell && (!shell.isConnected || shell.dataset.minimized === 'true'))) {
+            cancel();
+            return;
+          }
+          if (shell && shell.dataset.focused !== 'true') return;
+          dispatchChatEvent(CHAT_EVENTS.FOCUS_INPUT, { sessionId, windowId: shell?.dataset.wbWindowId, immediate: true });
+        };
+        frame = requestAnimationFrame(attempt);
+        timer = window.setTimeout(() => {
+          if (pendingFocus.current !== request) return;
+          if (frame !== undefined) cancelAnimationFrame(frame);
+          // A shell can still be inert on the timeout tick. Recheck ownership on the next paint.
+          frame = requestAnimationFrame(() => {
+            attempt();
+            cancel();
+          });
+        }, 120);
+      },
+      discardIfUnused() {
+        if (!request.sessionId) cancel();
+      },
+    };
+  }, [selectionEpochRef]);
 
   const countRequest = useRef(0);
   const deleting = useRef(new Set<string>());
@@ -198,6 +258,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
   ) => {
     // 显式「新会话」意图：递增选择纪元以阻止尚未完成的 loadSessions 覆盖本次操作，
     // 同时清理 lastActiveSessionId，确保刷新时不会违背用户意愿强行跳回旧会话。
+    const focus = prepareInputFocus(prefill?.signal);
     const epoch = ++selectionEpochRef.current;
     clearLastActiveSessionId(LAST_SESSION_KEY);
 
@@ -289,11 +350,12 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       if (prefill && !canFill(session.id)) return;
       setCurrentSessionId(session.id);
       if (currentSessionIdRef.current === session.id) fill(session.id);
-      requestChatInputFocus(session.id);
+      focus.schedule(session.id);
     } catch (error) {
       console.error('[ChatV2Page] Failed to create session:', getErrorMessage(error));
       if (!prefill?.files) showGlobalNotification('error', t('page.createSessionFailed'));
     } finally {
+      focus.discardIfUnused();
       if (!delivered && prefill?.files && !stale()) {
         showGlobalNotification('error', t('page.createAnalysisSessionFailed'));
       }
@@ -303,6 +365,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
   }, [
     LAST_SESSION_KEY,
     currentSessionIdRef,
+    prepareInputFocus,
     promoteHiddenDraftSession,
     selectionEpochRef,
     setCurrentSessionId,

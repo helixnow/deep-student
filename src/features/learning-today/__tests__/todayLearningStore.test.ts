@@ -95,19 +95,30 @@ describe('todayLearningStore', () => {
   });
 
   it('unregisters late event bridges even after a new subscriber has mounted', async () => {
-    const removeOld = vi.fn();
-    const removeNew = vi.fn();
-    listen.mockReset().mockResolvedValueOnce(removeOld).mockResolvedValue(removeNew);
+    const events = ['fsrs://changed', 'review://changed', 'dstu:change'];
+    const oldStops = events.map(() => vi.fn());
+    const currentStops = events.map(() => vi.fn());
+    listen.mockReset();
+    for (const stop of [...oldStops, ...currentStops]) listen.mockResolvedValueOnce(stop);
     loadTodayLearning.mockResolvedValue({ cards: 1, mistakes: 0, notes: 0, dueNotes: [] });
     subscribeTodayLearning(() => {})();
+    const oldHandlers = listen.mock.calls.map(([, receive]) => receive);
     const unsubscribe = subscribeTodayLearning(() => {});
     try {
+      await ensureTodayLearning();
+      subscribeTodayLearning(() => {})();
+      expect(listen.mock.calls.map(([name]) => name)).toEqual([...events, ...events]);
+      for (const stop of oldStops) expect(stop).toHaveBeenCalledTimes(1);
+      for (const stop of currentStops) expect(stop).not.toHaveBeenCalled();
+
+      loadTodayLearning.mockClear();
+      for (const receive of oldHandlers) receive({ payload: null });
       await Promise.resolve();
-      expect(removeOld).toHaveBeenCalledTimes(1);
-      expect(removeNew).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning).not.toHaveBeenCalled();
     } finally {
       unsubscribe();
     }
+    for (const stop of currentStops) expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it('refreshes immediately when FSRS_DUE_REFRESH_EVENT or requestFlashcardsDueRefresh fires', async () => {
@@ -320,10 +331,14 @@ describe('todayLearningStore', () => {
       tauriHandlers.get('dstu:change')!({ payload: { type: 'updated', node: { type: 'note' } } });
       await vi.advanceTimersByTimeAsync(0);
       tauriHandlers.get('dstu:change')!({ payload: { type: 'updated', node: { type: 'file' } } });
-      for (const name of ['fsrs://changed', 'review-changed', 'review://changed']) {
-        tauriHandlers.get(name)!({ payload: {} });
-        await vi.advanceTimersByTimeAsync(0);
-      }
+      tauriHandlers.get('fsrs://changed')!({ payload: {} });
+      await vi.advanceTimersByTimeAsync(0);
+      const onReview = tauriHandlers.get('review://changed')!;
+      onReview({ payload: { action: 'submit', reason: 'sprint_settled' } });
+      onReview({ payload: { action: 'submit', reason: 'sprint_settled' } });
+      await vi.advanceTimersByTimeAsync(0);
+      onReview({ payload: { action: 'schedule' } });
+      await vi.advanceTimersByTimeAsync(0);
       expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([
         false, false, ['notes'], ['notes'], ['cards'], ['mistakes'], ['mistakes'],
       ]);

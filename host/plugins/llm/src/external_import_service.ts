@@ -26,7 +26,6 @@ import { defaultVendorConfig } from './config_values.ts';
 import {
   maskExternalApiKey,
   parseAndNormalizeExternalSources,
-  type ExternalSourceTag,
   type ParsedExternalModel,
   type ParsedExternalVendor,
   type RawExternalInputSource,
@@ -437,51 +436,27 @@ export class ExternalLlmImportService {
   }
 
   async scan(args: { textInput?: string | null; filePath?: string | null }): Promise<ExternalLlmScanReport> {
-    const textInput = args.textInput?.trim() ?? '';
-    const filePath = args.filePath?.trim() ?? '';
+    const textInput = args.textInput?.trim();
+    const filePath = args.filePath?.trim();
+    // The picker sends null for an unused input. An empty selection must never start discovery.
+    if (textInput === '') throw AppError.validation('配置内容不能为空，请粘贴有效内容或重新选择文件');
+    if (filePath === '') throw AppError.validation('配置文件路径不能为空，请重新选择文件');
+
     const platformReader = this.deps.externalConfigs();
     const autoScanSupported = platformReader !== undefined;
-
-    const rawInputs: RawExternalInputSource[] = [];
-    if (textInput !== '') {
-      rawInputs.push({
-        source: 'paste',
-        kind: 'auto',
-        pathLabel: 'clipboard',
-        text: textInput,
-      });
-    } else if (filePath !== '') {
-      if (!platformReader) {
-        throw AppError.configuration('当前运行环境不支持直接读取本地路径文件，请使用粘贴配置导入');
-      }
-      let fileSource;
-      try {
-        fileSource = await platformReader.readExternalFile(filePath);
-      } catch (error) {
-        throw AppError.file_system(error instanceof Error ? error.message : String(error));
-      }
-      rawInputs.push({
-        source: fileSource.source as ExternalSourceTag,
-        kind: fileSource.kind,
-        pathLabel: fileSource.pathLabel,
-        text: fileSource.text,
-        companionText: fileSource.companionText,
-        sqliteTables: fileSource.sqliteTables,
-        error: fileSource.error,
-      });
+    let rawInputs: readonly RawExternalInputSource[] = [];
+    if (textInput !== undefined) {
+      rawInputs = [{ source: 'paste', kind: 'auto', pathLabel: 'clipboard', text: textInput }];
     } else if (platformReader) {
-      const discovered = await platformReader.scanDefaultSources();
-      for (const src of discovered.sources) {
-        rawInputs.push({
-          source: src.source as ExternalSourceTag,
-          kind: src.kind,
-          pathLabel: src.pathLabel,
-          text: src.text,
-          companionText: src.companionText,
-          sqliteTables: src.sqliteTables,
-          error: src.error,
-        });
+      try {
+        rawInputs = filePath === undefined
+          ? (await platformReader.scanDefaultSources()).sources
+          : [await platformReader.readExternalFile(filePath)];
+      } catch {
+        throw AppError.file_system(filePath === undefined ? '无法扫描本地配置' : '无法读取所选配置文件');
       }
+    } else if (filePath !== undefined) {
+      throw AppError.configuration('当前运行环境不支持直接读取本地路径文件，请使用粘贴配置导入');
     }
 
     const parsed = parseAndNormalizeExternalSources(rawInputs);

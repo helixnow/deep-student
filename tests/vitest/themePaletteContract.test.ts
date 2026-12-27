@@ -99,11 +99,19 @@ function contrastRatio(a: string, b: string) {
 }
 
 describe('theme palette contract', () => {
-  it('keeps primary foreground contrast readable across curated palettes', () => {
+  it('keeps body text and primary foreground contrast readable across curated palettes', () => {
     for (const palette of allPalettes) {
       for (const mode of ['light', 'dark'] as const) {
         const vars = getPaletteVars(palette, mode);
 
+        expect(
+          contrastRatio(vars.background, vars.foreground),
+          `${palette}/${mode} body text contrast`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(vars.background, vars['muted-foreground']),
+          `${palette}/${mode} secondary text contrast`,
+        ).toBeGreaterThanOrEqual(4.5);
         expect(
           contrastRatio(vars.primary, vars['primary-foreground']),
           `${palette}/${mode} primary foreground contrast`,

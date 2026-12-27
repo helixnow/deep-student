@@ -13,7 +13,7 @@ import { isLoopbackHost, parseIp } from '../../host/platform/net-policy/ip.ts';
 import type { LocalAccessScope } from '../../host/platform/net-policy/navigation.ts';
 import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 
 import {
   RemoteCdpBrowserSurface,
@@ -459,6 +459,13 @@ export class WebBrowserBridge {
   private downloadPolicy: { agentOwned: boolean; artifactDir: string | null; quarantineDir: string } | null = null;
   private readonly localAccessGrants = new Map<string, LocalAccessScope>();
 
+  private readonly downloadOwners = new Map<string, {
+    browserSessionId: string | null;
+    generation: number;
+    url: string;
+    filename: string;
+    savePath: string | null;
+  }>();
   private activeBrowserSessionId: string | null = null;
   private lastCreateOptions: BrowserSurfaceCreateOptions | null = null;
   private surfaceGeneration = 0;
@@ -467,7 +474,6 @@ export class WebBrowserBridge {
   private pendingLatestFrame: Omit<WebScreencastPayload, 'frameSeq'> | null = null;
   private droppedFrameCount = 0;
 
-  private suppressDisconnectHandling = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
 
@@ -628,16 +634,19 @@ export class WebBrowserBridge {
       }
 
       case 'browser.cancelDownload': {
-        const url = typeof args.url === 'string' && args.url.trim() !== '' ? args.url.trim() : null;
-        const filename = typeof args.filename === 'string' && args.filename.trim() !== '' ? args.filename.trim() : null;
-        const savePath = typeof args.savePath === 'string' && args.savePath.trim() !== '' ? args.savePath.trim() : null;
-        const cancelled = this.surface !== null
-          ? await this.surface.cancelDownload({ url, filename, savePath })
-          : false;
-        if (savePath !== null) {
-          this.unlinkQuarantineFileIfContained(savePath);
+        const { savePath, url, filename } = args;
+        if (!this.surface || typeof savePath !== 'string' || !savePath
+          || (url != null && typeof url !== 'string') || (filename != null && typeof filename !== 'string')) {
+          return { cancelled: false };
         }
-        return { cancelled };
+        const guid = basename(savePath);
+        const owner = this.downloadOwners.get(guid);
+        if (!owner || owner.savePath !== savePath || owner.generation !== this.surfaceGeneration
+          || (args.nativeDownloadId != null && args.nativeDownloadId !== guid)
+          || (args.browserSessionId != null && args.browserSessionId !== owner.browserSessionId)) {
+          return { cancelled: false };
+        }
+        return { cancelled: await this.surface.cancelDownload({ guid, url, filename, savePath }) };
       }
 
       case 'browser.createContentWindow': {
@@ -677,19 +686,13 @@ export class WebBrowserBridge {
           await this.startSurfaceScreencast(surface);
           return null;
         } catch (error) {
-          this.unsubscribeSurface?.();
-          this.unsubscribeSurface = null;
-          this.surface = null;
-          this.surfaceEndpoint = null;
-          this.suppressDisconnectHandling = true;
+          this.detachSurface(surface);
           try {
             await surface.destroyContentWindow();
           } catch (destroyError) {
             this.log(
               `[web-browser] cleanup after createContentWindow failure ignored: ${destroyError instanceof Error ? destroyError.message : String(destroyError)}`,
             );
-          } finally {
-            this.suppressDisconnectHandling = false;
           }
           if (error instanceof Error && /^navigation_blocked:/i.test(error.message)) {
             throw error;
@@ -1250,7 +1253,7 @@ export class WebBrowserBridge {
         return parsedAddresses;
       },
       onDisconnected: (reason) => {
-        this.handleSurfaceDisconnected(endpoint, reason);
+        if (this.surface === surface) this.handleSurfaceDisconnected(endpoint, reason);
       },
       onDialogOpening: (dialog) => {
         this.onNativeEvent?.(BROWSER_JAVASCRIPT_DIALOG_EVENT, {
@@ -1268,7 +1271,7 @@ export class WebBrowserBridge {
       ? this.surfaceFactory(surfaceOptions)
       : new RemoteCdpBrowserSurface(surfaceOptions);
 
-    this.unsubscribeSurface?.();
+    this.detachSurface(this.surface);
     this.unsubscribeSurface = surface.subscribe({
       pageFinished: (url) => {
         this.onNativeEvent?.(BROWSER_PAGE_FINISHED_EVENT, { url });
@@ -1279,8 +1282,13 @@ export class WebBrowserBridge {
       navigationBlocked: (url, reason) => {
         this.onNativeEvent?.(BROWSER_NAVIGATION_BLOCKED_EVENT, { url, reason });
       },
-      downloadStarted: (url, filename, savePath) => {
+      downloadStarted: (url, filename, savePath, meta) => {
+        if (this.surface !== surface || !meta?.guid) return;
+        this.downloadOwners.set(meta.guid, {
+          browserSessionId: this.activeBrowserSessionId, generation: this.surfaceGeneration, url, filename, savePath,
+        });
         this.onNativeEvent?.(BROWSER_DOWNLOAD_STARTED_EVENT, {
+          nativeDownloadId: meta.guid,
           url,
           filename,
           savePath: savePath ?? null,
@@ -1288,20 +1296,26 @@ export class WebBrowserBridge {
         });
       },
       downloadFinished: (url, path, success, meta) => {
-        if (!success && typeof path === 'string' && path !== '') {
+        if (this.surface !== surface || !meta?.guid) return;
+        const owner = this.downloadOwners.get(meta.guid);
+        if (!owner && meta.state !== 'blocked_executable') return;
+        this.downloadOwners.delete(meta.guid);
+        const browserSessionId = owner ? owner.browserSessionId : this.activeBrowserSessionId;
+        if (!success && path && path === owner?.savePath) {
           this.unlinkQuarantineFileIfContained(path);
         }
-        const exposedPath = success ? path : null;
+        const exposedPath = success && path === owner?.savePath ? path : null;
         this.onNativeEvent?.(BROWSER_DOWNLOAD_FINISHED_EVENT, {
+          nativeDownloadId: meta.guid,
           url,
-          filename: meta?.filename ?? '',
+          filename: meta.filename,
           path: exposedPath,
           savePath: exposedPath,
-          state: meta?.state ?? (success ? 'completed' : 'canceled'),
+          state: meta.state,
           success,
-          receivedBytes: meta?.receivedBytes ?? 0,
-          ...(typeof meta?.totalBytes === 'number' ? { totalBytes: meta.totalBytes } : {}),
-          ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+          receivedBytes: meta.receivedBytes ?? 0,
+          ...(typeof meta.totalBytes === 'number' ? { totalBytes: meta.totalBytes } : {}),
+          ...(browserSessionId !== null ? { browserSessionId } : {}),
         });
       },
       tabOpened: (payload) => {
@@ -1380,11 +1394,7 @@ export class WebBrowserBridge {
   }
 
   private handleSurfaceDisconnected(endpoint: string, reason: string): void {
-    if (this.suppressDisconnectHandling) return;
-    this.surface = null;
-    this.surfaceEndpoint = null;
-    this.unsubscribeSurface?.();
-    this.unsubscribeSurface = null;
+    this.detachSurface(this.surface);
     this.resetScreencastBackpressure();
 
     const canReconnect =
@@ -1444,21 +1454,13 @@ export class WebBrowserBridge {
     let createdSurface: RemoteCdpBrowserSurface | null = null;
     const discardOrphanSurface = async (surface: RemoteCdpBrowserSurface | null): Promise<void> => {
       if (surface === null) return;
-      if (this.surface === surface) {
-        this.surface = null;
-        this.surfaceEndpoint = null;
-        this.unsubscribeSurface?.();
-        this.unsubscribeSurface = null;
-      }
-      this.suppressDisconnectHandling = true;
+      this.detachSurface(surface);
       try {
         await surface.destroyContentWindow();
       } catch (destroyError) {
         this.log(
           `[web-browser] stale reconnect surface cleanup ignored: ${destroyError instanceof Error ? destroyError.message : String(destroyError)}`,
         );
-      } finally {
-        this.suppressDisconnectHandling = false;
       }
     };
 
@@ -1512,15 +1514,35 @@ export class WebBrowserBridge {
       }
       const reason = error instanceof Error ? error.message : String(error);
       this.log(`[web-browser] reconnect attempt ${attempt}/${this.reconnectMaxAttempts} failed: ${reason}`);
-      this.surface = null;
-      this.surfaceEndpoint = null;
-      this.unsubscribeSurface?.();
-      this.unsubscribeSurface = null;
       this.handleSurfaceDisconnected(previousEndpoint, reason);
     }
   }
 
+  private detachSurface(surface: RemoteCdpBrowserSurface | null): void {
+    if (!surface || this.surface !== surface) return;
+    this.surface = null;
+    this.surfaceEndpoint = null;
+    this.unsubscribeSurface?.();
+    this.unsubscribeSurface = null;
+
+    // Drain before notifying listeners. A lost connection cannot confirm cancellation or file ownership.
+    const pending = [...this.downloadOwners];
+    this.downloadOwners.clear();
+    for (const [nativeDownloadId, { browserSessionId, url, filename }] of pending) {
+      try {
+        this.onNativeEvent?.(BROWSER_DOWNLOAD_FINISHED_EVENT, {
+          nativeDownloadId, url, filename, path: null, savePath: null,
+          state: 'interrupted', success: false, receivedBytes: 0,
+          ...(browserSessionId !== null ? { browserSessionId } : {}),
+        });
+      } catch {
+        this.log('[web-browser] interrupted download notification failed');
+      }
+    }
+  }
+
   private async destroySurface(options?: { preserveSessionMetadata?: boolean }): Promise<boolean> {
+    const hadSession = this.lastCreateOptions !== null;
     if (!options?.preserveSessionMetadata) {
       this.surfaceGeneration += 1;
       this.cancelReconnectTimer();
@@ -1530,19 +1552,13 @@ export class WebBrowserBridge {
     }
     this.resetScreencastBackpressure();
     const surface = this.surface;
-    this.surface = null;
-    this.surfaceEndpoint = null;
-    this.unsubscribeSurface?.();
-    this.unsubscribeSurface = null;
-    if (surface === null) return false;
-    this.suppressDisconnectHandling = true;
+    if (surface === null) return hadSession;
+    this.detachSurface(surface);
     try {
       return await surface.destroyContentWindow();
     } catch (error) {
       this.log(`[web-browser] destroyContentWindow error: ${error instanceof Error ? error.message : String(error)}`);
       return false;
-    } finally {
-      this.suppressDisconnectHandling = false;
     }
   }
 

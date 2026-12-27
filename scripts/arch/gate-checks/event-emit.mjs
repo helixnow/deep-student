@@ -3,6 +3,8 @@
 // 监听的事件名，必须能由某个发射点产生。发射点静态扫描 host/、electron/ 与 src/ 生产代码中
 // 被调函数名形如 emit/send/dispatch/deliver/publish/broadcast/sink 的调用，其任一可解析实参都算候选事件名
 // （事件名常经注入的 sink 回调或 send/dispatch 包装层层转发，按名字过近似：只会漏报缺口，不会误报）。
+// Web 网关仅收集从 ShellRuntime.emitTo 交付给前端的静态事件名。
+// SDK 构造器直接触发的窗口本地事件只匹配相应的新建实例，不计入全局发射名。
 // 事件名可由字面量、作用域 const、跨文件导入的 const/对象表/enum、模板字符串与 + 拼接、
 // 返回事件名的函数/方法/getter 调用解析；
 // 无法静态确定的片段视为通配，两侧模式互相可匹配即算覆盖；完全动态的发射点不参与覆盖。
@@ -12,10 +14,11 @@
 //   node scripts/arch/gate-checks/event-emit.mjs [--check] [--json] [--root <dir>]
 //   node scripts/arch/gate-checks/event-emit.mjs --write-baseline   按现状重写基线（保留已有 reason；新增项须审阅）
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ROOT, files, production, source, ts, unwrap, walk } from './common.mjs';
-import { enclosingFunctionNode, enclosingName, lineOf, namedFunction, propName, resolveConst } from './ast.mjs';
+import { enclosingFunctionNode, enclosingName, hasExport, lineOf, namedFunction, propName, resolveConst } from './ast.mjs';
 import { applyCountBaseline, countBaselineEntries } from './baseline.mjs';
 import { frontendFiles } from './frontend-invoke.mjs';
 
@@ -299,6 +302,117 @@ function isWindowish(index, expr, depth = 0) {
   return false;
 }
 
+function isUnreachable(node) {
+  return !!ts.findAncestor(node, p => ts.isBlock(p)
+    ? p.statements.some(s => s.end <= node.pos && (ts.isReturnStatement(s) || ts.isThrowStatement(s)))
+    : ts.isIfStatement(p) && p.expression.kind === ts.SyntaxKind.FalseKeyword && node.end <= p.thenStatement.end);
+}
+
+const WEBVIEW_MODULE = '@tauri-apps/api/webviewWindow';
+
+// 只读取已安装 SDK 的源码，不执行它。
+function readWebviewSdk() {
+  const pkg = createRequire(import.meta.url).resolve('@tauri-apps/api/package.json');
+  const file = path.join(path.dirname(pkg), 'webviewWindow.js');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+}
+
+export function webviewCreationEvents(input = readWebviewSdk) {
+  let text;
+  try {
+    text = typeof input === 'function' ? input() : input;
+  } catch {
+    // 缺包、导出路径变化或读取失败时，保留原监听的缺失诊断。
+    return [];
+  }
+  const [sdk] = indexSources([{ file: 'webviewWindow.js', text }]).units;
+  const cls = sdk.sf.statements.find(s => ts.isClassDeclaration(s) && s.name?.text === 'WebviewWindow');
+
+  const namedExport = sdk.sf.statements.some(s => ts.isExportDeclaration(s) && !s.moduleSpecifier && !s.isTypeOnly &&
+    s.exportClause && ts.isNamedExports(s.exportClause) && s.exportClause.elements.some(e =>
+      !e.isTypeOnly && !e.propertyName && e.name.text === 'WebviewWindow'));
+  const direct = cls && hasExport(cls) && !cls.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword);
+  if (!cls || (!direct && !namedExport)) return [];
+  const ctor = cls.members.find(ts.isConstructorDeclaration);
+  const names = [];
+  if (!ctor) return names;
+  const { imported } = localBindings(sdk);
+  let replaced = false;
+  walk(ctor, fail => {
+    if (writesMember(fail, receiver => receiver.kind === ts.SyntaxKind.ThisKeyword, 'emit')) replaced = true;
+    if (!ts.isCallExpression(fail) || !ts.isPropertyAccessExpression(fail.expression) || fail.expression.name.text !== 'catch') return;
+    const ok = fail.expression.expression;
+    if (!ts.isCallExpression(ok) || !ts.isPropertyAccessExpression(ok.expression) || ok.expression.name.text !== 'then') return;
+    const create = ok.expression.expression;
+    if (!ts.isCallExpression(create) || !ts.isIdentifier(create.expression) ||
+        !ts.isExpressionStatement(fail.parent) || ts.findAncestor(fail, ts.isFunctionLike) !== ctor) return;
+    if (isUnreachable(fail)) return;
+    const guard = ts.findAncestor(fail, ts.isIfStatement);
+    if (guard) {
+      const test = unwrap(guard.expression);
+      if (fail.end > guard.thenStatement.end || !ts.isPrefixUnaryExpression(test) || test.operator !== ts.SyntaxKind.ExclamationToken) return;
+      const value = unwrap(test.operand);
+      const flag = ts.isConditionalExpression(value) ? unwrap(value.whenFalse) : value;
+      if (!ts.isPropertyAccessExpression(flag) || flag.name.text !== 'skip' || flag.expression.text !== ctor.parameters[1]?.name.text) return;
+    }
+    const binding = imported(create.expression);
+    const command = create.arguments[0];
+    if (binding?.spec !== './core.js' || binding.name !== 'invoke' || !command ||
+        !ts.isStringLiteralLike(command) || command.text !== 'plugin:webview|create_webview_window') return;
+    for (const fn of [ok.arguments[0], fail.arguments[0]]) {
+      if (!fn || !ts.isArrowFunction(fn) || !ts.isCallExpression(fn.body)) continue;
+      const { expression: method, arguments: [event] } = fn.body;
+      if (ts.isPropertyAccessExpression(method) && method.expression.kind === ts.SyntaxKind.ThisKeyword &&
+          method.name.text === 'emit' && event && ts.isStringLiteralLike(event)) names.push(event.text);
+    }
+  });
+  return replaced ? [] : names;
+}
+
+function writesMember(n, owns, name) {
+  if (ts.isCallExpression(n) && n.arguments.length && ts.isPropertyAccessExpression(n.expression) &&
+      ['assign', 'defineProperty', 'defineProperties'].includes(n.expression.name.text)) return owns(unwrap(n.arguments[0]));
+  if (!ts.isBinaryExpression(n) || n.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+  const target = unwrap(n.left);
+  const member = ts.isPropertyAccessExpression(target) ? target.name : ts.isElementAccessExpression(target) ? target.argumentExpression : null;
+  return !!member && (!name || member.text === name) && owns(unwrap(target.expression));
+}
+
+// 仅限已核实构造来源的新实例。getByLabel 等既有窗口句柄会跳过创建。
+function ownsCreation(call, unit) {
+  const method = unwrap(call.expression);
+  if (!ts.isPropertyAccessExpression(method) || !LISTEN_NAMES.has(method.name.text)) return false;
+  const receiver = unwrap(method.expression);
+  const create = ts.isIdentifier(receiver) ? unwrap(resolveConst(receiver)) : receiver;
+  if (!create || !ts.isNewExpression(create) || !ts.isIdentifier(create.expression) ||
+      create.expression.text !== 'WebviewWindow' || !create.arguments?.length ||
+      create.arguments.length > 2 || create.arguments.some(ts.isSpreadElement)) return false;
+  const options = create.arguments[1];
+  if (options && (!ts.isObjectLiteralExpression(options) ||
+      options.properties.some(p => !propName(p) || ['skip', '__proto__'].includes(propName(p))))) return false;
+
+  const { decl, init, imported } = unit.windowBindings ??= localBindings(unit);
+  if (ts.isIdentifier(receiver)) {
+    if (init(receiver) !== create || create.end > call.pos) return false;
+    let replaced = false;
+    walk(unit.sf, n => {
+      if (n.pos < call.pos && writesMember(n, target => init(target) === create)) replaced = true;
+    });
+    if (replaced) return false;
+  }
+  const ctor = imported(create.expression);
+  if (ctor) return ctor.spec === WEBVIEW_MODULE && ctor.name === 'WebviewWindow';
+  const d = decl(create.expression);
+  if (!d || !ts.isBindingElement(d) || !ts.isObjectBindingPattern(d.parent) || d.initializer ||
+      d.dotDotDotToken || (d.propertyName ?? d.name).text !== 'WebviewWindow') return false;
+  const variable = d.parent.parent;
+  if (!ts.isVariableDeclaration(variable) || !(variable.parent.flags & ts.NodeFlags.Const)) return false;
+  const load = variable.initializer;
+  if (!load || !ts.isAwaitExpression(load) || !ts.isCallExpression(load.expression)) return false;
+  const { expression, arguments: [spec] } = load.expression;
+  return expression.kind === ts.SyntaxKind.ImportKeyword && !!spec && ts.isStringLiteralLike(spec) && spec.text === WEBVIEW_MODULE;
+}
+
 const DYNAMIC_EVENT_IMPORT = /import\(\s*['"]@tauri-apps\/api\/event['"]\s*\)/;
 
 /** `import('@tauri-apps/api/event')`（可带 await、经 const），或调用返回它的本地箭头函数（`const events = () => import(…)`）。 */
@@ -483,6 +597,7 @@ export function scanListeners(entriesOrIndex, onlyFiles = null) {
     return isRegistrationEntry(index, call);
   };
   const eventArgOf = forwardingCalls(index, base);
+  let localEvents;
   const sites = [];
   for (const u of index.units) {
     if (onlyFiles && !onlyFiles.has(u.file)) continue;
@@ -491,10 +606,118 @@ export function scanListeners(entriesOrIndex, onlyFiles = null) {
       if (!arg) continue;
       const patterns = patternsOf(index, arg);
       const resolved = patterns && !patterns.every(isPureHole) ? patterns.filter((p) => !isPureHole(p)) : null;
-      sites.push({ file: u.file, line: lineOf(u.sf, call), function: enclosingName(call), patterns: resolved, expression: unwrap(arg).getText(u.sf).slice(0, 120) });
+      const site = { file: u.file, line: lineOf(u.sf, call), function: enclosingName(call), patterns: resolved, expression: unwrap(arg).getText(u.sf).slice(0, 120) };
+      if (resolved && ownsCreation(call, u)) {
+        localEvents ??= webviewCreationEvents();
+        site.creationEvents = localEvents;
+      }
+      sites.push(site);
     }
   }
   return { sites };
+}
+
+const WEB_GATEWAY = 'web/server/gateway.ts';
+const WEB_BROWSER_BRIDGE = 'web/server/browser-bridge.ts';
+
+function localBindings(unit) {
+  const options = { noResolve: true, noLib: true, allowJs: true, types: [] };
+  const checker = ts.createProgram([unit.file], options, {
+    ...ts.createCompilerHost(options),
+    getSourceFile: file => file === unit.file ? unit.sf : undefined,
+  }).getTypeChecker();
+  const decl = id => ts.isIdentifier(id) && checker.getSymbolAtLocation(id)?.declarations?.[0];
+  const init = id => {
+    const d = decl(id);
+    return d && ts.isVariableDeclaration(d) && (d.parent.flags & ts.NodeFlags.Const) ? unwrap(d.initializer) : null;
+  };
+  const imported = id => {
+    const d = decl(id);
+    return d && ts.isImportSpecifier(d) && !d.isTypeOnly && !d.parent.parent.isTypeOnly ? unit.imports.get(id.text) : null;
+  };
+
+  return { decl, init, imported };
+}
+
+// Web 网关同时承载普通 WebSocket 消息和原生回调。仅取 ShellRuntime.emitTo
+// 的事件参数，以及通过 const 箭头函数原样转发的实参。只绑定网关文件。
+function webEmitterNames(index, unit) {
+  const { decl, init, imported } = localBindings(unit);
+  const candidates = [];
+  const edges = [];
+  const replaced = new Set();
+  walk(unit.sf, n => {
+    if (ts.isCallExpression(n)) {
+      if (isUnreachable(n)) return;
+      const callee = unwrap(n.expression);
+      const fn = init(callee) ?? decl(callee);
+      if (fn && ts.isFunctionLike(fn)) edges.push({ call: n, fn });
+      if (n.arguments.length && !n.arguments.some(ts.isSpreadElement)) candidates.push(n);
+      return;
+    }
+    const method = ts.isPropertyAccessExpression(n) ? n.name : ts.isElementAccessExpression(n) ? n.argumentExpression : null;
+    if (method?.text !== 'emitTo') return;
+    const use = ts.findAncestor(n.parent, p => !ts.isParenthesizedExpression(p));
+    if (!ts.isTypeOfExpression(use) && !(ts.isCallExpression(use) && unwrap(use.expression) === n)) {
+      replaced.add(init(unwrap(n.expression)));
+    }
+  });
+
+  // 未调用的封装不能激活其内部引用。只沿可达调用传播，未从外部进入的递归环也不会生效。
+  const called = new Set();
+  const reachable = call => !ts.findAncestor(call, fn => {
+    if (!ts.isFunctionLike(fn)) return false;
+    if (fn.asteriskToken) return true;
+    if (called.has(fn)) return false;
+    if (ts.isFunctionDeclaration(fn)) return !hasExport(fn);
+    const parent = ts.findAncestor(fn.parent, p => !ts.isParenthesizedExpression(p) && !ts.isAsExpression(p) && !ts.isSatisfiesExpression(p));
+    return !!parent && ts.isVariableDeclaration(parent);
+  });
+  let before;
+  do {
+    before = called.size;
+    for (const { call, fn } of edges) if (!called.has(fn) && reachable(call)) called.add(fn);
+  } while (called.size !== before);
+  const calls = candidates.filter(reachable);
+  const args = new Set();
+  for (const call of calls) {
+    const e = unwrap(call.expression);
+    if (!ts.isPropertyAccessExpression(e) || e.name.text !== 'emitTo' || call.arguments.length !== 3) continue;
+    const runtime = init(unwrap(e.expression));
+    if (!runtime || !ts.isNewExpression(runtime) || replaced.has(runtime)) continue;
+    const ctor = imported(runtime.expression);
+    if (ctor?.spec !== '../../electron/shell/runtime.ts' || ctor.name !== 'ShellRuntime') continue;
+    args.add(unwrap(call.arguments[1]));
+  }
+
+  // 形参在整段箭头函数中只能用于上述发送位置。赋值、解构写入或闭包改写均放弃推断。
+  const forwarded = new Set();
+  for (const arg of args) {
+    const param = decl(arg);
+    if (!param || !ts.isParameter(param) || param.dotDotDotToken) continue;
+    const fn = param.parent;
+    if (!ts.isArrowFunction(fn) || fn !== enclosingFunctionNode(arg) || fn.parameters.some(p => p.name.text === 'this')) continue;
+    let unchanged = true;
+    walk(fn, n => {
+      if (ts.isIdentifier(n) && n.text === arg.text && n !== param.name && !args.has(n)) unchanged = false;
+    });
+    if (unchanged) forwarded.add(param);
+  }
+  for (const call of calls) {
+    const fn = init(unwrap(call.expression));
+    if (!fn || !ts.isArrowFunction(fn)) continue;
+    call.arguments.forEach((arg, i) => { if (forwarded.has(fn.parameters[i])) args.add(unwrap(arg)); });
+  }
+
+  return Array.from(args, arg => {
+    const binding = imported(arg);
+    const owner = binding && resolveModule(index, unit.file, binding.spec);
+    if (binding && owner?.file !== WEB_BROWSER_BRIDGE) return null;
+    const value = binding ? unwrap(owner.topConsts.get(binding.name)) : init(arg) ?? arg;
+    if (!value || !ts.isStringLiteralLike(value)) return null;
+    if (binding && !hasExport(ts.findAncestor(value, ts.isVariableStatement))) return null;
+    return value.text;
+  });
 }
 
 /** 发射点：{ patterns, sites, dynamic }（dynamic 为没有任何可解析实参的发射调用数）。 */
@@ -505,6 +728,16 @@ export function scanEmitters(entriesOrIndex, onlyFiles = null) {
   let dynamic = 0;
   for (const u of index.units) {
     if (onlyFiles && !onlyFiles.has(u.file)) continue;
+    if (u.file.startsWith('web/')) {
+      if (u.file === WEB_GATEWAY) {
+        for (const name of webEmitterNames(index, u)) {
+          sites += 1;
+          if (name && informative([name])) patterns.push([name]);
+          else dynamic += 1;
+        }
+      }
+      continue;
+    }
     for (const call of u.calls) {
       if (!EMITTER_CALLEE.test(calleeName(call) ?? '')) continue;
       sites += 1;
@@ -526,8 +759,9 @@ export function judge(listeners, emitters) {
       continue;
     }
     for (const p of s.patterns) {
+      if (p.length === 1 && s.creationEvents?.includes(p[0])) continue;
       if (matches(p, emitters.patterns)) continue;
-      findings.push({ rule: 'unemitted-event', file: s.file, line: s.line, function: s.function, event: display(p), message: `监听事件 ${display(p)}，但 host/electron/src 中没有可产生该事件名的 emit 发射点` });
+      findings.push({ rule: 'unemitted-event', file: s.file, line: s.line, function: s.function, event: display(p), message: `监听事件 ${display(p)}，但 host/electron/src 或 Web 网关中没有可产生该事件名的 emit 发射点` });
     }
   }
   return findings;
@@ -551,15 +785,22 @@ const SCRIPT = /\.(?:[cm]?[jt]sx?)$/;
 export function emitterFiles(root = ROOT) {
   const backend = [...files(root, 'host'), ...files(root, 'electron')]
     .filter((f) => SCRIPT.test(f) && production(f) && !f.endsWith('.d.ts') && !f.endsWith('.d.mts') && !f.includes('/e2e/') && !f.includes('/node_modules/'));
-  return [...backend, ...frontendFiles(root)];
+  const web = [WEB_GATEWAY, WEB_BROWSER_BRIDGE].filter(file => fs.existsSync(path.join(root, file)));
+  return [...backend, ...frontendFiles(root), ...web];
 }
 
 export function run({ root = ROOT } = {}) {
   const listenerFiles = frontendFiles(root);
   const all = [...new Set([...listenerFiles, ...emitterFiles(root)])];
-  const index = asIndex(all.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })));
+  const load = file => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') });
+  // Web 网关单独解析，不参与其他运行时的监听包装和跨文件查找。
+  const index = asIndex(all.filter(file => !file.startsWith('web/')).map(load));
   const listeners = scanListeners(index, new Set(listenerFiles));
   const emitters = scanEmitters(index);
+  const web = scanEmitters(all.filter(file => file.startsWith('web/')).map(load));
+  emitters.patterns.push(...web.patterns);
+  emitters.sites += web.sites;
+  emitters.dynamic += web.dynamic;
   const findings = judge(listeners, emitters);
   const baselinePath = path.join(root, BASELINE_FILE);
   const baseline = fs.existsSync(baselinePath) ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : { entries: [] };

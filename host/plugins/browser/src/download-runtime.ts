@@ -18,6 +18,13 @@ import {
 } from '../../agent-skills/api.ts';
 
 const DOWNLOAD_ARTIFACT_DIR = 'browser-downloads';
+export const USER_DOWNLOAD_OWNER = '__browser_user__';
+
+/** Native receipt identity correlates callbacks, never authorizes a file read. */
+export interface DownloadSource {
+  guid?: string;
+  browserSessionId?: string;
+}
 
 export const LEARNING_DOCUMENT_EXTENSIONS = [
   '.pdf', '.epub', '.docx', '.pptx', '.md', '.csv', '.ipynb',
@@ -350,6 +357,7 @@ export interface DownloadRuntimeOptions {
   statFile?: (path: string) => Promise<DownloadFileStat>;
   /** Optional portable file read port (e.g. `ctx.files` / desktop fs adapter). */
   readFile?: (path: string) => Promise<Uint8Array>;
+  onCompleted?: (item: Readonly<BrowserDownloadObservation>, filename: string) => void;
 }
 
 /** Owned by BrowserRuntimeService; detached hash work reaches it only through a WeakRef. */
@@ -358,9 +366,16 @@ export class DownloadRuntime {
   private readonly observations: BrowserDownloadObservation[] = [];
   private readonly completedBytes = new Map<string, number>();
   private readonly reservedBytes = new Map<string, number>();
-  private readonly byPath = new Map<string, string>();
-  private readonly pathById = new Map<string, string>();
+  private readonly filesById = new Map<string, {
+    registeredPaths: readonly string[];
+    managedPath: string;
+    filename: string;
+    nativeId?: string;
+    hashedPath?: string;
+  }>();
+  private readonly pendingFailures = new Map<string, { rows: BrowserDownloadObservation[]; count: number }>();
   private readonly quarantineDirs = new Set<string>();
+  private disposed = false;
 
   constructor(options: DownloadRuntimeOptions) {
     this.options = options;
@@ -438,21 +453,21 @@ export class DownloadRuntime {
       return {
         ok: false,
         code: 'DOWNLOAD_NOT_FOUND',
-        error: `Download '${downloadId}' was not found.`,
+        error: 'Download was not found.',
       };
     }
     if (options?.browserSessionId !== undefined && observation.browserSessionId !== options.browserSessionId) {
       return {
         ok: false,
         code: 'DOWNLOAD_OWNER_MISMATCH',
-        error: `Download '${downloadId}' does not belong to browser session '${options.browserSessionId}'.`,
+        error: 'Download does not belong to this browser session.',
       };
     }
     if (options?.chatSessionId !== undefined && observation.chatSessionId !== options.chatSessionId) {
       return {
         ok: false,
         code: 'DOWNLOAD_OWNER_MISMATCH',
-        error: `Download '${downloadId}' does not belong to chat session '${options.chatSessionId}'.`,
+        error: 'Download does not belong to this chat session.',
       };
     }
     if (observation.state !== 'completed' || observation.sha256 === null) {
@@ -462,7 +477,7 @@ export class DownloadRuntime {
         error: `Download '${downloadId}' is not completed (state: ${observation.state}).`,
       };
     }
-    const controlledPath = this.pathById.get(downloadId) ?? null;
+    const controlledPath = this.filesById.get(downloadId)?.hashedPath ?? null;
     if (controlledPath === null) {
       return {
         ok: false,
@@ -479,41 +494,28 @@ export class DownloadRuntime {
         error: `No portable file reader is configured for download '${downloadId}'.`,
       };
     }
-    if (statFileFn !== undefined) {
-      let stats: DownloadFileStat;
-      try {
-        stats = await statFileFn(controlledPath);
-      } catch (error) {
-        return {
-          ok: false,
-          code: 'DOWNLOAD_READ_FAILED',
-          error: `Failed to stat download '${downloadId}': ${error instanceof Error ? error.message : String(error)}`,
-        };
-      }
-      if (stats.isSymbolicLink || !stats.isFile) {
-        return {
-          ok: false,
-          code: 'DOWNLOAD_SYMLINK_BLOCKED',
-          error: `Download '${downloadId}' is not a regular file.`,
-        };
-      }
-      if (stats.size > MAX_BROWSER_DOWNLOAD_BYTES) {
-        return {
-          ok: false,
-          code: 'SIZE_EXCEEDED',
-          error: `Download '${downloadId}' exceeds the ${MAX_BROWSER_DOWNLOAD_BYTES}-byte limit.`,
-        };
-      }
-    }
     let bytes: Uint8Array;
     try {
+      if (statFileFn !== undefined) {
+        const stats = await statFileFn(controlledPath);
+        if (stats.isSymbolicLink || !stats.isFile) {
+          return {
+            ok: false,
+            code: 'DOWNLOAD_SYMLINK_BLOCKED',
+            error: `Download '${downloadId}' is not a regular file.`,
+          };
+        }
+        if (stats.size > MAX_BROWSER_DOWNLOAD_BYTES) {
+          return {
+            ok: false,
+            code: 'SIZE_EXCEEDED',
+            error: `Download '${downloadId}' exceeds the ${MAX_BROWSER_DOWNLOAD_BYTES}-byte limit.`,
+          };
+        }
+      }
       bytes = await readFileFn(controlledPath);
-    } catch (error) {
-      return {
-        ok: false,
-        code: 'DOWNLOAD_READ_FAILED',
-        error: `Failed to read download '${downloadId}': ${error instanceof Error ? error.message : String(error)}`,
-      };
+    } catch {
+      return { ok: false, code: 'DOWNLOAD_READ_FAILED', error: 'Could not read the downloaded file.' };
     }
     const validation = validateLearningDocumentBytes(observation.filename, bytes, observation.sha256);
     if (!validation.ok) return validation;
@@ -533,19 +535,34 @@ export class DownloadRuntime {
     };
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.pendingFailures.clear();
+    for (const item of this.observations) {
+      if (item.state === 'started') this.failDownload(item, 'download service disposed');
+    }
+  }
+
+  hasNativeId(id: string): boolean {
+    return this.observations.some(item => this.filesById.get(item.id)?.nativeId === id);
+  }
+
   async requested(
     session: BrowserSession | null,
     browserSessionId: string,
     url: string,
     originalName: string,
     savePath?: string | null,
+    nativeId?: string,
+    isCurrent: () => boolean = () => true,
   ): Promise<{ allow: boolean; path: string | null }> {
+    if (this.disposed || !isCurrent()) return { allow: false, path: null };
     const owner = downloadOwnerForSession(session, browserSessionId);
     if (!owner.ok) return { allow: false, path: null };
     const { artifactRoot, now, logWarn, createDirAll } = this.options;
     if (isBlockedExecutableFilename(originalName)
       || (typeof savePath === 'string' && isBlockedExecutableFilename(savePath))) {
-      logWarn(`[browser] rejecting blocked executable or script download: ${originalName}`);
+      logWarn('[browser] rejecting blocked executable or script download');
       return { allow: false, path: null };
     }
     if (owner.owner === null && artifactRoot === null) return { allow: true, path: null };
@@ -553,27 +570,34 @@ export class DownloadRuntime {
       logWarn('[browser] failed to resolve download artifact root: artifacts root unavailable');
       return { allow: false, path: null };
     }
-    const effectiveOwner = owner.owner ?? '__browser_user__';
+    const effectiveOwner = owner.owner ?? USER_DOWNLOAD_OWNER;
     let root: string;
     try { root = await artifactRoot(effectiveOwner); }
-    catch (error) {
-      logWarn(`[browser] failed to resolve download artifact root: ${String(error)}`);
+    catch {
+      if (this.disposed || !isCurrent()) return { allow: false, path: null };
+      logWarn('[browser] failed to resolve download artifact root');
       return owner.owner === null ? { allow: true, path: null } : { allow: false, path: null };
+    }
+    const currentOwner = downloadOwnerForSession(session, browserSessionId);
+    if (this.disposed || !isCurrent() || !currentOwner.ok || currentOwner.owner !== owner.owner) {
+      return { allow: false, path: null };
     }
     const normalizedRoot = root.replace(/\/+$/, '');
     const downloadsDir = `${normalizedRoot}/${DOWNLOAD_ARTIFACT_DIR}`;
     try { createDirAll(downloadsDir); }
-    catch (error) {
-      logWarn(`[browser] failed to create download artifact directory: ${String(error)}`);
+    catch {
+      logWarn('[browser] failed to create download artifact directory');
       return { allow: false, path: null };
     }
     const filenameSafe = sanitizeDownloadFilename(originalName);
     const id = `bd_${globalThis.crypto.randomUUID()}`;
     const normalizedSavePath = typeof savePath === 'string' && savePath.trim() !== '' ? savePath : null;
-    const prefix = `${downloadsDir}/`;
-    const stagedInsideArtifacts = normalizedSavePath !== null && normalizedSavePath.startsWith(prefix);
-    const filename = stagedInsideArtifacts
-      ? sanitizeDownloadFilename(normalizedSavePath.slice(prefix.length))
+    // Compare native separators for the locator only. Keep the exact receipt path for I/O.
+    const prefix = `${normalize(downloadsDir)}${sep}`;
+    const nativePath = normalizedSavePath?.replaceAll('/', sep);
+    const stagedName = nativePath?.startsWith(prefix) ? nativePath.slice(prefix.length) : '';
+    const filename = stagedName && stagedName === sanitizeDownloadFilename(stagedName)
+      ? stagedName
       : `${id.slice(3, 11)}-${filenameSafe}`;
     const relativePath = `${DOWNLOAD_ARTIFACT_DIR}/${filename}`;
     let objectHandle: TaskObjectHandle;
@@ -591,8 +615,11 @@ export class DownloadRuntime {
         })
         .observedAt(formatTimestamp(now()))
         .build();
-    } catch (error) {
-      logWarn(`[browser] failed to build download object handle: ${String(error)}`);
+    } catch {
+      logWarn('[browser] failed to build download object handle');
+      return { allow: false, path: null };
+    }
+    if (nativeId !== undefined && (!nativeId || nativeId.trim() !== nativeId || this.hasNativeId(nativeId))) {
       return { allow: false, path: null };
     }
     const completed = this.completedBytes.get(effectiveOwner) ?? 0;
@@ -620,13 +647,15 @@ export class DownloadRuntime {
       objectHandle,
     };
     this.observations.push(observation);
-    const controlledPath = normalizedSavePath ?? `${normalizedRoot}/${relativePath}`;
+    const artifactPath = `${normalizedRoot}/${relativePath}`;
+    const controlledPath = normalizedSavePath ?? artifactPath;
     this.quarantineDirs.add(normalizePathSafe(downloadsDir));
-    this.byPath.set(controlledPath, id);
-    this.pathById.set(id, controlledPath);
-    if (normalizedSavePath !== null && normalizedSavePath !== `${normalizedRoot}/${relativePath}`) {
-      this.byPath.set(`${normalizedRoot}/${relativePath}`, id);
-    }
+    this.filesById.set(id, {
+      nativeId,
+      managedPath: prefix + filename,
+      registeredPaths: controlledPath === artifactPath ? [artifactPath] : [controlledPath, artifactPath],
+      filename: sanitizeDownloadFilename(originalName.split(/[\\/]/u).at(-1) ?? ''),
+    });
     // Rust keeps `MAX_DOWNLOAD_OBSERVATIONS` entries and evicts the oldest
     // completed/failed observation; started downloads are never evicted.
     while (this.observations.length > MAX_DOWNLOAD_OBSERVATIONS) {
@@ -636,39 +665,67 @@ export class DownloadRuntime {
       if (index < 0) break;
       const [removed] = this.observations.splice(index, 1);
       if (removed === undefined) break;
-      this.pathById.delete(removed.id);
-      for (const [path, mapped] of this.byPath) {
-        if (mapped === removed.id) this.byPath.delete(path);
-      }
+      this.filesById.delete(removed.id);
     }
     return { allow: true, path: controlledPath };
   }
 
-  finished(url: string, path: string | null, success: boolean): void {
-    const byPath = path === null ? undefined : this.byPath.get(path);
-    const observation = byPath !== undefined
-      ? this.observations.find(item => item.id === byPath)
-      : [...this.observations].reverse().find(
-        item => item.url === url && item.state === 'started',
-      );
-    if (observation === undefined) return;
-    if (!success) {
-      releaseTaskDownloadReservation(this.reservedBytes, observation.chatSessionId);
-      observation.state = 'failed';
-      observation.error = 'native download reported failure';
-      observation.finishedAt = nowTimestamp(this.options.now);
+  finished(url: string, path: string | null, success: boolean, source?: DownloadSource): void {
+    const matches = this.observations.filter(item => item.url === url
+      && this.filesById.get(item.id)?.nativeId === source?.guid
+      && (source?.browserSessionId === undefined || item.browserSessionId === source.browserSessionId));
+    const registered = path === null ? [] : matches.filter(item =>
+      this.filesById.get(item.id)?.registeredPaths.includes(path));
+    // A late legacy receipt cannot distinguish two uses of the same location.
+    if (registered.length > 1) return;
+    const candidates = (registered.length ? registered : matches).filter(item => item.state === 'started');
+    const [observation, ambiguous] = candidates;
+    if (!observation) return;
+    if (ambiguous) {
+      if (!success && path === null && source?.guid === undefined && candidates.every(item =>
+        item.browserSessionId === observation.browserSessionId && item.chatSessionId === observation.chatSessionId)) {
+        this.reconcileFailures(observation, candidates);
+      }
       return;
     }
-    observation.state = 'processing';
-    const controlledPath = path ?? [...this.byPath.entries()]
-      .find(([, id]) => id === observation.id)?.[0] ?? null;
-    if (controlledPath === null) return;
-    const id = observation.id;
+    if (!success || path === null || registered.length === 0) {
+      this.failDownload(observation, success ? 'unregistered download path' : 'native download reported failure');
+    } else {
+      observation.state = 'processing';
+      this.startHash(observation.id, path);
+    }
+    if (source?.guid === undefined) this.reconcileFailures(observation);
+  }
+
+  private failDownload(item: BrowserDownloadObservation, error: string): void {
+    releaseTaskDownloadReservation(this.reservedBytes, item.chatSessionId);
+    item.state = 'failed';
+    item.error = error;
+    item.finishedAt = nowTimestamp(this.options.now);
+  }
+
+  // Older surfaces do not identify failed transfers. Only a later anonymous
+  // failure can widen the group; new requests alone must not inherit failures.
+  private reconcileFailures(item: BrowserDownloadObservation, candidates?: BrowserDownloadObservation[]): void {
+    const key = JSON.stringify([item.browserSessionId, item.chatSessionId, item.url]);
+    let pending = this.pendingFailures.get(key);
+    if (candidates) {
+      pending = { rows: candidates, count: (pending?.count ?? 0) + 1 };
+      this.pendingFailures.set(key, pending);
+    }
+    if (!pending) return;
+    const remaining = pending.rows.filter(row => row.state === 'started');
+    if (pending.count < remaining.length) return;
+    this.pendingFailures.delete(key);
+    for (const row of remaining) this.failDownload(row, 'native download reported failure');
+  }
+
+  private startHash(id: string, controlledPath: string): void {
     // Rust captures Weak<BrowserService>: detached hash work must not retain the
     // service, which owns this runtime and its warn sink.
     const weak = new WeakRef(this);
     const result = hashDownloadFileBounded(controlledPath, MAX_BROWSER_DOWNLOAD_BYTES,
-      message => { weak.deref()?.options.logWarn(message); });
+      () => { weak.deref()?.options.logWarn('[browser] download hash worker unavailable; hashing inline'); });
     if (result instanceof Promise) {
       void result.then(hash => weak.deref()?.finishHash(id, controlledPath, hash));
     } else {
@@ -677,31 +734,50 @@ export class DownloadRuntime {
     }
   }
 
+  private removeOversizedArtifact(id: string, path: string): void {
+    // A registered Save As path is readable, but only this transfer's own
+    // direct child of the artifact directory is eligible for cleanup.
+    const target = path.replaceAll('/', sep);
+    if (!isAbsolute(target) || target !== this.filesById.get(id)?.managedPath) return;
+    // Treat possible aliases conservatively on case-insensitive volumes.
+    const pathKey = (value: string) => normalize(value).normalize('NFC').toLowerCase();
+    const key = pathKey(target);
+    for (const [otherId, other] of this.filesById) {
+      if (otherId !== id && other.registeredPaths.some(candidate => pathKey(candidate) === key)) return;
+    }
+    try { this.options.removeFile(path); }
+    catch { this.options.logWarn('[browser] failed to remove oversized download'); }
+  }
+
   private finishHash(id: string, controlledPath: string, result: DownloadHashResult): void {
     const observation = this.observations.find(item => item.id === id);
-    if (observation === undefined) return;
+    const file = this.filesById.get(id);
+    if (observation?.state !== 'processing' || !file) return;
+    if (!result.ok) {
+      const oversized = result.error === 'download exceeds per-file byte limit';
+      this.failDownload(observation, oversized ? result.error : 'download verification failed');
+      if (oversized) this.removeOversizedArtifact(id, controlledPath);
+      return;
+    }
     releaseTaskDownloadReservation(this.reservedBytes, observation.chatSessionId);
-    if (result.ok) {
-      this.completedBytes.set(
-        observation.chatSessionId,
-        (this.completedBytes.get(observation.chatSessionId) ?? 0) + result.size,
-      );
-      observation.state = 'completed';
-      observation.sha256 = result.sha256;
-      observation.sizeBytes = result.size;
-      const handle = observation.objectHandle as TaskObjectHandle | null;
-      if (handle !== null) {
-        handle.sha256 = result.sha256;
-        handle.sizeBytes = result.size;
-      }
-    } else {
-      if (result.error === 'download exceeds per-file byte limit') {
-        // boundary-allow empty-catch: Rust finish_download_hash 用 `let _ = remove_file` 忽略删除失败
-        try { this.options.removeFile(controlledPath); } catch { /* Rust ignores remove errors */ }
-      }
-      observation.state = 'failed';
-      observation.error = result.error;
+    // Import must recheck the exact registered file selected for hashing.
+    file.hashedPath = controlledPath;
+    this.completedBytes.set(
+      observation.chatSessionId,
+      (this.completedBytes.get(observation.chatSessionId) ?? 0) + result.size,
+    );
+    observation.state = 'completed';
+    observation.sha256 = result.sha256;
+    observation.sizeBytes = result.size;
+    const handle = observation.objectHandle as TaskObjectHandle | null;
+    if (handle !== null) {
+      handle.sha256 = result.sha256;
+      handle.sizeBytes = result.size;
     }
     observation.finishedAt = nowTimestamp(this.options.now);
+    if (result.size > 0 && isAllowedLearningDocumentExtension(observation.filename)
+      && isAllowedLearningDocumentExtension(file.filename)) {
+      this.options.onCompleted?.(observation, file.filename);
+    }
   }
 }

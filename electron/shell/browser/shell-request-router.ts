@@ -174,7 +174,9 @@ type BrowserShellOpHandler = (
 const BROWSER_SHELL_OP_HANDLERS: Readonly<Record<string, BrowserShellOpHandler>> = {
   'browser.hostMode': (surface) => surface.hostMode(),
   'browser.createContentWindow': async (surface, args) => {
+    const { browserSessionId } = args;
     const options: BrowserCreateOptions = {
+      ...(typeof browserSessionId === 'string' && browserSessionId.trim() !== '' ? { browserSessionId } : {}),
       url: requireString(args, 'url'),
       title: typeof args.title === 'string' ? args.title : 'Browser',
       width: typeof args.width === 'number' ? args.width : 960,
@@ -405,8 +407,13 @@ const BROWSER_SHELL_OP_HANDLERS: Readonly<Record<string, BrowserShellOpHandler>>
     return null;
   },
   'browser.cancelDownload': (surface, args) => {
+    const { nativeDownloadId } = args;
+    if (typeof nativeDownloadId !== 'string' || !nativeDownloadId || nativeDownloadId.trim() !== nativeDownloadId) {
+      return { cancelled: false };
+    }
     const cancelled =
       surface.cancelDownload?.({
+        nativeDownloadId,
         url: optionalNonEmptyTrimmed(args.url),
         filename: optionalNonEmptyTrimmed(args.filename),
         savePath: optionalNonEmptyTrimmed(args.savePath),

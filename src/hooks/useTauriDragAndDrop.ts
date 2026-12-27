@@ -304,11 +304,12 @@ export function useNativeDropEvents(options: NativeDropOptions) {
         }
         // Compatibility bridges exposing only the drag helper need the
         // optional entry metadata from the global event API.
-        for (const name of ['tauri://drag-drop', 'tauri://drag-enter']) {
-          void guardedListen<{ entries?: DroppedNativeEntry[] }>(name, event => {
-            if (!disposed) recordDroppedEntryKinds(event.payload?.entries);
-          }).then(register, () => { /* Optional metadata. */ });
-        }
+        const rememberEntries = (event: { payload: { entries?: DroppedNativeEntry[] } }) => {
+          if (!disposed) recordDroppedEntryKinds(event.payload?.entries);
+        };
+        const ignoreMissingMetadata = () => { /* Optional metadata. */ };
+        void guardedListen('tauri://drag-drop', rememberEntries).then(register, ignoreMissingMetadata);
+        void guardedListen('tauri://drag-enter', rememberEntries).then(register, ignoreMissingMetadata);
         register(await view.onDragDropEvent(event => {
           if (!helperFailed) handle(event.payload);
         }));

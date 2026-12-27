@@ -13,13 +13,12 @@ describe('chat create focus contract', () => {
   );
 
   it('requests chat input focus after creating or switching to the draft session', () => {
-    expect(sessionLifecycleSource).toContain("window.dispatchEvent(new CustomEvent('CHAT_V2_FOCUS_INPUT', {");
-    expect(sessionLifecycleSource).toContain('detail: { sessionId },');
-    expect(sessionLifecycleSource).toContain('requestChatInputFocus(session.id);');
+    expect(sessionLifecycleSource).toContain('dispatchChatEvent(CHAT_EVENTS.FOCUS_INPUT, { sessionId, windowId: shell?.dataset.wbWindowId, immediate: true })');
+    expect(sessionLifecycleSource).toContain('focus.schedule(session.id);');
   });
 
   it('focuses the active session textarea when the focus event arrives', () => {
-    expect(inputBarSource).toContain("window.addEventListener('CHAT_V2_FOCUS_INPUT', handleFocusInput);");
+    expect(inputBarSource).toContain('addChatEventListener(CHAT_EVENTS.FOCUS_INPUT,');
     expect(inputBarSource).toContain("if (detail?.sessionId && detail.sessionId !== sessionId) {");
     expect(inputBarSource).toContain('textarea.focus({ preventScroll: true });');
   });

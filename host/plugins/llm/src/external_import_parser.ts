@@ -1690,35 +1690,24 @@ export function parseAndNormalizeExternalSources(
   const mergedByBucket = new Map<string, ParsedExternalVendor>();
 
   for (const input of inputs) {
-    if (input.error) {
-      sourceStats.push({
-        source: input.source,
-        pathLabel: input.pathLabel,
-        candidateCount: 0,
-        error: input.error,
-      });
-      continue;
-    }
+    const stats = {
+      source: input.source,
+      pathLabel: input.pathLabel,
+      candidateCount: 0,
+      error: input.error ? '无法读取配置来源' : null,
+    };
+    sourceStats.push(stats);
+    if (stats.error) continue;
 
-    let rawDrafts: RawCandidateDraft[] = [];
-    let parseError: string | null = null;
+    let rawDrafts: RawCandidateDraft[];
     try {
       rawDrafts = parseSingleSourceDrafts(input);
-    } catch (error) {
-      parseError = error instanceof Error ? error.message : String(error);
-    }
-
-    if (parseError !== null) {
-      sourceStats.push({
-        source: input.source,
-        pathLabel: input.pathLabel,
-        candidateCount: 0,
-        error: parseError,
-      });
+    } catch {
+      // Parser errors can quote the input. Only a fixed diagnostic belongs in the preview.
+      stats.error = '无法解析配置，请检查内容格式';
       continue;
     }
 
-    let validCountForSource = 0;
     for (const draft of rawDrafts) {
       if (isLoopbackGatewayProxyUrl(draft.rawUrl)) {
         skippedProxyCount += 1;
@@ -1756,7 +1745,7 @@ export function parseAndNormalizeExternalSources(
         continue;
       }
 
-      validCountForSource += 1;
+      stats.candidateCount += 1;
       const effectiveProtocol =
         matchedBuiltinVendorId !== null && draft.protocol === 'openai_chat_completions'
           ? (resolvePreferredProtocolForProvider(providerType, 'general', normalizedUrl, null) as ParsedExternalVendor['apiProtocol'])
@@ -1817,13 +1806,6 @@ export function parseAndNormalizeExternalSources(
         existing.models = collectDistinctModels([...existing.models, ...draft.models]);
       }
     }
-
-    sourceStats.push({
-      source: input.source,
-      pathLabel: input.pathLabel,
-      candidateCount: validCountForSource,
-      error: null,
-    });
   }
 
   return {

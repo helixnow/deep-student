@@ -25,7 +25,9 @@ export function prepareBrowserSession(options: OpenSessionOptions, activeDir: st
     options.fromAgent ? options.chatSessionId ?? null : null,
     options.displayName ?? null, now,
   );
-  const createOptions: BrowserSurfaceCreateOptions = {
+  // The web bridge starts sending frames before the open command returns.
+  const createOptions: BrowserSurfaceCreateOptions & { browserSessionId: string } = {
+    browserSessionId: sessionId,
     url: url.toString(),
     title: options.displayName ?? 'Browser',
     width: options.width ?? DEFAULT_WIDTH,

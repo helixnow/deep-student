@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { applyBaseline, judge, matches, run, scanEmitters, scanListeners, type Baseline, type Finding, type SourceEntry } from './event-emit.mjs';
+import { applyBaseline, judge, matches, run, scanEmitters, scanListeners, webviewCreationEvents, type Baseline, type Finding, type SourceEntry } from './event-emit.mjs';
 
 const EVENT = "import { listen, once, emit } from '@tauri-apps/api/event';\n";
 const rules = (findings: Finding[]) => findings.map((f) => [f.rule, f.event ?? f.function]);
@@ -131,6 +131,78 @@ import('./other').then(({ listen }) => listen('nor-that', f));` };
     ]);
   });
 
+  it('keeps SDK creation events local to a newly constructed window', () => {
+    const ui = { file: 'src/panel.ts', text: `${EVENT}
+async function open() {
+  const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+  const win = new WebviewWindow('panel', { width: 240 });
+  win.once('tauri://created', f);
+  win.listen('tauri://error', f);
+  win.once('tauri://destroyed', f);
+  win.listen(name, f);
+  const other = await WebviewWindow.getByLabel('panel');
+  other.once('tauri://created', f);
+  once('tauri://error', f);
+}` };
+    const otherFile = { file: 'src/another.ts', text: `${EVENT}listen('tauri://created', f);` };
+    const listeners = scanListeners([ui, otherFile]);
+    expect(listeners.sites).toHaveLength(7);
+    expect(listeners.sites[0]?.creationEvents).toEqual(['tauri://created', 'tauri://error']);
+    expect(rules(judge(listeners, scanEmitters([])))).toEqual([
+      ['unemitted-event', 'tauri://destroyed'], ['dynamic-event', 'open'],
+      ['unemitted-event', 'tauri://created'], ['unemitted-event', 'tauri://error'],
+      ['unemitted-event', 'tauri://created'],
+    ]);
+  });
+
+  it('requires a live SDK import and a receiver with provable creation options', () => {
+    const sdk = "import { WebviewWindow } from '@tauri-apps/api/webviewWindow';";
+    const call = "const win = new WebviewWindow('p'); win.once('tauri://created', f);";
+    const check = (text: string) => rules(gaps([{ file: 'src/panel.ts', text }], []));
+    expect(check(sdk + call)).toEqual([]);
+    for (const text of [
+      sdk.replace('@tauri-apps/api/webviewWindow', './other') + call,
+      sdk.replace('import', 'import type') + call,
+      sdk + `function open(WebviewWindow) { ${call} }`,
+      sdk + call.replace("'p'", "'p', { skip: true }"),
+      sdk + call.replace("'p'", "'p', { ...opts }"),
+      sdk + call.replace("'p'", "'p', options"),
+      sdk + call.replace('win.once', 'win.once = other; win.once'),
+      sdk + call.replace('win.once', 'Object.assign(win, { emit: other }); win.once'),
+    ]) expect(check(text)).toEqual([['unemitted-event', 'tauri://created']]);
+  });
+
+  it('reports lost creation callbacks when the SDK stops emitting them', () => {
+    const ctor = `import { invoke } from './core.js';
+export class WebviewWindow {
+  constructor() {
+    invoke('plugin:webview|create_webview_window', {})
+      .then(() => this.emit('created'))
+      .catch(e => this.emit('failed', e));
+  }
+}`;
+    const missing = (text: string) => {
+      const creationEvents = webviewCreationEvents(text);
+      const sites = ['created', 'failed'].map(event => ({
+        file: 'src/panel.ts', line: 1, function: 'open', expression: event, patterns: [[event]], creationEvents,
+      }));
+      return judge({ sites }, scanEmitters([])).map(f => f.event);
+    };
+    expect(missing(ctor)).toEqual([]);
+    expect(missing(ctor.replace('export class', 'export default class'))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('export class', 'export default class') + '\nexport { WebviewWindow };')).toEqual([]);
+    expect(missing(ctor.replace('invoke(', 'this.emit = noop; invoke('))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('constructor()', 'constructor(label, opts)').replace('invoke(', 'if (opts.skip) invoke('))).toEqual(['created', 'failed']);
+    expect(webviewCreationEvents(() => { throw new Error('SDK unavailable'); })).toEqual([]);
+    expect(missing(ctor.replace("this.emit('created')", 'noop()'))).toEqual(['created']);
+    expect(missing(ctor.replace("this.emit('failed'", "other.emit('failed'"))).toEqual(['failed']);
+    expect(missing(ctor.replace('./core.js', './other.js'))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('export class', 'class'))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('invoke(', 'if (false) invoke('))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('create_webview_window', 'elsewhere'))).toEqual(['created', 'failed']);
+    expect(missing(ctor.replace('invoke(', 'const later = () => invoke('))).toEqual(['created', 'failed']);
+  });
+
   it('member .once/.listen on non-window receivers are not Tauri listeners', () => {
     expect(scanListeners([{ file: 'src/x.ts', text: "emitter.once('close', f); socket.listen('x');" }]).sites).toEqual([]);
   });
@@ -150,6 +222,91 @@ describe('event-emit gate: baseline', () => {
 describe('event-emit gate: run over a tree', () => {
   let root = '';
   afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); });
+
+  it('only follows unchanged parameters in called const arrows bound to Web runtime sends', () => {
+    const scan = (body: string) => scanEmitters([{ file: 'web/server/gateway.ts', text: `
+      import { ShellRuntime } from '../../electron/shell/runtime.ts';
+      const rt = new ShellRuntime(config);
+      ${body}
+    ` }]).patterns;
+    const chain = `
+      const go = () => rt.emitTo(t, 'indirect', data);
+      const wrap = () => go();
+      function start() { wrap(); }
+      function never() { rt.emitTo(t, 'unused-declaration', data); }
+      function loop() { loop(); rt.emitTo(t, 'recursive', data); }
+    `;
+    expect(scan(chain)).toEqual([]);
+    expect(scan(chain + 'start();')).toEqual([['indirect']]);
+    expect(scan(chain + 'export function boot() { start(); }')).toEqual([['indirect']]);
+    expect(scan(chain + 'if (false) start();')).toEqual([]);
+    expect(scan(`
+      const forward = (data, name) => {
+        if (subscribed) rt.emitTo(tab, name, data);
+        else rt.emitTo(all, name, data);
+      };
+      const unused = () => forward(data, 'dead-arrow');
+      const unusedSender = function () { rt.emitTo(tab, 'dead-function', data); };
+      function* lazy() { forward(data, 'lazy'); }
+      lazy();
+      if (false) forward(data, 'dead-branch');
+      if (typeof rt.emitTo === 'function') forward('payload-only', 'forwarded');
+    `)).toEqual([['forwarded']]);
+    expect(scan("const f = (name, d = (name = 'other')) => rt.emitTo(t, name, d); f('unproven');")).toEqual([]);
+    for (const body of [
+      "const f = (name, d) => { name = 'other'; rt.emitTo(t, name, d); };",
+      "const f = (name, d) => { name = 'prefix:' + name; rt.emitTo(t, name, d); };",
+      "const f = (name, d) => { ({ name } = d); rt.emitTo(t, name, d); };",
+      "const f = (name, d) => { const change = () => name = d; change(); rt.emitTo(t, name, d); };",
+      "function f(this: void, name: string, d: string) { rt.emitTo(t, name, d); }",
+      "function* f(name, d) { rt.emitTo(t, name, d); }",
+      "function f(name, d) { rt.emitTo(t, name, d); } f = () => {};",
+      "let f = (name, d) => rt.emitTo(t, name, d); f = () => {};",
+      "const f = (name, d) => { return; rt.emitTo(t, name, d); };",
+      "rt.emitTo = () => {}; const f = (name, d) => rt.emitTo(t, name, d);",
+    ]) expect(scan(body + "f('unproven', 'payload-only');")).toEqual([]);
+  });
+
+  it('counts Web runtime sends and follows their event argument through the gateway', () => {
+    root = mkdtempSync(path.join(tmpdir(), 'event-emit-'));
+    const write = (file: string, text: string) => { mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); writeFileSync(path.join(root, file), text); };
+    const sent = ['browser:screencast-frame', 'browser:surface-disconnected', 'host://webui-reload'];
+    const missing = ['unused', 'ws-only', 'native-only', 'target-only', 'payload-only', 'shadowed', 'other-runtime',
+      'browser:unknown', 'test-only', 'client-only', 'listen-only'];
+    write('src/ui.ts', EVENT + [...sent, ...missing].map(name => `listen('${name}', f);`).join('\n'));
+    const bridge = "export const DOWN = 'browser:surface-disconnected'; export const UNUSED = 'unused';";
+    write('web/server/browser-bridge.ts', bridge);
+    const runtime = "import { ShellRuntime } from '../../electron/shell/runtime.ts'; const rt = new ShellRuntime(config);";
+    write('web/server/__tests__/stub.test.ts', runtime + "rt.emitTo(target, 'test-only', data);");
+    write('web/client/bootstrap.ts', EVENT + "listen('listen-only', f); send('client-only');");
+    const gateway = `${runtime}
+      import { DOWN as DISCONNECTED } from './browser-bridge.ts';
+      const forward = (name, data) => rt.emitTo(target, name, data);
+      forward('browser:screencast-frame', 'payload-only');
+      forward(DISCONNECTED, data);
+      rt.emitTo('target-only', 'host://webui-reload', 'payload-only');
+      rt.emitTo(target, 'browser:' + suffix, data);
+      ws.send('ws-only');
+      rt.sendNativeEvent('native-only', data);
+      other.emitTo(target, 'other-runtime', data);
+      function shadow(rt, forward) {
+        rt.emitTo(target, 'shadowed', data);
+        forward('shadowed', data);
+      }
+    `;
+    write('web/server/gateway.ts', gateway);
+    const gaps = () => run({ root }).findings.map(f => f.event);
+    expect(gaps()).toEqual(missing);
+    write('web/server/browser-bridge.ts', bridge.replace('export const DOWN', 'const DOWN'));
+    expect(gaps()).toEqual([sent[1], ...missing]);
+    write('web/server/browser-bridge.ts', bridge);
+    write('web/server/gateway.ts', gateway.replace('new ShellRuntime', 'new OtherRuntime'));
+    expect(gaps()).toEqual([...sent, ...missing]);
+    write('web/server/gateway.ts', gateway.replace('rt.emitTo(target, name, data)', 'ws.send(name)'));
+    expect(gaps()).toEqual([...sent.slice(0, 2), ...missing]);
+    write('web/server/gateway.ts', runtime);
+    expect(gaps()).toEqual([...sent, ...missing]);
+  });
 
   it('scans src/ listeners against host/, electron/ and src/ emitters and applies the baseline file', () => {
     root = mkdtempSync(path.join(tmpdir(), 'event-emit-'));

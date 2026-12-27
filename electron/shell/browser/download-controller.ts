@@ -2,21 +2,30 @@
  * Electron browser session download policy enforcement, quarantine staging,
  * executable-extension blocking, streaming size-cap aborts, and active-download cancellation.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import type { DownloadItem, Session, WebContents } from 'electron';
 import { messageOf } from './bridge-protocol.ts';
 import { isBlockedExecutableFilename, sanitizeDownloadFilename } from './browser-policy.ts';
 import {
   DOWNLOAD_FINISHED_EVENT,
   DOWNLOAD_STARTED_EVENT,
+  type BrowserDownloadCancelOptions,
   type BrowserDownloadPolicy,
 } from './protocol-types.ts';
 
 export const MAX_ELECTRON_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 
+type AbortReason = 'cancelled' | 'size_exceeded';
+
+function exceedsDownloadLimit(received: number, total: number): boolean {
+  return received > MAX_ELECTRON_DOWNLOAD_BYTES || total > MAX_ELECTRON_DOWNLOAD_BYTES;
+}
+
 interface TrackedDownload {
+  nativeDownloadId: string;
+  abortReason?: AbortReason;
   item: DownloadItem;
   url: string;
   filename: string;
@@ -28,13 +37,14 @@ export interface BrowserDownloadControllerDeps {
   hasActiveTabs(): boolean;
   ownsWebContents(contents: WebContents): boolean;
   eventWindowLabel(): string;
+  getBrowserSessionId?(): string | undefined;
   emitNativeEvent?: (windowLabel: string, event: string, payload: Record<string, unknown>) => void;
   log(message: string): void;
 }
 
 export class BrowserDownloadController {
   private readonly deps: BrowserDownloadControllerDeps;
-  private readonly activeDownloads = new Set<TrackedDownload>();
+  private readonly activeDownloads = new Map<string, TrackedDownload>();
   private readonly installedSessions = new WeakSet<Session>();
   private policy: BrowserDownloadPolicy = { agentOwned: false, artifactDir: null };
   private downloadSequence = 0;
@@ -53,26 +63,28 @@ export class BrowserDownloadController {
     };
   }
 
-  cancel(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean {
-    let cancelledAny = false;
-    for (const active of [...this.activeDownloads]) {
-      const matchesSavePath =
-        options.savePath != null && options.savePath !== '' && active.targetPath === options.savePath;
-      const matchesUrl = options.url != null && options.url !== '' && active.url === options.url;
-      const matchesFilename =
-        options.filename != null && options.filename !== '' && active.filename === options.filename;
-      if (matchesSavePath || matchesUrl || (options.url == null && matchesFilename)) {
-        this.activeDownloads.delete(active);
-        try {
-          active.item.cancel();
-        } catch (cancelErr) {
-          this.deps.log(`[browser] cancelDownload item.cancel failed: ${messageOf(cancelErr)}`);
-        }
-        active.cleanupQuarantine();
-        cancelledAny = true;
-      }
+  cancel(options: BrowserDownloadCancelOptions): boolean {
+    // A delayed rejection can arrive after the original item has already finished.
+    const active = this.activeDownloads.get(options.nativeDownloadId);
+    if (!active) return false;
+    if (options.savePath && active.targetPath !== options.savePath) return false;
+    if (options.url && active.url !== options.url) return false;
+    if (options.filename && active.filename !== options.filename) return false;
+    this.abort(active, 'cancelled');
+    return true;
+  }
+
+  private abort(active: TrackedDownload, reason: AbortReason): void {
+    // cancel() can emit done synchronously or fail before a late completion.
+    this.activeDownloads.delete(active.nativeDownloadId);
+    active.abortReason = reason;
+    try {
+      active.item.cancel();
+    } catch (cancelErr) {
+      const operation = reason === 'size_exceeded' ? 'size-exceeded' : 'cancelDownload';
+      this.deps.log(`[browser] ${operation} item.cancel failed: ${messageOf(cancelErr)}`);
     }
-    return cancelledAny;
+    active.cleanupQuarantine();
   }
 
   allocateAgentDownloadPath(downloadsDir: string, rawFilename: string, url: string): string {
@@ -118,13 +130,16 @@ export class BrowserDownloadController {
     const mimeType = item.getMimeType();
     const totalBytes = item.getTotalBytes();
     const windowLabel = this.deps.eventWindowLabel();
+    const nativeDownloadId = randomUUID();
+    // The initial load can download before the host publishes this window, and finish after it is replaced.
+    const browserSessionId = this.deps.getBrowserSessionId?.();
+    const receipt = { nativeDownloadId, url, filename, ...(browserSessionId ? { browserSessionId } : {}) };
 
     if (isBlockedExecutableFilename(filename)) {
       this.deps.log(`[browser] blocked executable download before disk write: ${filename} (${url})`);
       item.cancel();
       this.deps.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
-        url,
-        filename,
+        ...receipt,
         path: null,
         savePath: null,
         state: 'blocked_executable',
@@ -140,8 +155,7 @@ export class BrowserDownloadController {
       );
       item.cancel();
       this.deps.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
-        url,
-        filename,
+        ...receipt,
         path: null,
         savePath: null,
         state: 'size_exceeded',
@@ -154,7 +168,9 @@ export class BrowserDownloadController {
     let targetPath: string | null = null;
     if (this.policy.agentOwned && this.policy.artifactDir !== null) {
       try {
-        const downloadsDir = join(this.policy.artifactDir, 'browser-downloads');
+        // The host supplies the download directory. Older callers supply its parent.
+        const dir = resolve(this.policy.artifactDir);
+        const downloadsDir = basename(dir) === 'browser-downloads' ? dir : join(dir, 'browser-downloads');
         mkdirSync(downloadsDir, { recursive: true });
         targetPath = this.allocateAgentDownloadPath(downloadsDir, filename, url);
         item.setSavePath(targetPath);
@@ -167,71 +183,65 @@ export class BrowserDownloadController {
 
     const startedSavePath = targetPath ?? (item.getSavePath() || null);
     const unlinkStagedBestEffort = () => {
-      const candidatePath = targetPath ?? (item.getSavePath() || null);
-      if (candidatePath !== null && targetPath !== null) {
-        try {
-          if (existsSync(candidatePath)) unlinkSync(candidatePath);
-        } catch (unlinkErr) {
+      if (targetPath === null) return;
+      try {
+        unlinkSync(targetPath);
+      } catch (unlinkErr) {
+        // Cancellation and the done event can both request cleanup.
+        if ((unlinkErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
           this.deps.log(
-            `[browser] failed to unlink aborted download '${candidatePath}': ${messageOf(unlinkErr)}`,
+            `[browser] failed to unlink aborted download '${targetPath}': ${messageOf(unlinkErr)}`,
           );
         }
       }
     };
 
     const trackedEntry: TrackedDownload = {
+      nativeDownloadId,
       item,
       url,
       filename,
       targetPath: startedSavePath,
       cleanupQuarantine: unlinkStagedBestEffort,
     };
-    this.activeDownloads.add(trackedEntry);
+    this.activeDownloads.set(nativeDownloadId, trackedEntry);
 
-    let abortedBySize = false;
     item.on('updated', () => {
-      if (abortedBySize) return;
+      if (!this.activeDownloads.has(nativeDownloadId)) return;
       const rx = item.getReceivedBytes();
       const total = item.getTotalBytes();
-      if (rx > MAX_ELECTRON_DOWNLOAD_BYTES || (total > 0 && total > MAX_ELECTRON_DOWNLOAD_BYTES)) {
-        abortedBySize = true;
-        this.activeDownloads.delete(trackedEntry);
+      if (exceedsDownloadLimit(rx, total)) {
         this.deps.log(
           `[browser] aborted in-progress download exceeding ${MAX_ELECTRON_DOWNLOAD_BYTES} bytes (rx=${rx}, total=${total}): ${filename}`,
         );
-        try {
-          item.cancel();
-        } catch (cancelErr) {
-          this.deps.log(`[browser] size-exceeded item.cancel failed: ${messageOf(cancelErr)}`);
-        }
-        unlinkStagedBestEffort();
+        this.abort(trackedEntry, 'size_exceeded');
       }
-    });
-
-    this.deps.emitNativeEvent?.(windowLabel, DOWNLOAD_STARTED_EVENT, {
-      url,
-      filename,
-      mimeType,
-      totalBytes,
-      savePath: startedSavePath,
     });
 
     item.once('done', (_doneEvent, state) => {
-      this.activeDownloads.delete(trackedEntry);
-      if (abortedBySize || state !== 'completed') {
-        unlinkStagedBestEffort();
-      }
-      const succeeded = !abortedBySize && state === 'completed';
+      this.activeDownloads.delete(nativeDownloadId);
+      const receivedBytes = item.getReceivedBytes();
+      const finalState = trackedEntry.abortReason ?? (
+        state === 'completed' && exceedsDownloadLimit(receivedBytes, item.getTotalBytes()) ? 'size_exceeded' : state
+      );
+      const succeeded = finalState === 'completed';
+      if (!succeeded) unlinkStagedBestEffort();
       const finalPath = succeeded ? (targetPath ?? (item.getSavePath() || null)) : null;
       this.deps.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
-        url,
-        filename,
+        ...receipt,
         path: finalPath,
         savePath: finalPath,
-        state: abortedBySize ? 'size_exceeded' : state,
+        state: finalState,
         success: succeeded,
-        receivedBytes: item.getReceivedBytes(),
+        receivedBytes,
       });
+    });
+
+    this.deps.emitNativeEvent?.(windowLabel, DOWNLOAD_STARTED_EVENT, {
+      ...receipt,
+      mimeType,
+      totalBytes,
+      savePath: startedSavePath,
     });
   }
 }

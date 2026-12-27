@@ -80,14 +80,14 @@ export async function initializeQuickAssistantMainBridge(): Promise<() => void> 
 
   // DOM events in the main window do not reach a pinned assistant. Forward
   // only a refresh signal, never the selected session or its contents.
-  const invalidateSearch = (event: string) => {
-    void emitTo(QUICK_ASSISTANT_LABEL, event, null).catch(() => {
-      // The optional assistant window may not exist.
-    });
-  };
+  const ignoreMissingWindow = () => { /* The optional assistant window may not exist. */ };
   const changes = ['chat-v2:sessions-updated', 'chat-v2:groups-updated', 'data-governance:local-change'];
-  const stops = changes.map(name => addTypedEventListener(name, () => invalidateSearch('chat-v2:sessions-updated')));
-  stops.push(addTypedEventListener(DSTU_FOLDER_CHANGE_EVENT, () => invalidateSearch(DSTU_FOLDER_CHANGE_EVENT)));
+  const stops = changes.map(name => addTypedEventListener(name, () => {
+    void emitTo(QUICK_ASSISTANT_LABEL, 'chat-v2:sessions-updated', null).catch(ignoreMissingWindow);
+  }));
+  stops.push(addTypedEventListener(DSTU_FOLDER_CHANGE_EVENT, () => {
+    void emitTo(QUICK_ASSISTANT_LABEL, DSTU_FOLDER_CHANGE_EVENT, null).catch(ignoreMissingWindow);
+  }));
   return () => {
     stops.forEach(unsubscribe => unsubscribe());
     stop();

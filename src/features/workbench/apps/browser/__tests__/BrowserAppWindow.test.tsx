@@ -179,6 +179,7 @@ const mockBrowserApi = vi.hoisted(() => ({
     resourceId: 'res_dl_1',
     path: '/Downloads/paper.pdf',
   })),
+  listDownloads: vi.fn(),
   grantLocalAccess: vi.fn(async (origin: string, scope: 'session' | 'once') => ({
     ok: true,
     origin,
@@ -321,6 +322,7 @@ const baseProps = {
 describe('BrowserAppWindow chrome & host modes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockBrowserApi.listDownloads.mockReset();
     mockSession.sessionId = 'bs_1';
     mockSession.currentUrl = 'https://example.com';
     mockSession.title = 'Example';
@@ -555,13 +557,107 @@ describe('BrowserAppWindow chrome & host modes', () => {
       call[3]?.action?.label === 'browser.fetchPaperPdf')?.[3].action;
     expect(action).toBeTruthy();
     await act(async () => action.onClick());
-    const first = { downloadId: 'unrelated', url: 'https://other.example/x.pdf', filename: 'x.pdf', extension: '.pdf' };
+    const first = { downloadId: 'unrelated', browserSessionId: 'bs_1', url: 'https://other.example/x.pdf', filename: 'x.pdf', extension: '.pdf' };
     await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: first }));
     expect(mockBrowserApi.importDownloadToVfs).not.toHaveBeenCalled();
+    mockBrowserApi.listDownloads.mockResolvedValueOnce([{
+      id: 'requested', browserSessionId: 'bs_1', url: pdfUrl, state: 'completed', startedAt: new Date().toISOString(),
+    }]);
     await act(async () => useBrowserSessionStore.setState({
       pendingDownloadNotice: { ...first, downloadId: 'requested', url: pdfUrl, filename: 'requested.pdf' },
     }));
     expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledWith('requested');
+  });
+
+  async function requestPaperEdition(url = 'https://papers.example/paper.pdf?edition=2') {
+    mockBrowserApi.savePageToVfs.mockResolvedValueOnce({
+      ok: true, resourceId: 'paper', fileId: 'file', vectorIndexQueued: true, pdfUrl: url,
+    });
+    const view = render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.saveToLearningSpace' }));
+    await act(async () => {});
+    const action = showGlobalNotificationMock.mock.calls.find((call) =>
+      call[3]?.action?.label === 'browser.fetchPaperPdf')?.[3].action;
+    await act(async () => action.onClick());
+    const notice = { downloadId: 'paper', browserSessionId: 'bs_1', filename: 'paper.pdf', extension: '.pdf' };
+    const row = { id: notice.downloadId, browserSessionId: 'bs_1', state: 'completed', url, startedAt: new Date().toISOString() };
+    return { ...view, notice, row };
+  }
+
+  it('rejects an older transfer of the same public PDF and a notice without a session', async () => {
+    const { notice, row } = await requestPaperEdition('https://papers.example/paper.pdf');
+    const completion = { ...notice, url: row.url };
+    mockBrowserApi.listDownloads.mockResolvedValueOnce([{ ...row, startedAt: new Date(0).toISOString() }]);
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: { ...completion, browserSessionId: null } }));
+    expect(mockBrowserApi.listDownloads).not.toHaveBeenCalled();
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: completion }));
+    expect(mockBrowserApi.listDownloads).toHaveBeenCalledTimes(1);
+    expect(mockBrowserApi.importDownloadToVfs).not.toHaveBeenCalled();
+  });
+
+  it.each(['page', 'focus', 'download navigation'] as const)('checks the requesting window across %s before completion', async change => {
+    const { notice, row, rerender } = await requestPaperEdition();
+    if (change === 'page') mockSession.currentUrl = 'https://other.example/';
+    if (change === 'download navigation') mockSession.currentUrl = `${row.url}#__ds_download=1`;
+    rerender(<BrowserAppWindow {...baseProps} isActive={change !== 'focus'} />);
+    rerender(<BrowserAppWindow {...baseProps} />);
+    mockBrowserApi.listDownloads.mockResolvedValue([row]);
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: notice }));
+    const count = change === 'download navigation' ? 1 : 0;
+    expect(mockBrowserApi.listDownloads).toHaveBeenCalledTimes(count);
+    expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledTimes(count);
+  });
+
+  it('resolves a private PDF address only from the requesting session and exact completed ID', async () => {
+    const { notice, row } = await requestPaperEdition();
+    mockBrowserApi.listDownloads.mockResolvedValueOnce([{ ...row, url: `${row.url}#page=3` }]);
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: { ...notice, browserSessionId: 'other' } }));
+    expect(mockBrowserApi.listDownloads).not.toHaveBeenCalled();
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: notice }));
+    expect(mockBrowserApi.listDownloads).toHaveBeenCalledWith('bs_1');
+    expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledExactlyOnceWith('paper');
+  });
+
+  it.each(['unavailable', 'different edition', 'stale', 'duplicate', 'concurrent', 'wrong session', 'processing'] as const)(
+    'leaves the file available for manual import on a %s manifest result',
+    async outcome => {
+      const { notice, row } = await requestPaperEdition();
+      if (outcome === 'unavailable') mockBrowserApi.listDownloads.mockRejectedValueOnce(new Error('unavailable'));
+      else {
+        if (outcome === 'different edition') row.url = row.url.replace('edition=2', 'edition=3');
+        if (outcome === 'stale') row.startedAt = new Date(0).toISOString();
+        if (outcome === 'wrong session') row.browserSessionId = 'other';
+        if (outcome === 'processing') row.state = 'processing';
+        const rows = [row];
+        if (outcome === 'duplicate') rows.push(row);
+        if (outcome === 'concurrent') rows.push({ ...row, id: 'another', state: 'started' });
+        mockBrowserApi.listDownloads.mockResolvedValueOnce(rows);
+      }
+      await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: notice }));
+      await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: { ...notice } }));
+      expect(mockBrowserApi.listDownloads).toHaveBeenCalledTimes(1);
+      expect(mockBrowserApi.importDownloadToVfs).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('wb-browser-import-download-btn'));
+      await act(async () => {});
+      expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledExactlyOnceWith('paper');
+    },
+  );
+
+  it.each(['tab', 'session', 'window', 'notice'] as const)('drops a late manifest after a changed %s', async change => {
+    const { notice, row, rerender } = await requestPaperEdition();
+    let resolve!: (rows: unknown[]) => void;
+    mockBrowserApi.listDownloads.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: notice }));
+    if (change === 'tab') mockSession.activeTabId = 'other';
+    if (change === 'session') mockSession.sessionId = 'bs_2';
+    if (change === 'notice') act(() => useBrowserSessionStore.setState({ pendingDownloadNotice: null }));
+    rerender(<BrowserAppWindow {...baseProps} isActive={change !== 'window'} />);
+    await act(async () => resolve([row]));
+    if (change === 'notice') {
+      await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: { ...notice } }));
+      expect(mockBrowserApi.listDownloads).toHaveBeenCalledTimes(1);
+    }
+    expect(mockBrowserApi.importDownloadToVfs).not.toHaveBeenCalled();
   });
 
   it('does not steal focus when a background browser receives a focus payload', () => {
@@ -1326,6 +1422,47 @@ describe('BrowserAppWindow chrome & host modes', () => {
         }),
       );
     });
+  });
+
+  it('shows and clears the video bar from inspect results and ignores a late result after hiding', async () => {
+    vi.useFakeTimers();
+    try {
+      const video = {
+        hasVideo: true,
+        currentTime: 252.4,
+        duration: 1800,
+        paused: false,
+        playbackRate: 1.5,
+        activeCaptionText: '我们来看分部积分法的核心定理',
+        rect: null,
+      };
+      mockBrowserApi.videoControl.mockResolvedValueOnce(video);
+      const view = render(<BrowserAppWindow {...baseProps} />);
+      expect(screen.queryByTestId('wb-browser-video-bar')).toBeNull();
+      await act(async () => { await Promise.resolve(); });
+      expect(mockBrowserApi.videoControl).toHaveBeenCalledWith('bs_1', { action: 'inspect' });
+      expect(useBrowserSessionStore.getState().activeVideo).toMatchObject(video);
+      expect(screen.getByTestId('wb-browser-video-bar')).toBeTruthy();
+
+      mockBrowserApi.videoControl.mockResolvedValueOnce({ ...video, hasVideo: false });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
+      expect(screen.queryByTestId('wb-browser-video-bar')).toBeNull();
+
+      let finish!: (value: typeof video) => void;
+      mockBrowserApi.videoControl.mockReturnValueOnce(new Promise<typeof video>((resolve) => {
+        finish = resolve;
+      }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(mockBrowserApi.videoControl).toHaveBeenCalledTimes(3);
+      view.rerender(<BrowserAppWindow {...baseProps} isVisible={false} />);
+      await act(async () => { finish(video); });
+      expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
+      expect(screen.queryByTestId('wb-browser-video-bar')).toBeNull();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('offers Fetch Paper PDF action when savePageToVfs returns pdfUrl, renders video companion bar, and mounts zero-flicker standin on occlusion', async () => {

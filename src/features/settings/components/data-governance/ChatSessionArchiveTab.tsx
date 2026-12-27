@@ -114,9 +114,10 @@ export const ChatSessionArchiveTab: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     const reload = () => { if (mounted) void loadArchivedSessions(); };
-    const listeners = ['chat-v2:sessions-updated', 'chat-v2:groups-updated'].map(event =>
-      listen(event, reload).catch(() => undefined)
-    );
+    const listeners = [
+      listen('chat-v2:sessions-updated', reload).catch(() => undefined),
+      listen('chat-v2:groups-updated', reload).catch(() => undefined),
+    ];
     window.addEventListener('ds-webui-reconnected', reload);
     reload();
     return () => {
