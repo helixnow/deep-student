@@ -35,6 +35,16 @@ export type OfficeAction =
   | { op: 'presentation'; control: OfficePresentationControl }
   | { op: 'input'; events: OfficeInput[] }
   | { op: 'command'; command: 'Undo' | 'Redo' | 'SelectAll' | 'Bold' | 'Italic' | 'Underline' };
+export type OfficeStreamSource =
+  | { path: string; fileId?: never }
+  | { fileId: string; path?: never };
+export type OfficeStreamRequest = OfficeStreamSource & {
+  op: 'convert';
+  format: OfficeFormat;
+  priority?: 'foreground' | 'background';
+  base64?: never;
+};
+export interface OfficeStreamResult { pdfstreamUrl: string; pageCount: number }
 export type OfficeRequest =
   | { op: 'capabilities' }
   | { op: 'open'; format: OfficeFormat; base64: string; readOnly?: boolean }

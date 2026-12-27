@@ -47,7 +47,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { isMobilePlatform, isNativeMobileShell, isWebUiShell } from '@/utils/platform';
 
 /**
- * 富文档（docx/xlsx/pptx/epub）在 WebView 内整份解析，且预览组件需要 base64：
+ * 需要在 WebView 内整份解析的内联预览（桌面大 Office 文件由宿主转换）：
  * 一个文件同时存在 ArrayBuffer + base64 + 解码副本 + 解析产物。桌面维持 100MB，
  * 手机内存紧张（渲染进程 OOM 在 Android 上会杀掉整个应用），收紧到 30MB，
  * 超限显示「文件过大」并提供外部打开/保存。
@@ -69,9 +69,10 @@ import {
   type Bookmark,
   type ReadingProgress,
 } from '@/features/pdf/components/TextbookPdfViewer';
-import { resolveFilePreviewMode } from './filePreviewResolver';
+import { isRichDocumentPreviewMode, resolveFilePreviewMode } from './filePreviewResolver';
 import { formatFileSize } from './previewUtils';
-import { RichDocumentPreview } from './RichDocumentPreview';
+import { isDesktopOfficePreview, OFFICE_INLINE_MAX_BYTES, RichDocumentPreview } from './RichDocumentPreview';
+import type { OfficeStreamSource } from './office/officeClient';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
 import { readCodeSelection } from './TextFilePreviewSelection';
@@ -244,7 +245,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   
   // 状态
   const [textContent, setTextContent] = useState<string | null>(null);
-  const [base64Content, setBase64Content] = useState<string | null>(null);
+  const [binaryContent, setBinaryContent] = useState<string | OfficeStreamSource | null>(null);
+  const base64Content = typeof binaryContent === 'string' ? binaryContent : null;
   const [mediaSource, setMediaSource] = useState<MediaSourceState | null>(null);
   const [bilibiliLink, setBilibiliLink] = useState<BilibiliLinkDescriptor | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -291,9 +293,6 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
   // 解析文件预览模式
   const previewMode = resolveFilePreviewMode(mimeType, node.name, node.previewType);
-  const isDocx = previewMode === 'docx';
-  const isExcel = previewMode === 'xlsx';
-  const isPptx = previewMode === 'pptx';
   const isEpub = previewMode === 'epub';
   const isImage = previewMode === 'image';
   const isXmind = previewMode === 'xmind';
@@ -302,7 +301,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   const isVideo = previewMode === 'video';
   // B 站链接条目：内容是描述 JSON，没有本地音视频，走内嵌播放器
   const isBilibiliLink = (isAudio || isVideo) && isBilibiliLinkItem(mimeType, node.name);
-  const needsRichPreview = isDocx || isExcel || isPptx;
+  const needsRichPreview = isRichDocumentPreviewMode(previewMode);
+  const desktopOffice = needsRichPreview && isDesktopOfficePreview();
   const needsBinaryPreview = (needsRichPreview || isEpub || isXmind || isAudio || isVideo) && !isBilibiliLink;
   const canPreviewText = previewMode === 'text';
   // ★ 2026-07-20：压缩包兜底预览——zip 导入时后端已生成条目清单（extracted_text），
@@ -379,7 +379,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   if (prevNodeId !== node.id) {
     setPrevNodeId(node.id);
     setTextContent(null);
-    setBase64Content(null);
+    setBinaryContent(null);
     setMediaSource(null);
     setBilibiliLink(null);
     setError(null);
@@ -531,7 +531,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   const openExtension = externalExtension(node.name, previewMode);
   // ★ L-008 修复：文件过大时提供"保存到本地"操作
   // 共享双通道（saveResourceToDevice）：blob 直拷贝优先，legacy 内联回退 base64
-  const handleSaveFile = useCallback(async (openAfterSave = !localMedia, sourcePath?: string) => {
+  const streamedOffice = binaryContent !== null && typeof binaryContent !== 'string';
+  const handleSaveFile = useCallback(async (openAfterSave = !localMedia && !streamedOffice, sourcePath?: string) => {
     const limit = getRichPreviewMaxBytes();
     const maxInlineBytes = (node.size ?? 0) > limit ? 0 : limit;
     setIsSaving(true);
@@ -543,7 +544,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         notFoundMessage: t(previewLimit ? 'learningHub:file.previewLimitSaveFailed' : 'learningHub:file.loadFailed'),
         openAfterSave,
         sourcePath,
-        maxInlineBytes: previewLimit ? 0 : localMedia || !openAfterSave ? maxInlineBytes : undefined,
+        maxInlineBytes: previewLimit || streamedOffice ? 0 : localMedia || !openAfterSave ? maxInlineBytes : undefined,
       });
       if (!saveResult.canceled && saveResult.path) {
         showGlobalNotification('success', previewLimit && isWebUiShell()
@@ -556,7 +557,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     } finally {
       setIsSaving(false);
     }
-  }, [node.id, node.name, node.size, localMedia, previewLimit, t]);
+  }, [node.id, node.name, node.size, localMedia, previewLimit, streamedOffice, t]);
 
   const handleOpenExternal = async () => {
     if (!openExtension || !canOpenFilesExternally()) return;
@@ -724,11 +725,16 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         }
 
         const fileSize = await invoke<number>('get_file_size', { path: blobPath });
-        if (!isMounted || exceedsPreviewLimit(fileSize)) return;
+        if (!isMounted) return;
+        if (desktopOffice && fileSize > OFFICE_INLINE_MAX_BYTES) {
+          setBinaryContent({ fileId: node.id });
+          return;
+        }
+        if (exceedsPreviewLimit(fileSize)) return;
 
         const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath, maxBytes });
         if (!isMounted || exceedsPreviewLimit(buffer.byteLength)) return;
-        setBase64Content(uint8ArrayToBase64(new Uint8Array(buffer)));
+        setBinaryContent(uint8ArrayToBase64(new Uint8Array(buffer)));
         return;
       }
 
@@ -753,15 +759,12 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       if (!result?.found || !result.content) {
         // vfs_get_file_content does not accept a byte limit.
         if (localMedia) return streamUnavailable();
-        try {
-          const direct = await invoke<PreviewReadResult>('vfs_get_file_content', {
-            fileId: node.id,
-          });
-          if (!isMounted) return;
-          if (direct?.found && direct.content) result = direct;
-        } catch {
-          // Attachment ids (att_*) are not file ids; keep the original result.
-        }
+        // Attachment ids may not resolve as file ids. Keep the original missing-content result.
+        const direct = await invoke<PreviewReadResult>('vfs_get_file_content', {
+          fileId: node.id,
+        }).catch(() => null);
+        if (!isMounted) return;
+        if (direct?.found && direct.content) result = direct;
       }
 
       if (result?.found && result?.content) {
@@ -783,7 +786,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
           return mountMediaBlob(mediaBlob);
         }
 
-        setBase64Content(result.content);
+        setBinaryContent(result.content);
         return;
       }
 
@@ -795,7 +798,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       setError(null);
       setPreviewLimit(null);
       setTextContent(null);
-      setBase64Content(null);
+      setBinaryContent(null);
       setMediaSource(null);
 
       // ★ 压缩包：优先加载后端生成的条目清单（zip 导入时写入 extracted_text），
@@ -850,6 +853,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       setIsLoading(true);
       try {
         const knownSize = typeof node.size === 'number' ? node.size : null;
+        if (desktopOffice && knownSize !== null && knownSize > OFFICE_INLINE_MAX_BYTES) {
+          setBinaryContent({ fileId: node.id });
+          return;
+        }
         // ★ 音视频不做入口大小拦截：filestream 流式播放不受大小限制，
         //   仅在流式不可用、回退整读内存时再做阈值检查（见 loadBinaryContent）
         if (needsBinaryPreview && !localMedia && knownSize !== null && exceedsPreviewLimit(knownSize)) return;
@@ -889,6 +896,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   }, [
     canPreviewText,
     contentHash,
+    desktopOffice,
     isArchive,
     isBilibiliLink,
     isAudio,
@@ -903,9 +911,18 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   ]);
   const showToolbar = Boolean(needsRichPreview && base64Content && previewType);
 
+  const externalActions = openExtension && !isMobilePlatform() && canOpenFilesExternally() ? [{
+    id: 'open-external',
+    label: t(localMedia ? 'learningHub:file.openInPlayer' : 'common:openExternal'),
+    onClick: () => { void handleOpenExternal(); },
+    variant: 'primary' as const,
+    loading: isOpening,
+    disabled: isSaving,
+  }] : [];
+
   const renderRichDocumentPreview = (
     kind: 'docx' | 'xlsx' | 'pptx',
-    content: string
+    content: string | OfficeStreamSource
   ) => (
     <RichDocumentPreview
       resourceType="file"
@@ -915,7 +932,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       focusScopeId={focusScopeId}
       onSaveStateChange={onSaveStateChange}
       kind={kind}
-      base64Content={content}
+      {...typeof content === 'string' ? { base64Content: content } : { streamSource: content, streamOpenAction: externalActions[0] }}
       fileName={node.name}
       resourceId={node.id}
       showToolbar={showToolbar}
@@ -947,7 +964,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       // The native mobile shell exposes disk paths for media only. Large documents
       // cannot be copied through the inline fallback without exceeding the preview budget.
       const originalOnly = previewLimit && isNativeMobileShell() && !isWebUiShell();
-      const external = recoverable && openExtension && !isMobilePlatform() && canOpenFilesExternally();
+      const external = recoverable && externalActions.length > 0;
       const connectionError = failure === 'timeout' || failure === 'network';
       let title = failure ? t(mediaErrorTitles[failure]) : error ?? '';
       let description: string | undefined;
@@ -970,14 +987,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
           description={description}
           meta={recoverable ? previewMeta(node.name, previewLimit ? previewLimit.size : node.size, previewLimit?.maxBytes) : undefined}
           actions={[
-            ...(external ? [{
-              id: 'open-external',
-              label: t(localMedia ? 'learningHub:file.openInPlayer' : 'common:openExternal'),
-              onClick: () => { void handleOpenExternal(); },
-              variant: 'primary' as const,
-              loading: isOpening,
-              disabled: isSaving,
-            }] : []),
+            ...(external ? externalActions : []),
             ...(previewLimit ? [] : [{
               id: 'retry',
               label: t('common:retry'),
@@ -1125,14 +1135,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     }
 
     // DOCX / Excel / PPTX 富文档预览（ui-rise-in 轻量淡入，避免二进制解码完成后的生硬切换）
-    if (isDocx && base64Content) {
-      return <div className="h-full ui-rise-in">{renderRichDocumentPreview('docx', base64Content)}</div>;
-    }
-    if (isExcel && base64Content) {
-      return <div className="h-full ui-rise-in">{renderRichDocumentPreview('xlsx', base64Content)}</div>;
-    }
-    if (isPptx && base64Content) {
-      return <div className="h-full ui-rise-in">{renderRichDocumentPreview('pptx', base64Content)}</div>;
+    if (needsRichPreview && binaryContent) {
+      return <div className="h-full ui-rise-in">{renderRichDocumentPreview(previewMode, binaryContent)}</div>;
     }
     // 图片 / SVG 预览（委托 ImageContentView：浏览器 <img> 沙箱天然隔离 SVG 脚本并支持缩放/旋转/棋盘格）
     if (isImage) {

@@ -7,12 +7,12 @@ import { DsButton } from '@/components/ui/DsButton';
 import type { CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { PreviewStatus } from '../PreviewStatus';
 import { normalizeBase64 } from '../previewUtils';
-import type { RichDocumentPreviewProps } from '../RichDocumentPreview';
-import { convertOffice, OfficeClient, officeCapabilities } from './officeClient';
+import type { DocumentPreviewProps } from '../RichDocumentPreview';
+import { convertOffice, convertOfficeSource, OfficeClient, officeCapabilities } from './officeClient';
 
 const OfficeEditor = lazy(() => import('./OfficeEditor'));
 const TextbookPdfViewer = lazy(() => import('@/features/pdf/components/TextbookPdfViewer'));
-type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight' | 'equations';
+type Loaded = { client: OfficeClient } | { pdf: File | string; pages: number } | 'lightweight' | 'equations' | 'failed';
 
 function hasUnsupportedContent(reason: unknown) {
   const { message, code } = getErrorDetails(reason);
@@ -20,7 +20,7 @@ function hasUnsupportedContent(reason: unknown) {
 }
 
 function ConvertedPreview({ pdf, pages, source, onWordTarget }: {
-  pdf: File; pages: number; source: RichDocumentPreviewProps; onWordTarget: (anchor: CustomSemanticAnchor) => void;
+  pdf: File | string; pages: number; source: DocumentPreviewProps; onWordTarget?: (anchor: CustomSemanticAnchor) => void;
 }) {
   const { resourceId, isActive, focusScopeId, fileName, kind } = source;
   const [selected, select] = useState(new Set<number>());
@@ -33,7 +33,7 @@ function ConvertedPreview({ pdf, pages, source, onWordTarget }: {
       reveal: (anchor, { signal }) => {
         const [format, value] = anchor.locator.split(':');
         const pageNumber = Number(value);
-        if (!signal?.aborted && kind === 'docx' && format === kind && anchor.params?.paragraph) {
+        if (onWordTarget && !signal?.aborted && kind === 'docx' && format === kind && anchor.params?.paragraph) {
           onWordTarget(anchor);
           return true;
         }
@@ -44,13 +44,14 @@ function ConvertedPreview({ pdf, pages, source, onWordTarget }: {
     });
   }, [resourceId, focusScopeId, isActive, kind, pages, onWordTarget]);
   return (
-    <TextbookPdfViewer file={pdf} filePath="" fileName={fileName} isActive={source.isVisible ?? isActive}
+    <TextbookPdfViewer file={typeof pdf === 'string' ? null : pdf} filePath={typeof pdf === 'string' ? pdf : ''}
+      fileName={fileName} isActive={source.isVisible ?? isActive}
       toolbarVariant="preview" enableAutoPrepare={false} selectedPages={selected}
       onPageSelectionChange={select} focusRequest={focus} onFocusHandled={() => setFocus(undefined)} />
   );
 }
 
-export default function OfficePreview(props: RichDocumentPreviewProps & {
+export default function OfficePreview(props: DocumentPreviewProps & {
   lightweight: React.ReactNode;
   allowNative: boolean;
   onWordTarget?: (anchor: CustomSemanticAnchor) => void;
@@ -58,12 +59,15 @@ export default function OfficePreview(props: RichDocumentPreviewProps & {
   const { kind, isActive = true, lightweight, allowNative, readOnly = false } = props;
   const { t } = useTranslation('learningHub');
   const [loaded, setLoaded] = useState<Loaded>();
-  const [base64Content, setBase64Content] = useState(props.base64Content);
+  const streaming = 'streamSource' in props;
+  const input = streaming ? props.streamSource : props.base64Content;
+  const [content, setContent] = useState(input);
+  const [attempt, retry] = useState(0);
   useEffect(() => {
     // A refreshed library entry must not replace an in-progress edit of the same resource.
     if (typeof loaded === 'object' && 'client' in loaded && loaded.client.dirty) return;
-    setBase64Content(props.base64Content);
-  }, [props.base64Content, loaded]);
+    setContent(input);
+  }, [input, loaded]);
   const visible = props.isVisible ?? isActive;
   const [activated, setActivated] = useState(visible);
   useEffect(() => { if (visible) setActivated(true); }, [visible]);
@@ -73,9 +77,10 @@ export default function OfficePreview(props: RichDocumentPreviewProps & {
     let session: OfficeClient | undefined;
     setLoaded(undefined);
     async function load(): Promise<Loaded> {
+      if (typeof content !== 'string') return convertOfficeSource(kind, content);
       const caps = await officeCapabilities();
       if (disposed) return 'lightweight';
-      const base64 = normalizeBase64(base64Content);
+      const base64 = normalizeBase64(content);
       if (allowNative && caps?.native) {
         try {
           session = await OfficeClient.open(kind, base64, readOnly);
@@ -95,14 +100,29 @@ export default function OfficePreview(props: RichDocumentPreviewProps & {
       return 'lightweight';
     }
     void load().then(result => { if (!disposed) setLoaded(result); }, reason => {
-      if (!disposed) setLoaded(kind === 'pptx' && hasUnsupportedContent(reason) ? 'equations' : 'lightweight');
+      if (disposed) return;
+      if (kind === 'pptx' && hasUnsupportedContent(reason)) setLoaded('equations');
+      else setLoaded(typeof content === 'string' ? 'lightweight' : 'failed');
     });
     return () => {
       disposed = true;
       void session?.close().catch(() => undefined);
     };
-  }, [activated, allowNative, base64Content, kind, readOnly]);
+  }, [activated, allowNative, content, kind, readOnly, attempt]);
 
+  if (loaded === 'failed' && streaming && props.streamErrorFallback) {
+    return <>{props.streamErrorFallback}</>;
+  }
+  if (loaded === 'failed') return (
+    <PreviewStatus tone="error" title={t('file.loadFailed')} actions={[
+      { id: 'retry', label: t('common:retry'), onClick: () => retry(n => n + 1), variant: 'default' },
+      ...(streaming && props.streamOpenAction ? [props.streamOpenAction] : []),
+      ...(props.onDownload ? [{
+        id: 'save', label: t('file.saveToDevice'), onClick: props.onDownload, loading: props.isDownloading,
+        disabled: streaming && props.streamOpenAction?.loading,
+      }] : []),
+    ]} />
+  );
   if (loaded === 'lightweight') return <>{lightweight}</>;
   if (loaded === 'equations') return (
     <div className="flex h-full min-h-0 flex-col">
@@ -117,7 +137,7 @@ export default function OfficePreview(props: RichDocumentPreviewProps & {
   if ('pdf' in loaded) {
     const viewer = (
       <Suspense fallback={pending}>
-        <ConvertedPreview pdf={loaded.pdf} pages={loaded.pages} source={props} onWordTarget={anchor => {
+        <ConvertedPreview pdf={loaded.pdf} pages={loaded.pages} source={props} onWordTarget={streaming ? undefined : anchor => {
           props.onWordTarget?.(anchor);
           setLoaded('lightweight');
         }} />
@@ -128,15 +148,16 @@ export default function OfficePreview(props: RichDocumentPreviewProps & {
       <div className="flex h-full min-h-0 min-w-0 flex-col">
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-border/40 px-3">
           <p className="flex-1 basis-36 text-xs leading-5 text-muted-foreground">{t('officeSelection.convertedHint')}</p>
-          <DsButton size="sm" variant="ghost" className="!px-0 text-xs text-primary underline"
+          {!streaming && <DsButton size="sm" variant="ghost" className="!px-0 text-xs text-primary underline"
             onClick={() => setLoaded('lightweight')}>
             {t('officeEditor.lightweight')}
-          </DsButton>
+          </DsButton>}
         </div>
         <div className="min-h-0 min-w-0 flex-1">{viewer}</div>
       </div>
     );
   }
+  if (streaming) return pending;
   const { client } = loaded;
   return (
     <Suspense fallback={pending}>

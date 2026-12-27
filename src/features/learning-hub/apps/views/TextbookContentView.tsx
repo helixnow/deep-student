@@ -32,7 +32,8 @@ import {
 import { PreviewProvider, usePreviewContext } from './PreviewContext';
 import type { ToolbarPreviewType } from './UnifiedPreviewToolbar';
 import { resolveTextbookPreviewType } from './textbookPreviewResolver';
-import { RichDocumentPreview } from './RichDocumentPreview';
+import { isDesktopOfficePreview, OFFICE_INLINE_MAX_BYTES, RichDocumentPreview } from './RichDocumentPreview';
+import type { OfficeStreamSource } from './office/officeClient';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
 import { markdownConversionHandler } from '../../dragDropRouting';
@@ -101,8 +102,9 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 每本教材独立持有控制器。卸载后迟到的回调不能再排入下一本教材的写队列。
   const persistControllerRef = useRef<PreviewPersistController | null>(null);
   
-  // 非 PDF 文件的内容状态（富文档为 base64；text 模式为已解码/提取后的文本）
-  const [fileContent, setFileContent] = useState<string | null>(null);
+  // 非 PDF 内容：文本、内联 Base64，或交给宿主转换的 Office 文件位置。
+  const [content, setContent] = useState<string | OfficeStreamSource | null>(null);
+  const fileContent = typeof content === 'string' ? content : null;
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
   
@@ -124,9 +126,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 从 node.metadata.filePath 获取文件路径
   const filePath = node.metadata?.filePath as string | undefined;
   // 非 PDF 文件的本地路径探测结果
-  const [filePathStat, setFilePathStat] = useState<{ available: boolean; size?: number; path?: string }>(
-    filePath ? { available: true, path: filePath } : { available: false }
-  );
+  const [filePathStat, setFilePathStat] = useState<{ size?: number; path?: string }>({ path: filePath });
   // ★ 2026-06-12（审阅 UI/UX）：文件失联后的"重新关联"支持
   const [relinkTick, setRelinkTick] = useState(0);
   const [isRelinking, setIsRelinking] = useState(false);
@@ -142,7 +142,9 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   const isEpub = resolvedPreviewType === 'epub';
   const isText = resolvedPreviewType === 'text';
   const isUnsupported = resolvedPreviewType === 'none';
-  const needsFileContent = isDocx || isXlsx || isPptx || isEpub || isText;
+  const isOffice = isDocx || isXlsx || isPptx;
+  const desktopOffice = isOffice && isDesktopOfficePreview();
+  const needsFileContent = isOffice || isEpub || isText;
 
   // ★ 使用共享 Hook 监听 PDF 页码跳转事件
   const [focusRequest, handleFocusHandled] = usePdfFocusListener({
@@ -187,23 +189,24 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
 
   // 非 PDF 文件仍使用本地读取，路径不可用时回退到 VFS。
   useEffect(() => {
-    if (isPdf) return;
+    // Desktop Office checks the current path once, as part of choosing the conversion source.
+    if (isPdf || desktopOffice) return;
     let isActive = true;
 
     const checkFilePath = async () => {
       try {
         if (!filePath) {
-          setFilePathStat({ available: false });
+          setFilePathStat({});
           return;
         }
 
         const size = await invoke<number>('get_file_size', { path: filePath });
         if (!isActive) return;
-        setFilePathStat({ available: true, size, path: filePath });
+        setFilePathStat({ size, path: filePath });
       } catch (err: unknown) {
         if (!isActive) return;
         console.warn('[TextbookContentView] filePath not accessible, fallback to DB:', filePath, err);
-        setFilePathStat({ available: false });
+        setFilePathStat({});
       }
     };
 
@@ -211,7 +214,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     return () => {
       isActive = false;
     };
-  }, [filePath, isPdf, node.id, relinkTick]);
+  }, [filePath, isPdf, desktopOffice, node.id, relinkTick]);
 
   // 使用统一的 PDF 加载 Hook（支持缓存、去重、大文件检测）
   const {
@@ -227,8 +230,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     enabled: loadPdf && !checkingPdfPath,
   });
 
-  const effectiveFilePath = isPdf ? pdfFilePath : filePathStat.available ? filePathStat.path : undefined;
-  const effectiveFileSize = filePathStat.available ? filePathStat.size : undefined;
+  const effectiveFilePath = isPdf ? pdfFilePath : desktopOffice ? filePath : filePathStat.path;
+  const effectiveFileSize = desktopOffice ? undefined : filePathStat.size;
 
   const { selectedPages, selectionTarget, handlePageSelectionChange } = usePreviewPdfPageRefs({
     resourceKey: node.id,
@@ -243,7 +246,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 加载非 PDF 文件内容
   useEffect(() => {
     if (!needsFileContent) return;
-    if ((isDocx || isXlsx || isPptx) && fileContent && isContentDirty('textbook', node.id)) return;
+    if (isOffice && fileContent && isContentDirty('textbook', node.id)) return;
     
     let isMounted = true;
     setContentLoading(true);
@@ -299,7 +302,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
           if (!isMounted) return;
           // ★ 空字符串是合法内容（空文件），只有 null 才代表"未找到"（与 FileContentView 一致）
           if (text !== null) {
-            setFileContent(text);
+            setContent(text);
             setContentLoading(false);
           } else {
             setContentError(t('learningHub:file.contentNotFound', { id: node.id }));
@@ -308,9 +311,9 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
           return;
         }
 
-        let base64Content: string | null = null;
-        const knownSize = typeof node.size === 'number' ? node.size : null;
-        if (knownSize && knownSize > getPreviewMaxBytes()) {
+        let documentContent: string | OfficeStreamSource | null = null;
+        const knownSize = node.size ?? 0;
+        if (!desktopOffice && knownSize > getPreviewMaxBytes()) {
           setContentError(t('learningHub:file.previewTooLarge'));
           setContentLoading(false);
           return;
@@ -319,6 +322,15 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
         // ★ 用标记区分"内容过大"与"内容不存在"，避免外层用"未找到文件内容"覆盖"文件过大"错误
         let vfsContentTooLarge = false;
         const loadFromVfs = async () => {
+          if (desktopOffice) {
+            if (knownSize > OFFICE_INLINE_MAX_BYTES) return { fileId: node.id };
+            const path = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
+            if (!isMounted) return null;
+            if (path && await invoke<number>('get_file_size', { path }) > OFFICE_INLINE_MAX_BYTES) {
+              return { fileId: node.id };
+            }
+            if (!isMounted) return null;
+          }
           const result = await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
             attachmentId: node.id,
             maxBytes: getPreviewMaxBytes(),
@@ -341,28 +353,29 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
           try {
             const fileSize = effectiveFileSize ?? await invoke<number>('get_file_size', { path: effectiveFilePath });
             if (!isMounted) return;
-            if (fileSize > getPreviewMaxBytes()) {
+            if (desktopOffice && fileSize > OFFICE_INLINE_MAX_BYTES) {
+              documentContent = { path: effectiveFilePath };
+            } else if (fileSize > getPreviewMaxBytes()) {
               setContentError(t('learningHub:file.previewTooLarge'));
               setContentLoading(false);
               return;
+            } else {
+              const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: effectiveFilePath });
+              if (!isMounted) return;
+              documentContent = uint8ArrayToBase64(new Uint8Array(buffer));
             }
-
-            const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: effectiveFilePath });
-            if (!isMounted) return;
-            // 转换为 base64（分块，避免大数组字符串拼接造成卡顿）
-            base64Content = uint8ArrayToBase64(new Uint8Array(buffer));
           } catch (err: unknown) {
             console.warn('[TextbookContentView] Failed to read filePath, fallback to VFS:', err);
             if (!isMounted) return;
-            base64Content = await loadFromVfs();
+            documentContent = await loadFromVfs();
           }
         } else {
-          base64Content = await loadFromVfs();
+          documentContent = await loadFromVfs();
         }
         
         if (!isMounted) return;
-        if (base64Content) {
-          setFileContent(base64Content);
+        if (documentContent) {
+          setContent(documentContent);
           setContentLoading(false);
         } else {
           setContentError(vfsContentTooLarge
@@ -386,7 +399,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     };
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- fileContent is the output of this load, not a new load request.
-  }, [needsFileContent, isDocx, isXlsx, isPptx, isText, effectiveFilePath, effectiveFileSize, node.id, node.name, node.size, t, contentRetryCount, relinkTick]);
+  }, [needsFileContent, isOffice, desktopOffice, isText, effectiveFilePath, effectiveFileSize, node.id, node.name, node.size, t, contentRetryCount, relinkTick]);
   
   // 从 node.metadata 提取阅读进度
   const readingProgress = useMemo<ReadingProgress | undefined>(() => {
@@ -452,7 +465,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
 
   // ★ 非 PDF 文件重试加载
   const retryContentLoad = useCallback(() => {
-    setFileContent(null);
+    setContent(null);
     setContentError(null);
     setContentLoadTimedOut(false);
     setContentRetryCount((c) => c + 1);
@@ -591,24 +604,22 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     );
   }
   
-  // 错误状态
-  if (contentError) {
-    return (
-      <PreviewStatus
-        tone="error"
-        title={contentError}
-        actions={[
-          { id: 'retry', label: t('common:retry'), onClick: retryContentLoad, variant: 'default' },
-          relinkAction,
-        ]}
-      />
-    );
-  }
-  
-  const showRichToolbar = (isDocx || isXlsx || isPptx) && !!fileContent && !!previewType;
+  const contentFailure = (title: string) => (
+    <PreviewStatus
+      tone="error"
+      title={title}
+      actions={[
+        { id: 'retry', label: t('common:retry'), onClick: retryContentLoad, variant: 'default' },
+        relinkAction,
+      ]}
+    />
+  );
+  if (contentError) return contentFailure(contentError);
+
+  const showRichToolbar = isOffice && !!fileContent && !!previewType;
   const renderRichDocumentPreview = (
     kind: 'docx' | 'xlsx' | 'pptx',
-    content: string
+    content: string | OfficeStreamSource
   ) => (
     <RichDocumentPreview
       resourceType="textbook"
@@ -618,7 +629,10 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
       focusScopeId={focusScopeId}
       onSaveStateChange={onSaveStateChange}
       kind={kind}
-      base64Content={content}
+      {...typeof content === 'string' ? { base64Content: content } : {
+        streamSource: content,
+        streamErrorFallback: contentFailure(t('learningHub:file.loadFailed')),
+      }}
       fileName={node.name}
       resourceId={node.id}
       showToolbar={showRichToolbar}
@@ -637,28 +651,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // ★ stale-while-revalidate：同一节点重新加载（如重新关联后刷新）时保留已渲染内容，
   // 仅在完全没有内容时显示加载视图；不同教材的内部视图由 node.id 隔离。
 
-  // DOCX 预览
-  if (isDocx) {
-    if (!fileContent) {
-      return contentLoadingView;
-    }
-    return renderRichDocumentPreview('docx', fileContent);
-  }
-  
-  // XLSX 预览
-  if (isXlsx) {
-    if (!fileContent) {
-      return contentLoadingView;
-    }
-    return renderRichDocumentPreview('xlsx', fileContent);
-  }
-  
-  // PPTX 预览
-  if (isPptx) {
-    if (!fileContent) {
-      return contentLoadingView;
-    }
-    return renderRichDocumentPreview('pptx', fileContent);
+  if (isOffice) {
+    return content ? renderRichDocumentPreview(resolvedPreviewType, content) : contentLoadingView;
   }
 
   if (isEpub) {

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import type { OfficeStreamSource } from './office/officeClient';
 import { readWordSelection } from './office/wordSelection';
 
 import { registerEventEntries } from '@/hooks/useEventRegistry';
@@ -75,9 +76,13 @@ type SlideNavState = SlideNavInfo | null;
 /** Ctrl+滚轮的缩放灵敏度：deltaY(px) -> 乘法缩放指数 */
 const WHEEL_ZOOM_SENSITIVITY = 0.0022;
 
-const LightweightPreview: React.FC<RichDocumentPreviewProps & { wordTarget?: CustomSemanticAnchor }> = ({
+const LightweightPreview: React.FC<RichDocumentPreviewProps & {
+  wordTarget?: CustomSemanticAnchor;
+  slideSource?: OfficeStreamSource;
+}> = ({
   kind,
   wordTarget,
+  slideSource,
   focusScopeId,
   isActive,
   base64Content,
@@ -214,7 +219,7 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps & { wordTarget?: Cus
       cancelGestureRef.current = undefined;
     };
   // 更换资源或重新读取后，上一份内容的滚轮帧和双指手势均作废。
-  }, [kind, resourceId, base64Content]);
+  }, [kind, resourceId, base64Content, slideSource]);
 
   // 键盘快捷键：Ctrl/⌘ + = / − 沿档位缩放，Ctrl/⌘ + 0 重置。
   // 监听 document 而非依赖容器焦点（预览区通常不含可聚焦元素），
@@ -294,6 +299,7 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps & { wordTarget?: Cus
           {kind === 'pptx' && (
             <PptxPreview
               base64Content={base64Content}
+              slideSource={slideSource}
               fileName={fileName}
               className="h-full"
               zoomScale={zoomScale}
@@ -336,19 +342,34 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps & { wordTarget?: Cus
 
 const OfficePreview = lazy(() => import('./office/OfficePreview'));
 
-export function RichDocumentPreview(props: RichDocumentPreviewProps) {
+// The inline Office IPC accepts 48 MiB before Base64 encoding.
+export const OFFICE_INLINE_MAX_BYTES = 48 * 1024 * 1024;
+export const isDesktopOfficePreview = () => readShellPlatform()?.kind === 'desktop' && !isMobilePlatform();
+
+export type DocumentPreviewProps = RichDocumentPreviewProps
+  | (Omit<RichDocumentPreviewProps, 'base64Content'> & {
+      streamSource: OfficeStreamSource;
+      streamErrorFallback?: React.ReactNode;
+      streamOpenAction?: import('./PreviewStatus').PreviewStatusAction;
+    });
+
+export function RichDocumentPreview(props: DocumentPreviewProps) {
   const [wordTarget, setWordTarget] = useState<CustomSemanticAnchor>();
-  const lightweight = <LightweightPreview key={props.resourceId ?? props.fileName} {...props}
-    wordTarget={wordTarget?.resourceId === props.resourceId ? wordTarget : undefined} />;
+  const key = props.resourceId ?? props.fileName;
+  const lightweight = 'streamSource' in props
+    ? props.kind === 'pptx' && <LightweightPreview key={key} {...props} base64Content=""
+        slideSource={props.streamSource} showToolbar={props.previewType === 'pptx'} />
+    : <LightweightPreview key={key} {...props}
+        wordTarget={wordTarget?.resourceId === props.resourceId ? wordTarget : undefined} />;
   // Mobile WebUI may use local PDF conversion for Word pagination, never an interactive session.
-  const desktop = readShellPlatform()?.kind === 'desktop' && !isMobilePlatform();
-  if ((!desktop && !(props.kind === 'docx' && isWebUiShell())) ||
-      !props.base64Content || props.base64Content.length > 64 * 1024 * 1024) {
+  const desktop = isDesktopOfficePreview();
+  if ('base64Content' in props && ((!desktop && !(props.kind === 'docx' && isWebUiShell())) ||
+      !props.base64Content || props.base64Content.length > 4 * Math.ceil(OFFICE_INLINE_MAX_BYTES / 3))) {
     return lightweight;
   }
   return (
     <Suspense fallback={props.fallback ?? null}>
-      <OfficePreview key={props.resourceId ?? props.fileName} {...props} allowNative={desktop}
+      <OfficePreview key={key} {...props} allowNative={desktop}
         onWordTarget={setWordTarget} lightweight={lightweight} />
     </Suspense>
   );

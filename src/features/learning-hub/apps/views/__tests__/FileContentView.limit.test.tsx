@@ -22,7 +22,11 @@ vi.mock('@/features/learning-hub/useReferenceToChat', () => ({ useReferenceToCha
 vi.mock('../previewPersistence', () => ({ createPreviewPersistController: () => ({ dispose: vi.fn() }) }));
 vi.mock('../EpubPreview', () => ({ default: () => null }));
 vi.mock('../TextFilePreview', () => ({ TextFilePreview: () => null }));
-vi.mock('../RichDocumentPreview', () => ({ RichDocumentPreview: () => <div>slides</div> }));
+vi.mock('../RichDocumentPreview', () => ({
+  // Exercise the bounded fallback without desktop conversion.
+  isDesktopOfficePreview: () => false,
+  RichDocumentPreview: () => <div>slides</div>,
+}));
 vi.mock('../media/MediaStudyView', () => ({ MediaStudyView: () => null }));
 vi.mock('../../../dragDropRouting', () => ({ markdownConversionHandler: vi.fn() }));
 vi.mock('@/utils/fileManager', () => ({ fileManager: { saveFromSource: mock.copy } }));
@@ -153,6 +157,16 @@ describe('oversized document recovery', () => {
     expect(screen.queryByText('common:retry')).toBeNull();
     expect(commands()).toEqual(['vfs_get_file_blob_path', 'vfs_get_attachment_content']);
     expect(mock.invoke).toHaveBeenLastCalledWith('vfs_get_attachment_content', { attachmentId: doc.id, maxBytes });
+  });
+
+  it('keeps missing content retryable when the old file lookup fails', async () => {
+    mock.invoke.mockResolvedValueOnce(null).mockResolvedValueOnce({ found: false })
+      .mockRejectedValueOnce(new Error('private-details'));
+    render(<FileContentView node={doc} />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('common:retry');
+    expect(alert).not.toHaveTextContent('private-details');
+    expect(commands()).toEqual(['vfs_get_file_blob_path', 'vfs_get_attachment_content', 'vfs_get_file_content']);
   });
 
   it('keeps other attachment errors retryable without leaking details or falling back to an unbounded read', async () => {
