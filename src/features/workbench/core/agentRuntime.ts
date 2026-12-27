@@ -1311,6 +1311,10 @@ export async function actOnAgentWindow(
     }
   }
 
+  // Space ownership belongs to the desktop request, including Dock actions
+  // and persisted descriptors without a process-local layout inverse.
+  const layoutSpace = resolved.win.typeId === 'desktop' ? useWindowStore.getState().spaceId : undefined;
+  const inSourceSpace = () => layoutSpace === undefined || layoutSpace === useWindowStore.getState().spaceId;
   let current = await observeAgentWindow(request, options);
   throwIfAgentOperationAborted(options);
   const before = current;
@@ -1364,6 +1368,12 @@ export async function actOnAgentWindow(
     const action = request.actions[index];
     const capability = capabilities.get(action.name)!;
     currentActionRisk = capability.risk;
+    if (!inSourceSpace()) {
+      outcomes.push(failedOutcome(action, index, new AgentRuntimeError(
+        'STALE_OBSERVATION', '桌面空间已变化', '重新观察当前空间后再操作', true,
+      )));
+      break;
+    }
     const validationError = validateActionAgainstObservation(action, capability, current);
     if (validationError) {
       outcomes.push(failedOutcome(action, index, validationError));
@@ -1488,14 +1498,12 @@ export async function actOnAgentWindow(
   }
   const sessionId = options.sessionId;
   const layoutSteps = persistentUndos.flatMap(step => step.layout ?? []);
-  const layout = sessionId && layoutSteps.length > 0 && layoutSteps.length === persistentUndos.length
-    ? {
-        spaceId: useWindowStore.getState().spaceId,
-        bind: (token: string) => layoutValidated &&
-          useWindowStore.getState().bindAgentLayout(layoutSteps, { sessionId, token }),
-      } : undefined;
+  const bindLayout = sessionId && layoutSteps.length > 0 && layoutSteps.length === persistentUndos.length
+    ? (token: string) => layoutValidated &&
+      useWindowStore.getState().bindAgentLayout(layoutSteps, { sessionId, token })
+    : undefined;
   const inverseCapabilities = inverse.map((action) => capabilities.get(action.name));
-  const validInverse = inverse.length > 0
+  const validInverse = inverse.length > 0 && inSourceSpace()
     && inverseCapabilities.every(Boolean)
     && inverse.every((action, index) => {
       const capability = inverseCapabilities[index]!;
@@ -1524,7 +1532,8 @@ export async function actOnAgentWindow(
         expectedRevision: current.revision,
         expectedState: current.state,
         requiredRisk: requiredUndoRisk,
-        layout,
+        layoutSpace,
+        bindLayout,
         label: undoLabel,
         persist: false,
       });
@@ -1552,7 +1561,8 @@ export async function actOnAgentWindow(
       expectedRevision: current.revision,
       expectedState: current.state,
       requiredRisk: requiredUndoRisk,
-      layout,
+      layoutSpace,
+      bindLayout,
       label: undoLabel,
       persist: inverseCapabilities.every((capability) => capability?.idempotent === true),
     });
@@ -1709,7 +1719,6 @@ async function revertAgentUndoLocked(
     && observation.revision !== entry.expectedRevision;
   if (
     revisionMismatch
-    || (entry.layoutSpace !== undefined && entry.layoutSpace !== useWindowStore.getState().spaceId)
     || stableSerialize(observation.state) !== stableSerialize(entry.expectedState)
   ) {
     return {
@@ -1725,6 +1734,14 @@ async function revertAgentUndoLocked(
   const liveLayout = hasLiveLayoutUndo(entry);
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
+    // Recheck after every await. Matching window ids and Dock contents do not
+    // establish ownership, including for old desktop receipts without a space.
+    if (entry.typeId === 'desktop' && entry.layoutSpace !== useWindowStore.getState().spaceId) {
+      return {
+        reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false, observation,
+        message: '撤销令牌不属于当前桌面空间',
+      };
+    }
     const action = remaining[0];
     const capability = resolved.manifest.capabilities.find(
       (candidate) => candidate.name === action.name,

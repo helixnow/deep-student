@@ -66,6 +66,17 @@ describe('applyWorkbenchOp', () => {
       .toThrow(/space/);
   });
 
+  it('reverses an explicit replacement with the same id and creation timestamp', () => {
+    const original = applyWorkbenchOp(empty(), open(left, 100)).next;
+    const replaced = roundTrip(original, {
+      kind: 'batch', spaceId: space, edits: [
+        { kind: 'close', id: left },
+        { kind: 'open', id: left, typeId: 'document', frame, at: 100, title: 'Replacement' },
+      ],
+    });
+    expect(replaced.windows[left].title).toBe('Replacement');
+  });
+
   it('matches live layout transitions including pair reveal, a tear-out and closing', () => {
     const a = windowId(store().openWindow({ typeId: 'document' }));
     const b = windowId(store().openWindow({ typeId: 'notes' }));

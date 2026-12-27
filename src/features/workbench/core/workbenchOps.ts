@@ -53,19 +53,33 @@ function layoutOf({ spaceId, windows, focusStack, tilingRatios }: WorkbenchLayou
 
 export class StaleLayoutError extends Error {}
 
-/** setTitle replaces the window and its map but keeps all layout fields by reference. */
-function checkCurrent(state: WorkbenchLayout, expected: WorkbenchLayout): string[] {
+/** A title change replaces its window but preserves all layout references.
+ * Return null for a stale layout and an empty list for an exact match. */
+function renamedWindows(state: WorkbenchLayout, expected: WorkbenchLayout): string[] | null {
   if (state.spaceId !== expected.spaceId || state.focusStack !== expected.focusStack ||
-      state.tilingRatios !== expected.tilingRatios) throw new StaleLayoutError('Stale workbench layout');
+      state.tilingRatios !== expected.tilingRatios) return null;
   if (state.windows === expected.windows) return [];
 
   const ids = Object.keys(state.windows);
   const changed = ids.filter(id => state.windows[id] !== expected.windows[id]);
   if (!changed.length || ids.length !== Object.keys(expected.windows).length ||
       changed.some(id => !shallow(state.windows[id], { ...expected.windows[id], title: state.windows[id].title }))) {
-    throw new StaleLayoutError('Stale workbench layout');
+    return null;
   }
   return changed;
+}
+
+function preserveTitles(previous: WorkbenchLayout, current: WorkbenchLayout, ids: string[]): WorkbenchLayout {
+  let next = previous;
+  for (const id of ids) {
+    const live = current.windows[id];
+    const old = previous.windows[id];
+    if (!old || old.title === live.title || old.createdAt !== live.createdAt ||
+        old.typeId !== live.typeId || old.instanceKey !== live.instanceKey) continue;
+    if (next === previous) next = { ...previous, windows: { ...previous.windows } };
+    next.windows[id] = { ...old, title: live.title };
+  }
+  return next;
 }
 
 /** A batch may change an intermediate draft and still leave no edit to undo. */
@@ -232,16 +246,9 @@ export function applyWorkbenchOp(
 ): { next: WorkbenchLayout; inverse: Inverse } {
   let next: WorkbenchLayout;
   if (op.kind === restore) {
-    const renamed = checkCurrent(state, op.expected);
-    next = op.previous;
-    for (const id of renamed) {
-      const current = state.windows[id];
-      const previous = next.windows[id];
-      if (!previous || previous.title === current.title || previous.createdAt !== current.createdAt ||
-          previous.typeId !== current.typeId || previous.instanceKey !== current.instanceKey) continue;
-      if (next === op.previous) next = { ...next, windows: { ...next.windows } };
-      next.windows[id] = { ...previous, title: current.title };
-    }
+    const renamed = renamedWindows(state, op.expected);
+    if (!renamed) throw new StaleLayoutError('Stale workbench layout');
+    next = preserveTitles(op.previous, state, renamed);
   } else {
     next = editLayout(state, op);
   }
@@ -275,7 +282,7 @@ export class Sequencer {
       if (this.ownsToken(source)) throw new Error('Duplicate agent undo token');
     }
     const latest = this.past.at(-1) ?? this.future.at(-1);
-    if (latest) checkCurrent(state, latest.inverse.expected);
+    if (latest && !renamedWindows(state, latest.inverse.expected)) throw new StaleLayoutError('Stale workbench layout');
     const { next, inverse } = applyWorkbenchOp(state, op);
     if (next === state) return state;
     const owner = source === 'user' ? source : { sessionId: source.sessionId, token: source.token };
@@ -296,8 +303,12 @@ export class Sequencer {
       const { source, inverse } = entries[i];
       return before === after || source !== 'user' || inverse.previous.windows !== before || inverse.expected.windows !== after;
     })) return false;
-    if (state.windows !== last.inverse.expected.windows) return false;
-    const inverse = { ...last.inverse, previous: entries[0].inverse.previous };
+    if (!renamedWindows(state, last.inverse.expected)) return false;
+    // Titles edited between actions are already in the last post-state. Carry
+    // them back to the start of the group before collapsing the intermediate edits.
+    const start = entries[0].inverse.previous;
+    const previous = entries.length === 1 ? start : preserveTitles(start, state, Object.keys(state.windows));
+    const inverse = { ...last.inverse, previous };
     this.past.splice(-steps.length, steps.length, { inverse, source: { ...source } });
     return true;
   }

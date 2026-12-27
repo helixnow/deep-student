@@ -151,7 +151,9 @@ export function recordAgentUndo(input: {
   label?: string;
   /** Non-idempotent inverse sequences remain session-only to avoid crash/replay ambiguity. */
   persist?: boolean;
-  layout?: { spaceId: string; bind: (token: string) => boolean };
+  /** Desktop receipts stay in their source space, even for mixed or persisted actions. */
+  layoutSpace?: string;
+  bindLayout?: (token: string) => boolean;
 }): { token: string; durability: AgentUndoDurability } | null {
   const inverse = jsonCloneInverse(input.inverse);
   const expectedState = jsonCloneExpectedState(input.expectedState);
@@ -165,6 +167,7 @@ export function recordAgentUndo(input: {
     sessionId: input.sessionId,
     typeId: input.typeId,
     windowId: input.windowId,
+    layoutSpace: input.layoutSpace,
     instanceKey: input.instanceKey,
     inverse,
     expectedRevision: input.expectedRevision,
@@ -173,9 +176,8 @@ export function recordAgentUndo(input: {
     label: input.label,
     durability: input.persist === false ? 'session' : 'persistent',
   };
-  if (input.layout) {
-    if (!input.layout.bind(token)) return null;
-    entry.layoutSpace = input.layout.spaceId;
+  if (input.bindLayout) {
+    if (!input.layoutSpace || !input.bindLayout(token)) return null;
     entry[liveLayout] = true;
   }
   entries.set(token, entry);
