@@ -61,6 +61,8 @@ export interface StoreQuestion {
   ai_score?: number | null;
   ai_graded_at?: string | null;
   source_ref?: string | null;
+  source_refs?: Question['sourceRefs'];
+  answer_source_refs?: Question['answerSourceRefs'];
   /**
    * 新题型（true_false/matching/ordering/numeric）的结构化数据。
    * 本 hook 只负责透传，不做解析；契约类型见 questionBankApi.QuestionStructuredData。
@@ -154,6 +156,8 @@ export function convertToApiQuestion(q: StoreQuestion): Question {
     ai_score: q.ai_score,
     ai_graded_at: q.ai_graded_at,
     sourceRef: q.source_ref ?? null,
+    sourceRefs: q.source_refs,
+    answerSourceRefs: q.answer_source_refs,
     groupId: q.group_id ?? null,
     groupPosition: q.group_position ?? null,
     groupLabel: q.group_label ?? null,
