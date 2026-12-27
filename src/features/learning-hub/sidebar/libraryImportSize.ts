@@ -1,4 +1,4 @@
-import { getAttachmentSizeLimitForFile } from '@/features/chat/core/constants';
+import { getAttachmentSizeLimitForFile } from '@/shared/attachmentSizeLimits';
 import { LIBRARY_MEDIA_MAX_BYTES } from '@/hooks/useTauriDragAndDrop';
 import { mimeTypeFromFileName } from '@/shared/fileMime';
 import { getFileExtension, MEDIA_EXTENSIONS, type SidebarT } from './sidebarConstants';
