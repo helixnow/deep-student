@@ -33,7 +33,7 @@
     "version:generate": "node scripts/generate-version.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:native": "tsgo --noEmit -p tsconfig.json",
-    "typecheck:host": "tsc -p tsconfig.host.json",
+    "typecheck:host": "node --max-old-space-size=6144 node_modules/typescript/bin/tsc -p tsconfig.host.json",
     "lint": "eslint src/",
     "lint:fix": "eslint src/ --fix",
     "lint:css": "stylelint \"src/**/*.css\" \"src/**/*.module.css\" \"public/boot.css\"",
