@@ -50,6 +50,7 @@ import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { addChatEventListener, CHAT_EVENTS } from '@/events/chat';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
 import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
@@ -844,14 +845,14 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         cancelPending = undefined;
         cancelAnimationFrame(frame);
         window.clearTimeout(timer);
-        document.removeEventListener('focusin', onFocus, true);
-        document.removeEventListener('pointerdown', cancel, true);
-        document.removeEventListener('keydown', cancel, true);
+        unregisterListeners();
       };
+      const unregisterListeners = registerEventEntries([
+        { target: 'document', type: 'focusin', listener: onFocus as EventListener, options: true },
+        { target: 'document', type: 'pointerdown', listener: cancel, options: true },
+        { target: 'document', type: 'keydown', listener: cancel, options: true },
+      ]);
       cancelPending = cancel;
-      document.addEventListener('focusin', onFocus, true);
-      document.addEventListener('pointerdown', cancel, true);
-      document.addEventListener('keydown', cancel, true);
     });
     return () => {
       cancelPending?.();

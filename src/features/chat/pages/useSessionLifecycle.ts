@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { CHAT_EVENTS, dispatchChatEvent } from '@/events/chat';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { invoke } from '@tauri-apps/api/core';
 import { buildFileAccept } from '@/utils/fileAccept';
 import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
@@ -130,9 +131,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       if (frame !== undefined) cancelAnimationFrame(frame);
       if (timer !== undefined) window.clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
-      document.removeEventListener('focusin', onFocus, true);
-      document.removeEventListener('pointerdown', cancel, true);
-      document.removeEventListener('keydown', cancel, true);
+      unregisterListeners();
     };
     // WindowShell moves focus to its root on activation. Any other focus change wins,
     // including the first successful attempt and a control subsequently dismissed.
@@ -140,11 +139,13 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       if (event.target !== shell) cancel();
     };
     const request: { sessionId?: string; cancel: () => void } = { cancel };
+    const unregisterListeners = registerEventEntries([
+      { target: 'document', type: 'focusin', listener: onFocus as EventListener, options: true },
+      { target: 'document', type: 'pointerdown', listener: cancel, options: true },
+      { target: 'document', type: 'keydown', listener: cancel, options: true },
+    ]);
     pendingFocus.current = request;
     signal?.addEventListener('abort', cancel, { once: true });
-    document.addEventListener('focusin', onFocus, true);
-    document.addEventListener('pointerdown', cancel, true);
-    document.addEventListener('keydown', cancel, true);
 
     return {
       schedule(sessionId: string) {
