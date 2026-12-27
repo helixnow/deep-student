@@ -8,6 +8,9 @@ import paths from '../../../platform/paths/index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
 import notes from '../index.ts';
 import { importMarkdownNote } from '../repository/import.ts';
+import { noteFormatRepository } from '../repository/format.ts';
+import { parseMarkdownExport } from '../repository/archive/markdown-import.ts';
+import { renderMarkdownNote } from '../repository/archive/markdown-export.ts';
 import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
 import {
   cleanupMaterializedImportFiles, decodeMarkdownBytes, deriveMarkdownNoteTitle,
@@ -210,4 +213,52 @@ describe('cmd/notes.rs::tests', () => {
       storage.dispose();
     }
   }, 120000);
+});
+
+describe('large Markdown imports and exports', () => {
+  it('preserves mixed line endings after a short header and finds the first eligible title', () => {
+    const body = 'line\nline\r\n'.repeat(32_768) + '# 末尾 📚\r\n';
+    const parsed = parseMarkdownFrontmatter('\ufeff---\r\ntitle: Field notes\ntags: [one, two]\r\n... \t\n \t\r\n' + body);
+    expect(parsed.title).toBe('Field notes');
+    expect(parsed.tags).toEqual(['one', 'two']);
+    expect(parsed.body).toBe(body);
+    expect(extractFirstHeading(parsed.body)).toBe('末尾 📚');
+  });
+
+  it('keeps an unclosed header and recognizes a closing delimiter at EOF', () => {
+    const open = '---\ntitle: Not a title\n' + '# comment\n'.repeat(8192);
+    expect(parseMarkdownFrontmatter(open)).toMatchObject({ hasFrontmatter: false, body: open });
+    expect(parseMarkdownFrontmatter(open + '---')).toMatchObject({ hasFrontmatter: true, body: '' });
+  });
+
+  it('retains the legacy comment header semantics and normalizes only CRLF in the body', () => {
+    const body = '# Title\r\n\r\n' + 'a\rb\r\n'.repeat(65_536) + 'end';
+    const parsed = parseMarkdownExport('\ufeff<!-- Note ID: old -->\r\n<!-- Tags: a, b -->\n\n' + body);
+    expect(parsed).toMatchObject({ id: 'old', title: 'Title', tags: ['a', 'b'] });
+    expect(parsed.body).toBe(body.replaceAll('\r\n', '\n'));
+    expect(parseMarkdownExport('<!-- Note ID: old -->\r\n').body).toBe('<!-- Note ID: old -->');
+  });
+
+  it('uses the legacy format for ordinary prose while still validating reserved syntax', () => {
+    const detect = (text: string) => noteFormatRepository.detect('note_import', text);
+    expect(detect('- one\n- two\n'.repeat(32_768))).toMatchObject({
+      content_format: 'markdown-legacy', serializer_version: 'markdown-v1',
+    });
+    expect(detect('```\n:::column\n```').content_format).toBe('markdown-legacy');
+    expect(detect('<!-- ds:block-id=ok -->\n\nBody').content_format).toBe('markdown-blocks');
+    for (const invalid of ['<!-- ds:unknown -->', ':::ds-columns', ':::column', ':::end-column', ':::end-ds-columns']) {
+      expect(() => detect('Body\n\n' + invalid)).toThrow();
+    }
+  });
+
+  it('exports long contiguous runs with original line endings and literal fenced directives', () => {
+    const body = 'line\r\n'.repeat(50_000);
+    const literal = '```text\n:::column\n```\n> :::end-column\r\n';
+    const content = renderMarkdownNote({
+      id: 'note_import', title: 'Field notes', tags: [], created_at: '2024-01-01', updated_at: '2024-01-01',
+      is_favorite: false, attachments: [], props: null, format: null, resource_id: null, relations: [],
+      content_md: '<!-- ds:block-id=start -->\n' + body + ':::column\r\n' + literal + ':::end-column\nend',
+    }, undefined);
+    expect(parseMarkdownFrontmatter(content).body).toBe(body + literal + 'end');
+  });
 });

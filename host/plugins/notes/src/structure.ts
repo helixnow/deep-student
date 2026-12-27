@@ -45,11 +45,15 @@ function delimiter(root: RootSpan, content: string): string | null {
   return root.paragraph && !text.includes('\n') && text.startsWith(':::') ? text : null;
 }
 
+const COLUMN_TOKENS = [':::ds-columns', ':::column', ':::end-column', ':::end-ds-columns'];
+
 function reserved(text: string): boolean {
-  return text.startsWith(':::ds-columns')
-    || text.startsWith(':::column')
-    || text.startsWith(':::end-column')
-    || text.startsWith(':::end-ds-columns');
+  return COLUMN_TOKENS.some(token => text.startsWith(token));
+}
+
+/** Only literal source markers can change the note format or require schema validation. */
+export function hasNoteStructureTokens(content: string): boolean {
+  return content.includes('<!-- ds:') || COLUMN_TOKENS.some(token => content.includes(token));
 }
 
 function markdownRoots(content: string): RootSpan[] {

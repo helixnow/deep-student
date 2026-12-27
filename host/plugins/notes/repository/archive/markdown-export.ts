@@ -3,7 +3,7 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { civilTime, nowEpochNanos, ymd } from '../../../../platform/time/index.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
-import { marker, roots } from '../../src/structure.ts';
+import { hasNoteStructureTokens, marker, roots } from '../../src/structure.ts';
 import {
   sanitizeFilename,
   yamlQuote,
@@ -60,13 +60,7 @@ export function buildMarkdownPath(
 
 export const LARGE_MARKDOWN_AST_THRESHOLD_CHARS = 256 * 1024;
 
-export function hasNoteStructureTokens(content: string): boolean {
-  return content.includes('<!-- ds:')
-    || content.includes(':::ds-columns')
-    || content.includes(':::column')
-    || content.includes(':::end-column')
-    || content.includes(':::end-ds-columns');
-}
+export { hasNoteStructureTokens };
 
 function isColumnWrapperLine(trimmed: string): boolean {
   return trimmed.startsWith(':::ds-columns{')
@@ -124,27 +118,29 @@ export function scanLargeMarkdownFormat(content: string): { stable: boolean; col
 function plainMarkdownForExport(content: string): string {
   if (!hasNoteStructureTokens(content)) return content;
   if (content.length <= LARGE_MARKDOWN_AST_THRESHOLD_CHARS) return plainMarkdown(content);
-  const kept: string[] = [];
+  let kept = '';
+  let keepFrom = 0;
   let fenceChar: string | null = null;
   let fenceLen = 0;
   let offset = 0;
   while (offset < content.length) {
     const nl = content.indexOf('\n', offset);
     const nextOffset = nl === -1 ? content.length : nl + 1;
-    const rawSegment = content.slice(offset, nextOffset);
-    offset = nextOffset;
-    const lineNoEol = rawSegment.replace(/[\r\n]+$/, '');
+    const lineNoEol = content.slice(offset, nextOffset).replace(/[\r\n]+$/, '');
     const trimmedStart = lineNoEol.trimStart();
     const fence = updateFenceState(trimmedStart, fenceChar, fenceLen);
     fenceChar = fence.fenceChar;
     fenceLen = fence.fenceLen;
     if (!fence.toggled && fenceChar === null && !trimmedStart.startsWith('>')) {
       const trimmed = trimmedStart.trimEnd();
-      if (marker(trimmed) !== null || isColumnWrapperLine(trimmed)) continue;
+      if (marker(trimmed) !== null || isColumnWrapperLine(trimmed)) {
+        kept += content.slice(keepFrom, offset);
+        keepFrom = nextOffset;
+      }
     }
-    kept.push(rawSegment);
+    offset = nextOffset;
   }
-  return kept.join('');
+  return kept + content.slice(keepFrom);
 }
 
 export function renderMarkdownNote(note: ExportNote, folderPath: string | undefined): string {

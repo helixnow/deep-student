@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { extractEpubPagesFromBytes } from '../src/document-epub.ts';
+import { epubParseOpf } from '../src/epub-structure.ts';
 import { zipPackage } from './helpers/zip-fixture.ts';
 
 describe('extractEpubPagesFromBytes path normalization, case-insensitive lookup & UTF-8 tolerance', () => {
@@ -128,5 +129,57 @@ describe('extractEpubPagesFromBytes path normalization, case-insensitive lookup 
     expect(pages[1]).toContain('Before invalid byte');
     expect(pages[1]).toContain('after invalid byte.');
     expect(pages[1]).toBe('Before invalid byte \uFFFD\uFFFD after invalid byte.');
+  });
+});
+
+describe('EPUB resource limits and spine ordering', () => {
+  function book(spine: string, chapter = '<p>First</p>', deflate = false) {
+    return zipPackage([
+      ['mimetype', 'application/epub+zip'],
+      ['META-INF/container.xml', '<container><rootfile full-path="OPS/book.opf"/></container>'],
+      ['OPS/book.opf', `<package><manifest>
+        <item id="a" href="One.xhtml"/>
+        <item id="alias" href="./one.xhtml#second"/>
+        <item id="b" href="two.xhtml"/>
+        <item id="missing" href="absent.xhtml"/>
+      </manifest><spine>${spine}</spine></package>`],
+      ['OPS/two.xhtml', '<p>Second</p>'],
+      ['OPS\\One.xhtml', chapter],
+      ['OPS/cover.png', Uint8Array.of(137, 80, 78, 71)],
+    ], { deflate });
+  }
+
+  it('keeps repeated references in reading order, skipping only missing chapters', () => {
+    const src = book('<itemref idref="a"/><itemref idref="missing"/><itemref idref="b"/><itemref idref="alias"/>',
+      '<p>First &amp; last</p>', true);
+    expect(extractEpubPagesFromBytes(src, () => undefined)).toEqual(['First & last', 'Second', 'First & last']);
+  });
+
+  it('rejects an unreadable resource even if the chapter does not use it', () => {
+    const src = book('<itemref idref="a"/>');
+    const localHeader = src.indexOf('OPS/cover.png') - 30;
+    src.writeUInt32LE(0, localHeader);
+    expect(() => extractEpubPagesFromBytes(src, () => undefined)).toThrow(/EPUB ZIP/);
+  });
+
+  it('charges the actual chapter size for each reference before joining pages', () => {
+    const chapter = '<p>' + 'x'.repeat(128 * 1024) + '</p>';
+    const src = book('<itemref idref="alias"/>'.repeat(4000), chapter);
+    expect(() => extractEpubPagesFromBytes(src, () => undefined))
+      .toThrow(expect.objectContaining({ kind: 'ZipBombDetected', message: expect.stringContaining('累计') }));
+  });
+
+  it('allows a manifest and spine at their limit and rejects excess manifest records', () => {
+    const opf = '<package><manifest><item id="a" href="one.xhtml"/></manifest>'
+      + '<spine><itemref idref="a"/></spine></package>';
+    expect(epubParseOpf(opf, 1).spineHrefs).toEqual(['one.xhtml']);
+    const extra = opf.replace('</manifest>', '<item id="b" href="two.xhtml"/></manifest>');
+    expect(() => epubParseOpf(extra, 1)).toThrow(expect.objectContaining({ kind: 'ZipBombDetected' }));
+  });
+
+  it('bounds spine references even if they do not resolve to a chapter', () => {
+    const src = book('<itemref idref="missing"/>'.repeat(10_001));
+    expect(() => extractEpubPagesFromBytes(src, () => undefined))
+      .toThrow(expect.objectContaining({ kind: 'ZipBombDetected' }));
   });
 });

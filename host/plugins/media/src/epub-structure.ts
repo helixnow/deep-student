@@ -12,7 +12,7 @@ export function epubFindRootFile(containerXml: string): string {
   throw new ParsingError('EpubParsingError', 'container.xml 中未找到 rootfile');
 }
 
-export function epubParseOpf(opfContent: string): {
+export function epubParseOpf(opfContent: string, maxItems = Infinity): {
   metadata: Map<string, string>;
   spineHrefs: string[];
 } {
@@ -40,10 +40,12 @@ export function epubParseOpf(opfContent: string): {
             const id = token.attrs.id ?? '';
             const href = token.attrs.href ?? '';
             if (id !== '' && href !== '') manifest.set(id, href);
+            if (manifest.size > maxItems) throw new ParsingError('ZipBombDetected', 'EPUB 清单条目超过上限');
           }
           break;
         case 'itemref':
           if (section === 'spine' && token.attrs.idref !== undefined) {
+            if (spineIdrefs.length >= maxItems) throw new ParsingError('ZipBombDetected', 'EPUB 章节条目超过上限');
             spineIdrefs.push(token.attrs.idref);
           }
           break;

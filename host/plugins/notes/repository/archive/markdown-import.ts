@@ -6,6 +6,7 @@ import { rustTrim } from '../../../../platform/util/index.ts';
 import {
   deriveMarkdownNoteTitle,
   isValidFrontmatterNoteId,
+  markdownLines,
   parseMarkdownFrontmatter,
   splitLeadingHeading,
   type FrontmatterPropValue,
@@ -59,10 +60,9 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
   let title = '未命名笔记';
   let hasExplicitTitle = false;
   const folderPath: string | null = null;
-  const lines = raw.split(/\r?\n/);
   let contentStart = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    const trimmed = rustTrim(lines[index] as string);
+  for (const { start, text } of markdownLines(raw)) {
+    const trimmed = rustTrim(text);
     const strip = (prefix: string) => trimmed.startsWith(prefix)
       ? rustTrim(trimmed.slice(prefix.length).replace(/-->$/, '')) : '';
     if (trimmed.startsWith('<!-- Note ID:')) rawId = strip('<!-- Note ID:');
@@ -74,10 +74,10 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
     } else if (trimmed.startsWith('# ') && !trimmed.startsWith('<!--')) {
       title = trimmed.slice(2);
       hasExplicitTitle = rustTrim(title).length > 0;
-      contentStart = index;
+      contentStart = start;
       break;
     } else if (trimmed.length > 0) {
-      contentStart = index;
+      contentStart = start;
       break;
     }
   }
@@ -85,7 +85,7 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
   const id = explicitId ?? randomUUID();
   if (createdAt.length === 0) createdAt = toRfc3339();
   if (updatedAt.length === 0) updatedAt = createdAt;
-  const body = rustTrim(lines.slice(contentStart).join('\n'));
+  const body = rustTrim(raw.slice(contentStart).replace(/\r\n/g, '\n'));
   return {
     id,
     explicit_id: explicitId,
