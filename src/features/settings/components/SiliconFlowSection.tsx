@@ -15,9 +15,7 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter }
 import { DsButton } from '@/components/ui/DsButton';
 import { addTypedEventListener } from '@/events';
 import { Label } from '@/components/ui/shad/Label';
-import { Badge } from '@/components/ui/shad/Badge';
 import { CollapsibleModelSelector, type CollapsibleModelOption } from '@/components/ui/shad/CollapsibleModelSelector';
-import { TauriAPI } from '@/utils/tauriApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
@@ -25,9 +23,8 @@ import { cn } from '@/utils/cn';
 import { serializeConfigForWire } from '@/utils/configApi';
 import { vfsUnifiedIndexApi } from '@/api/vfsUnifiedIndexApi';
 import type { VendorConfig } from '@/types';
-import { ApiKeyField } from './ApiKeyField';
+import { announceCredentialChange, credentialCommitted, type SaveStatus, VendorApiKeyField, VendorApiKeyStatus, useVendorConfigAction } from './VendorApiKeyField';
 import { formatVendorModelFetchError, type FetchedModel } from './vendorModelService';
-import { normalizePastedApiKey } from '../utils/apiKeyValidation';
 
 interface SiliconFlowModel {
   id: string;
@@ -41,6 +38,7 @@ interface SiliconFlowModel {
 }
 
 interface ApiConfig {
+  vendorId?: string;
   name: string;
   apiKey: string;
   baseUrl: string;
@@ -73,6 +71,7 @@ interface ApiConfig {
   verbosity?: string;
 }
 
+const DEFAULT_VENDOR_ID = 'builtin-siliconflow';
 type SiliconFlowSectionVariant = 'full' | 'quick' | 'models' | 'inline';
 const TEMPORARY_API_KEY_REVEAL_MS = 8000;
 
@@ -90,12 +89,16 @@ interface SiliconFlowSectionProps {
   onClear?: () => Promise<void> | void;
   onCreateConfig: (config: Omit<ApiConfig, 'id'>) => Promise<string | null | undefined> | void;
   showMessage?: (type: 'success' | 'error', text: string) => void;
-  onBatchConfigsCreated?: (configIds: { [key: string]: string }) => void;
+  onBatchConfigsCreated?: (configIds: { [key: string]: string }) => void | Promise<void>;
   onBatchCreateConfigs?: (configs: Array<Omit<ApiConfig, 'id'> & { tempId: string }>) => Promise<{ success: boolean; idMap: { [tempId: string]: string } }> | void | undefined;
   variant?: SiliconFlowSectionVariant;
 }
 
-export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
+export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = props => (
+  <SiliconFlowAccount key={JSON.stringify([props.vendor?.id || DEFAULT_VENDOR_ID, props.vendor?.baseUrl])} {...props} />
+);
+
+const SiliconFlowAccount: React.FC<SiliconFlowSectionProps> = ({
   vendor,
   onSave,
   onClear,
@@ -109,30 +112,36 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
   const [apiKey, setApiKey] = useState('');
   const [models, setModels] = useState<SiliconFlowModel[]>([]);
   const [selectedModel, setSelectedModel] = useState('');
-  const [loading, setLoading] = useState(false);
   const [isExpanded, setIsExpanded] = useState(true);
-  const [availableModels, setAvailableModels] = useState<SiliconFlowModel[]>([]); // New state for available models
-  const [error, setError] = useState<string | null>(null); // New state for error message
   const [showApiKey, setShowApiKey] = useState(false);
   const [confirmingClearApiKey, setConfirmingClearApiKey] = useState(false);
-  const [savingApiKey, setSavingApiKey] = useState(false);
+  const vendorId = vendor?.id || DEFAULT_VENDOR_ID;
+  const configBaseUrl = vendor?.baseUrl || 'https://api.siliconflow.cn/v1';
+  const { activeAction, busy, runConfigAction } = useVendorConfigAction(vendorId);
   const [hasConfiguredApiKey, setHasConfiguredApiKey] = useState(() =>
     Boolean(vendor && (isMaskedKey(vendor.apiKey) || Boolean(vendor.apiKey?.trim()) || Boolean(vendor.apiKeys?.some(k => k.trim()))))
   );
-  const [apiKeyStatus, setApiKeyStatus] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
+  const [apiKeyStatus, setApiKeyStatus] = useState<SaveStatus>('idle');
   const [apiKeyPasted, setApiKeyPasted] = useState(false);
   const [viewingStoredKey, setViewingStoredKey] = useState(false);
   // 一键分配后的嵌入维度创建结果（内联展示，避免静默失败）
   const [dimensionSetupResult, setDimensionSetupResult] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
   const [lastFetchTime, setLastFetchTime] = useState<number | null>(null); // 上次获取时间
-  const [isFromCache, setIsFromCache] = useState(false); // 是否来自缓存
+  const [credentialRevision, setCredentialRevision] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const modelRequest = useRef<AbortController | null>(null);
+  const discoveryOwnsKeyChange = useRef(false);
+  const resetDirectory = useCallback(() => {
+    setModels([]);
+    setSelectedModel('');
+    setLastFetchTime(null);
+  }, []);
   const lastSavedApiKeyRef = useRef(
     vendor && !isMaskedKey(vendor.apiKey) ? (vendor.apiKey?.trim() ?? '') : ''
   );
-  const lastVendorIdRef = useRef(vendor?.id);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fetchModelsRef = useRef<(forceRefresh?: boolean) => Promise<void>>(async () => undefined);
+  const fetchModelsRef = useRef<() => void>(() => {});
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     if (showMessage) {
@@ -220,67 +229,6 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     return date.toLocaleString();
   }, [t]);
 
-  // 从缓存加载模型列表
-  const loadCachedModels = useCallback(async () => {
-    try {
-      const cached = await TauriAPI.getSetting('siliconflow.cached_models');
-      const cachedTime = await TauriAPI.getSetting('siliconflow.cached_models_time');
-
-      if (cached && cachedTime) {
-        const modelsData = JSON.parse(cached);
-        const timestamp = parseInt(cachedTime);
-
-        if (Array.isArray(modelsData)) {
-          // 检查缓存的模型列表是否为空，如果为空则返回false触发自动获取
-          if (modelsData.length === 0) {
-            console.log('缓存的模型列表为空，将自动获取最新数据');
-            return false;
-          }
-
-          setModels(modelsData);
-          setLastFetchTime(timestamp);
-          setIsFromCache(true);
-
-          // 提取可用模型
-          const availableModels = modelsData.filter((model: SiliconFlowModel) =>
-            model.status === 'available' &&
-            !model.name.includes('dev') &&
-            !model.name.includes('test')
-          );
-          setAvailableModels(availableModels);
-
-          return true;
-        }
-      }
-    } catch (error: unknown) {
-      console.warn('加载缓存模型列表失败:', error);
-    }
-    return false;
-  }, []);
-
-  // 保存模型列表到缓存
-  const saveCachedModels = useCallback(async (modelsData: SiliconFlowModel[]) => {
-    try {
-      await TauriAPI.saveSetting('siliconflow.cached_models', JSON.stringify(modelsData));
-      await TauriAPI.saveSetting('siliconflow.cached_models_time', Date.now().toString());
-      setLastFetchTime(Date.now());
-    } catch (error: unknown) {
-      console.warn('保存缓存模型列表失败:', error);
-    }
-  }, []);
-
-  // 清除缓存
-  const clearCachedModels = useCallback(async () => {
-    try {
-      await TauriAPI.deleteSetting('siliconflow.cached_models');
-      await TauriAPI.deleteSetting('siliconflow.cached_models_time');
-      setLastFetchTime(null);
-      setIsFromCache(false);
-    } catch (error: unknown) {
-      console.warn('清除缓存模型列表失败:', error);
-    }
-  }, []);
-
   // 合并基础能力和扩展能力，用于模型预览显示
   const selectedModelCapabilities = useMemo(() => {
     const baseCaps = getModelCapabilities(selectedModelData ?? selectedModel);
@@ -296,41 +244,33 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     };
   }, [getModelCapabilities, selectedModelData, selectedModel]);
 
-  const hasVendorKey = Boolean(
-    vendor && (
-      isMaskedKey(vendor.apiKey)
-      || Boolean(vendor.apiKey?.trim())
-      || Boolean(vendor.apiKeys?.some(k => k.trim()))
-    )
-  );
-  const hasStoredKey = hasConfiguredApiKey || hasVendorKey;
+  const hasStoredKey = hasConfiguredApiKey || Boolean(vendor?.apiKeys?.some(k => k.trim()));
   const hasConfiguredKey = hasStoredKey || Boolean(apiKey.trim());
   const showModelControls = variant === 'full' || variant === 'models';
 
-  const persistApiKey = useCallback(async (value: string): Promise<boolean> => {
+  const persistApiKey = useCallback(async (value: string): Promise<boolean | 'partial'> => {
     try {
       const trimmed = value.trim();
-      const targetId = vendor?.id || 'builtin-siliconflow';
       if (trimmed) {
         if (onSave) {
           await onSave(trimmed);
         } else {
           const existingVendors = await invoke<VendorConfig[]>('get_vendor_configs');
           const vendorsList = Array.isArray(existingVendors) ? existingVendors : [];
-          const hasTarget = vendorsList.some(v => v.id === targetId);
+          const hasTarget = vendorsList.some(v => v.id === vendorId);
           const nextVendors: VendorConfig[] = hasTarget
-            ? vendorsList.map(v => (v.id === targetId ? { ...v, apiKey: trimmed } : v))
+            ? vendorsList.map(v => (v.id === vendorId ? { ...v, apiKey: trimmed } : v))
             : [
                 ...vendorsList,
                 {
-                  id: targetId,
+                  id: vendorId,
                   name: vendor?.name || 'SiliconFlow',
                   providerType: vendor?.providerType || 'siliconflow',
-                  baseUrl: vendor?.baseUrl || 'https://api.siliconflow.cn/v1',
+                  baseUrl: configBaseUrl,
                   apiKey: trimmed,
                   apiKeys: vendor?.apiKeys ?? [],
                   headers: vendor?.headers ?? {},
-                  isBuiltin: targetId.startsWith('builtin-'),
+                  isBuiltin: vendorId.startsWith('builtin-'),
                   isReadOnly: false,
                 },
               ];
@@ -346,7 +286,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
           const existingVendors = await invoke<VendorConfig[]>('get_vendor_configs');
           const vendorsList = Array.isArray(existingVendors) ? existingVendors : [];
           const nextVendors = vendorsList.map(v =>
-            v.id === targetId ? { ...v, apiKey: '' } : v
+            v.id === vendorId ? { ...v, apiKey: '' } : v
           );
           await invoke('save_vendor_configs', {
             configs: nextVendors.map(serializeConfigForWire),
@@ -361,55 +301,37 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
           }
         }
       }
-      // Broadcast the change so other views refresh immediately.
-      // 事件 detail 不携带明文 Key，仅广播 hasKey 状态。
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('siliconflow-apikey-changed', { detail: { hasKey: Boolean(trimmed) } })
-        );
+      // Standalone editors have no vendor hook to announce the write.
+      if (!credentialCommitted(vendorId)) {
+        announceCredentialChange(vendorId, Boolean(trimmed || vendor?.apiKeys?.some(key => key.trim())));
         window.dispatchEvent(new CustomEvent('api_configurations_changed'));
       }
       return true;
     } catch (error: unknown) {
+      if (credentialCommitted(vendorId)) {
+        notify('error', t('settings:notifications.model_save_failed', { error: getErrorMessage(error) }));
+        return 'partial';
+      }
       console.error('Failed to save SiliconFlow API key:', error);
       return false;
     }
-  }, [onClear, onSave, vendor]);
+  }, [configBaseUrl, notify, onClear, onSave, t, vendor, vendorId]);
 
   // 同步外部传入的 vendor 凭据配置态（与 VendorApiKeySection 保持一致，不读取通用设置键）
   useEffect(() => {
     if (vendor === undefined) return;
-    const vendorChanged = lastVendorIdRef.current !== vendor?.id;
-    lastVendorIdRef.current = vendor?.id;
-
     const masked = isMaskedKey(vendor?.apiKey);
     const nextPlainKey = masked ? '' : (vendor?.apiKey?.trim() ?? '');
     const nextConfigured = Boolean(
       masked || nextPlainKey || vendor?.apiKeys?.some(k => k.trim())
     );
-    const currentDraft = apiKey.trim();
-    const shouldPreserveDraft = !vendorChanged && (
-      apiKeyStatus === 'dirty' ||
-      (masked && currentDraft.length > 0 && currentDraft === lastSavedApiKeyRef.current)
-    );
-
-    setHasConfiguredApiKey(nextConfigured || (!vendorChanged && lastSavedApiKeyRef.current.length > 0));
+    setHasConfiguredApiKey(nextConfigured);
     setConfirmingClearApiKey(false);
 
-    if (shouldPreserveDraft) {
-      return;
-    }
+    if (!masked) lastSavedApiKeyRef.current = nextPlainKey;
+    if ((apiKey.trim() && !viewingStoredKey) || (nextConfigured && apiKeyStatus === 'saved')) return;
 
-    if (nextPlainKey) {
-      lastSavedApiKeyRef.current = nextPlainKey;
-      setApiKey('');
-    } else {
-      setApiKey('');
-      if (vendorChanged || !masked) {
-        lastSavedApiKeyRef.current = '';
-      }
-    }
-
+    setApiKey('');
     setShowApiKey(false);
     setViewingStoredKey(false);
     setApiKeyPasted(false);
@@ -429,9 +351,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         try {
           const vendorsList = await invoke<VendorConfig[]>('get_vendor_configs');
           if (Array.isArray(vendorsList)) {
-            const sfVendor = vendorsList.find(
-              v => v.id === 'builtin-siliconflow' || (v.providerType ?? '').toLowerCase() === 'siliconflow'
-            );
+            const sfVendor = vendorsList.find(v => v.id === DEFAULT_VENDOR_ID);
             if (sfVendor) {
               const masked = isMaskedKey(sfVendor.apiKey);
               const trimmed = masked ? '' : (sfVendor.apiKey?.trim() ?? '');
@@ -446,7 +366,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         if (!configured && typeof window !== 'undefined' && window.localStorage) {
           const legacy = window.localStorage.getItem('siliconflow_api_key')?.trim();
           if (legacy) {
-            const migrated = await persistApiKey(legacy);
+            const migrated = await runConfigAction('save', () => persistApiKey(legacy));
             if (migrated) {
               configured = true;
               plainKey = legacy;
@@ -472,66 +392,55 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     return () => {
       mounted = false;
     };
-  }, [persistApiKey, vendor]);
+  }, [persistApiKey, runConfigAction, vendor]);
 
-  // 监听其他实例的 API Key 变化（如 inline 与 models 同步），仅使用事件携带的 hasKey 状态
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const cleanup = addTypedEventListener<{ hasKey?: boolean }>('siliconflow-apikey-changed', (detail) => {
-      const hasKey = Boolean(detail?.hasKey);
-      setHasConfiguredApiKey(hasKey);
+  // A different editor may be displaying the old credential or editing a new
+  // draft. Invalidate the former without erasing the latter or its retry state.
+  useEffect(() => addTypedEventListener<{ vendorId: string; hasKey: boolean }>(
+    'siliconflow-apikey-changed',
+    detail => {
+      if (detail?.vendorId !== vendorId) return;
+      resetDirectory();
+      // The masked readback can precede this event in a separate render.
+      if (activeAction === 'fetch' || activeAction === 'create') discoveryOwnsKeyChange.current = true;
+      setHasConfiguredApiKey(detail.hasKey);
+      setCredentialRevision(previous => previous + 1);
       setConfirmingClearApiKey(false);
+      lastSavedApiKeyRef.current = '';
+      if (apiKey.trim() && !viewingStoredKey) return;
+      setApiKey('');
+      setShowApiKey(false);
+      setViewingStoredKey(false);
+      clearRevealTimer();
       clearStatusTimer();
       setApiKeyStatus('idle');
       setApiKeyPasted(false);
-      if (!hasKey) {
-        setApiKey('');
-        lastSavedApiKeyRef.current = '';
-        setShowApiKey(false);
-        setViewingStoredKey(false);
-        clearRevealTimer();
-      }
-    });
-    return cleanup;
-  }, [clearRevealTimer, clearStatusTimer]);
+    },
+  ), [activeAction, apiKey, clearRevealTimer, clearStatusTimer, resetDirectory, vendorId, viewingStoredKey]);
 
   useEffect(() => {
     return () => {
+      modelRequest.current?.abort();
       clearStatusTimer();
       clearRevealTimer();
     };
   }, [clearRevealTimer, clearStatusTimer]);
 
-  // API密钥已配置后自动加载缓存的模型列表（仅承载模型控件的实例执行，避免 inline 与 models 并发重复请求）
+  // The old persisted directory had no account or endpoint identity. Keep
+  // results local to this editor, and discard discovery from a previous key.
   useEffect(() => {
     if (!showModelControls) return;
-    if (hasStoredKey) {
-      let cancelled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      // 自动加载缓存的模型列表，如果缓存为空或不存在则自动获取
-      void (async () => {
-        const loadedFromCache = await loadCachedModels();
-        if (cancelled) return;
-        if (!loadedFromCache) {
-          debugLog.log('没有有效的缓存，将自动获取模型列表');
-          timer = setTimeout(() => {
-            if (!cancelled) {
-              void fetchModelsRef.current(true);
-            }
-          }, 0);
-        }
-      })();
-      return () => {
-        cancelled = true;
-        if (timer) clearTimeout(timer);
-      };
+    if (hasStoredKey && discoveryOwnsKeyChange.current) {
+      discoveryOwnsKeyChange.current = false;
+      return;
     }
-    // 如果没有已保存的 API key，清空模型列表和缓存状态
-    setModels([]);
-    setAvailableModels([]);
-    setLastFetchTime(null);
-    setIsFromCache(false);
-  }, [showModelControls, hasStoredKey, vendor?.id, loadCachedModels]);
+    modelRequest.current?.abort();
+    resetDirectory();
+    setRefreshing(false);
+    if (!hasStoredKey) return;
+    const timer = setTimeout(() => fetchModelsRef.current(), 0);
+    return () => clearTimeout(timer);
+  }, [showModelControls, hasStoredKey, credentialRevision, resetDirectory]);
 
   const handleApiKeyChange = (value: string) => {
     const trimmed = value.trim();
@@ -563,6 +472,18 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     scheduleRevealHide();
   };
 
+  const markApiKeySaved = useCallback((key: string) => {
+    lastSavedApiKeyRef.current = key;
+    setHasConfiguredApiKey(true);
+    setApiKey('');
+    setShowApiKey(false);
+    setViewingStoredKey(false);
+    setConfirmingClearApiKey(false);
+    clearRevealTimer();
+    setApiKeyPasted(false);
+    scheduleStatusReset('saved');
+  }, [clearRevealTimer, scheduleStatusReset]);
+
   const handleSaveApiKey = useCallback(async () => {
     const trimmed = apiKey.trim();
     if (!trimmed || trimmed === lastSavedApiKeyRef.current) {
@@ -570,7 +491,6 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     }
 
     try {
-      setSavingApiKey(true);
       clearStatusTimer();
       setApiKeyStatus('saving');
       const persisted = await persistApiKey(trimmed);
@@ -579,31 +499,18 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         notify('error', t('settings:vendor_panel.api_key_save_failed'));
         return;
       }
-      lastSavedApiKeyRef.current = trimmed;
-      setHasConfiguredApiKey(true);
-      setApiKey('');
-      setShowApiKey(false);
-      setViewingStoredKey(false);
-      clearRevealTimer();
-      scheduleStatusReset('saved');
-      setApiKeyPasted(false);
-      notify('success', t('settings:vendor_panel.api_key_saved'));
+      markApiKeySaved(trimmed);
+      if (persisted === true) notify('success', t('settings:vendor_panel.api_key_saved'));
     } catch (error: unknown) {
       console.error('保存 SiliconFlow API 密钥失败:', error);
       scheduleStatusReset('error', 3200);
       notify('error', t('settings:vendor_panel.api_key_save_failed'));
-    } finally {
-      setSavingApiKey(false);
     }
-  }, [apiKey, clearRevealTimer, clearStatusTimer, notify, persistApiKey, scheduleStatusReset, t]);
+  }, [apiKey, clearStatusTimer, markApiKeySaved, notify, persistApiKey, scheduleStatusReset, t]);
 
-  // 清除保存的API密钥
+  const saveApiKey = () => runConfigAction('save', handleSaveApiKey);
+
   const clearSavedApiKey = async () => {
-    if (!confirmingClearApiKey) {
-      setConfirmingClearApiKey(true);
-      return;
-    }
-
     setConfirmingClearApiKey(false);
     const cleared = await persistApiKey('');
     if (!cleared) {
@@ -619,13 +526,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     clearStatusTimer();
     setApiKeyStatus('idle');
     setApiKeyPasted(false);
-    setModels([]);
-    setAvailableModels([]);
-    setSelectedModel('');
-    setLastFetchTime(null);
-    setIsFromCache(false);
-    await clearCachedModels();
-    notify('success', t('common:siliconflow.api_key_cleared'));
+    if (cleared === true) notify('success', t('common:siliconflow.api_key_cleared'));
   };
 
   const isStreamChannelError = (error: unknown) => {
@@ -633,56 +534,45 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     return message.includes('fetch_read_body') && message.includes('streamChannel');
   };
 
-  const fetchSiliconFlowModels = useCallback(async (forceRefresh = false) => {
+  const fetchSiliconFlowModels = async (useDraft: boolean, forCreation = false) => {
     if (!hasConfiguredKey) {
       showGlobalNotification('warning', t('common:siliconflow.enter_api_key_first'));
       return;
     }
 
-    // 如果不是强制刷新，先尝试加载缓存
-    if (!forceRefresh) {
-      const loadedFromCache = await loadCachedModels();
-      if (loadedFromCache) {
-        setIsFromCache(true);
-        setLoading(false);
-        return;
-      }
-    }
-
-    setLoading(true);
-    // 注意：刷新期间保留旧列表（如有），让 React 通过稳定 id 做增量 diff，
-    // 避免出现「整列表先全部消失再重新出现」的闪烁。
-    setError(null);
-    setIsFromCache(false);
+    modelRequest.current?.abort();
+    const request = new AbortController();
+    modelRequest.current = request;
+    setRefreshing(true);
 
     try {
       const hasTauriRuntime =
         typeof window !== 'undefined' &&
         Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-      const draftKey = apiKey.trim();
+      const draftKey = useDraft ? apiKey.trim() : '';
       const effectivePlainKey = draftKey || lastSavedApiKeyRef.current;
 
       let allModels: SiliconFlowModel[];
+      let partial = false;
 
       if (hasTauriRuntime) {
         // 若用户在输入框填写了尚未保存的新 Key，先持久化到安全存储再由后端拉取模型
         if (draftKey && draftKey !== lastSavedApiKeyRef.current) {
+          // The host can reload the masked account before the save promise resolves.
+          discoveryOwnsKeyChange.current = true;
           const persisted = await persistApiKey(draftKey);
+          partial = persisted === 'partial';
           if (!persisted) {
+            discoveryOwnsKeyChange.current = false;
             throw new Error(t('settings:vendor_panel.api_key_save_failed'));
           }
-          lastSavedApiKeyRef.current = draftKey;
-          setHasConfiguredApiKey(true);
-          setApiKey('');
-          setShowApiKey(false);
-          setViewingStoredKey(false);
-          clearRevealTimer();
-          setApiKeyPasted(false);
-          scheduleStatusReset('saved');
+          if (request.signal.aborted) return;
+          resetDirectory();
+          markApiKeySaved(draftKey);
         }
 
         const fetched = await invoke<FetchedModel[]>('fetch_vendor_models', {
-          vendorId: vendor?.id || 'builtin-siliconflow',
+          vendorId,
         });
         if (!Array.isArray(fetched)) {
           throw new Error(t('common:siliconflow.invalid_response_format'));
@@ -714,8 +604,9 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
           return;
         }
         const fetchModels = async (doFetch: typeof fetch) => {
-          const response = await doFetch('https://api.siliconflow.cn/v1/models', {
+          const response = await doFetch(configBaseUrl.replace(/\/+$/, '') + '/models', {
             method: 'GET',
+            signal: request.signal,
             headers: {
               'Authorization': `Bearer ${effectivePlainKey}`,
             },
@@ -773,32 +664,29 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         );
       }
 
+      // The desktop invocation cannot be aborted at the transport layer.
+      if (request.signal.aborted) return;
       setModels(allModels);
-
-      // 提取可用模型到单独的数组
-      const nextAvailableModels = allModels.filter(model =>
-        model.status === 'available' &&
-        !model.name.includes('dev') &&
-        !model.name.includes('test')
-      );
-
-      // 保存到缓存
-      await saveCachedModels(allModels);
-      setAvailableModels(nextAvailableModels);
-
-      showGlobalNotification('success', t('common:siliconflow.models_fetched_success', { count: allModels.length }));
+      setSelectedModel(current => allModels.some(model => model.id === current) ? current : '');
+      setLastFetchTime(Date.now());
+      if (useDraft && !forCreation && !partial) {
+        showGlobalNotification('success', t('common:siliconflow.models_fetched_success', { count: allModels.length }));
+      }
+      if (!partial) return allModels;
     } catch (err: unknown) {
+      if (request.signal.aborted) return;
       const detail = formatVendorModelFetchError(err, t);
       debugLog.warn('[SiliconFlowSection] Failed to fetch models:', detail, err);
-      setError(detail);
       showGlobalNotification('error', t('common:siliconflow.fetch_models_failed_message', { error: detail }));
-      // 失败时保留已有数据（来自缓存或上次成功获取），避免一次失败导致用户看到空列表。
     } finally {
-      setLoading(false);
+      if (!request.signal.aborted) setRefreshing(false);
     }
-  }, [apiKey, clearRevealTimer, hasConfiguredKey, loadCachedModels, persistApiKey, saveCachedModels, scheduleStatusReset, t, vendor?.id]);
+  };
 
-  fetchModelsRef.current = fetchSiliconFlowModels;
+  // Manual discovery already fetches the directory after saving its draft.
+  fetchModelsRef.current = () => {
+    if (activeAction !== 'fetch') void fetchSiliconFlowModels(false);
+  };
 
   /**
    * 获取特定模型的默认参数
@@ -828,11 +716,19 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
   const getDefaultParams = useCallback((modelId: string) => getModelDefaultParameters(modelId, { providerScope: 'siliconflow' }), []);
 
   const collapsibleOptions: CollapsibleModelOption[] = useMemo(() => {
-    const list = availableModels.length > 0 ? availableModels : models;
+    const available = models.filter(model =>
+      model.status === 'available' && !model.name.includes('dev') && !model.name.includes('test')
+    );
+    const list = available.length > 0 ? available : models;
     return [...list]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map(m => ({ value: m.id, label: m.id, iconModelId: m.id }));
-  }, [models, availableModels]);
+  }, [models]);
+
+  // An empty value tells the model editor to reuse the account credential.
+  // Never turn a revealed key or a masked readback into another write.
+  const draftKey = apiKey.trim();
+  const configApiKey = !viewingStoredKey && draftKey !== lastSavedApiKeyRef.current && !isMaskedKey(draftKey) ? draftKey : '';
 
   // 创建API配置
   const handleCreateConfig = async () => {
@@ -846,17 +742,14 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
       return;
     }
 
-    const modelInfo = selectedModelData ?? models.find(m => m.id === selectedModel);
+    // A model selected before editing the key may be unavailable to its replacement.
+    const directory = configApiKey ? await fetchSiliconFlowModels(true, true) : models;
+    if (!directory) return;
+    const modelInfo = directory.find(model => model.id === selectedModel);
     if (!modelInfo) {
       showGlobalNotification('error', t('common:siliconflow.selected_model_not_exist'));
       return;
     }
-
-    const configApiKey =
-      apiKey.trim() ||
-      lastSavedApiKeyRef.current ||
-      (vendor?.apiKey?.trim() ?? '') ||
-      (hasStoredKey ? '***' : '');
 
     const { isMultimodal, isReasoning, isEmbedding, isReranker, modelAdapter, supportsReasoning, supportsTools } = getModelCapabilities(modelInfo);
     const capsExt = inferApiCapabilities({ id: modelInfo.id, name: modelInfo.name, providerScope: 'siliconflow' });
@@ -880,11 +773,13 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
       ? modelDefaults.includeThoughts ?? capsExt.supportsThinkingTokens
       : false;
 
+    const unsavedKey = credentialCommitted(vendorId) ? '' : configApiKey;
     const configData: Omit<ApiConfig, 'id'> = {
       name: t('common:siliconflow.config_name_template', { model: selectedModel }),
       // 修复：存储时也去除首尾空格，避免后续请求失败
-      apiKey: configApiKey,
-      baseUrl: 'https://api.siliconflow.cn/v1',
+      vendorId: vendor?.id,
+      apiKey: unsavedKey,
+      baseUrl: configBaseUrl,
       model: selectedModel,
       providerType: 'siliconflow',
       isMultimodal,
@@ -917,14 +812,12 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     try {
       const createdId = await onCreateConfig(configData);
       if (!createdId) return;
+      if (unsavedKey) {
+        if (!credentialCommitted(vendorId)) announceCredentialChange(vendorId, true);
+        markApiKeySaved(unsavedKey);
+      }
       showGlobalNotification('success', t('common:siliconflow.config_created_success', { model: selectedModel }));
-      
-      // 只重置选中的模型，保留API密钥和模型列表以便继续添加其他模型
       setSelectedModel('');
-      // 不重置API密钥和模型列表，方便用户继续添加其他模型
-      // setApiKey('');
-      // setModels([]);
-      // setIsExpanded(false);
     } catch (err: unknown) {
       showGlobalNotification('error', t('common:siliconflow.config_create_failed', { error: getErrorMessage(err) }));
     }
@@ -1001,23 +894,16 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
       return;
     }
 
-    setLoading(true);
     setDimensionSetupResult(null);
 
     try {
-      const configApiKey =
-        apiKey.trim() ||
-        lastSavedApiKeyRef.current ||
-        (vendor?.apiKey?.trim() ?? '') ||
-        (hasStoredKey ? '***' : '');
-
       // 准备批量创建的配置
       const batchConfigs: Array<Omit<ApiConfig, 'id'> & { tempId: string }> = [];
       const configMapping: { [key: string]: string } = {};
 
       // 去重：相同 baseUrl+model+apiKey 只创建一次配置
       const createdMap: { [key: string]: string } = {};
-      const baseUrl = 'https://api.siliconflow.cn/v1';
+      const baseUrl = configBaseUrl;
 
       // 创建通用模型配置的辅助函数
       const createModelConfig = (modelId: string, modelName: string, index: number) => {
@@ -1058,6 +944,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         const configData = {
           tempId,
           name: modelName,
+          vendorId: vendor?.id,
           apiKey: configApiKey,
           baseUrl,
           model: modelId,
@@ -1138,6 +1025,10 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         success = true;
       }
 
+      if (configApiKey && (credentialCommitted(vendorId) || (success && onBatchCreateConfigs))) {
+        if (!credentialCommitted(vendorId)) announceCredentialChange(vendorId, true);
+        markApiKeySaved(configApiKey);
+      }
       if (success) {
         // 调用回调函数自动应用模型分配（过滤掉维度模型的 assignmentKey）
         if (onBatchConfigsCreated) {
@@ -1148,7 +1039,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
               finalMapping[assignmentKey] = idMap[tempId] || tempId;
             }
           });
-          onBatchConfigsCreated(finalMapping);
+          await onBatchConfigsCreated(finalMapping);
         }
 
         // 创建嵌入维度并设置为默认（逐项处理，结果对用户可见，不再静默失败）
@@ -1250,58 +1141,23 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
       }
     } catch (err: unknown) {
       showGlobalNotification('error', t('common:siliconflow.one_click_error', { error: getErrorMessage(err) }));
-    } finally {
-      setLoading(false);
     }
   };
 
   const showQuickCard = variant === 'full' || variant === 'quick';
   const isInline = variant === 'inline';
   const canRevealApiKey = apiKey.trim().length > 0 || lastSavedApiKeyRef.current.length > 0;
-  const canSaveApiKey = apiKey.trim().length > 0 && apiKey.trim() !== lastSavedApiKeyRef.current && !savingApiKey;
-  const apiKeyStatusText =
-    apiKeyStatus === 'saving'
-      ? t('settings:vendor_panel.api_key_saving')
-      : apiKeyStatus === 'saved'
-        ? t('settings:vendor_panel.api_key_saved')
-        : apiKeyStatus === 'error'
-          ? t('settings:vendor_panel.api_key_save_failed')
-          : apiKeyStatus === 'dirty'
-            ? t('settings:vendor_panel.api_key_unsaved')
-            : showApiKey && viewingStoredKey
-              ? t('settings:vendor_panel.hide_api_key')
-              : hasStoredKey && !apiKey.trim()
-                ? t('settings:vendor_panel.api_key_securely_stored')
-                : t('settings:vendor_panel.api_key_manual_save_hint');
-  const apiKeyStatusToneClassName =
-    apiKeyStatus === 'error'
-      ? 'text-destructive'
-      : apiKeyStatus === 'saved'
-        ? 'text-success'
-        : apiKeyStatus === 'dirty'
-          ? 'text-warning'
-          : 'text-muted-foreground';
+  const canSaveApiKey = !busy && apiKey.trim().length > 0 && apiKey.trim() !== lastSavedApiKeyRef.current;
+  const canUseKey = !busy && hasConfiguredKey;
 
   const quickBody = (
     <div className="space-y-3">
-      <ApiKeyField
+      <VendorApiKeyField
         value={apiKey}
-        onChange={e => handleApiKeyChange(e.target.value)}
-        onPaste={e => {
-          const raw = e.clipboardData.getData('text');
-          const pasted = normalizePastedApiKey(raw);
-          setApiKeyPasted(true);
-          if (pasted !== raw) {
-            e.preventDefault();
-            handleApiKeyChange(pasted);
-          }
-        }}
-        onKeyDown={e => {
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-            e.preventDefault();
-            void handleSaveApiKey();
-          }
-        }}
+        pending={activeAction !== null}
+        onChange={handleApiKeyChange}
+        onPasted={() => setApiKeyPasted(true)}
+        onSave={saveApiKey}
         placeholder={
           hasStoredKey && !apiKey.trim()
             ? t('settings:vendor_panel.api_key_configured')
@@ -1313,38 +1169,51 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         showLabel={t('common:siliconflow.show_api_key')}
         hideLabel={t('common:siliconflow.hide_api_key')}
       />
-      <div
-        className={['flex items-center gap-2 text-xs transition-colors', apiKeyStatusToneClassName].join(' ')}
-        aria-live="polite"
-      >
-        {apiKeyStatus === 'saving' && <Spinner className="h-3.5 w-3.5 animate-spin" />}
-        {apiKeyStatus === 'saved' && <Check className="h-3.5 w-3.5" />}
-        {apiKeyStatus === 'error' && <WarningCircle className="h-3.5 w-3.5" />}
-        <span>{apiKeyStatus === 'dirty' && apiKeyPasted ? t('settings:vendor_panel.api_key_pasted_ready') : apiKeyStatusText}</span>
-      </div>
-      <div className="flex items-center justify-between gap-2 pt-2">
+      <VendorApiKeyStatus
+        status={apiKeyStatus}
+        pasted={apiKeyPasted}
+        stored={hasStoredKey && !apiKey.trim()}
+        revealed={showApiKey && viewingStoredKey}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
         <div className="flex flex-wrap gap-2">
           <DsButton
             variant="primary"
             size="sm"
             className="[@media(pointer:coarse)]:!min-h-11"
-            onClick={() => {
-              void handleSaveApiKey();
-            }}
+            onClick={saveApiKey}
             disabled={!canSaveApiKey}
             title={t('settings:vendor_panel.save_api_key')}
           >
-            {savingApiKey ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <FloppyDisk className="h-3.5 w-3.5" />}
+            {apiKeyStatus === 'saving' ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <FloppyDisk className="h-3.5 w-3.5" />}
             {t('settings:vendor_panel.save_api_key')}
           </DsButton>
         </div>
         {/* 简洁风格按钮 - 一键分配 */}
-        <DsButton variant="outline" size="sm" onClick={handleOneClickAssign} disabled={loading || !hasConfiguredKey} className="!text-primary [@media(pointer:coarse)]:!min-h-11">
-          <Lightning className="h-3.5 w-3.5" />
+        <DsButton
+          variant="outline"
+          size="sm"
+          onClick={() => runConfigAction('assign', handleOneClickAssign)}
+          disabled={!canUseKey}
+          className="!text-primary [@media(pointer:coarse)]:!min-h-11"
+        >
+          {activeAction === 'assign' ? <Spinner className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> : <Lightning className="h-3.5 w-3.5" />}
           {t('common:siliconflow.one_click_assign')}
         </DsButton>
         {/* 简洁风格按钮 - 清除 (右对齐) */}
-        <DsButton variant={confirmingClearApiKey ? 'danger' : 'outline'} size="sm" onClick={clearSavedApiKey} disabled={loading || savingApiKey || !hasConfiguredKey} title={t('common:siliconflow.clear_api_key_title')} className={confirmingClearApiKey ? '[@media(pointer:coarse)]:!min-h-11' : '!text-destructive [@media(pointer:coarse)]:!min-h-11'}>
+        <DsButton
+          variant={confirmingClearApiKey ? 'danger' : 'outline'}
+          size="sm"
+          onClick={() => {
+            if (confirmingClearApiKey) void runConfigAction('clear', clearSavedApiKey);
+            else setConfirmingClearApiKey(true);
+          }}
+          disabled={!canUseKey}
+          title={t('common:siliconflow.clear_api_key_title')}
+          className={confirmingClearApiKey
+            ? 'bg-destructive'
+            : '!text-[color:color-mix(in_srgb,hsl(var(--destructive))_50%,hsl(var(--foreground)))]'}
+        >
           <Trash className="h-3.5 w-3.5" />
           {confirmingClearApiKey
             ? t('common:siliconflow.clear_confirm_button')
@@ -1414,7 +1283,10 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
         <div className="flex items-center gap-2 text-muted-foreground"><Cpu className="h-4 w-4" /> {t('common:siliconflow.model_label')}: {selectedModel}</div>
-        <div className="flex items-center gap-2 text-muted-foreground"><LinkSimple className="h-4 w-4" /> {t('common:siliconflow.api_address_label')}: https://api.siliconflow.cn/v1</div>
+        <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+          <LinkSimple className="h-4 w-4 shrink-0" />
+          <span className="[overflow-wrap:anywhere]">{t('common:siliconflow.api_address_label')}: {configBaseUrl}</span>
+        </div>
         <div className="flex items-center gap-2 text-muted-foreground"><Image className="h-4 w-4" /> {t('common:siliconflow.multimodal_label')}: {selectedModelCapabilities.isMultimodal ? t('common:siliconflow.yes') : t('common:siliconflow.no')}</div>
         <div className="flex items-center gap-2 text-muted-foreground"><Brain className="h-4 w-4" /> {t('common:siliconflow.reasoning_model_label')}: {selectedModelCapabilities.isReasoning ? t('common:siliconflow.yes') : t('common:siliconflow.no')}</div>
         <div className="flex items-center gap-2 text-muted-foreground"><GearSix className="h-4 w-4" /> {t('common:siliconflow.embedding_model_label')}: {selectedModelCapabilities.isEmbedding ? t('common:siliconflow.yes') : t('common:siliconflow.no')}</div>
@@ -1445,11 +1317,11 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
           <DsButton
             variant="outline"
             className="[@media(pointer:coarse)]:!min-h-11"
-            onClick={() => fetchSiliconFlowModels(true)}
-            disabled={loading || !hasConfiguredKey}
+            onClick={() => runConfigAction('fetch', () => fetchSiliconFlowModels(true))}
+            disabled={!canUseKey || refreshing}
           >
-            {loading ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <DownloadSimple className="h-3.5 w-3.5" />}
-            {loading ? t('common:siliconflow.fetching_models') : t('common:siliconflow.get_model_list')}
+            {refreshing ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <DownloadSimple className="h-3.5 w-3.5" />}
+            {refreshing ? t('common:siliconflow.fetching_models') : t('common:siliconflow.get_model_list')}
           </DsButton>
         </div>
         <p className="inline-flex items-center gap-1.5 text-sm tabular-nums text-muted-foreground">
@@ -1466,28 +1338,26 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
         emptyText={t('common:siliconflow.no_match')}
         title={t('common:siliconflow.select_model')}
         totalCount={models.length}
-        isFromCache={isFromCache}
         cacheTimeText={lastFetchTime ? formatLastFetchTime(lastFetchTime) : undefined}
       />
       {modelSelectionPreview}
       <div className="flex items-center justify-between">
-        {/* 缓存状态 - 左下角 */}
         {lastFetchTime ? (
           <div className="flex items-center gap-1 text-xs text-muted-foreground">
             <Clock className="h-3 w-3" />
             <span>
-              {isFromCache ? t('common:siliconflow.cached_from') : t('common:siliconflow.updated_at')}: {formatLastFetchTime(lastFetchTime)}
+              {t('common:siliconflow.updated_at')}: {formatLastFetchTime(lastFetchTime)}
             </span>
-            {isFromCache && (
-              <Badge variant="outline" className="ml-1 text-xs">
-                {t('common:siliconflow.cached')}
-              </Badge>
-            )}
           </div>
         ) : (
           <div />
         )}
-        <DsButton variant="primary" onClick={handleCreateConfig} disabled={!selectedModel || !hasConfiguredKey} className="[@media(pointer:coarse)]:!min-h-11 shrink-0 whitespace-nowrap">
+        <DsButton
+          variant="primary"
+          onClick={() => runConfigAction('create', handleCreateConfig)}
+          disabled={!selectedModel || !canUseKey || refreshing}
+          className="[@media(pointer:coarse)]:!min-h-11 shrink-0 whitespace-nowrap"
+        >
           <Plus className="h-3.5 w-3.5" />
           {t('common:siliconflow.create_api_config')}
         </DsButton>
