@@ -22,7 +22,10 @@ vi.mock('@/components/shared/UnifiedDragDropZone', () => ({
 }));
 vi.mock('@/dstu', () => ({ dstu: { rename: vi.fn(), delete: vi.fn() } }));
 
+import * as core from '@tauri-apps/api/core';
 import * as platform from '@/utils/platform';
+import { fileManager } from '@/utils/fileManager';
+import * as notifications from '@/components/UnifiedNotification';
 import type { MediaLibraryItem } from '../api';
 import type { MediaLibraryState } from '../useMediaLibrary';
 import type { MediaImportController } from '../useMediaImport';
@@ -138,6 +141,37 @@ describe('MediaLibraryPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'mediaStudio:row.open' }));
     expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: 'done' }));
+  });
+
+  it.each([
+    ['srt', 'Srt', '1\n00:00:01,250 --> 00:00:02,500\nA < B'],
+    ['vtt', 'Vtt', 'WEBVTT\n\n00:00:01.250 --> 00:00:02.500\nA &lt; B\n'],
+    ['txt', 'Txt', 'A < B'],
+  ])('exports the selected lesson as %s from the web library menu', async (format, label, content) => {
+    vi.spyOn(platform, 'isWebUiShell').mockReturnValue(true);
+    const notify = vi.spyOn(notifications, 'showGlobalNotification');
+    const save = vi.spyOn(fileManager, 'saveTextFile').mockResolvedValue({ canceled: false });
+    const lesson = item('lesson.1', {
+      transcript: { status: 'partial', completedSegments: 1, totalSegments: 2, failedSegments: 1, source: 'asr' },
+    });
+    render(<MediaLibraryPage library={library([lesson])} importer={importer(false)} onOpen={vi.fn()} isSmallScreen={false} titlebarTarget={null} />);
+    fireEvent.click(screen.getByRole('button', { name: 'mediaStudio:row.more' }));
+    const invoke = vi.spyOn(core, 'invoke').mockResolvedValueOnce({
+      status: 'partial', progress: null,
+      segments: [
+        { idx: 0, start_ms: 1250, end_ms: 2500, text: 'A < B', status: 1 },
+        { idx: 1, start_ms: 2500, end_ms: 3500, text: 'incomplete', status: 2 },
+      ],
+    });
+    fireEvent.click(screen.getByRole('menuitem', { name: `learningHub:mediaTranscript.export${label}` }));
+    await vi.dynamicImportSettled();
+    expect(invoke).toHaveBeenCalledWith('media_transcript_get', { resourceId: lesson.id });
+    expect(notify).toHaveBeenCalledWith('success', 'learningHub:mediaTranscript.exportSuccess');
+    expect(save).toHaveBeenCalledWith({
+      defaultFileName: `lesson.1.${format}`,
+      content,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
   });
 
   it('phone: collapses import into compact menu without redundant bottom bar, system picker accepts audio/video MIME first, no drag zone', () => {

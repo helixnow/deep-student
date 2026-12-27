@@ -458,9 +458,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
               return;
             }
             if (readShellPlatform()?.kind === 'mobile' || isWebUiShell() || !isTauriEnvironment()) {
-              const transcript = await mediaTranscriptApi.get(item.id);
-              const { formatTranscriptForWebExport } = await import('@/features/learning-hub');
-              const content = formatTranscriptForWebExport(transcript.segments, action.format);
+              const content = await mediaTranscriptApi.getWebExport(item.id, action.format);
               const saved = await fileManager.saveTextFile({
                 defaultFileName: `${base}.${action.format}`,
                 content,

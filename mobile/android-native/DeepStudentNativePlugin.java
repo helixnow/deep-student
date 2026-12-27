@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.ClipData;
 import android.content.pm.ProviderInfo;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
 import java.io.File;
@@ -415,6 +416,19 @@ public class DeepStudentNativePlugin extends Plugin {
         }
     }
 
+    // A pipe has no stat size, but its provider may still know the length of the document.
+    private long incomingSize(Uri uri) {
+        try (Cursor cursor = getContext().getContentResolver().query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (column >= 0 && !cursor.isNull(column)) return cursor.getLong(column);
+            }
+        } catch (RuntimeException ignored) {
+            // Size is optional even when the provider can stream the document.
+        }
+        return AssetFileDescriptor.UNKNOWN_LENGTH;
+    }
+
     private JSObject resumeIncoming(JSObject share) throws org.json.JSONException {
         if (!share.optBoolean("receiving")) return share;
         String id = share.getString("id");
@@ -435,16 +449,12 @@ public class DeepStudentNativePlugin extends Plugin {
                     if (!pendingShares().edit().putString(id, share.toString()).commit()) throw new IOException("Cannot journal incoming file");
                 }
                 if (!target.isFile()) {
-                    File part = new File(target.getPath() + ".part");
-                    try (InputStream in = getContext().getContentResolver().openInputStream(uri);
-                         FileOutputStream out = new FileOutputStream(part)) {
-                        if (in == null) throw new IOException("Unreadable shared file");
-                        byte[] buffer = new byte[64 * 1024];
-                        int count;
-                        while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
-                        out.getFD().sync();
+                    try (AssetFileDescriptor asset = getContext().getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                        if (asset == null) throw new IOException("Unreadable shared file");
+                        long size = asset.getLength();
+                        if (size < 0) size = incomingSize(uri);
+                        IncomingFileCopy.publish(asset.createInputStream(), target, size);
                     }
-                    if (!part.renameTo(target)) throw new IOException("Cannot finish incoming file");
                 }
                 ready.put(new JSObject().put("id", fileId).put("name", item.getString("name")).put("mime", mime));
             }

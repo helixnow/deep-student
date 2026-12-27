@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { LlmUsageApi } from '@/api/llmUsageApi';
 import type { FsrsDailyReviewEntry, PomodoroDailyEntry } from '@/components/LearningHeatmap/studyTimeReconciliation';
+import { subscribeFlashcardsStatsRefresh } from '@/events/flashcards';
 import { getTodoStatsOverview } from '@/features/todo/api';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { formatLocalDateYmd, useLearningHeatmap } from '@/hooks/useLearningHeatmap';
@@ -54,18 +55,30 @@ function useDashboardRange(days: number, visible: boolean, refreshHeatmap: () =>
 function useMetric<T>(
   range: DashboardRange,
   read: (range: DashboardRange) => Promise<T>,
-  revision?: number,
+  { revision, subscribe }: {
+    revision?: number;
+    subscribe?: (refresh: () => void) => () => void;
+  } = {},
 ) {
   const [result, setResult] = useState<{ range: DashboardRange; value: T | null }>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!range.visible) return;
-    let cancelled = false;
-    void read(range).catch(() => null).then((value) => {
-      if (!cancelled) setResult({ range, value: value ?? null });
-    });
-    return () => { cancelled = true; };
-  }, [range, read, revision, attempt]);
+    let current: Promise<T> | undefined;
+    const refresh = () => {
+      const request = read(range);
+      current = request;
+      void request.catch(() => null).then((value) => {
+        if (current === request) setResult({ range, value: value ?? null });
+      });
+    };
+    refresh();
+    const dispose = subscribe?.(refresh);
+    return () => {
+      current = undefined;
+      dispose?.();
+    };
+  }, [range, read, revision, attempt, subscribe]);
 
   const value = result?.range === range ? result.value : undefined;
   return {
@@ -95,8 +108,8 @@ export function useDashboardInsights(days: number, visible: boolean, agenda: Tod
   const heatmap = useLearningHeatmap(2);
   const range = useDashboardRange(days, visible, heatmap.refresh);
   const usage = useMetric(range, readUsage);
-  const todos = useMetric(range, readTodos, agenda.updatedAt);
+  const todos = useMetric(range, readTodos, { revision: agenda.updatedAt });
   const pomodoro = useMetric(range, readPomodoro);
-  const reviews = useMetric(range, readReviews);
+  const reviews = useMetric(range, readReviews, { subscribe: subscribeFlashcardsStatsRefresh });
   return { range, heatmap, usage, todos, pomodoro, reviews };
 }

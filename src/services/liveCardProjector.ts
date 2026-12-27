@@ -899,29 +899,31 @@ export async function upsertProjectedFlashcardsBatch(
       }
     }
 
-    // CRITICAL FSRS INVARIANT:
-    // Only enqueue cards that have NOT already been enqueued in FSRS, so existing FSRS
-    // stability, difficulty, reps, lapses, and due timestamps are NEVER touched or reset!
+    // Content deduplication can map multiple sources to one card. If their contents
+    // diverge, only the previous persisted ID carries the existing FSRS state.
+    const enqueuedIds = new Set(
+      prepared.flatMap(({ prev }) => prev?.enqueued ? [prev.persistedCardId] : []),
+    );
     const newlyCreatedIdsToEnqueue: string[] = [];
     for (const item of changedItems) {
       const persistedId =
         mappedByInputAll.get(item.cardId) ??
         item.prev?.persistedCardId ??
         item.cardId;
-      const alreadyEnqueued = Boolean(item.prev?.enqueued);
-      if (alreadyEnqueued) continue;
+      if (enqueuedIds.has(persistedId)) continue;
       if (
         savedIdsAll.includes(persistedId) ||
         savedIdsAll.includes(item.cardId) ||
         mappedByInputAll.has(item.cardId) ||
         anyImplicitResponse
       ) {
+        enqueuedIds.add(persistedId);
         newlyCreatedIdsToEnqueue.push(persistedId);
       }
     }
 
     if (newlyCreatedIdsToEnqueue.length > 0) {
-      await adapter.enqueueNewCards(Array.from(new Set(newlyCreatedIdsToEnqueue)));
+      await adapter.enqueueNewCards(newlyCreatedIdsToEnqueue);
     }
 
     // Sync provenance anchor edges for all items in the batch.
@@ -1000,16 +1002,13 @@ export async function upsertProjectedFlashcardsBatch(
         });
       }
 
-      const enqueued =
-        Boolean(item.prev?.enqueued) || newlyCreatedIdsToEnqueue.includes(persistedCardId);
-
       sessionEntries.set(item.sessionKey, {
         cardId: item.cardId,
         persistedCardId,
         documentId: item.documentId,
         edgeSourceResourceId,
         contentHash: item.contentHash,
-        enqueued,
+        enqueued: enqueuedIds.has(persistedCardId),
         edgeIds: itemEdgeIds,
       });
 

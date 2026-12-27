@@ -5,7 +5,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
-import { vfsTestPorts, vfsTestServices } from './support/vfs-ports.ts';
+import { vfsTestAssetRepos, vfsTestPorts, vfsTestServices } from './support/vfs-ports.ts';
 import * as authoringService from '../src/authoring-service.ts';
 import type {
   AuthoringCommitReceipt, DraftQuestion, QuestionAuthoringDraft, QuestionDocument, QuestionDraftSummary,
@@ -326,6 +326,71 @@ describe('qbank_authoring_service/tests.rs', () => {
       f.db.run('UPDATE qbank_import_jobs SET receipt_json = ?2 WHERE id = ?1', [job, JSON.stringify(stored)]);
       await expect(commit(f, job, ['q1'], 1)).rejects.toMatchObject({
         error_type: 'Database', message: expect.stringContaining('missing field `partial`') });
+    } finally { await f.dispose(); }
+  });
+
+  it('same-source reimport compares selected crops and ordered shared materials, ignoring regenerated IDs', async () => {
+    const f = await fixture();
+    try {
+      const repos = vfsTestAssetRepos();
+      const image = (name: string, red: number) => {
+        const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+        bytes[13] = red;
+        const { hash } = repos.blobs.storeBlob(f.db, path.join(f.storage.locations.activeDir, 'vfs_blobs'),
+          bytes, 'image/gif', 'gif');
+        const { id } = repos.files.createFile(f.db, hash, name, bytes.length, 'image', 'image/gif', hash, null);
+        return { id, name, mime: 'image/gif', hash };
+      };
+      const original = image('original.gif', 0);
+      const revised = image('revised.gif', 255);
+      const doc = groupDocument();
+      doc.questions[0]!.original_label = '1';
+      doc.questions[0]!.source_refs = [{ source_id: 'scan', page: 1, bbox: null }];
+      doc.questions[0]!.images = [original];
+      doc.materials[0]!.images = [original];
+      doc.materials.push({ local_id: 'm2', content: 'Table', source_refs: [], figures: [], images: [] });
+      doc.groups[0]!.material_ids.push('m2');
+      const save = (draft: QuestionDocument) => authoringService.saveDraft(f.authoringHost, 'exam_1', draft, {
+        sources: [{ source_id: 'scan', content_hash: 'sheet' }],
+        pages: [{ source_id: 'scan', page: 1, blob_hash: 'page' }],
+      });
+      const first = save(doc);
+      const receipt = await commit(f, first, ['q1'], 1) as AuthoringCommitReceipt;
+      f.db.run("UPDATE questions SET user_note = 'keep this note' WHERE id = ?1", [receipt.question_ids[0]!]);
+
+      const replay = structuredClone(doc);
+      const fresh = image('rescanned.gif', 0);
+      replay.questions[0]!.images = [{ ...fresh, role: 'question' }];
+      replay.questions[1]!.images = [revised];
+      replay.materials[0]!.images = [{ ...fresh, role: 'material' }];
+      replay.materials[0]!.local_id = 'renumbered';
+      replay.groups[0]!.material_ids[0] = 'renumbered';
+      await expect(commit(f, save(replay), ['q1'], 1)).resolves.toMatchObject({
+        imported_count: 0, question_ids: receipt.question_ids,
+      });
+
+      const sourceVersion = () => f.db.pluck<number>('SELECT local_version FROM qbank_sources');
+      const before = sourceVersion();
+      const changes: Array<(draft: QuestionDocument) => void> = [
+        draft => { draft.questions[0]!.images = [revised]; },
+        draft => { draft.questions[0]!.images = [{ ...original, role: 'option' }]; },
+        draft => { draft.materials[0]!.images = [revised]; },
+        draft => { draft.materials[0]!.content = 'Corrected passage'; },
+        draft => { draft.groups[0]!.material_ids.reverse(); },
+        draft => { draft.groups[0]!.material_ids.pop(); },
+      ];
+      for (const change of changes) {
+        const changed = structuredClone(doc);
+        change(changed);
+        const job = save(changed);
+        await expect(commit(f, job, ['q1'], 1)).rejects.toMatchObject({
+          error_type: 'Validation', message: expect.stringContaining('CONFLICT:'),
+        });
+        expect(authoringService.getDraft(f.authoringHost, job)).toMatchObject({ status: 'ready', version: 1 });
+      }
+      expect(f.db.all('SELECT user_note FROM questions')).toEqual([{ user_note: 'keep this note' }]);
+      expect(sourceVersion()).toBe(before);
+      await expect(commit(f, first, ['q1'], 1)).resolves.toMatchObject({ imported_count: 1 });
     } finally { await f.dispose(); }
   });
 

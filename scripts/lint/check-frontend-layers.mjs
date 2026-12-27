@@ -31,7 +31,7 @@
 //   - essay-grading / quick-assistant / translation / voice-input / command-palette：
 //     自成一体的功能模块（有自己的 API、状态与界面），归 feature。
 //   - boot：首帧 BootShell，只依赖平台能力，归 platform。
-//   - dev / debug-panel / mcp-debug / demo / button-audit / __tests__：
+//   - dev / debug-panel / mcp-debug / demo / __tests__：
 //     调试、演示与入口级装配，位于最顶层 app。
 //
 // 前端插件化（ui-kernel / ui-sdk / ui-plugins）与构建期工具 platform 的归属：

@@ -966,9 +966,9 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     canRecordMoveUndo,
     moveUndoSourceFolderId,
     isMountedRef,
-    clearSelection,
+    finderStore,
     handleRefresh,
-  }, itemIds, targetFolderId), [items, t, clearSelection, handleRefresh, canRecordMoveUndo, moveUndoSourceFolderId]);
+  }, itemIds, targetFolderId), [items, t, finderStore, handleRefresh, canRecordMoveUndo, moveUndoSourceFolderId]);
 
   const {
     clipboardCount,
@@ -1252,11 +1252,9 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     canRecordMoveUndo,
     moveUndoSourceFolderId,
     isMountedRef,
-    clearSelection,
-    setSelectedIds,
+    finderStore,
     handleRefresh,
-    setMoveTargetIds,
-  }, targetFolderId), [moveTargetIds, selectedIds, items, t, clearSelection, setSelectedIds, handleRefresh, canRecordMoveUndo, moveUndoSourceFolderId]);
+  }, targetFolderId), [moveTargetIds, selectedIds, items, t, finderStore, handleRefresh, canRecordMoveUndo, moveUndoSourceFolderId]);
 
   const handleUndoLastOperation = useCallback(() => undoLastFinderOperation({
     isMountedRef,

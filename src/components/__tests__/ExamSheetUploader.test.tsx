@@ -214,4 +214,104 @@ describe('ExamSheetUploader (streamlined layout)', () => {
     expect(await screen.findByTestId('exam-uploader-add-more')).toBeInTheDocument();
     expect(screen.getByTestId('exam-uploader-take-more-photo')).toBeInTheDocument();
   });
+
+  // Two different 12 × 16 RGB PNGs. FileReader must deliver the exact bytes in selection order.
+  const first = 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAQCAIAAACtAwlQAAAAFUlEQVR4nGPgErlCEDGMKhpVRJwiAFMPtYGbC5t5AAAAAElFTkSuQmCC';
+  const second = 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAQCAIAAACtAwlQAAAAFUlEQVR4nGPgEtEiiBhGFY0qIk4RAF3yNgF0m0GDAAAAAElFTkSuQmCC';
+  const photo = (data: string, name: string, type = '') =>
+    new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], name, { type });
+
+  it('keeps untyped camera photos and generic picker files with their text in selection order', async () => {
+    render(<ExamSheetUploader sessionId="exam_1" />);
+    fireEvent.change(document.querySelector('input[capture="environment"]')!, {
+      target: { files: [photo(first, 'scan.PNG')] },
+    });
+    fireEvent.load(await screen.findByAltText('scan.PNG'));
+    selectFiles([new File(['c'], 'answers.txt'), photo(second, 'p.2.PnG', 'application/octet-stream')]);
+    fireEvent.load(await screen.findByAltText('p.2.PnG'));
+    const start = screen.getByTestId('exam-uploader-start');
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('import_question_bank_stream', {
+      request: expect.objectContaining({
+        format: 'bundle',
+        content: JSON.stringify([
+          { name: 'scan.PNG', format: 'image', content: first },
+          { name: 'answers.txt', format: 'txt', content: 'Yw==' },
+          { name: 'p.2.PnG', format: 'image', content: second },
+        ]),
+      }),
+    }));
+  });
+
+  it('lists rejected files inline and never sends renamed text or explicitly unsupported images', async () => {
+    render(<ExamSheetUploader sessionId="exam_1" />);
+    selectFiles([
+      new File(['x'], 'other.jpg', { type: 'image/gif' }),
+      new File(['y'], 'png'),
+      new File(['plain text'], 'fake.jpg', { type: 'application/octet-stream' }),
+      photo(first, 'camera', 'image/png'),
+    ]);
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('fake.jpg'));
+    expect(screen.getByRole('alert')).toHaveTextContent('other.jpg');
+    expect(mocks.showGlobalNotification).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('exam-uploader-start'));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('import_question_bank_stream', {
+      request: expect.objectContaining({ format: 'image', content: JSON.stringify([first]) }),
+    }));
+  });
+
+  it('keeps a slow first photo in place and prevents a later capture from being sent alone', async () => {
+    render(<ExamSheetUploader sessionId="exam_1" />);
+    const original = FileReader.prototype.readAsDataURL;
+    let resume!: () => void;
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function (this: FileReader, file) {
+      resume = () => original.call(this, file);
+    });
+    try {
+      selectFiles([photo(first, 'A.png')]);
+      selectFiles([photo(second, 'B.png', 'image/png')]);
+      const start = screen.getByTestId('exam-uploader-start');
+      expect(start).toBeDisabled();
+      fireEvent.click(start);
+      expect(mocks.invoke).not.toHaveBeenCalledWith('import_question_bank_stream', expect.anything());
+      resume();
+      fireEvent.load(await screen.findByAltText('A.png'));
+      await waitFor(() => expect(start).toBeEnabled());
+      expect(screen.getAllByRole('img').map(image => image.getAttribute('alt'))).toEqual(['A.png', 'B.png']);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('rejects an oversized batch before allocating previews and keeps the previous selection', async () => {
+    render(<ExamSheetUploader sessionId="exam_1" />);
+    const image = photo(first, 'first.png', 'image/png');
+    selectFiles([image]);
+    const large = photo(second, 'large.png', 'image/png');
+    Object.defineProperty(large, 'size', { value: 51 * 1024 * 1024 });
+    selectFiles([image, large]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('drag_drop:errors.file_too_large');
+    expect(screen.getAllByRole('img')).toHaveLength(1);
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('can retry an aborted file read without uploading an incomplete bundle', async () => {
+    render(<ExamSheetUploader sessionId="exam_1" />);
+    selectFiles([photo(first, 'scan.png', 'image/png'), docx()]);
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function (this: FileReader) {
+      this.dispatchEvent(new ProgressEvent('abort'));
+    });
+    try {
+      fireEvent.click(screen.getByTestId('exam-uploader-start'));
+      expect(await screen.findByRole('alert')).toHaveTextContent('exam_sheet:uploader.import_failed_prefix');
+      expect(mocks.invoke).not.toHaveBeenCalledWith('import_question_bank_stream', expect.anything());
+      fireEvent.click(screen.getByTestId('exam-uploader-start'));
+      await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('import_question_bank_stream', {
+        request: expect.objectContaining({ format: 'bundle' }),
+      }));
+    } finally {
+      read.mockRestore();
+    }
+  });
 });
