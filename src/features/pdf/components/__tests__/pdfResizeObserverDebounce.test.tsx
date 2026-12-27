@@ -17,9 +17,10 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { renderedPageWidths, triggerSourceErrorRef, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
+const { renderedPageWidths, triggerSourceErrorRef, failPageOnce, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
   renderedPageWidths: [] as number[],
   triggerSourceErrorRef: { current: null as Error | null },
+  failPageOnce: { current: null as 'onLoadError' | 'onRenderError' | null },
   scrollToOffset: vi.fn(),
   registerRowMeasure: vi.fn(),
 }));
@@ -73,13 +74,20 @@ vi.mock('react-pdf', () => ({
     }, [onLoadSuccess, onSourceError]);
     return <div data-testid="mock-pdf-document">{children}</div>;
   },
-  Page: ({ width, pageNumber }: { width?: number; pageNumber?: number }) => {
+  Page: (props: React.ComponentProps<typeof import('react-pdf').Page>) => {
+    const { width, pageNumber, renderTextLayer } = props;
+    useEffect(() => {
+      const event = failPageOnce.current;
+      if (!event) return;
+      failPageOnce.current = null;
+      props[event]?.(new Error('Unavailable page'));
+    }, []);
     if (typeof width === 'number') {
       renderedPageWidths.push(width);
     }
     return (
       <div data-testid={`mock-pdf-page-${pageNumber ?? 1}`} data-width={width}>
-        <div className="react-pdf__Page__textContent textLayer" />
+        {renderTextLayer && <div className="react-pdf__Page__textContent textLayer" />}
       </div>
     );
   },
@@ -194,6 +202,7 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
   beforeEach(() => {
     renderedPageWidths.length = 0;
     triggerSourceErrorRef.current = null;
+    failPageOnce.current = null;
     vi.useFakeTimers();
   });
 
@@ -506,6 +515,140 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     // Measured row height doubles on rotation. Keep the same passage under the center.
     expect(scrollToOffset).toHaveBeenCalledExactlyOnceWith((32 + 538 / 2) * 2 - 266 / 2);
     expect(scrollToOffset.mock.contexts[0]).toHaveProperty('shouldAdjustScrollPositionOnItemSizeChange', undefined);
+  });
+
+  async function mountZoomViewer(defaultScale: number | 'PageWidth' = 'PageWidth') {
+    restoreResizeObserver = installMockResizeObserver().restore;
+    const { container, getByTestId } = render(
+      <EnhancedPdfViewer url="lecture.pdf" defaultScale={defaultScale} enableTextSelection />,
+    );
+    await act(async () => {});
+    const viewport = container.querySelector<HTMLElement>('.ds-pdf__content-viewport')!;
+    const sheet = container.querySelector<HTMLElement>('.ds-pdf__page-wrapper')!;
+    const pages = container.querySelector<HTMLElement>('.ds-pdf__pages-container')!;
+    const width = () => Number(getByTestId('mock-pdf-page-1').dataset.width);
+    viewport.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
+    sheet.getBoundingClientRect = () => new DOMRect(
+      -viewport.scrollLeft, -viewport.scrollTop, width(), width() * 1.5,
+    );
+    viewport.scrollBy = vi.fn((options: ScrollToOptions) => {
+      viewport.scrollLeft += options.left ?? 0;
+      viewport.scrollTop += options.top ?? 0;
+    }) as typeof viewport.scrollBy;
+    return { viewport, sheet, pages, width };
+  }
+
+  it('previews a wheel burst at the pointer and restores text 400ms after the last input', async () => {
+    const { viewport, sheet, pages, width } = await mountZoomViewer();
+    const base = width();
+    const wheel = { clientX: 400, clientY: 200, deltaY: -37.5 };
+    expect(sheet.querySelector('.textLayer')).not.toBeNull();
+    expect(fireEvent.wheel(viewport, { ...wheel, ctrlKey: true })).toBe(false);
+    act(() => { vi.advanceTimersByTime(75); });
+    expect(fireEvent.wheel(viewport, { ...wheel, metaKey: true })).toBe(false);
+    act(() => { vi.advanceTimersByTime(119); });
+    expect(pages.style.transform).toContain('scale(');
+    expect(width()).toBe(base);
+    expect(sheet.querySelector('.textLayer')).toBeNull();
+    act(() => { vi.advanceTimersByTime(1); });
+    const ratio = Math.exp(0.075);
+    expect(width()).toBeCloseTo(base * ratio, 8);
+    expect(viewport.scrollLeft).toBeCloseTo(400 * (ratio - 1));
+    expect(viewport.scrollTop).toBeCloseTo(200 * (ratio - 1));
+    expect(pages.style.transform).toBe('');
+    act(() => { vi.advanceTimersByTime(279); });
+    expect(sheet.querySelector('.textLayer')).toBeNull();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(sheet.querySelector('.textLayer')).not.toBeNull();
+  });
+
+  it('keeps zoom when overflow shrinks, but abandons it on a native scroll before commit', async () => {
+    const { viewport, width } = await mountZoomViewer();
+    const base = width();
+    const wheel = { clientX: 400, clientY: 200, ctrlKey: true, deltaY: 150 };
+    Object.defineProperties(viewport, {
+      clientWidth: { value: 420 },
+      scrollWidth: { value: 540 },
+    });
+    viewport.scrollLeft = 150;
+    fireEvent.wheel(viewport, wheel);
+    viewport.scrollLeft = 120;
+    act(() => { vi.advanceTimersByTime(420); });
+    expect(width()).toBeCloseTo(base * Math.exp(-0.15), 8);
+    const settled = width();
+    fireEvent.wheel(viewport, wheel);
+    viewport.scrollTop += 63;
+    act(() => { vi.advanceTimersByTime(420); });
+    expect(width()).toBe(settled);
+  });
+
+  it('discards a cancelled pinch and yields to native scrolling during alignment', async () => {
+    const { viewport, sheet, pages, width } = await mountZoomViewer();
+    const base = width();
+    const fingers = (distance: number) => ({
+      touches: [200, 200 + distance].map(clientX => ({ clientX, clientY: 250 })),
+    });
+    const word = sheet.querySelector('.textLayer')!.appendChild(document.createElement('span'));
+    fireEvent.touchStart(word, fingers(170));
+    fireEvent.touchMove(word, fingers(223));
+    expect(word).toBeInTheDocument();
+    expect(word).not.toBeVisible();
+    fireEvent.touchCancel(word);
+    expect(width()).toBe(base);
+    expect(pages.style.transform).toBe('');
+    expect(word).toBeVisible();
+    fireEvent.touchStart(word, fingers(170));
+    fireEvent.touchMove(word, fingers(185));
+    fireEvent.touchMove(word, fingers(223));
+    fireEvent.touchEnd(word);
+    expect(sheet.querySelector('.textLayer')).toBeNull();
+    const ratio = 223 / 170;
+    expect(width()).toBeCloseTo(base * ratio, 8);
+    expect(viewport.scrollLeft).toBeCloseTo(285 * ratio - 311.5);
+    const userTop = viewport.scrollTop + 217;
+    viewport.scrollTop = userTop;
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(viewport.scrollTop).toBe(userTop);
+    expect(sheet.querySelector('.textLayer')).not.toBeNull();
+  });
+
+  it('keeps a moving pinch center at the zoom ceiling when no new scale is committed', async () => {
+    const { viewport, pages, width } = await mountZoomViewer(3);
+    const base = width();
+    viewport.scrollLeft = 500;
+    viewport.scrollTop = 600;
+    fireEvent.touchStart(viewport, {
+      touches: [{ clientX: 240, clientY: 230 }, { clientX: 360, clientY: 230 }],
+    });
+    fireEvent.touchMove(viewport, {
+      touches: [{ clientX: 258, clientY: 252 }, { clientX: 402, clientY: 252 }],
+    });
+    expect(pages.style.transform).toContain('translate(30px, 22px)');
+    fireEvent.touchEnd(viewport);
+    act(() => { vi.advanceTimersByTime(450); });
+    expect(width()).toBe(base);
+    expect(viewport.scrollLeft).toBeCloseTo(470);
+    expect(viewport.scrollTop).toBeCloseTo(578);
+    expect(pages.style.transform).toBe('');
+  });
+
+  it.each([
+    ['onLoadError', 'common:messages.error.load_failed', 'pdf:actions.reopen_document'],
+    ['onRenderError', 'pdf:errors.page_render_failed', 'common:retry'],
+  ] as const)('isolates %s and retries at the correct scope', async (event, message, action) => {
+    restoreResizeObserver = installMockResizeObserver().restore;
+    failPageOnce.current = event;
+    const { container, getByRole, getByTestId } = render(<EnhancedPdfViewer url="lecture.pdf" />);
+    await act(async () => {});
+    const doc = getByTestId('mock-pdf-document');
+    const notice = getByRole('button', { name: `${action} pdf:toolbar.page` });
+    expect(container.querySelector('.ds-pdf__error')).toBeNull();
+    expect(notice.closest('.ds-pdf__page-wrapper')).toHaveTextContent(message);
+    fireEvent.click(notice);
+    await act(async () => {});
+    // PDF.js retains a rejected page promise for the lifetime of the document.
+    expect(getByTestId('mock-pdf-document') === doc).toBe(event === 'onRenderError');
+    expect(getByTestId('mock-pdf-page-1')).toBeInTheDocument();
   });
 
   it('surfaces corrupt/source PDF errors via Document onSourceError (#216/#220)', () => {

@@ -2,6 +2,7 @@
   "title": "PDF Reader",
   "actions": {
     "select_file": "Select File",
+    "reopen_document": "Reopen document",
     "download": "Download",
     "close": "Close",
     "previous_page": "Previous",
@@ -31,6 +32,7 @@
   "errors": {
     "invalid_file": "Please choose a valid PDF file",
     "load_failed": "Failed to load PDF. Please retry",
+    "page_render_failed": "Could not render page",
     "conversion_failed": "File format conversion failed",
     "content_not_found": "Unable to load PDF file content",
     "load_pdf_failed": "Failed to load PDF",
