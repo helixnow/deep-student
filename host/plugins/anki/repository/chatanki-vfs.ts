@@ -117,6 +117,7 @@ export function resolveVfsDirectFile(
 
   const type = rustTrim(resource.type).toLowerCase();
   if (type === 'file' || type === 'image' || type === 'textbook') {
+    if (repos.resources.getLiveResource(conn, resource.id) === null) return null;
     const sourceId = resolveFileLikeSourceIdByResource(repos, conn, resource.id);
     if (sourceId === null) {
       throw new Error(

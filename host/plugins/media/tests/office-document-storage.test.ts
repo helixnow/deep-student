@@ -30,6 +30,7 @@ async function setup(context: TestContext, limits: Record<string, string> = {}) 
         database: () => ({
           pluck(query: string | { sql: string }, [id]: string[] = []) {
             const sql = typeof query === 'string' ? query : query.sql;
+            if (sql.includes('sqlite_master') || sql.includes('pragma_table_info')) return 0;
             if (sql.includes('FROM files')) return id === 'slides' || id === 'outside' ? id : null;
             if (sql.includes('FROM blobs')) return id === 'outside' ? '../outside.pptx' : 'slides.bin';
             if (sql.includes('foreign_keys')) return 1;
