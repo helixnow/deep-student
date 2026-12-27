@@ -2,6 +2,8 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import { withTimeout } from '../../../platform/concurrency/index.ts';
+import web from '../../web/index.ts';
 import { createTestHost } from './host.ts';
 import llm from '../index.ts';
 // boundary-allow cross-plugin-impl: V01-05 end to end; the fallback llm reads is provided by the real L19 browser plugin
@@ -35,7 +37,7 @@ beforeAll(async () => {
   delete process.env.SEARXNG_ENDPOINT;
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  host = await createTestHost({ plugins: [llm, browser, [llmReplayPlugin, { scripts: SCRIPTS }]], provide: {
+  host = await createTestHost({ plugins: [llm, browser, web, [llmReplayPlugin, { scripts: SCRIPTS }]], provide: {
     settings: {
       get: (key: string) => settings.get(key) ?? null,
       save: (key: string, value: string) => { settings.set(key, value); },
@@ -77,4 +79,38 @@ it('V01-05: a non-tool model with web search enabled gets the registered fallbac
       source_type: 'search', origin: 'web_search', stage: 'fallback' }],
     stage: 'fallback', tool_name: 'web_search',
   }]);
+});
+
+it('propagates stream cancellation through model fallback before any model request or source event', async () => {
+  const streamEvent = 'chat_v2_event_cancel_search';
+  const replay = host.ctx.llmReplay;
+  const before = replay.requests.length;
+  const config = makeConfig({ enabled: true, baseUrl: replay.baseUrl('answered'), model: 'no-tools-model',
+    apiProtocol: 'openai_chat_completions', supportsTools: false });
+  let start!: (signal: AbortSignal) => void, release!: () => void;
+  const entered = new Promise<AbortSignal>(resolve => { start = resolve; });
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const remove = host.ctx.web.registerSearch({ id: 'slow', async search({ signal }) {
+    start(signal!);
+    await pending;
+    return [{ title: 'late', url: 'https://example.org/', snippet: 'late' }];
+  } });
+  settings.set('session.selected_search_engines', 'slow');
+  try {
+    const result = host.ctx.llmModel2Streaming.callUnifiedModel2StreamWithConfig(config, 0, {
+      context: { web_search_enabled: true }, chatHistory: [{ role: 'user', content: 'search' }], subject: '',
+      enableChainOfThought: false, enableThinking: false, taskContext: 'chat_v2', sink: { emit() {} },
+      streamEvent, window: { window: 'main', webview: 'main' },
+    });
+    const signal = await withTimeout(entered, 2000);
+    await host.ctx.llm.requestCancelStream(streamEvent);
+    await expect(withTimeout(result, 1000)).resolves.toEqual({ kind: 'aborted' });
+    expect(signal.aborted).toBe(true);
+    expect(replay.requests).toHaveLength(before);
+    expect(host.eventsNamed(streamEvent + '_web_search')).toEqual([]);
+  } finally {
+    release();
+    remove();
+    settings.set('session.selected_search_engines', 'searxng');
+  }
 });

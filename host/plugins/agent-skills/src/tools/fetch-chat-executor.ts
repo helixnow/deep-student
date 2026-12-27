@@ -10,6 +10,7 @@ import { UNSUPPORTED_ON_PLATFORM_PREFIX } from '../../../../platform/storage/err
 import { canonicalReason } from '../../../../platform/util/index.ts';
 import type { ExecutionContext, ToolCall, ToolExecutor, ToolResultInfo } from '../../../chat/api.ts';
 import type { FetchLike } from '../http.ts';
+import type { WebFetchService } from '../../../web/api.ts';
 import {
   DEEPSEEK_API_KEY_SETTING, DEEPSEEK_FETCH_ENABLED_SETTING, DEEPSEEK_FETCH_ENDPOINT, DEFAULT_MAX_LENGTH, DEFAULT_START_INDEX,
   DEFAULT_USER_AGENT, MAX_BINARY_LENGTH, MAX_CONTENT_LENGTH, MAX_REDIRECTS, REQUEST_TIMEOUT_SECS, FetchExecutor,
@@ -29,6 +30,7 @@ export interface FetchChatToolDeps {
   log: { debug(message: string): void; info(message: string): void; warn(message: string): void };
   /** `ctx.http`: page requests go `public-pinned` (resolve, check every answer, connect to the checked address, no proxy). */
   http(): HttpService | null;
+  webFetch?(): WebFetchService | undefined;
   /** `ctx.files`: binary downloads are written under the session artifact root. */
   files(): FilesService | null;
   /** `ctx.crypto`; without it the Web implementation (byte-identical digests) is used. */
@@ -75,13 +77,18 @@ function refusedTarget(error: unknown): Error | null {
 }
 
 /** Releasing the reader cancels the stream, so stopping early (excerpt, size cap) closes the connection. */
-async function* chunks(body: ReadableStream<Uint8Array> | null): AsyncGenerator<Uint8Array> {
+async function* chunks(body: ReadableStream<Uint8Array> | null, signal: AbortSignal): AsyncGenerator<Uint8Array> {
   if (body === null) return;
   const reader = body.getReader();
+  const cancel = () => { void reader.cancel(signal.reason).catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
   try {
+    signal.throwIfAborted();
     for (let next = await reader.read(); !next.done; next = await reader.read()) yield next.value;
+    signal.throwIfAborted();
   } finally {
-    await reader.cancel().catch(() => undefined);
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -144,9 +151,9 @@ export class FetchChatToolExecutor implements ToolExecutor {
    * `public-pinned` resolution and check without the connection; the local fetch afterwards resolves and checks again.
    * Rust's check is only the resolution and the address test, so any other failure of it reads as a failed resolution.
    */
-  private async checkTarget(http: HttpService, url: URL, loopbackOrigin: boolean): Promise<void> {
+  private async checkTarget(http: HttpService, url: URL): Promise<void> {
     try {
-      await http.checkPublicPinned(url, { allowLoopback: loopbackOrigin });
+      await http.checkPublicPinned(url, { allowLoopback: false });
     } catch (error) {
       throw refusedTarget(error) ?? new Error(`DNS resolution failed for '${bareHost(url.hostname)}': ${errorText(error)}`);
     }
@@ -177,14 +184,21 @@ export class FetchChatToolExecutor implements ToolExecutor {
     const pinned = { destination: 'public-pinned', allowLoopback: loopbackOrigin, redirect: 'manual' } as const;
 
     const started = Date.now();
-    const deepseek = await this.tryDeepseek(ctx, http, url, parsed, loopbackOrigin, startIndex, maxLength, started);
-    if (deepseek !== null) return deepseek;
+    // Approval to read this machine never authorizes sharing its URL with a remote reader.
+    if (!loopbackOrigin) {
+      const deepseek = await this.tryDeepseek(ctx, http, url, parsed, startIndex, maxLength, started);
+      if (deepseek !== null) return deepseek;
+    }
 
     if (ctx.isCancelled()) throw new Error('Fetch cancelled before HTTP request');
     const timeout = AbortSignal.timeout(this.deps.timeoutMs ?? REQUEST_TIMEOUT_SECS * 1000);
     const cancel = ctx.cancellation_token;
     const signal = cancel === null ? timeout : AbortSignal.any([timeout, cancel]);
     const init: HttpRequestInit = { ...pinned, headers: REQUEST_HEADERS, signal };
+    const web = loopbackOrigin ? undefined : this.deps.webFetch?.();
+    const read = (target: URL) => web
+      ? web.fetch(target.href, { headers: REQUEST_HEADERS, signal })
+      : http.fetch(target, init);
     const failed = (error: unknown): Error => {
       if (cancel?.aborted) {
         this.deps.log.info(`[FetchExecutor] HTTP request cancelled for URL: ${url}`);
@@ -195,7 +209,7 @@ export class FetchChatToolExecutor implements ToolExecutor {
 
     let current = parsed;
     let response: Response;
-    try { response = await http.fetch(current, init); }
+    try { response = await read(current); }
     catch (error) { throw refusedTarget(error) ?? failed(error); }
     // reqwest's `attempt.previous()` already holds the original URL on the first redirect, so `len() >= 10` follows 9.
     for (let previous = 1; ; previous++) {
@@ -204,7 +218,7 @@ export class FetchChatToolExecutor implements ToolExecutor {
       let next: URL;
       try { next = new URL(location, current); } catch { break; }
       let nextResponse: Response;
-      try { nextResponse = await http.fetch(next, init); }
+      try { nextResponse = await read(next); }
       catch (error) {
         // The reqwest redirect policy: `attempt.stop()` (keep the 3xx) when the target does not resolve or is refused.
         if (error instanceof HttpError && (error.kind === 'BlockedDestination' || error.kind === 'InvalidUrl')) break;
@@ -219,10 +233,18 @@ export class FetchChatToolExecutor implements ToolExecutor {
     const finalUrl = current;
     const contentType = response.headers.get('content-type') ?? 'unknown';
 
+    const checkReadCancellation = () => {
+      if (cancel?.aborted) {
+        this.deps.log.info(`[FetchExecutor] Response body read cancelled for URL: ${url}`);
+        throw new Error('Fetch cancelled while reading response');
+      }
+      signal.throwIfAborted();
+    };
     if (response.status < 200 || response.status >= 300) {
       let excerpt = '';
-      try { excerpt = await readResponseExcerpt(chunks(response.body), response.headers.get('content-type')); } catch { excerpt = ''; }
+      try { excerpt = await readResponseExcerpt(chunks(response.body, signal), response.headers.get('content-type')); } catch { excerpt = ''; }
       discard(response);
+      checkReadCancellation();
       let message = `HTTP request failed with status ${response.status}: ${canonicalReason(response.status) ?? 'Unknown'}`;
       if (excerpt !== '') message += `\nResponse body (excerpt): ${excerpt}`;
       throw new Error(message);
@@ -235,12 +257,9 @@ export class FetchChatToolExecutor implements ToolExecutor {
     }
 
     let bytes: Uint8Array;
-    try { bytes = await collectDownloadStreamLimited(chunks(response.body), MAX_BINARY_LENGTH, 0); }
+    try { bytes = await collectDownloadStreamLimited(chunks(response.body, signal), MAX_BINARY_LENGTH, 0); }
     catch (error) {
-      if (cancel?.aborted) {
-        this.deps.log.info(`[FetchExecutor] Response body read cancelled for URL: ${url}`);
-        throw new Error('Fetch cancelled while reading response');
-      }
+      checkReadCancellation();
       throw error;
     }
 
@@ -286,7 +305,6 @@ export class FetchChatToolExecutor implements ToolExecutor {
     };
   }
 
-  /** Optional DeepSeek Fetch; any failure except cancellation falls back to the local fetch. */
   /** `html_to_markdown` (fetch_executor.rs:1378): main content, clean_html, html2text at 80 columns (failure keeps the cleaned HTML), clean_markdown. */
   private async htmlToMarkdown(html: string): Promise<string> {
     const office = this.deps.office?.() ?? null;
@@ -303,7 +321,7 @@ export class FetchChatToolExecutor implements ToolExecutor {
     return cleanMarkdownContent(text);
   }
 
-  private async tryDeepseek(ctx: ExecutionContext, http: HttpService, url: string, parsed: URL, loopbackOrigin: boolean,
+  private async tryDeepseek(ctx: ExecutionContext, http: HttpService, url: string, parsed: URL,
     startIndex: number, maxLength: number, started: number): Promise<unknown | null> {
     const settings = this.deps.settings();
     let flag: string | null = null;
@@ -317,7 +335,7 @@ export class FetchChatToolExecutor implements ToolExecutor {
       }
     }
     if (!shouldUseDeepseekFetch(enabled, apiKey, url) || apiKey === null) return null;
-    await this.checkTarget(http, parsed, loopbackOrigin);
+    await this.checkTarget(http, parsed);
     try {
       const content = await this.deepseekMarkdown(ctx, http, url, apiKey);
       const durationMs = Date.now() - started;

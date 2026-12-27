@@ -46,6 +46,34 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+it('uses local video blobs without a CORS request and keeps network playback anonymous', async () => {
+  const { container, rerender } = render(<MediaStudyView {...props} kind="video" />);
+  const video = () => container.querySelector('video')!;
+  expect(video()).not.toHaveAttribute('crossorigin');
+  expect(video()).not.toHaveAttribute('poster');
+  await ready(video());
+  rerender(<MediaStudyView {...props} kind="video" src="https://example.org/lecture.mp4" />);
+  expect(video()).toHaveAttribute('crossorigin', 'anonymous');
+  rerender(<MediaStudyView {...props} kind="video" />);
+  expect(video()).not.toHaveAttribute('crossorigin');
+  expect(video()).not.toHaveAttribute('poster');
+  await ready(video());
+  expect(props.onError).not.toHaveBeenCalled();
+});
+
+it('replaces the Android WebView play icon while keeping the player controls', async () => {
+  vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+  const { container, rerender } = render(<MediaStudyView {...props} kind="video" />);
+  const video = () => container.querySelector('video')!;
+  expect(video().poster).toMatch(/^data:image\/svg\+xml,/);
+  expect(video()).not.toHaveAttribute('crossorigin');
+  await ready(video());
+  expect(video().controls).toBe(false);
+  rerender(<MediaStudyView {...props} kind="video" src="https://example.org/lecture.mp4" />);
+  expect(video().poster).toMatch(/^data:image\/svg\+xml,/);
+  expect(video()).toHaveAttribute('crossorigin', 'anonymous');
+});
+
 it.each(['video', 'audio'] as const)('counts %s wall time at 2x, skipping buffering and using the pause event position', async kind => {
   const { container, unmount } = render(<MediaStudyView {...props} kind={kind} />);
   const el = container.querySelector(kind)!;

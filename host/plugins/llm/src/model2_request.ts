@@ -20,7 +20,7 @@ import { providerSupportsLongCacheRetention, resolveToolChoicePreservingCache } 
 import { resolvesToOfficialOpenai } from './protocol.ts';
 
 export interface WebSearchFallback {
-  call(input: { window: UnifiedModel2StreamInput['window']; streamEvent: string; memoryEnabled: boolean | null;
+  call(input: { window: UnifiedModel2StreamInput['window']; streamEvent: string; memoryEnabled: boolean | null; signal?: AbortSignal;
     args: { query: string; top_k: number } }): Promise<{ ok: boolean; error: string | null; citations: unknown[] | null; injectText: string | null }>;
 }
 type ObjectValue = Record<string, JsonValue>;
@@ -30,7 +30,7 @@ export function readModel2Setting(settings: Pick<SettingsStore, 'get'>, key: str
   try { return settings.get(key); } catch { return null; } // Rust get_setting(...).ok().flatten()
 }
 export async function buildModel2Request(config: ApiConfig, input: UnifiedModel2StreamInput,
-  settings: Pick<SettingsStore, 'get'>, mcp: LlmMcpTools, webSearch: WebSearchFallback | null): Promise<ObjectValue> {
+  settings: Pick<SettingsStore, 'get'>, mcp: LlmMcpTools, webSearch: WebSearchFallback | null, signal?: AbortSignal): Promise<ObjectValue> {
   const requestAdapter = requestAdapterForConfig(config);
   requestAdapter.validateReasoningConfig(config);
   const modality = ensureModelAcceptsMessageModalities(config, input.chatHistory);
@@ -106,7 +106,7 @@ export async function buildModel2Request(config: ApiConfig, input: UnifiedModel2
       logDebug(context.rag_enabled !== false ? '[Fallback] Legacy RAG removed, skipping knowledge base injection' : '[Fallback] RAG 已关闭，跳过知识库注入');
       if (!rows.length && !deepseekWeb && context.web_search_enabled === true) {
         logDebug(`[Fallback] 准备调用 web_search 工具，查询: ${user.content}`);
-        const result = webSearch ? await webSearch.call({ window: input.window, streamEvent: input.streamEvent,
+        const result = webSearch ? await webSearch.call({ window: input.window, streamEvent: input.streamEvent, signal,
           memoryEnabled: typeof context.memory_enabled === 'boolean' ? context.memory_enabled : null,
           args: { query: user.content, top_k: 3 } }) : { ok: false, error: '未知工具: web_search', citations: null, injectText: null };
         logDebug(`[Fallback] web_search 调用完成，ok=${result.ok}, citations数量=${result.citations?.length ?? 0}, inject_text长度=${result.injectText === null ? 0 : utf8ByteLength(result.injectText)}`);

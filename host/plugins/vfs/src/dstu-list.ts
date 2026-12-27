@@ -10,6 +10,7 @@ import {
   DstuListOptions,
   createFolderNode,
   dstuNodeTypeFromString,
+  inferDstuResourceType,
   withNodeTimestamps,
 } from './dstu-types.ts';
 import {
@@ -198,12 +199,14 @@ function listedNodes(conn: ListConnection, items: readonly ListItem[]) {
 
 function listPaths(conn: ListConnection) {
   const paths = new Map<string, string>();
-  return (item: ListItem & { folderId: string | null }): string => {
+  return (item: ListItem & Pick<ListKey, 'folderId' | 'membershipType'>): string => {
     if (!item.folderId) return item.itemId;
-    // The location API has special rules for legacy prefixes and file aliases.
-    if (item.itemType !== 'note' || !item.itemId.startsWith('note_')) {
-      return getResourcePathWithConn(conn, item.itemId);
-    }
+    // The join matches by ID alone. Only reuse a file location when the stored
+    // membership agrees with the source ID, including attachment and textbook IDs.
+    const sourceType = inferDstuResourceType(item.itemId);
+    const note = item.itemType === 'note' && sourceType === 'note';
+    const file = item.membershipType === 'file' && sourceType === 'file';
+    if (!note && !file) return getResourcePathWithConn(conn, item.itemId);
     const path = paths.get(item.folderId) ?? buildFolderPathWithConn(conn, item.folderId);
     paths.set(item.folderId, path);
     return `${path}/${item.itemId}`;
@@ -234,7 +237,9 @@ function listByType(
     if (page.length >= limit) break;
   }
 
-  const items = page.map(key => ({ itemType: type, itemId: key.id, folderId: key.folderId }));
+  const items = page.map(key => ({
+    itemType: type, itemId: key.id, folderId: key.folderId, membershipType: key.membershipType,
+  }));
   const nodeFor = listedNodes(conn, items);
   const results: DstuNode[] = [];
   const pathFor = listPaths(conn);

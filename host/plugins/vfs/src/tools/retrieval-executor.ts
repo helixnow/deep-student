@@ -62,7 +62,7 @@ export interface CancellableRetrievalPort {
   searchMultimodal(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse>;
 }
 export interface CancellableWebSearchPort {
-  loadConfig(settings: SettingsStore | null): Promise<ToolConfig>;
+  loadConfig(settings: SettingsStore | null, signal?: AbortSignal): Promise<ToolConfig>;
   doSearch(config: ToolConfig, request: SearchInput, signal: AbortSignal | null): Promise<SearchResult>;
 }
 export interface ChatRetrievalScopePort {
@@ -637,7 +637,9 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
     const topK = uint(args.top_k) ?? 5;
     const web = ctx.services.get('webSearch') as CancellableWebSearchPort;
     // Rust loads env/file config and applies DB overrides before the start event.
-    const config = await web.loadConfig(ctx.services.get('settings') ?? null);
+    const config = await cancellable(
+      () => web.loadConfig(ctx.services.get('settings') ?? null, ctx.cancellation_token ?? undefined),
+      ctx.cancellation_token, 'Web search cancelled before search');
     let selected: string[] = [];
     try {
       const raw = ctx.services.get('settings')?.get('session.selected_search_engines');

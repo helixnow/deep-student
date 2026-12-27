@@ -18,7 +18,7 @@
 import { nanoid } from 'nanoid';
 import type { BlankRange, MindMapNode, MindMapNodeRef, NodeStyle } from '../types';
 import { copyTextToClipboard, readTextFromClipboard } from '@/utils/clipboardUtils';
-import { htmlOutlineToMarkdown, looksLikeMarkdownList } from './pasteMarkdown';
+import { formatMarkdownListItem, htmlOutlineToMarkdown, looksLikeMarkdownList } from './pasteMarkdown';
 import {
   createImageSanitizeBudget,
   sanitizeNodeImages,
@@ -109,10 +109,8 @@ export function nodesToMarkdown(nodes: MindMapNode[]): string {
 
   const emit = (node: MindMapNode, depth: number) => {
     const indent = '  '.repeat(depth);
-    const marker =
-      typeof node.completed === 'boolean' ? (node.completed ? '- [x]' : '- [ ]') : '-';
     const [firstLine, ...restText] = (node.text ?? '').split('\n');
-    lines.push(`${indent}${marker} ${firstLine}`);
+    lines.push(`${indent}${formatMarkdownListItem(firstLine, node.completed)}`);
 
     const noteLines = [...restText, ...(node.note ? node.note.split('\n') : [])];
     for (const noteLine of noteLines) {

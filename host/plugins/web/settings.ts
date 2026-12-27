@@ -1,10 +1,11 @@
-import { CommandError, type Context } from '../../../kernel/core.ts';
-import { AppError } from '../../../platform/errors/api.ts';
+import { CommandError, type Context } from '../../kernel/core.ts';
+import { AppError } from '../../platform/errors/api.ts';
 import {
   CN_TRUSTED_SITES, defaultProviderStrategies, normalizeProviderStrategies,
   parseCnCustomSites, parseProviderStrategies, serializeProviderStrategies,
-} from '../../mcp/portable.ts';
-import { errorMessage } from './settings.ts';
+} from '../mcp/portable.ts';
+
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const STRATEGIES_KEY = 'web_search.provider_strategies';
 

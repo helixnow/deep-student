@@ -61,7 +61,7 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       input = { ...input, chatHistory };
     }
     let body;
-    try { body = await buildModel2Request(config, input, runtime.settings, runtime.mcp, runtime.webSearch()); }
+    try { body = await buildModel2Request(config, input, runtime.settings, runtime.mcp, runtime.webSearch(), cancel); }
     catch (error) {
       if (!isAppErrorValue(error)) throw error;
       const code = llmErrorCode(error);

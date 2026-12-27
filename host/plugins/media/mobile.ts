@@ -92,8 +92,7 @@ export default definePlugin({
     provides: ['docs', 'mediaTranscriber', 'examSheetSession'],
     commands: [...COMMANDS],
   },
-  // 与桌面一致：设置、路径与 storage（`llm_usage` / `mistakes`）是硬依赖。
-  inject: ['settings', 'paths', 'storage', 'crypto'],
+  inject: ['settings', 'paths', 'storage', 'crypto', 'files'],
   apply(ctx) {
     const vfsDatabase = (): VfsDatabase => {
       const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;

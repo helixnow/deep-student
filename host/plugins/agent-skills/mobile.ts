@@ -316,6 +316,7 @@ export default definePlugin({
         logger: ctx.logger,
       }),
       new FetchChatToolExecutor({
+        webFetch: () => ctx.get('webFetch'),
         settings: () => ctx.settings,
         artifactRoot: sessionId => posix.join(ctx.paths.appDataDir, 'chat_v2_artifacts', safeSessionDir(sessionId)),
         log: ctx.logger,

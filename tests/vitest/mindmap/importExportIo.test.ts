@@ -6,6 +6,7 @@
  * - 子树 Markdown 导出契约
  * - importFromFile 扩展名路由（B11）与 detectFormat 增强
  */
+import { Blob as NodeBlob } from 'node:buffer';
 import JSZip from 'jszip';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -48,7 +49,9 @@ import {
   exportToMarkdown,
   exportToXmindZip,
 } from '@/features/mindmap/utils/exporters';
-import { markdownListToNodes } from '@/features/mindmap/utils/pasteMarkdown';
+import { looksLikeMarkdownList, markdownListToNodes } from '@/features/mindmap/utils/pasteMarkdown';
+import { nodesToMarkdown, readMindMapClipboard } from '@/features/mindmap/utils/clipboardCodec';
+import { buildMindmapFromNoteMarkdown } from '@/features/notes/noteToMindmap';
 import type { MindMapDocument, MindMapNode } from '@/features/mindmap/types';
 
 function doc(root: MindMapNode, associations?: MindMapDocument['associations']): MindMapDocument {
@@ -58,6 +61,23 @@ function doc(root: MindMapNode, associations?: MindMapDocument['associations']):
     meta: { createdAt: '2026-01-01T00:00:00.000Z' },
     ...(associations ? { associations } : {}),
   };
+}
+
+async function readClipboardOutline(data: Record<string, string>) {
+  const item = {
+    types: Object.keys(data),
+    getType: async (type: string) => new NodeBlob([data[type]], { type }),
+  };
+  vi.stubGlobal('localStorage', { getItem: () => null });
+  vi.stubGlobal('navigator', { clipboard: { read: async () => [item] } });
+  try {
+    const result = await readMindMapClipboard();
+    if (result.kind !== 'markdown') throw new Error('Expected a Markdown outline');
+    expect(result.text).toBe(data['text/plain']);
+    return markdownListToNodes(result.markdown);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 }
 
 describe('importFromMarkdown (aligned with paste parser, B5)', () => {
@@ -123,6 +143,265 @@ describe('importFromMarkdown (aligned with paste parser, B5)', () => {
     expect(imported.root.children[0].text).toBe('Child');
     expect(imported.root.children[0].note).toBe('plain note');
     expect(imported.root.children[0].completed).toBe(true);
+  });
+
+  it('round-trips multiline headings and tasks without moving their siblings', () => {
+    const root = {
+      id: 'root', text: '函数\n# 图像', note: '公式与例题',
+      children: [
+        {
+          id: 'a', text: '分段函数\n- 分界点 $x=0$\n1. 左右极限', completed: false,
+          children: [{ id: 'left', text: '左极限', children: [] }],
+        },
+        { id: 'b', text: '例题\n- [ ] 检查 $\\frac{1}{x}$', completed: true, children: [] },
+        { id: 'c', text: '例题', children: [] },
+      ],
+    };
+    const imported = importFromMarkdown(exportToMarkdown(doc(root))).root;
+    expect(imported).toMatchObject({ text: '函数 # 图像', note: root.note });
+    expect(imported.children.map(node => node.text)).toEqual([
+      '分段函数 - 分界点 $x=0$ 1. 左右极限', '例题 - [ ] 检查 $\\frac{1}{x}$', '例题',
+    ]);
+    expect(imported.children[0].children.map(node => node.text)).toEqual(['左极限']);
+    expect(imported.children.map(node => node.completed)).toEqual([false, true, undefined]);
+  });
+
+  it('keeps indented bullets, tasks, numbering and quotes inside the original note', () => {
+    const note = '## 要点\n先列条件\n  - 分界点 $x=0$\n  1) 核对\n    * [x] 代入\n  > 结论\n再核对';
+    const source = doc({
+      id: 'root', text: '图像', note,
+      children: [
+        { id: 'a', text: '例题', note, children: [{ id: 'b', text: '左极限', children: [] }] },
+        { id: 'c', text: '例题', children: [] },
+      ],
+    });
+    const { root } = importFromMarkdown(exportToMarkdown(source));
+    expect(root.children.map(node => node.text)).toEqual(['例题', '例题']);
+    expect(root.children[0].children.map(node => node.text)).toEqual(['左极限']);
+    expect(root.note).toBe(note);
+    expect(root.children[0].note).toBe(note);
+  });
+
+  it('distinguishes line breaks from literal references, backslashes and math in list titles', () => {
+    const text = '字面 &#10; &amp;#10; &amp;amp;#10; &amp; \\n\r\n\r\n$\\sum_{i=1}^n i$\n> 注释';
+    const [node] = markdownListToNodes(exportNodesToMarkdown([{ id: 'a', text, children: [] }]));
+    expect(node.text).toBe('字面 &#10; &amp;#10; &amp;amp;#10; &amp; \\n  $\\sum_{i=1}^n i$ > 注释');
+    expect(node.note).toBeUndefined();
+  });
+
+  it('keeps literal references in plain outlines and ordinary Markdown notes', () => {
+    const plain = importFromMarkdown('实体 &#10;\n  示例 &amp;#10;');
+    expect(plain.root.text).toBe('实体 &#10;');
+    expect(plain.root.children[0].text).toBe('示例 &amp;#10;');
+    const marked = importFromMarkdown('1. 条件\n   1) [x] 检查\n      字面 &#10;');
+    expect(marked.root.children[0]).toMatchObject({ text: '检查', completed: true, note: '字面 &#10;' });
+  });
+
+  it('keeps literal task labels separate from completion state', () => {
+    const labels = ['[x] \n正文', '[ ] \n正文', '[X] 计算 $x^2$', '[ ] 标记'];
+    const children = labels.map((text, i) => ({ id: String(i), text, children: [] }));
+    const root = importFromMarkdown(exportToMarkdown(doc({ id: 'root', text: '符号', children }))).root;
+    expect(root.children.map(node => node.text)).toEqual(['[x]  正文', '[ ]  正文', '[X] 计算 $x^2$', '[ ] 标记']);
+    expect(root.children.every(node => node.completed === undefined)).toBe(true);
+    const plain = markdownListToNodes(nodesToMarkdown(children.slice(2)));
+    expect(plain.map(node => node.text)).toEqual(labels.slice(2));
+    expect(plain.every(node => node.completed === undefined)).toBe(true);
+  });
+
+  it('keeps indented marker-only notes free of escape characters', () => {
+    const note = '  - \n   1) \n  +  \n  2.  \n  \\- 已转义';
+    const { root } = importFromMarkdown(exportToMarkdown(doc({ id: 'root', text: '符号', note, children: [] })));
+    expect(root.note).toBe('  -\n   1)\n  +\n  2.\n  \\- 已转义');
+    expect(root.children).toEqual([]);
+  });
+
+  it('keeps entity examples literal after reading HTML and plain clipboard content', async () => {
+    const title = '字符 &#10;';
+    const html = '<h1>字符 &amp;#10;</h1><ul><li>字符 &amp;#10;</li></ul>' +
+      '<p class="MsoListParagraph">• 字符 &amp;#10;</p>';
+    const text = nodesToMarkdown([{ id: 'n', text: title, children: [] }]);
+    const [heading] = await readClipboardOutline({ 'text/html': html, 'text/plain': title });
+    expect([heading.text, ...heading.children.map(node => node.text)]).toEqual([title, title, title]);
+    expect((await readClipboardOutline({ 'text/plain': text }))[0].text).toBe(title);
+    expect((await readClipboardOutline({ 'text/plain': '# `&#10;`' }))[0].text).toBe('&#10;');
+  });
+
+  it('preserves literal backslashes across repeated plain clipboard and file round trips', async () => {
+    const note = ['\\*', '\\+', '\\-', '\\\\- 文字', '  \\1) 文本', '\\> 引用', '- 项目'].join('\n');
+    let nodes: MindMapNode[] = [{ id: 'a', text: '符号', note, children: [] }];
+    const notes = [];
+    for (let round = 0; round < 3; round++) {
+      nodes = await readClipboardOutline({ 'text/plain': nodesToMarkdown(nodes) });
+      expect(nodes).toHaveLength(1);
+      expect(nodes[0].children).toEqual([]);
+      notes.push(nodes[0].note);
+      const [fromFile] = markdownListToNodes(exportNodesToMarkdown(nodes));
+      expect(fromFile.note).toBe(nodes[0].note);
+    }
+    expect(notes).toEqual([note, note, note]);
+  });
+
+  it('preserves matrix rows through repeated file and plain clipboard round trips', async () => {
+    const matrix = ['$$', '\\begin{bmatrix}', '  1 & 2 \\\\', '  3 & 4', '\\end{bmatrix}', '$$'].join('\n');
+    const source = ['# 线性代数', '## 矩阵', matrix, '- [x] 核算', '## 练习'].join('\n');
+    let doc = importFromMarkdown(source);
+    for (let round = 0; round < 2; round++) {
+      const [node, sibling] = doc.root.children;
+      expect(node.note).toBe(matrix);
+      expect(node.children).toMatchObject([{ text: '核算', completed: true }]);
+      expect(sibling.text).toBe('练习');
+      const [pasted] = await readClipboardOutline({ 'text/plain': nodesToMarkdown([node]) });
+      expect(pasted.note).toBe(matrix);
+      doc = importFromMarkdown(exportToMarkdown(doc));
+    }
+    expect(doc.root.children[0].note).toBe(matrix);
+  });
+
+  it('keeps signs in display math out of the outline without escaping them on export', () => {
+    const math = ['$$', 'f(x) = x^2', '- 2x + 1', '+ 3', '$$'].join('\n');
+    const source = ['# 多项式', math, '- [ ] 待做', '    1. 代入', '- 比较'].join('\n');
+    const doc = importFromMarkdown(source);
+    expect(doc.root.note).toBe(math);
+    expect(doc.root.children).toMatchObject([
+      { text: '待做', completed: false, children: [{ text: '代入' }] },
+      { text: '比较' },
+    ]);
+    const exported = exportToMarkdown(doc);
+    expect(exported).toContain('  - 2x + 1\n  + 3');
+    expect(importFromMarkdown(exported).root.note).toBe(math);
+    expect(looksLikeMarkdownList(math)).toBe(false);
+  });
+
+  it('ignores code, inline and unmatched delimiters when pairing display math', () => {
+    const code = ['~~~~sh', '$$', '~~~', '- echo', '~~~~'].join('\n');
+    const math = ['$$', 'a', '- b', '$$'].join('\n');
+    const source = [
+      '# 复习', '$$', code, '- 例题 $$x$$', math, '- 预算 $25', '\\$$', '$$', '- [x] 完成',
+    ].join('\n');
+    const { root } = importFromMarkdown(source);
+    expect(root.note).toBe('$$\n' + code);
+    expect(root.children).toMatchObject([
+      { text: '例题 $$x$$', note: math },
+      { text: '预算 $25', note: '\\$$\n$$' },
+      { text: '完成', completed: true },
+    ]);
+  });
+
+  it('does not pair an unfinished note with display math in the next branch', () => {
+    const math = '$$\nx\n- y\n$$';
+    const source = ['- 草稿', '  $$', '- 例题', '  $$', '  x', '  - y', '  $$'].join('\n');
+    const nodes = markdownListToNodes(source);
+    expect(nodes).toMatchObject([{ text: '草稿', note: '$$' }, { text: '例题', note: math }]);
+    const [parent] = markdownListToNodes(exportNodesToMarkdown([
+      { id: 'p', text: '草稿', note: '$$', children: [{ id: 'c', text: '例题', note: math, children: [] }] },
+    ]));
+    expect(parent).toMatchObject({ note: '$$', children: [{ text: '例题', note: math }] });
+  });
+
+  it('keeps TeX spacing inside math from opening an unclosed code fence', () => {
+    const math = '$$\na\n~~~\n- b\n$$';
+    const { root } = importFromMarkdown(['# 复习', math, '- [x] 完成'].join('\n'));
+    expect(root.note).toBe(math);
+    expect(root.children).toMatchObject([{ text: '完成', completed: true }]);
+  });
+
+  it.each([
+    ['- 草稿', '- [x] 下一题', true],
+    ['1. 草稿', '2. 下一题', undefined],
+    ['  - 草稿', '  - [x] 下一题', true],
+  ] as const)('stops unfinished math before a sibling of %s', (draft, next, completed) => {
+    const indent = draft.startsWith('  ') ? '  ' : '';
+    const math = '$$\nx\n- y\n$$';
+    const source = [
+      '- 复习', draft, indent + '$$', '', next, '',
+      ...math.split('\n').map(line => indent + '  ' + line), '- 末尾',
+    ].join('\n');
+    const nodes = markdownListToNodes(source);
+    const siblings = indent ? nodes[0].children : nodes.slice(1, -1);
+    expect(siblings).toMatchObject([{ text: '草稿', note: '$$' }, { text: '下一题', note: math }]);
+    expect(siblings[1].completed).toBe(completed);
+    expect(nodes.at(-1)?.text).toBe('末尾');
+  });
+
+  it('retains a leading matrix with or without a following paragraph or task', () => {
+    const matrix = ['$$', '\\begin{bmatrix}', '1 & 2 \\\\', '3 & 4', '\\end{bmatrix}', '$$'].join('\n');
+    for (const tail of ['', '说明', '# 例题', '- [x] 核算']) {
+      const { root } = importFromMarkdown(['', matrix, '', tail].join('\n'));
+      const read = importFromMarkdown(exportToMarkdown(doc(root))).root;
+      for (const node of [root, read]) {
+        const notes = [node, ...node.children].map(child => child.note);
+        expect(notes).toContain(matrix);
+        if (tail === '说明' || tail === '# 例题') {
+          expect(node.children.some(child => child.text === tail.replace(/^# /, ''))).toBe(true);
+        }
+        if (tail === '- [x] 核算') expect(node.children).toMatchObject([{ text: '核算', completed: true }]);
+      }
+    }
+  });
+
+  it('keeps a closed tilde code block after an unmatched math delimiter', () => {
+    const code = ['~~~', '$$', '- [x] 字面示例', 'path\\\\', '~~~'].join('\n');
+    const { root } = importFromMarkdown(['# 草稿', '$$', code, '- [x] 下一题'].join('\n'));
+    expect(root.note).toBe('$$\n' + code);
+    expect(root.children).toMatchObject([{ text: '下一题', completed: true }]);
+  });
+
+  it.each(['$$\na\n~~~\n- b\n$$', '~~~js\nconst n = 1\n~~~', '~~~\n未闭合', '  $$\n- b\n  $$'])(
+    'keeps math spacing local when a later branch contains %s', async (note) => {
+      const math = '$$\na\n~~~\n- b\n$$';
+      const source = exportToMarkdown(doc({ id: 'root', text: '复习', children: [
+        { id: 'a', text: '甲', note: math, children: [] },
+        { id: 'b', text: '乙', note, completed: true, children: [] },
+        { id: 'c', text: '丙', completed: false, children: [] },
+      ] }));
+      const read = (text: string) => importFromFile(makeFile([text], 'outline.md'));
+      const first = await read(source);
+      const second = await read(exportToMarkdown(first));
+      const third = await read(exportToMarkdown(second));
+      const fromNote = buildMindmapFromNoteMarkdown(source, '复习');
+      const [pasted] = await readClipboardOutline({ 'text/plain': source });
+      for (const root of [first.root, second.root, third.root, fromNote?.root, pasted]) {
+        expect(root?.children).toMatchObject([
+          { text: '甲', note: math }, { text: '乙', note, completed: true }, { text: '丙', completed: false },
+        ]);
+      }
+    },
+  );
+
+  it.each(['2026 年习题', '2题', 'B'])('keeps the sibling %s after unfinished math', (title) => {
+    const source = ['- 草稿', '  $$', '- ' + title, '  $$', '  x', '  $$', '- 末尾'].join('\n');
+    expect(markdownListToNodes(source)).toMatchObject([
+      { text: '草稿', note: '$$' }, { text: title, note: '$$\nx\n$$' }, { text: '末尾' },
+    ]);
+  });
+
+  it('retains a plain child before its own indented equation', () => {
+    const source = '- 草稿\n  $$\n  - 资料\n    $$\n    3\n    $$\n- 末尾';
+    expect(markdownListToNodes(source)).toMatchObject([
+      { text: '草稿', note: '$$', children: [{ text: '资料', note: '$$\n3\n$$' }] },
+      { text: '末尾' },
+    ]);
+  });
+
+  it('keeps tasks up to the node limit between math and an unrelated code block', () => {
+    const tasks = Array.from({ length: 9997 }, (_, index) => '- [x] 练习 ' + index);
+    const outline = ['# 复习', '$$', 'x', '~~~', '* y', '$$', ...tasks, '## 示例', '~~~js', '1', '~~~', '## 末尾'];
+    const { root } = importFromMarkdown(outline.join('\n'));
+    expect(root.note).toBe('$$\nx\n~~~\n* y\n$$');
+    expect(root.children.filter(node => node.completed)).toHaveLength(tasks.length);
+    expect(root.children.at(-1)?.text).toBe('末尾');
+    expect(() => importFromMarkdown([...outline, '- 额外节点'].join('\n'))).toThrow(/10000/);
+  });
+
+  it('leaves fenced note code and following outline items intact', () => {
+    const code = '```txt\n  - literal &#10;\n1. [x] example\n```';
+    const text = exportSubtreeToMarkdown({
+      id: 'a', text: '示例', note: code,
+      children: [{ id: 'b', text: '练习', children: [] }],
+    });
+    const [node] = markdownListToNodes(text);
+    expect(node.note?.split('\n').map(line => line.slice(2)).join('\n')).toBe(code);
+    expect(node.children.map(child => child.text)).toEqual(['练习']);
   });
 });
 

@@ -180,9 +180,9 @@ DeepStudent 采用基于 [`@deepseek-ai/cordis`](https://github.com/cordiverse/c
 ```
 DeepStudent
 ├── 运行形态       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
-├── Host 内核      Cordis 4 插件树 (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
+├── Host 内核      Cordis 4 插件树 (host/kernel · host/platform · host/plugins · desktop.json 46 / mobile.json 38)
 ├── UI 内核        20 个官方 UI 插件目录 (src/ui-plugins/official/) · 插槽与注册表 · UiErrorBudget
-├── IPC 契约       contracts/ipc/ 统一治理 (1,104 条命令 · 128 个事件 · 1,031 个类型定义)
+├── IPC 契约       contracts/ipc/ 统一治理 (1,104 条命令 · 128 个事件 · 1,032 个类型定义)
 ├── 数据与原生层   SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── 扩展与集成     59 个内置技能 · MCP · 本地 CLI 协同 · 三层插件体系 (.dspack / .dstuplugin / Cordis) · 15 家模型商 · 9 搜索 · 6 OCR
 ```
@@ -262,9 +262,9 @@ DeepStudent
 │   ├── kernel/                  #   命令路由、IPC 契约校验、事件、协议、profile 存储、插件生命周期与权限账本
 │   ├── platform/                #   平台服务：crypto · diagnostics · errors · files · http · log · native
 │   │                            #   (koffi FFI & f7-native-wasm) · paths · secrets · settings · storage (+ storage-mobile) · vector
-│   ├── plugins/                 #   31 个业务与系统插件目录 (agent-mesh, chat, chat-pipeline, llm, memory, vfs, notes,
-│   │                            #   qbank, anki, review, sync, ilink, plugin-workshop, mobile-compat 等)
-│   ├── profiles/                #   自动生成的 desktop.json (45) / mobile.json (37) 装配清单
+│   ├── plugins/                 #   业务与系统插件目录 (agent-mesh, chat, chat-pipeline, llm, memory, vfs, notes,
+│   │                            #   qbank, anki, review, sync, web, ilink, plugin-workshop, mobile-compat 等)
+│   ├── profiles/                #   自动生成的 desktop.json (46) / mobile.json (38) 装配清单
 │   └── e2e/                     #   真实 Host、安全、流式传输、跨版本升级与工具覆盖测试
 ├── electron/                    # 桌面端外壳
 │   ├── main.ts                  #   窗口管理、自定义协议、Electron Fuses 与 Host 进程监管
@@ -284,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin 与类型化前端服务
 │   ├── features/                #   各业务域界面模块 (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf 等)
 │   └── locales/                 #   国际化词条 (zh-CN / en-US)
-├── contracts/ipc/               # 1,104 条命令 · 128 个事件 · 1,031 个类型定义
+├── contracts/ipc/               # 1,104 条命令 · 128 个事件 · 1,032 个类型定义
 ├── resources/                   # 应用配置、SQL 迁移、插件工坊模板及 legal/ 第三方许可证声明
 └── .github/workflows/           # CI 门禁与多平台发布流水线
 ```
@@ -298,7 +298,7 @@ DeepStudent
 
 | 维度 | `0.11.x`（Tauri 2 / Rust） | `0.20.x`（Node / Electron / Cordis） |
 |---|---|---|
-| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,104 条命令、128 个事件与 1,031 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
+| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 46 个模块，`mobile.json` 装配 38 个模块）；`contracts/ipc/` 治理 1,104 条命令、128 个事件与 1,032 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
 | **插件体系与故障隔离** | 仅支持编译期内置插件，无运行时插件包与 AI 构建闭环 | 三层插件架构：零代码 `.dspack` 学习包、AI 插件工坊（14 个 Agent 工具、`esbuild` 编译与最多 3 轮自动修复、热安装与版本回滚）、完整 Cordis 插件；Manifest v2 细粒度网络权限与安全模式隔离恢复 |
 | **原生性能与无 Rust 构建** | 30+ 个原生 Rust crate 编入二进制，强依赖 Rust 工具链 | 原生绑定收敛于 `host/platform/` 与 `electron/`（`better-sqlite3`、`@lancedb/lancedb`、`@embedpdf/pdfium`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` FFI），文档解析、音频解码、Starlark 与 FSRS 等通过预编译 `f7-native-wasm.wasm`（`wasm32-wasip1`）运行 |
 | **多端同构** | Tauri 桌面端 + Tauri 移动端 | 同一套 `src/` 与 `host/` 覆盖桌面端（Electron 45）、自托管 WebUI & PWA（HTTP/WebSocket 二进制帧 + HTTP 206 流式读取）与移动端（Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS，移动端内核零 Node 运行时依赖） |

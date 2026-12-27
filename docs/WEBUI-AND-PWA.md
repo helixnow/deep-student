@@ -218,22 +218,22 @@ Host 留在 Node 侧（本机或内网服务器），浏览器只缓存应用壳
 5. 同一来源只能有一个 Worker 持有 OPFS 同步访问句柄，所以全离线形态必须让 Host 独占一个专用 Worker。
 
 这条路径与 WebUI 的差别主要在传输层与外壳：`src/` 不变，`installTauriBridge` 的 transport 换成 MessagePort，
-不再需要 `web/server/*`。可移植性实测数据（`host/profiles/mobile.json` 全部 **37/37** 个模块通过，**0** 个运行期 Node 专有依赖）：
+不再需要 `web/server/*`。可移植性实测数据（`host/profiles/mobile.json` 全部 **38/38** 个模块通过，**0** 个运行期 Node 专有依赖）：
 
 ```
 node scripts/portability/scan.mjs --profile host/profiles/mobile.json
-profile host/profiles/mobile.json: 37 module(s), 0 reach Node-specific dependencies at runtime
+profile host/profiles/mobile.json: 38 module(s), 0 reach Node-specific dependencies at runtime
 ```
 
 全量（桌面插件）基线，供对照：
 
 ```
 node scripts/portability/scan.mjs
-portability: 31 plugins, 1889 production files; 1733 (91.74%) without Node-specific imports,
-1718 (90.95%) runtime-portable; effort ≈ 41.64 person-days
+portability: 33 plugins, 2049 production files; 1889 (92.19%) without Node-specific imports,
+1872 (91.36%) runtime-portable; effort ≈ 43.12 person-days
 ```
 
-也就是说，OPFS 存储、Worker 装配以及 `host/profiles/mobile.json` 内的全部 37 个模块已经完成浏览器运行期去 Node 化；
+也就是说，OPFS 存储、Worker 装配以及 `host/profiles/mobile.json` 内的全部 38 个模块已经完成浏览器运行期去 Node 化；
 后续面向纯浏览器的全离线 PWA 只需补齐独立浏览器外壳的 `files` / `net` 适配与构建入口。
 
 ## 5. 公网（WAN）路径上的延迟优化

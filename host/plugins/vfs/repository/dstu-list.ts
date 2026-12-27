@@ -18,6 +18,7 @@ export interface ListKey {
   id: string;
   name: string;
   folderId: string | null;
+  membershipType?: string | null;
   tags?: string;
 }
 
@@ -66,7 +67,8 @@ export function* listKeysWithConn(
     if (type === 'image') where.push("r.type = 'image'");
   }
   const tags = type === 'note' && options.tags?.length ? ', r.tags' : '';
-  const select = `SELECT r.id, ${name} AS name, fi.folder_id AS folderId${tags}
+  const membership = !unassigned && (type === 'file' || type === 'textbook') ? ', fi.item_type AS membershipType' : '';
+  const select = `SELECT r.id, ${name} AS name, fi.folder_id AS folderId${tags}${membership}
     FROM ${table} r LEFT JOIN folder_items fi ON fi.item_id = r.id AND fi.deleted_at IS NULL`;
   const field = sortColumn(type, options.sortBy);
   const order = `${field} ${options.sortOrder === 'asc' ? 'ASC' : 'DESC'}, r.id ASC`;

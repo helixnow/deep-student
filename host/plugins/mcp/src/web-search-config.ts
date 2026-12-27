@@ -4,6 +4,7 @@ import {
   objectOf, urlHost, type CnWhitelistConfig, type ProviderKeys, type ProviderStrategies,
   type ProviderStrategy, type SpecialHandling, type ToolConfig,
 } from './web-search-core.ts';
+import { awaitWebOperation } from '../../web/api.ts';
 
 export function defaultProviderStrategy(): ProviderStrategy {
   return {
@@ -322,7 +323,15 @@ export function toolConfigFromEnv(): ToolConfig {
 export async function loadToolConfig(
   settings: SettingsStore,
   log: (message: string) => void = () => undefined,
+  signal?: AbortSignal,
 ): Promise<ToolConfig> {
+  const readSecret = async (key: string): Promise<string | null> => {
+    try { return await awaitWebOperation(signal, () => settings.getSecret(key)); }
+    catch {
+      signal?.throwIfAborted();
+      return null;
+    }
+  };
   const config = toolConfigFromEnv();
   const secrets = new Map<string, string | null>();
   for (const [key] of ENV_KEYS) {
@@ -330,16 +339,15 @@ export async function loadToolConfig(
       : key === 'google_cse_endpoint' ? 'web_search.google_cse.endpoint'
         : key === 'searxng_endpoint' ? 'web_search.searxng.endpoint'
           : key === 'searxng' ? 'web_search.searxng.api_key' : `web_search.api_key.${key}`;
-    try { secrets.set(settingKey, await settings.getSecret(settingKey)); }
-    catch { secrets.set(settingKey, null); }
+    secrets.set(settingKey, await readSecret(settingKey));
   }
+  signal?.throwIfAborted();
   applyDbOverrides(config, {
     getSetting: key => { try { return settings.get(key); } catch { return null; } },
     getSecret: key => secrets.get(key) ?? null,
   }, log);
   if (!config.keys.deepseek) {
-    try { config.keys.deepseek = (await settings.getSecret('builtin-deepseek.api_key'))?.trim() || null; }
-    catch { /* boundary-allow empty-catch: The standalone Search key remains independently configurable. */ }
+    config.keys.deepseek = (await readSecret('builtin-deepseek.api_key'))?.trim() || null;
   }
   return config;
 }

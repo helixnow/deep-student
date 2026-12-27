@@ -24,6 +24,7 @@ import {
   CircleNotch,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isAndroidMobileShell } from '@/utils/platform';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { DsButton } from '@/components/ui/DsButton';
 import { Slider } from '@/components/ui/shad/Slider';
@@ -731,6 +732,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         src={src}
         data-ds-managed-media="true"
         crossOrigin={crossOrigin}
+        // The Android WebView's default poster adds a second play icon behind our button.
+        poster={isAndroidMobileShell() ? "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E" : undefined}
         playsInline
         preload="metadata"
         data-first-frame-ready={firstFrameVisible ? 'true' : 'false'}

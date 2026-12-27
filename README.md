@@ -180,9 +180,9 @@ DeepStudent runs on a 100% TypeScript dual-kernel plugin architecture powered by
 ```
 DeepStudent
 ├── Surfaces       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
-├── Host Kernel    Cordis 4 plugin tree (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
+├── Host Kernel    Cordis 4 plugin tree (host/kernel · host/platform · host/plugins · desktop.json 46 / mobile.json 38)
 ├── UI Kernel      20 official UI plugin directories (src/ui-plugins/official/) · slots & registries · UiErrorBudget
-├── IPC Contracts  contracts/ipc/ schema governance (1,104 commands · 128 events · 1,031 types)
+├── IPC Contracts  contracts/ipc/ schema governance (1,104 commands · 128 events · 1,032 types)
 ├── Data & Engines SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── Ecosystem      59 built-in skills · MCP · local CLI mesh · 3-tier plugins (.dspack / .dstuplugin / Cordis) · 15 LLM vendors · 9 search · 6 OCR
 ```
@@ -262,9 +262,9 @@ DeepStudent
 │   ├── kernel/                  #   command router, IPC contract validation, events, protocols, profile store, plugin lifecycle & consent ledger
 │   ├── platform/                #   platform providers: crypto · diagnostics · errors · files · http · log · native
 │   │                            #   (koffi FFI & f7-native-wasm) · paths · secrets · settings · storage (+ storage-mobile) · vector
-│   ├── plugins/                 #   31 domain & system plugin directories (agent-mesh, chat, chat-pipeline, llm, memory, vfs, notes,
-│   │                            #   qbank, anki, review, sync, ilink, plugin-workshop, mobile-compat, …)
-│   ├── profiles/                #   generated desktop.json (45) / mobile.json (37) assembly manifests
+│   ├── plugins/                 #   domain & system plugin directories (agent-mesh, chat, chat-pipeline, llm, memory, vfs, notes,
+│   │                            #   qbank, anki, review, sync, web, ilink, plugin-workshop, mobile-compat, …)
+│   ├── profiles/                #   generated desktop.json (46) / mobile.json (38) assembly manifests
 │   └── e2e/                     #   real-host, security, streaming, upgrade & tool coverage suites
 ├── electron/                    # Desktop shell
 │   ├── main.ts                  #   window lifecycle, custom protocols, Electron Fuses & Host supervision
@@ -284,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin & typed frontend services
 │   ├── features/                #   domain UI modules (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf, …)
 │   └── locales/                 #   i18n catalogs (zh-CN / en-US)
-├── contracts/ipc/               # 1,104 commands · 128 events · 1,031 types
+├── contracts/ipc/               # 1,104 commands · 128 events · 1,032 types
 ├── resources/                   # App config, SQL migrations, workshop templates & legal/ third-party notices
 └── .github/workflows/           # CI gates & multi-platform release pipelines
 ```
@@ -298,7 +298,7 @@ Starting in **v0.20.x**, DeepStudent retired the legacy Tauri 2 / Rust backend (
 
 | Dimension | `0.11.x` (Tauri 2 / Rust) | `0.20.x` (Node / Electron / Cordis) |
 |---|---|---|
-| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,104 commands, 128 events, and 1,031 types; compatibility bridge preserving the `src/` React UI |
+| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 46 modules; `mobile.json`: 38 modules); `contracts/ipc/` governing 1,104 commands, 128 events, and 1,032 types; compatibility bridge preserving the `src/` React UI |
 | **Plugin Ecosystem & Isolation** | Static built-in plugins only; no runtime package format or AI build loop | 3-tier extension model: zero-code `.dspack` Study Packs, AI Plugin Workshop (14 agent tools, `esbuild` compilation with up to 3 auto-repair passes, hot reload, and version rollback), and full Cordis plugins; Manifest v2 network permissions and Safe Mode recovery |
 | **Native + WASI-WASM Engines** | 30+ native Rust crates compiled into every binary; Rust toolchain required | Native bindings isolated to `host/platform/` and `electron/` (`better-sqlite3`, `@lancedb/lancedb`, `@embedpdf/pdfium`, `@napi-rs/keyring`, `@node-rs/argon2`, `koffi` FFI), paired with prebuilt `f7-native-wasm.wasm` (`wasm32-wasip1`) for document parsing, audio decoding, Starlark, and FSRS — zero Rust toolchain required |
 | **Multi-Surface Parity** | Tauri desktop + Tauri mobile | Shared `src/` UI and `host/` kernel across Desktop (Electron 45), WebUI & PWA (HTTP/WebSocket binary framing + HTTP 206 streaming), and Mobile (Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS with zero Node runtime dependencies) |

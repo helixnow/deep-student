@@ -71,6 +71,10 @@ function readSetting(settings: SettingsStore, key: string): SettingRead {
   catch { return { ok: false }; }
 }
 
+function available(port: CancellableWebSearchPort, config: ToolConfig, engine: string): boolean {
+  return port.isAvailable?.(engine, config) ?? hasValidKeys(config.keys, engine);
+}
+
 function splitEngines(raw: string): string[] {
   return raw.split(',').map(rustTrim).filter(engine => engine !== '');
 }
@@ -128,10 +132,10 @@ export async function invokeWebSearchTool(
   }
 
   let config: ToolConfig;
-  try { config = await db.port.loadConfig(db.settings); }
+  try { config = await db.port.loadConfig(db.settings, signal); }
   catch (error) { return [false, null, `config error: ${errorText(error)}`, { elapsed_ms: 0 }, null, null]; }
 
-  if (input.engine !== null && !hasValidKeys(config.keys, input.engine)) {
+  if (input.engine !== null && !available(db.port, config, input.engine)) {
     backend.log('info', `LLM 指定引擎 '${input.engine}' 未配置 API key，忽略并使用默认引擎`);
     input = { ...input, engine: null };
   }
@@ -153,8 +157,8 @@ async function routedSearch(
     return port.doSearch(config, { ...input, engine: input.force_engine }, signal);
   }
   if (engines.length > 1 && input.engine === null) {
-    const usable = engines.filter(engine => hasValidKeys(config.keys, engine));
-    const skipped = engines.filter(engine => !hasValidKeys(config.keys, engine));
+    const usable: string[] = [], skipped: string[] = [];
+    for (const engine of engines) (available(port, config, engine) ? usable : skipped).push(engine);
     if (skipped.length > 0) backend.log('info', `跳过未配置 API key 的引擎: ${debugList(skipped)}`);
     if (usable.length > 1) {
       backend.log('info', `启动多引擎聚合搜索，引擎数量: ${usable.length}`);
@@ -231,7 +235,7 @@ async function aggregatedSearch(
     }
   }
   unique.sort((a, b) => (b.score_hint ?? 0) - (a.score_hint ?? 0));
-  const kept = unique.slice(0, config.reranker?.top_k ?? input.top_k);
+  const kept = unique.slice(0, Math.min(input.top_k, config.reranker?.top_k ?? input.top_k));
   kept.forEach((item, index) => {
     item.rank = index + 1;
     item.score_hint = normalizeScore(index + 1, input.top_k);

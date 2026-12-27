@@ -180,6 +180,10 @@
     {
       "id": "dstu.vfs-repos",
       "module": "../plugins/vfs-repos/index.ts"
+    },
+    {
+      "id": "dstu.web",
+      "module": "../plugins/web/index.ts"
     }
   ]
 }

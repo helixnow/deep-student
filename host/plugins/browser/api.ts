@@ -5,13 +5,14 @@ export type {
   BrowserSharedTabState, BrowserPendingHandoffState, BrowserResumeAgentControlResult,
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 
-import type { JsonValue } from '../mcp/api.ts';
+import type { JsonValue } from './src/command-result.ts';
 import type {
   BrowserResumeAgentControlResult, BrowserSessionState,
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { BrowserToolPolicy } from './src/tool-executor.ts';
 import type { IndexWebpageToolPolicy } from './src/index-webpage.ts';
 import type { IpAddress } from '../../platform/net-policy/api.ts';
+import type { WebFetchService, WebSearchService, CancellableWebSearchPort } from '../web/api.ts';
 import type { WebSearchFallback } from '../llm/api.ts';
 
 /** Settings-side gate used by other lanes (Rust `assert_settings_gates_open`). */
@@ -258,6 +259,8 @@ export interface BrowserService {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     browser: BrowserService;
+    webSearch: WebSearchService & CancellableWebSearchPort;
+    webFetch: WebFetchService;
     browserToolPolicy: BrowserToolPolicy;
     webpageToolPolicy: IndexWebpageToolPolicy;
     /** Read by llm (non-strict) for supports_tools=false web search injection. */
