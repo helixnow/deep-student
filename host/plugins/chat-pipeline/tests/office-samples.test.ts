@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { attachGeneratedOfficeSample, type ToolResultInfo } from '../../chat/api.ts';
+import { DEFAULT_MAX_INLINE_BYTES } from '../src/images.ts';
 import { imagePart, type LegacyChatMessage } from '../src/microcompact.ts';
 import { collectOfficeSamples, insertOfficeSamples } from '../src/office-samples.ts';
 
@@ -42,4 +43,14 @@ describe('Office previews in a live model request', () => {
     expect(messages[3]?.multimodal_content).toContainEqual({ type: 'text', text: 'tool_call_id=a' });
     expect(messages[0]?.multimodal_content).toEqual([imagePart('image/png', 'AA==')]);
   });
+});
+
+it('does not append an Office sample when its encoded size would exceed the request budget', () => {
+  const sample = collectOfficeSamples([created('call')], 'call', 'scope')!;
+  const messages: LegacyChatMessage[] = [
+    { role: 'user', content: '', image_base64: ['A'.repeat(DEFAULT_MAX_INLINE_BYTES - 4)] },
+    { role: 'tool', content: '', tool_result: { call_id: 'call', ok: true } },
+  ];
+  expect(insertOfficeSamples(messages, sample, 'scope', 8)).toBeUndefined();
+  expect(messages).toHaveLength(2);
 });

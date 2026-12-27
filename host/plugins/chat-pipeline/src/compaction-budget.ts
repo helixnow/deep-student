@@ -5,6 +5,7 @@
  * adds and float-to-int truncation for thresholds.
  */
 import type { ChatMessage, MessageBlock, TokenUsage } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { estimateVisionTokens, type ApiConfig } from '../../llm/api.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
 
 /** Log surface matching compaction/budget.rs trigger logs. */
@@ -121,12 +122,11 @@ export function estimateJsonTokens(value: unknown, modelId?: string | null): num
   return estimateTokensWithModel(serialize(value), modelId) >>> 0;
 }
 
-/**
- * budget.rs::estimate_message_tokens — includes content/thinking/tool payloads
- * and charges a fixed 8192 tokens per image.
- */
+export type CompactionModel = string | ApiConfig | null;
+
+/** Include content, thinking, tool payloads and the same image projections as request preflight. */
 export function estimateMessageTokens(msg: ChatMessage,
-  blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, modelId?: string | null): number {
+  blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, model?: CompactionModel): number {
   let text = '';
   for (const block of blocksByMsg.get(msg.id) ?? []) {
     if (block.content !== undefined && block.content !== null) text += `${block.content}\n`;
@@ -134,9 +134,19 @@ export function estimateMessageTokens(msg: ChatMessage,
     if (block.toolOutput !== undefined && block.toolOutput !== null) text += `${serialize(block.toolOutput)}\n`;
     if (block.error !== undefined && block.error !== null) text += `${block.error}\n`;
   }
-  const canonical = msg._meta?.canonicalContent;
-  const images = canonical !== undefined && canonical !== null
-    ? canonical.filter(part => part.type === 'image_ref').length
-    : (msg.attachments ?? []).filter(item => item.mimeType.startsWith('image/')).length;
-  return estimateTokensWithModel(text, modelId) + images * 8_192;
+  const config = typeof model === 'object' ? model : null;
+  const textTokens = estimateTokensWithModel(text, typeof model === 'string' ? model : config?.model);
+  const refs = msg._meta?.canonicalContent?.filter(part => part.type === 'image_ref') ?? [];
+  const uploads = msg.attachments?.filter(item => item.mimeType.startsWith('image/')) ?? [];
+  if (!refs.length && !uploads.length) return textTokens;
+
+  // A VFS image can also have an inline preview. Count that slot just once.
+  const previews = new Map(uploads.map(file => [file.id, file.previewUrl]));
+  const images = refs.map(ref => previews.get(ref.image_id) ?? previews.get(ref.resource_id ?? ''));
+  if (!refs.length || msg._meta?.contextSnapshot?.userRefs?.length) {
+    for (const file of uploads) {
+      if (!refs.some(ref => file.id === ref.image_id || file.id === ref.resource_id)) images.push(file.previewUrl);
+    }
+  }
+  return textTokens + estimateVisionTokens(config, images);
 }

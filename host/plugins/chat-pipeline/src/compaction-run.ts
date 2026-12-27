@@ -285,7 +285,7 @@ export class CompactionRunner {
       }
       const turns = splitIntoTurns(messages);
       const recovery = reason === 'overflow' || reason === 'manual';
-      const estimate = (message: ChatMessage) => estimateMessageTokens(message, blocksByMsg, modelForTokens);
+      const estimate = (message: ChatMessage) => estimateMessageTokens(message, blocksByMsg, apiConfig ?? modelForTokens);
       if (!recovery && turns.length < HEAD_USER_TURNS + 2 && messages.length < HEAD_USER_TURNS * 2 + 2) {
         const estimated = messages.reduce((sum, message) => sum + estimate(message), 0);
         const small = usable > 0 && Math.floor(estimated * 100 / usable) <= 70;
@@ -308,13 +308,13 @@ export class CompactionRunner {
         : Math.trunc(usable * TAIL_PRESERVE_RATIO);
       const tailBudget = clamp(tailBudgetRaw, reason === 'manual' ? 1 : MIN_TAIL_TOKENS, MAX_TAIL_TOKENS);
       let tail: TailSelection | null;
-      if (reason === 'manual') tail = selectManualTail(messages, turns, tailBudget, blocksByMsg, modelForTokens);
+      if (reason === 'manual') tail = selectManualTail(messages, turns, tailBudget, blocksByMsg, apiConfig ?? modelForTokens);
       else if (reason === 'overflow') {
         let start = turns.at(-1)?.start ?? messages.length;
         const lastTokens = messages.slice(start).reduce((sum, message) => sum + estimate(message), 0);
         if (start === 0 || lastTokens > tailBudget) start = messages.length;
         tail = { tailStartIdx: start, tailTokens: messages.slice(start).reduce((sum, message) => sum + estimate(message), 0) };
-      } else tail = selectTail(messages, turns, tailBudget, blocksByMsg, modelForTokens);
+      } else tail = selectTail(messages, turns, tailBudget, blocksByMsg, apiConfig ?? modelForTokens);
       if (tail === null) {
         log.info('[compaction] no suitable tail cut; skip');
         return { kind: 'notNeeded', reason: 'noCompactibleRange' };
@@ -364,7 +364,7 @@ export class CompactionRunner {
         log.warn(`[compaction] fixed summary context exhausts request budget: session=${sessionId} request=${requestBudget} fixed=${fixedInput}`);
         return { kind: 'skipped', reason: 'usableTooSmall' };
       }
-      const ranges = splitSummaryRanges(messages, turns, blocksByMsg, middleStart, middleEnd, inputBudget, perMsgCap, modelForTokens);
+      const ranges = splitSummaryRanges(messages, turns, blocksByMsg, middleStart, middleEnd, inputBudget, perMsgCap, apiConfig ?? modelForTokens);
       if (ranges.length === 0) return { kind: 'notNeeded', reason: 'noCompactibleRange' };
       const chunks = ranges.flatMap(([start, end]) => splitTextToTokenBudget(escapeUntrustedPromptData(
         renderMessagesForPrompt(messages, blocksByMsg, start, end, Number.MAX_SAFE_INTEGER, modelForTokens)), inputBudget, modelForTokens));

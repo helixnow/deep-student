@@ -31,6 +31,7 @@ import { PipelineFinalPersistence } from './final-persistence.ts';
 import { evidenceAuthority, filteredSummary, hasProtectedTool, needsToolEvidence } from './tool-evidence.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import type { MicrocompactAnchor } from './microcompact.ts';
+import { webImage } from '../../../platform/native/image/web.ts';
 import type { ContextCompilationPorts } from './context-compiler.ts';
 import { bindContextCompilationPorts } from './context-compiler-owner.ts';
 import { prepareDeepseekDocuments } from './deepseek-documents.ts';
@@ -890,6 +891,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
         throw new Error('dedicated OCR owner operation is not available');
       },
     };
+  compilePorts.imageCodec = (ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+    ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
   compilePorts.prepareDeepseekDocuments = turn => prepareDeepseekDocuments(ctx, turn,
     () => owner.getMessageWithConn(chatDb(), turn.userMessageId));
   const rawPrompt = ctx.get('llmRawPrompt');

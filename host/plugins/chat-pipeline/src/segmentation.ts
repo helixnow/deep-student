@@ -3,7 +3,7 @@
  * preservation scanning and tail selection.
  */
 import type { ChatMessage, MessageBlock } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import { estimateMessageTokens, HEAD_USER_TURNS } from './compaction-budget.ts';
+import { estimateMessageTokens, HEAD_USER_TURNS, type CompactionModel } from './compaction-budget.ts';
 
 /** Log surface matching segmentation.rs sites. */
 export interface SegmentationLog {
@@ -63,7 +63,7 @@ export interface TailSelection {
 }
 
 function sumTokens(messages: readonly ChatMessage[], start: number, end: number,
-  blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, modelId?: string | null): number {
+  blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, modelId?: CompactionModel): number {
   let total = 0;
   for (let index = start; index < end; index++) {
     total += estimateMessageTokens(messages[index]!, blocksByMsg, modelId);
@@ -78,7 +78,7 @@ function sumTokens(messages: readonly ChatMessage[], start: number, end: number,
  */
 export function selectManualTail(messages: readonly ChatMessage[], turns: readonly TurnRange[],
   budgetTokens: number, blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>,
-  modelId?: string | null): TailSelection | null {
+  modelId?: CompactionModel): TailSelection | null {
   const last = turns[turns.length - 1];
   if (last === undefined) return null;
   let start = last.start;
@@ -95,7 +95,7 @@ export function selectManualTail(messages: readonly ChatMessage[], turns: readon
 
 export function selectTail(messages: readonly ChatMessage[], turns: readonly TurnRange[],
   budgetTokens: number, blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>,
-  modelId?: string | null): TailSelection | null {
+  modelId?: CompactionModel): TailSelection | null {
   if (turns.length === 0) return null;
 
   // Signature fidelity may let a single turn exceed the budget, but never the
@@ -168,7 +168,7 @@ export function selectTail(messages: readonly ChatMessage[], turns: readonly Tur
 
 export function splitSummaryRanges(messages: readonly ChatMessage[], turns: readonly TurnRange[],
   blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, start: number, end: number,
-  chunkBudget: number, perMsgTokenCap: number, modelId?: string | null): Array<[number, number]> {
+  chunkBudget: number, perMsgTokenCap: number, modelId?: CompactionModel): Array<[number, number]> {
   // Turns straddling [start, end) are clipped by intersection: intra-turn tail
   // cuts hide the turn head, which still needs summary coverage.
   const relevant: Array<[number, number]> = [];

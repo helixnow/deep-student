@@ -4,7 +4,7 @@ import { fromBase64 } from '../../../platform/crypto/encoding.ts';
 import { createPipelineHost } from './chat-host.ts';
 import { parseCanonicalContent, type ResolvedCanonicalImage } from '../src/images.ts';
 import {
-  buildRetrievalPageImageMessage, canonicalImageBlobHashes,
+  budgetRoundImages, buildRetrievalPageImageMessage, canonicalImageBlobHashes,
   collectRetrievalPageImageCandidates, countRequestImages,
   insertRetrievalPageImageMessage, isRetrievalPageImageMessage,
   MAX_RETRIEVAL_PAGE_IMAGES_PER_TURN, RETRIEVAL_PAGE_IMAGES_TAG,
@@ -47,6 +47,57 @@ function toolMessage(callId: string): LegacyChatMessage {
 }
 
 describe('chat_v2/pipeline/context_compiler/retrieval_images.rs::tests', () => {
+  it('withholds late images that exceed the shared budget and corrects only this delivery receipt', () => {
+    const candidate = collectRetrievalPageImageCandidates([
+      retrievalResult('builtin-unified_search', 'round', [page('[资料]', 'blob', 2)]),
+    ])[0]!;
+    const extra = buildRetrievalPageImageMessage([[candidate, payload()]])!;
+    const user = { role: 'user', content: 'read', image_base64: ['YWJjZA=='] };
+    const messages = [user, extra];
+    expect(budgetRoundImages(messages, 16)).toBe(messages);
+    const result = budgetRoundImages(messages, 15);
+    expect(countRequestImages(result)).toBe(1);
+    expect(result[0]).toBe(user);
+    expect(result[1]?.content).toContain('[skipped_budget]');
+    expect(result[1]?.metadata).toMatchObject({ deliveries: [{ status: 'skipped_budget' }] });
+    expect(JSON.stringify(result[1])).not.toContain('[attached]');
+    expect(extra.content).toContain('[attached]');
+    expect(countRequestImages(messages)).toBe(2);
+  });
+
+  it('updates repeated hits and inline tool receipts only when the last copy leaves the request', () => {
+    const candidate = collectRetrievalPageImageCandidates([
+      retrievalResult('builtin-unified_search', 'first', [page('[资料]', 'blob', 2)]),
+    ])[0]!;
+    const first = buildRetrievalPageImageMessage([[candidate, payload()]])!;
+    const later = buildRetrievalPageImageMessage([], [
+      { candidate: { ...candidate, toolCallId: 'later' }, status: 'attached' },
+      { candidate: { ...candidate, toolCallId: 'later', blobHash: 'other' }, status: 'read_failed' },
+    ])!;
+    const user = { role: 'user', content: 'read', image_base64: ['YWJjZA=='] };
+    const tool = toolMessage('later');
+    const messages = [user, first, tool];
+    expect(insertRetrievalPageImageMessage(messages, 'later', later)).toBe(true);
+    const original = JSON.stringify(messages);
+    const result = budgetRoundImages([...messages, later], 15);
+    expect(countRequestImages(result)).toBe(1);
+    for (const entry of result.slice(1)) {
+      expect(entry.content).toContain('[skipped_budget]');
+      expect(entry.content).not.toContain('[attached]');
+    }
+    expect(result[2]?.tool_result?.data_json).toMatchObject({
+      imageDelivery: [expect.stringContaining('[skipped_budget]'), expect.stringContaining('[read_failed]')],
+    });
+    expect(result[3]?.metadata).toMatchObject({ deliveries: [{ status: 'skipped_budget' }, { status: 'read_failed' }] });
+    expect(result[3]?.multimodal_content).toBeNull();
+    const retained = budgetRoundImages([...messages, first, later], 16);
+    expect(countRequestImages(retained)).toBe(2);
+    expect(retained[2]?.content).toContain('[attached]');
+    expect(retained[4]).toBe(later);
+    expect(JSON.stringify(messages)).toBe(original);
+    expect(later.content).toContain('[attached]');
+  });
+
   it('collects_only_knowledge_hits_with_page_images_in_rank_order', () => {
     const results = [
       retrievalResult('builtin-unified_search', 'call_1', [

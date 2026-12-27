@@ -8,7 +8,7 @@ import { buildInjectedContextBlocks, buildUserQueryBlock, combineUserContent } f
 import { imagePart, textPart, type LegacyChatMessage } from './microcompact.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { applyExistingDerivedArtifacts, appendObservation, canonicalContentFromMessageMetadata,
-  collectRuntimeImages, imageSlotKey, overrideMessageImagesWithCanonical, retainSelectedImagesForMultimodal,
+  collectRuntimeImages, imageSlotKey, overrideMessageImagesWithCanonical, projectRequestImages, retainSelectedImagesForMultimodal,
   selectImagesWithBudget, stripAllImages, type ResolvedCanonicalImage, type ReusedArtifactCoverage,
   type RuntimeImage } from './images.ts';
 import { AUXILIARY_MM_STAGE_TIMEOUT_MS, OCR_STAGE_TIMEOUT_MS, VISUAL_PREPROCESS_TURN_BUDGET_MS,
@@ -18,6 +18,7 @@ import { AUXILIARY_MM_STAGE_TIMEOUT_MS, OCR_STAGE_TIMEOUT_MS, VISUAL_PREPROCESS_
  * The auxiliary method is L02's raw-image prompt operation, not unified stream/singleShot substitution.
  */
 export interface ContextCompilationPorts {
+  imageCodec?: import('../../../platform/native/image/api.ts').NativeImage;
   prepareDeepseekDocuments?(ctx: PipelineContext): Promise<void>;
   resolveCanonicalImages(parts: readonly CanonicalContentPart[]): Promise<(ResolvedCanonicalImage | null)[]>;
   observeImages(configId: string, prompt: string, images: ImagePayload[], cancellation: AbortSignal): Promise<string>;
@@ -133,7 +134,7 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
   const snapshot = structuredClone(ctx.executionSnapshot);
   if (snapshot === null) throw new ChatV2Error('Other', 'model execution snapshot was not frozen');
   await ports.prepareDeepseekDocuments?.(ctx);
-  const messages = structuredClone(ctx.chatHistory);
+  let messages = structuredClone(ctx.chatHistory);
   const continuing = ctx.options.isContinue === true;
   const currentIndex = continuing ? ctx.continuedUserIndex : messages.length;
   if (continuing) {
@@ -151,17 +152,21 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
   }
   const resolvedBlobs = new Map<string, string>();
   for (const [index, message] of messages.entries()) {
+    delete message.attachedImageBlobs;
     const canonical = !continuing && index === currentIndex ? ctx.canonicalContent : canonicalContentFromMessageMetadata(message);
     if (canonical === null) continue;
     const payloads = await ports.resolveCanonicalImages(canonical);
     const refs = canonical.filter(part => part.type === 'image_ref');
-    payloads.forEach((payload, imageIndex) => {
-      const hash = refs[imageIndex]?.blob_hash;
-      if (hash && payload?.base64) resolvedBlobs.set(payload.base64, hash);
+    overrideMessageImagesWithCanonical(message, payloads, (original, retained) => {
+      const hash = refs[original]?.blob_hash;
+      if (hash) resolvedBlobs.set(imageSlotKey(index, retained), hash);
     });
-    overrideMessageImagesWithCanonical(message, payloads);
   }
-  const currentCanonical = continuing ? canonicalContentFromMessageMetadata(messages[currentIndex]!) ?? [] : ctx.canonicalContent;
+  if (ctx.imageProjection) {
+    ctx.imageProjection.codec = ports.imageCodec;
+    messages = await projectRequestImages(messages, ctx.imageProjection, ctx.cancellationToken());
+  }
+  const currentCanonical = canonicalContentFromMessageMetadata(messages[currentIndex]!) ?? [];
   const allImages = collectRuntimeImages(messages, currentIndex, currentCanonical);
   const reused = snapshot.resolvedModelIsMultimodal
     ? { coveredImages: new Set<string>(), usedOcr: false, usedVisualObservation: false }
@@ -171,8 +176,11 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
   ctx.attachedCanonicalBlobHashes.clear();
   if (snapshot.resolvedModelIsMultimodal) {
     for (const image of images) {
-      const hash = resolvedBlobs.get(image.base64);
-      if (hash && selected.has(imageSlotKey(image.messageIndex, image.imageIndex))) ctx.attachedCanonicalBlobHashes.add(hash);
+      const key = imageSlotKey(image.messageIndex, image.imageIndex);
+      const hash = resolvedBlobs.get(key);
+      if (!hash || !selected.has(key)) continue;
+      ctx.attachedCanonicalBlobHashes.add(hash);
+      (messages[image.messageIndex]!.attachedImageBlobs ??= []).push(hash);
     }
   }
   let route: GenerationRoute;

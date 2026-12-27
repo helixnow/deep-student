@@ -4,6 +4,7 @@ import {
   DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT, effectiveUsableTokens, estimateJsonTokens,
   estimateMessageTokens, shouldCompact, shouldCompactAfterTool, TRIGGER_RATIO, usableTokens,
 } from '../src/compaction-budget.ts';
+import { estimateVisionTokens, type ApiConfig } from '../../llm/api.ts';
 import type { CompactionTriggerState } from '../src/compaction-budget.ts';
 
 function makeConfig(contextWindow: number | null, maxOutputTokens: number) {
@@ -103,7 +104,7 @@ describe('compaction/budget.rs::tests', () => {
     expect(shouldCompactAfterTool(state, makeConfig(0, 8_192), 1_000_000)).toBe(false);
   });
 
-  it('image_attachments_are_charged_8192_tokens_each', () => {
+  it('reserves the conservative image cost when no projection is known', () => {
     const msg: ChatMessage = {
       ...makeMsg('m1'),
       attachments: [
@@ -125,6 +126,34 @@ describe('compaction/budget.rs::tests', () => {
     };
     // canonicalContent wins over attachments when present.
     expect(estimateMessageTokens(canonical, new Map())).toBe(8_192);
+  });
+
+  it('prices previews exactly as request preflight, including provider scope and missing geometry', () => {
+    const config = { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash', providerType: 'deepseek',
+      modelAdapter: 'deepseek', isMultimodal: true } as ApiConfig;
+    const imageDataUrl = (width: number, height: number) => {
+      const header = Buffer.alloc(24);
+      header.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+      header.write('IHDR', 12);
+      header.writeUInt32BE(width, 16);
+      header.writeUInt32BE(height, 20);
+      return 'data:image/png;base64,' + header.toString('base64');
+    };
+    for (const [url, expected] of [[imageDataUrl(544, 544), 184], [imageDataUrl(4096, 1024), null],
+      [imageDataUrl(5, 800), 296], [imageDataUrl(1, 6000), 296], [imageDataUrl(73, 4096), 296],
+      ['data:image/png;base64,AA==', 1024]] as const) {
+      const file = { id: 'asset', name: 'photo', type: 'image', mimeType: 'image/png', status: 'ready', size: 0, previewUrl: url };
+      const msg = { ...makeMsg('photo'), attachments: [file] };
+      const tokens = estimateMessageTokens(msg, new Map(), config);
+      expect(tokens).toBe(estimateVisionTokens(config, [url]));
+      expect(tokens).toBeLessThanOrEqual(1024);
+      if (expected !== null) expect(tokens).toBe(expected);
+      expect(estimateMessageTokens(msg, new Map(), { ...config, baseUrl: 'https://proxy.invalid' })).toBe(8192);
+      const ref = { type: 'image_ref' as const, image_id: file.id, mime_type: file.mimeType, pinned: false, retrieval_hit: false };
+      const canonical = { ...msg, _meta: { canonicalContent: [ref] } };
+      expect(estimateMessageTokens(canonical, new Map(), config)).toBe(tokens);
+      expect(estimateMessageTokens({ ...canonical, attachments: [] }, new Map(), config)).toBe(1024);
+    }
   });
 
   it('estimate_json_tokens_serializes_like_serde_json', () => {
