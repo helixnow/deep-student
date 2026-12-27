@@ -1,5 +1,5 @@
 /**
- * 流式 ZIP 读取核心：只把 EOCD 与中央目录读入内存，条目数据按需从 `ZipByteSource` 流式读取、解压并校验。
+ * 流式 ZIP 读取核心：分段扫描中央目录，条目数据按需从 `ZipByteSource` 流式读取、解压并校验。
  *
  * 解析语义对齐 `zip 0.6.6` `ZipArchive<File>`：从文件尾向前找 EOCD；EOCD 前 20 字节若是 ZIP64
  * 定位器则改用 ZIP64 EOCD；按 EOCD 实际位置推算前置数据偏移；条目元数据只信中央目录，本地头只用来
@@ -16,6 +16,8 @@ import {
 import { observeStream, readAllBytes, readExactly, sourceRangeStream, throughTransform, webZipCodec, type ZipByteSource, type ZipCodec } from './io.ts';
 
 const READ_CHUNK = 1 << 20;
+// Name, extra fields and comment each have a 16-bit length.
+const MAX_DIRECTORY_RECORD = CENTRAL_DIRECTORY_HEADER_SIZE + 3 * 0xffff;
 const DEFAULT_MAX_CENTRAL_DIRECTORY_BYTES = 256 * 1024 * 1024;
 
 export interface ZipEntry {
@@ -79,6 +81,23 @@ interface DirectoryLocation {
   readonly count: number;
 }
 
+/** A prepended file shifts the ZIP64 record beyond its nominal position. Keep
+ * enough overlap to inspect a complete record across two read windows. */
+async function locateZip64End(source: ZipByteSource, nominal: number, locator: number) {
+  const last = locator - ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE;
+  const stride = READ_CHUNK - ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE + 1;
+  for (let start = nominal; start <= last; start += stride) {
+    const bytes = await readExactly(source, start, Math.min(READ_CHUNK, locator - start));
+    const window = view(bytes);
+    for (let i = 0; i + ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE <= bytes.length; i += 1) {
+      if (window.getUint32(i, true) === ZIP64_END_OF_CENTRAL_DIRECTORY_SIGNATURE) {
+        return { archiveOffset: start + i - nominal, record: view(bytes.subarray(i)) };
+      }
+    }
+  }
+  throw new ZipFormatError('InvalidArchive', 'Could not find ZIP64 central directory end');
+}
+
 async function locateCentralDirectory(source: ZipByteSource): Promise<DirectoryLocation> {
   const fileSize = source.size;
   if (fileSize < END_OF_CENTRAL_DIRECTORY_SIZE) throw new ZipFormatError('InvalidArchive', 'Invalid zip header');
@@ -105,27 +124,16 @@ async function locateCentralDirectory(source: ZipByteSource): Promise<DirectoryL
   const locatorAt = eocd - ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR_SIZE;
   if (locatorAt >= 0 && tail.getUint32(locatorAt, true) === ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR_SIGNATURE) {
     const nominal = readSafeU64(tail, locatorAt + 8);
-    const searchUpperBound = cdeStart - 60;
-    if (searchUpperBound < 0) throw new ZipFormatError('InvalidArchive', 'File cannot contain ZIP64 central directory end');
-    if (nominal > searchUpperBound) throw new ZipFormatError('InvalidArchive', 'Could not find ZIP64 central directory end');
-    // `Zip64CentralDirectoryEnd::find_and_parse` 从名义偏移向后逐字节找签名，以兼容前置数据。
-    const windowLength = searchUpperBound - nominal + ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE;
-    const window = view(await readExactly(source, nominal, Math.min(windowLength, fileSize - nominal)));
-    let found = -1;
-    for (let index = 0; index + ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE <= window.byteLength && nominal + index <= searchUpperBound; index += 1) {
-      if (window.getUint32(index, true) === ZIP64_END_OF_CENTRAL_DIRECTORY_SIGNATURE) { found = index; break; }
-    }
-    if (found < 0) throw new ZipFormatError('InvalidArchive', 'Could not find ZIP64 central directory end');
-    const zip64DiskNumber = window.getUint32(found + 16, true);
-    const zip64DiskWithDirectory = window.getUint32(found + 20, true);
+    const { archiveOffset, record } = await locateZip64End(source, nominal, tailStart + locatorAt);
+    const zip64DiskNumber = record.getUint32(16, true);
+    const zip64DiskWithDirectory = record.getUint32(20, true);
     if (zip64DiskNumber !== zip64DiskWithDirectory) {
       // boundary-allow todo-marker: zip 0.6.6 ZipError::UnsupportedArchive text verbatim.
       throw new ZipFormatError('UnsupportedArchive', 'Support for multi-disk files is not implemented');
     }
-    const archiveOffset = found;
-    const count = readSafeU64(window, found + 32);
-    const directorySize = readSafeU64(window, found + 40);
-    const directoryStart = readSafeU64(window, found + 48) + archiveOffset;
+    const count = readSafeU64(record, 32);
+    const directorySize = readSafeU64(record, 40);
+    const directoryStart = readSafeU64(record, 48) + archiveOffset;
     return { archiveOffset, directoryStart, directorySize, count };
   }
 
@@ -134,11 +142,22 @@ async function locateCentralDirectory(source: ZipByteSource): Promise<DirectoryL
   return { archiveOffset, directoryStart: offset32 + archiveOffset, directorySize: size32, count: count32 };
 }
 
-function parseCentralDirectory(bytes: Uint8Array, count: number, archiveOffset: number): ZipEntry[] {
-  const buffer = view(bytes);
+async function parseCentralDirectory(source: ZipByteSource, location: DirectoryLocation): Promise<ZipEntry[]> {
+  const { directoryStart, directorySize, count, archiveOffset } = location;
+  const end = directoryStart + directorySize;
+  let start = directoryStart;
+  let bytes: Uint8Array = new Uint8Array(0);
+  let buffer = view(bytes);
   const entries: ZipEntry[] = [];
   let position = 0;
   for (let index = 0; index < count; index += 1) {
+    // Refill at a record boundary so names and ZIP64 fields stay contiguous.
+    if (position + MAX_DIRECTORY_RECORD > bytes.length && start + bytes.length < end) {
+      start += position;
+      bytes = await readExactly(source, start, Math.min(READ_CHUNK, end - start));
+      buffer = view(bytes);
+      position = 0;
+    }
     if (position + CENTRAL_DIRECTORY_HEADER_SIZE > buffer.byteLength
       || buffer.getUint32(position, true) !== CENTRAL_DIRECTORY_HEADER_SIGNATURE) {
       throw new ZipFormatError('InvalidArchive', 'Invalid Central Directory header');
@@ -238,10 +257,8 @@ export class ZipReader {
     if (location.directoryStart + location.directorySize > source.size) {
       throw new ZipFormatError('InvalidArchive', 'Invalid central directory size or offset');
     }
-    const directory = location.directorySize === 0
-      ? new Uint8Array(0)
-      : await readExactly(source, location.directoryStart, location.directorySize);
-    return new ZipReader(source, options.codec ?? webZipCodec, parseCentralDirectory(directory, location.count, location.archiveOffset));
+    const entries = await parseCentralDirectory(source, location);
+    return new ZipReader(source, options.codec ?? webZipCodec, entries);
   }
 
   /** `ZipArchive::file_names().any(..)`。 */

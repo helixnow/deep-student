@@ -251,7 +251,9 @@ export interface ZipArchiveEntry {
 export type ZipSource = Uint8Array | LocalFileSnapshot;
 
 function range(source: ZipSource, start: number, end: number): Uint8Array {
-  return source instanceof Uint8Array ? source.subarray(start, end) : source.read(start, end);
+  const bytes = source instanceof Uint8Array ? source.subarray(start, end) : source.read(start, end);
+  if (bytes.length !== end - start) throw new ZipError('archive', 'invalid Zip archive: truncated range');
+  return bytes;
 }
 
 /**
@@ -269,8 +271,8 @@ export class ZipArchiveReader {
     this.lastIndexByName = lastIndexByName;
   }
 
-  /** 解析中央目录；失败抛 {@link ZipError}（kind = `archive`）。 */
-  static open(source: ZipSource): ZipArchiveReader {
+  /** 解析中央目录，在读取目录前按调用方的条目数上限拒绝超大归档。 */
+  static open(source: ZipSource, maxEntries = 0xffff): ZipArchiveReader {
     const size = source instanceof Uint8Array ? source.length : source.size;
     // ZIP 尾记录为 22 字节，注释最长 65535 字节。
     const tailStart = Math.max(0, size - 65_557);
@@ -280,23 +282,29 @@ export class ZipArchiveReader {
       throw new ZipError('archive', 'invalid Zip archive: Could not find central directory end');
     }
     const entryCount = readU16LE(tail, eocd + 10);
+    if (entryCount > maxEntries) throw new ZipError('limit', `archive contains more than ${maxEntries} entries`);
     const centralSize = readU32LE(tail, eocd + 12);
     const centralOffset = readU32LE(tail, eocd + 16);
     const centralEnd = centralOffset + centralSize;
     if (centralEnd > tailStart + eocd) {
       throw new ZipError('archive', 'invalid Zip archive: central directory is out of bounds');
     }
-    const data = centralOffset >= tailStart
-      ? tail.subarray(centralOffset - tailStart, centralEnd - tailStart)
-      : range(source, centralOffset, centralEnd);
-
     const entries: ZipArchiveEntry[] = [];
     const lastIndexByName = new Map<string, number>();
-    let cursor = 0;
+    // Only the 46-byte header and the name are needed. Skip extra fields and
+    // comments by offset instead of loading a whole directory from the snapshot.
+    let windowStart = tailStart;
+    let data = tail;
+    let position = centralOffset;
     for (let index = 0; index < entryCount; index += 1) {
-      if (cursor + 46 > data.length) {
+      if (position + 46 > centralEnd) {
         throw new ZipError('archive', 'invalid Zip archive: truncated central directory');
       }
+      if (position < windowStart || position + 46 > windowStart + data.length) {
+        windowStart = position;
+        data = range(source, position, Math.min(centralEnd, position + 46 + 0xffff));
+      }
+      const cursor = position - windowStart;
       if (readU32LE(data, cursor) !== CENTRAL_HEADER_SIGNATURE) {
         throw new ZipError('archive', 'invalid Zip archive: Invalid central directory header signature');
       }
@@ -309,16 +317,19 @@ export class ZipArchiveReader {
       const extraLength = readU16LE(data, cursor + 30);
       const commentLength = readU16LE(data, cursor + 32);
       const localHeaderOffset = readU32LE(data, cursor + 42);
-      if (cursor + 46 + nameLength > data.length) {
-        throw new ZipError('archive', 'invalid Zip archive: truncated entry name');
+      const nameStart = position + 46;
+      position = nameStart + nameLength + extraLength + commentLength;
+      if (position > centralEnd) {
+        throw new ZipError('archive', 'invalid Zip archive: truncated directory entry');
       }
-      const nameBytes = data.subarray(cursor + 46, cursor + 46 + nameLength);
+      const nameBytes = cursor + 46 + nameLength <= data.length
+        ? data.subarray(cursor + 46, cursor + 46 + nameLength)
+        : range(source, nameStart, nameStart + nameLength);
       const name = decodeEntryName(nameBytes, flags);
       entries.push({ index, name, method, declaredSize, compressedSize, crc, localHeaderOffset, flags,
         versionMadeBy: readU16LE(data, cursor + 4), externalAttributes: readU32LE(data, cursor + 38) });
       // `zip` crate 的 `name_to_index` 后写覆盖先写，因此 `by_name` 取最后一个。
       lastIndexByName.set(name, index);
-      cursor += 46 + nameLength + extraLength + commentLength;
     }
     return new ZipArchiveReader(source, entries, lastIndexByName);
   }
@@ -346,8 +357,11 @@ export class ZipArchiveReader {
   }
 
   /** Validate the local header and data range without inflating the payload. */
-  inspectEntry(index: number): { entry: ZipArchiveEntry; payload: Uint8Array } {
+  inspectEntry(index: number, limit?: number): { entry: ZipArchiveEntry; payload: Uint8Array } {
     const entry = this.entry(index);
+    if (limit !== undefined && entry.declaredSize > limit) {
+      throw new ZipError('limit', `entry exceeds the ${limit} byte limit`);
+    }
     const size = this.data instanceof Uint8Array ? this.data.length : this.data.size;
     if (entry.localHeaderOffset + 30 > size) {
       throw new ZipError('open', 'invalid Zip archive: truncated local file header');
@@ -363,35 +377,36 @@ export class ZipArchiveReader {
     if (dataEnd > size) {
       throw new ZipError('decompress', 'invalid Zip archive: entry data is out of bounds');
     }
-    const payload = range(this.data, dataStart, dataEnd);
-
     if (entry.method !== METHOD_STORE && entry.method !== METHOD_DEFLATE) {
       throw new ZipError('decompress', `unsupported Zip compression method ${entry.method}`);
     }
-
-    return { entry, payload };
+    if (entry.method === METHOD_STORE && entry.compressedSize !== entry.declaredSize) {
+      throw new ZipError('decompress', 'invalid Zip archive: stored entry size mismatch');
+    }
+    return { entry, payload: range(this.data, dataStart, dataEnd) };
   }
 
-  /**
-   * 读取一个条目并解压。
-   *
-   * - 传入 `limit` 时最多接受 `limit` 字节（`read_zip_entry_bounded` 的 `limit+1` 语义），
-   *   超出抛 kind = `limit`；
-   * - 不传 `limit` 时以中央目录声明大小为上界（`zip` crate 会校验解压尺寸），
-   *   超出或 CRC 不符抛 kind = `decompress`。
-   */
+  /** 读取一个条目并解压。 */
   readEntry(index: number, limit?: number, inflate?: (bytes: Uint8Array, maxBytes: number) => Uint8Array): Uint8Array {
-    const { entry, payload } = this.inspectEntry(index);
-    const maxOutputLength = (limit ?? entry.declaredSize) + 1;
-    let bytes: Uint8Array;
-    if (entry.method === METHOD_STORE) {
-      bytes = this.data instanceof Uint8Array ? payload.slice() : payload;
-    } else {
+    const bytes = this.readEntryView(index, limit, inflate);
+    // Use the typed-array copy even for subclasses whose own slice returns a view.
+    return this.data instanceof Uint8Array && this.entry(index).method === METHOD_STORE
+      ? Uint8Array.prototype.slice.call(bytes)
+      : bytes;
+  }
+
+  /** For read-only consumers during import. Stored data can share the archive's
+   * backing memory and must not be mutated or retained after the import. */
+  readEntryView(index: number, limit?: number, inflate?: (bytes: Uint8Array, maxBytes: number) => Uint8Array): Uint8Array {
+    const { entry, payload } = this.inspectEntry(index, limit);
+    let bytes = payload;
+    if (entry.method === METHOD_DEFLATE) {
+      const maxOutputLength = entry.declaredSize + 1;
       try {
         bytes = inflate ? inflate(payload, maxOutputLength) : ankiLocalRuntime().inflateRaw(payload, maxOutputLength);
       } catch (error) {
         if (errorCode(error) === 'ERR_BUFFER_TOO_LARGE') {
-          throw new ZipError(limit === undefined ? 'decompress' : 'limit', 'invalid Zip archive: uncompressed size exceeds the declared size');
+          throw new ZipError(limit === entry.declaredSize ? 'limit' : 'decompress', 'invalid Zip archive: uncompressed size exceeds the declared size');
         }
         throw new ZipError('decompress', errorText(error));
       }
@@ -400,8 +415,8 @@ export class ZipArchiveReader {
     if (limit !== undefined && bytes.length > limit) {
       throw new ZipError('limit', `entry exceeds the ${limit} byte limit`);
     }
-    if (limit === undefined && bytes.length > entry.declaredSize) {
-      throw new ZipError('decompress', 'invalid Zip archive: uncompressed size exceeds the declared size');
+    if (bytes.length !== entry.declaredSize) {
+      throw new ZipError('decompress', 'invalid Zip archive: entry size mismatch');
     }
     if (crc32(bytes) !== entry.crc) {
       throw new ZipError('decompress', 'invalid Zip archive: Invalid checksum');
@@ -425,37 +440,10 @@ function decodeEntryName(bytes: Uint8Array, flags: number): string {
 
 /** 读取 zip 全部条目（APKG 测试与诊断用）。 */
 export function readZip(data: Uint8Array): Map<string, Uint8Array> {
-  const eocdOffset = findEocd(data);
-  if (eocdOffset < 0) throw new Error('不是有效的 zip 文件');
-  const entryCount = readU16LE(data, eocdOffset + 10);
-  const centralOffset = readU32LE(data, eocdOffset + 16);
-
+  const archive = ZipArchiveReader.open(data);
   const entries = new Map<string, Uint8Array>();
-  let cursor = centralOffset;
-  for (let index = 0; index < entryCount; index += 1) {
-    if (readU32LE(data, cursor) !== CENTRAL_HEADER_SIGNATURE) {
-      throw new Error('zip 中央目录损坏');
-    }
-    const method = readU16LE(data, cursor + 10);
-    const compressedSize = readU32LE(data, cursor + 20);
-    const nameLength = readU16LE(data, cursor + 28);
-    const extraLength = readU16LE(data, cursor + 30);
-    const commentLength = readU16LE(data, cursor + 32);
-    const localOffset = readU32LE(data, cursor + 42);
-    const name = decodeUtf8Lossy(data.subarray(cursor + 46, cursor + 46 + nameLength));
-
-    if (readU32LE(data, localOffset) !== LOCAL_HEADER_SIGNATURE) {
-      throw new Error('zip 本地文件头损坏');
-    }
-    const localNameLength = readU16LE(data, localOffset + 26);
-    const localExtraLength = readU16LE(data, localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
-    const payload = data.subarray(dataStart, dataStart + compressedSize);
-    entries.set(name, method === METHOD_DEFLATE
-      ? ankiLocalRuntime().inflateRaw(payload)
-      : payload.slice());
-
-    cursor += 46 + nameLength + extraLength + commentLength;
+  for (let index = 0; index < archive.length; index += 1) {
+    entries.set(archive.entry(index).name, archive.readEntry(index));
   }
   return entries;
 }

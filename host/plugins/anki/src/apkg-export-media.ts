@@ -72,6 +72,7 @@ export function collectMediaEntries(
         }
         if (stat.kind !== 'file') throw new Error('不是常规文件');
         data = ankiLocalRuntime().readBytes(imagePath);
+        if (data.length !== stat.size) throw new Error('读取期间媒体文件大小发生变化');
         if (asset) fileName = `ds-${sha256HexSync(data)}${asset.extension}`;
       }
     } catch (error) {

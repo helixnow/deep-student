@@ -143,6 +143,56 @@ describe('ZipWriter (memory sink, web codec)', () => {
     expect(await reader.readEntry(reader.find('i.bin')!)).toEqual(data);
   });
 
+  it('writes large stored payloads in bounded views and patches the flushed header', async () => {
+    const data = pattern(2 * 1024 * 1024 + 17, 7);
+    const sink = new MemoryZipSink();
+    let bytesFromInput = 0;
+    const writer = new ZipWriter({
+      async write(chunk, position) {
+        expect(chunk.byteLength).toBeLessThanOrEqual(1024 * 1024);
+        if (chunk.buffer === data.buffer) bytesFromInput += chunk.length;
+        await sink.write(chunk, position);
+      },
+    });
+    await writer.addBytes('intro', 'hello', { compression: 'stored' });
+    await writer.addBytes('large', data, { compression: 'stored' });
+    const total = await writer.finish();
+    expect(bytesFromInput).toBe(data.length);
+    const archive = sink.bytes();
+    expect(archive.length).toBe(total);
+    const header = new DataView(archive.buffer, 30 + 'intro'.length + 'hello'.length);
+    expect(header.getUint32(14, true)).toBe(crc32Update(data));
+    expect(header.getUint32(18, true)).toBe(data.length);
+    const reader = await ZipReader.open(memoryZipSource(archive));
+    expect(Buffer.compare(await reader.readEntry(reader.find('large')!), data)).toBe(0);
+  });
+
+  it('writes and reads a large central directory incrementally', async () => {
+    const sink = new MemoryZipSink();
+    let largest = 0;
+    const writer = new ZipWriter({
+      async write(chunk, position) {
+        largest = Math.max(largest, chunk.length);
+        await sink.write(chunk, position);
+      },
+    });
+    for (let i = 0; i < 48; i += 1) await writer.addDirectory(`${i}-${'a'.repeat(50_000)}`);
+    await writer.finish();
+    expect(largest).toBeLessThan(1024 * 1024 + 65_536);
+    const bytes = sink.bytes();
+    const source = {
+      size: bytes.length,
+      async read(position: number, length: number) {
+        expect(length).toBeLessThanOrEqual(1024 * 1024);
+        return bytes.subarray(position, position + length);
+      },
+    };
+    await expect(ZipReader.open(source, { maxCentralDirectoryBytes: 1024 * 1024 })).rejects.toThrow(/too large/);
+    const reader = await ZipReader.open(source);
+    expect(reader.entries).toHaveLength(48);
+    expect(reader.entries.at(-1)?.name).toBe(`47-${'a'.repeat(50_000)}/`);
+  });
+
   it('writes the 20-byte local ZIP64 field for large_file entries', async () => {
     const sink = new MemoryZipSink();
     const writer = new ZipWriter(sink);
@@ -185,6 +235,37 @@ describe('ZipWriter (memory sink, web codec)', () => {
 });
 
 describe('ZipReader (memory source, web codec)', () => {
+  it('finds a ZIP64 end record split across read windows after a large prefix', async () => {
+    const prefix = 1024 * 1024 - 2;
+    const base = fixture('rust-stored.zip');
+    const body = base.length - 22;
+    const bytes = new Uint8Array(prefix + body + 98);
+    bytes.set(base.subarray(0, body), prefix);
+    bytes.set(base.subarray(body), bytes.length - 22);
+    const tail = new DataView(bytes.buffer, prefix + body);
+    tail.setUint32(0, 0x06064b50, true);
+    tail.setBigUint64(4, 44n, true);
+    tail.setUint16(12, 46, true);
+    tail.setUint16(14, 46, true);
+    tail.setBigUint64(24, 9n, true);
+    tail.setBigUint64(32, 9n, true);
+    tail.setBigUint64(40, BigInt(tail.getUint32(76 + 12, true)), true);
+    tail.setBigUint64(48, BigInt(tail.getUint32(76 + 16, true)), true);
+    tail.setUint32(56, 0x07064b50, true);
+    tail.setBigUint64(64, BigInt(body), true);
+    tail.setUint32(72, 1, true);
+    const reader = await ZipReader.open({
+      size: bytes.length,
+      async read(position, length) {
+        expect(length).toBeLessThanOrEqual(1024 * 1024);
+        return bytes.subarray(position, position + length);
+      },
+    });
+    expect(reader.entries).toHaveLength(9);
+    expect(reader.entries[0]!.localHeaderOffset).toBe(prefix);
+    expect(await reader.readEntry(reader.find('manifest.json')!)).toEqual(SMALL_ENTRIES[5]!.data);
+  });
+
   it('reads Rust deflated fixtures with UTF-8 names, directories and CRC verification', async () => {
     const reader = await ZipReader.open(memoryZipSource(fixture('rust-deflated.zip')));
     expect(reader.entries.map(entry => entry.name))

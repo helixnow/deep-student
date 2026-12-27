@@ -145,8 +145,10 @@ export class ZipWriter {
   async finish(): Promise<number> {
     return this.run(async () => {
       const centralStart = this.offset;
-      for (const record of this.records) this.push(this.centralHeader(record));
-      await this.flushIfNeeded();
+      for (const record of this.records) {
+        this.push(this.centralHeader(record));
+        if (this.pendingBytes >= FLUSH_THRESHOLD) await this.flush();
+      }
       const centralSize = this.offset - centralStart;
       const count = this.records.length;
       // RUST-FIX(RF-W08-zip64-eocd-at-65535-entries): zip 0.6.6 在恰好 65535 条时写 0xFFFF 哨兵却不写 ZIP64 记录，JSZip 等读不了。
@@ -256,8 +258,18 @@ export class ZipWriter {
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          this.push(value);
-          await this.flushIfNeeded();
+          // Keep a large STORE payload out of the header concatenation buffer.
+          if (value.length >= FLUSH_THRESHOLD) {
+            await this.flush();
+            for (let start = 0; start < value.length; start += FLUSH_THRESHOLD) {
+              const part = value.subarray(start, start + FLUSH_THRESHOLD);
+              await this.sink.write(part, this.flushedOffset);
+              this.flushedOffset += part.length;
+            }
+          } else {
+            this.push(value);
+            if (this.pendingBytes >= FLUSH_THRESHOLD) await this.flush();
+          }
         }
       } catch (error) {
         await reader.cancel(error).catch(() => undefined);
@@ -283,6 +295,8 @@ export class ZipWriter {
       await this.patchAt(header, headerStart, 14, patch);
     }
 
+    // Empty files and directories do not pass through the payload loop.
+    if (this.pendingBytes >= FLUSH_THRESHOLD) await this.flush();
     this.records.push({ nameBytes, flags, method, crc32: crc, size, compressedSize, headerStart, externalAttributes });
     return { name, size, compressedSize, crc32: crc };
   }
@@ -327,10 +341,6 @@ export class ZipWriter {
     if (chunk.length === 0) return;
     this.pending.push(chunk);
     this.pendingBytes += chunk.length;
-  }
-
-  private async flushIfNeeded(): Promise<void> {
-    if (this.pendingBytes >= FLUSH_THRESHOLD) await this.flush();
   }
 
   private async flush(): Promise<void> {
