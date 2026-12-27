@@ -26,17 +26,21 @@ function labelText(node: Nodes): string {
 
 /** Use one CommonMark tree for nested code boundaries and actual links.
  * Positions are JS offsets. The repository converts them to UTF-8 bytes. */
-export function markdownLinkContext(markdown: string) {
+export function markdownLinkContext(
+  markdown: string,
+  onQuotedLink?: (url: string, label: string, start: number, quoteStart: number) => void,
+) {
   const codeRanges: MarkdownTextRange[] = [];
   const blockLinks: Array<MarkdownTextRange & { raw: string; target: string; heading: string; label: string }> = [];
-  if (!codeMarker.test(markdown) && !markdown.includes('ds-block://')) return { codeRanges, blockLinks };
-  const collect = (node: Nodes) => {
+  if (!onQuotedLink && !codeMarker.test(markdown) && !markdown.includes('ds-block://')) return { codeRanges, blockLinks };
+  const collect = (node: Nodes, quoteStart?: number) => {
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
     if (start !== undefined && end !== undefined) {
       if (node.type === 'code' || node.type === 'inlineCode') {
         codeRanges.push({ start, end });
       } else if (node.type === 'link') {
+        if (onQuotedLink && quoteStart !== undefined) onQuotedLink(node.url, labelText(node), start, quoteStart);
         const target = parseBlockLink(node.url);
         if (target) blockLinks.push({
           start, end, raw: markdown.slice(start, end), target: target.noteId,
@@ -45,7 +49,7 @@ export function markdownLinkContext(markdown: string) {
       }
     }
     if ('children' in node) {
-      for (const child of node.children) collect(child);
+      for (const child of node.children) collect(child, node.type === 'blockquote' ? start : quoteStart);
     }
   };
   collect(fromMarkdown(markdown));

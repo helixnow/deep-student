@@ -507,11 +507,32 @@ function collectNoteUnresolvedMatchNorms(conn: SqlExecutor, note: VfsNote): stri
   return [...norms];
 }
 
-export function extractNoteLinks(content: string): ParsedNoteLink[] {
+type NoteExcerpt = { url: string; label: string; blockId?: string };
+
+function indexBodyLinks(conn: SqlExecutor, noteId: string, content: string, clearRemoved = true): ParsedNoteLink[] {
+  const excerpts: NoteExcerpt[] = [];
+  const links = extractNoteLinks(content, excerpts);
+  if (clearRemoved || excerpts.length) {
+    vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.syncNoteExcerptsWithConn(conn, noteId, excerpts));
+  }
+  return links;
+}
+
+export function extractNoteLinks(content: string, excerpts?: NoteExcerpt[]): ParsedNoteLink[] {
   const SCHEME = 'note://';
   const links: ParsedNoteLink[] = [];
-  if (!/\[\[|【【|note:\/\/|ds-block:\/\//.test(content)) return links;
-  const { codeRanges, blockLinks } = markdownLinkContext(content);
+  const hasExcerpts = excerpts && /ds-anchor:\/\/v1\/(?:media|pdf)\//.test(content);
+  if (!hasExcerpts && !/\[\[|【【|note:\/\/|ds-block:\/\//.test(content)) return links;
+  const { codeRanges, blockLinks } = markdownLinkContext(content, hasExcerpts ? (url, label, start, quoteStart) => {
+    // Only the excerpt attribution line is managed. A pasted link or a handout
+    // may have its own provenance and must not acquire a second backlink.
+    if (!url.startsWith('ds-anchor://v1/')) return;
+    const lead = content.slice(Math.max(quoteStart, start - 160), start);
+    if (!/(?:^|[\r\n])[ \t>]*—[ \t]+[^[\]\r\n]*$/.test(lead)) return;
+    const before = content.slice(Math.max(0, quoteStart - 180), quoteStart);
+    const blockId = /<!-- ds:block-id=([A-Za-z0-9_-]{1,128}) -->\s*$/.exec(before)?.[1];
+    excerpts.push({ url, label, blockId });
+  } : undefined);
   const inCode = (position: number) => codeRanges.some(({ start, end }) => position >= start && position < end);
   const wikiRanges: Array<[number, number]> = [];
 
@@ -816,7 +837,7 @@ export const noteRepository = {
         [noteId, resource.resourceId, params.title, JSON.stringify(tags), isFavorite ? 1 : 0, now, now, normalizedProps.raw]);
       vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.bindNoteSourceIdWithConn(conn, resource.resourceId, noteId));
       resolveIncomingNoteRefs(conn, noteId);
-      const parsed = extractNoteLinks(params.content);
+      const parsed = indexBodyLinks(conn, noteId, params.content, false);
       if (parsed.length > 0) this.replaceNoteLinks(conn, noteId, parsed);
       notesLog.info(`[VFS::NoteRepo] Created note: ${noteId} (resource: ${resource.resourceId})`);
       const format = noteFormatRepository.detect(noteId, params.content);
@@ -889,6 +910,7 @@ export const noteRepository = {
       }
       let contentHashChanged = false;
       let contentBodyChanged = false;
+      let hadExcerpts = false;
       let newHash = '';
       if (params.content !== undefined && params.content !== null) {
         newHash = computeHashWithSalt(params.content, id);
@@ -896,6 +918,7 @@ export const noteRepository = {
           () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(conn, current.resourceId),
         );
         if (currentResource === null) notFound('Resource', current.resourceId);
+        hadExcerpts = currentResource.data.includes('ds-anchor://v1/');
         contentHashChanged = newHash !== currentResource.hash && sha256(params.content) !== currentResource.hash;
         contentBodyChanged = contentHashChanged || params.content !== currentResource.data;
       }
@@ -940,7 +963,7 @@ export const noteRepository = {
           }
         }
         if (newResourceId !== null && params.content !== undefined && params.content !== null) {
-          this.replaceNoteLinks(conn, id, extractNoteLinks(params.content));
+          this.replaceNoteLinks(conn, id, indexBodyLinks(conn, id, params.content, hadExcerpts));
         }
         noteRevisionRepository.snapshot(conn, id, formatUpgrade !== null ? 'format_migration' : source);
         noteRelationRepository.invalidateMissingBlocks(conn, id);
@@ -1460,6 +1483,7 @@ export const noteRepository = {
       }
       const deleted = conn.run('DELETE FROM notes WHERE id=?1', [id]).changes;
       if (deleted === 0) databaseFailure(`Note record disappeared during deletion: ${id}. This may indicate a race condition.`);
+      vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.syncNoteExcerptsWithConn(conn, id, []));
       noteRevisionRepository.discardUnpublishedHistoryLogs(conn);
       const resourceIds = new Set<string>([note.resourceId]);
       for (const resId of vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.listNoteResourceIdsByNoteIdWithConn(conn, id))) {
@@ -1678,7 +1702,7 @@ export const noteRepository = {
   replaceNoteLinksFromContent(sourceId: string, content: string, conn?: SqlExecutor): number {
     const executor = connection(conn);
     resolveIncomingNoteRefs(executor, sourceId);
-    return this.replaceNoteLinks(executor, sourceId, extractNoteLinks(content));
+    return this.replaceNoteLinks(executor, sourceId, indexBodyLinks(executor, sourceId, content));
   },
 
   backlinksFor(id: string, conn?: SqlExecutor): NoteBacklink[] {
