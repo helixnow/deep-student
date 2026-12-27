@@ -9,6 +9,8 @@
  * 修改格式支持时需同步更新文档和其他实现位置。
  */
 
+import { ATTACHMENT_IMAGE_EXTENSIONS, ATTACHMENT_MAX_SIZE } from '@/shared/attachmentSizeLimits';
+
 // ==================== 流式处理配置 ====================
 
 /**
@@ -175,23 +177,14 @@ export const MAX_SCAN_LENGTH = 1000;
 
 // ==================== 附件上传配置 ====================
 
-/** 
- * 单个附件最大大小 (200MB) 
- * ★ #62: 从 50MB 提升至 200MB，与学习资源导入入口及后端
- *   document_parser::MAX_DOCUMENT_SIZE (200MB)、attachment_repo::MAX_FILE_BYTES 对齐
- */
-export const ATTACHMENT_MAX_SIZE = 200 * 1024 * 1024;
-
-/**
- * 单个图片附件最大大小 (50MB)
- * 必须与 resources/types.ts IMAGE_SIZE_LIMIT、VFS Image、
- * attachment_repo::MAX_IMAGE_BYTES 保持一致；通用文件仍走 200MB。
- */
-export const ATTACHMENT_IMAGE_MAX_SIZE = 50 * 1024 * 1024;
-
-export function getAttachmentSizeLimit(isImage: boolean): number {
-  return isImage ? ATTACHMENT_IMAGE_MAX_SIZE : ATTACHMENT_MAX_SIZE;
-}
+export {
+  ATTACHMENT_IMAGE_EXTENSIONS,
+  ATTACHMENT_IMAGE_MAX_SIZE,
+  ATTACHMENT_MAX_SIZE,
+  getAttachmentSizeLimit,
+  getAttachmentSizeLimitForFile,
+  isAttachmentImageName,
+} from '@/shared/attachmentSizeLimits';
 
 /** 单次会话最大附件数量 */
 export const ATTACHMENT_MAX_COUNT = 20;
@@ -203,12 +196,6 @@ export const ATTACHMENT_MAX_COUNT = 20;
  * 浏览器预览可能需要后端转换为 JPEG/PNG
  */
 export const ATTACHMENT_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/svg+xml', 'image/heic', 'image/heif'];
-
-/** 
- * 允许的图片扩展名 
- * ★ 2026-01-31 统一：添加 heic/heif 支持
- */
-export const ATTACHMENT_IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif'];
 
 /** 允许的文档类型 - 与 useAttachmentSettings.ts 保持同步 */
 export const ATTACHMENT_DOCUMENT_TYPES = [
@@ -362,20 +349,6 @@ export const ATTACHMENT_ALLOWED_EXTENSIONS = [
   ...ATTACHMENT_ARCHIVE_EXTENSIONS,
   ...ATTACHMENT_MINDMAP_EXTENSIONS,
 ];
-
-export function isAttachmentImageName(fileName: string): boolean {
-  const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  return ATTACHMENT_IMAGE_EXTENSIONS.includes(ext);
-}
-
-export function getAttachmentSizeLimitForFile(
-  fileName: string,
-  maxFileSize: number = ATTACHMENT_MAX_SIZE,
-): number {
-  return isAttachmentImageName(fileName)
-    ? Math.min(maxFileSize, ATTACHMENT_IMAGE_MAX_SIZE)
-    : maxFileSize;
-}
 
 // ==================== 格式化工具 ====================
 

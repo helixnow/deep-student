@@ -19,9 +19,14 @@ export interface PlatformOption {
   readonly platform?: NodeJS.Platform;
 }
 
+interface RenameOptions extends PlatformOption {
+  /** Checked immediately before each rename attempt, including retries. */
+  assertUnchanged?: () => Promise<void>;
+}
+
 // RUST-FIX(RF-W14-files-rename-retry): Rust 的 std::fs::rename 在 Windows 上用 POSIX 语义替换被占用的目标，libuv 没有，改为退避重试。
-export function renameWithRetry(from: string, to: string, options: PlatformOption = {}): Promise<void> {
-  return retryRename(options.platform ?? process.platform, () => fs.promises.rename(from, to));
+export function renameWithRetry(from: string, to: string, options: RenameOptions = {}): Promise<void> {
+  return retryRename(options.platform ?? process.platform, () => fs.promises.rename(from, to), options.assertUnchanged);
 }
 
 /** {@link renameWithRetry} 的同步版本；等待期间阻塞当前线程。 */
@@ -44,7 +49,7 @@ function tempName(): string {
   return out;
 }
 
-export interface AtomicWriteOptions {
+export interface AtomicWriteOptions extends RenameOptions {
   /** 临时文件创建权限（Unix）。tempfile 默认 0600。 */
   mode?: number;
   /** 写入并 fsync 后、rename 前调用（例如收紧权限）。 */
@@ -66,7 +71,7 @@ export async function atomicWriteFile(path: string, data: Uint8Array | string, o
       await handle.close();
     }
     if (options.beforeRename) await options.beforeRename(temp);
-    await renameWithRetry(temp, path);
+    await renameWithRetry(temp, path, options);
   } catch (error) {
     await fs.promises.rm(temp, { force: true });
     throw error;

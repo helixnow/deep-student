@@ -46,6 +46,7 @@ const RUNTIME_EXPORTS = [
   'usePluginScope',
   'usePluginStorage',
   'usePluginStore',
+  'useResource',
   'useSlot',
   'useSlotEntry',
   'useT',
