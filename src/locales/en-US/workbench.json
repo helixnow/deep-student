@@ -796,6 +796,8 @@
     "maximize": "Maximize (fill desktop)",
     "restoreOrMinimize": "Restore / minimize",
     "center": "Center window",
+    "undoLayout": "Undo window layout",
+    "redoLayout": "Redo window layout",
     "cycleNext": "Cycle to next window",
     "cyclePrev": "Cycle to previous window",
     "cycleAppNext": "Next window of same app",

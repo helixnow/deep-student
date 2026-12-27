@@ -130,7 +130,10 @@ function makeSpaceRuntimeContext(spaceKey: string): ActiveSpaceRuntimeContext {
 
 export const useActiveSpaceContextStore = create<ActiveSpaceContextStore>((set) => ({
   context: makeSpaceRuntimeContext(readInitialActiveSpaceKey()),
-  setContext: (context) => set({ context }),
+  setContext: (context) => {
+    useWindowStore.getState().setLayoutSpace(context.spaceKey);
+    set({ context });
+  },
 }));
 
 export function getActiveSpaceContext(): ActiveSpaceRuntimeContext {

@@ -608,7 +608,9 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
       title: '未保存草稿',
     });
 
-    await handleStudySpaceChanged(
+    expect(useWindowStore.getState().spaceId).toBe('space_a');
+    useWindowStore.getState().setDisplayMode(dirtyWinId, 'tiled-left');
+    const switching = handleStudySpaceChanged(
       makeSpaceEventDetail({
         spaceId: 'space_b',
         rootFolderId: 'fld_b',
@@ -616,6 +618,10 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
       }),
     );
 
+    expect(useWindowStore.getState().spaceId).toBe('space_b');
+    expect(useWindowStore.getState().undoLayout()).toBe(false);
+    await switching;
+    expect(useWindowStore.getState().redoLayout()).toBe(false);
     const survivor = useWindowStore.getState().windows[dirtyWinId];
     expect(survivor).toBeDefined();
     expect(survivor.minimized).toBe(true);

@@ -510,6 +510,84 @@ describe('desktop 虚拟目标 — agentRuntime 解析与发现', () => {
     expect(useWindowStore.getState().windows[a].minimized).toBe(false);
   });
 
+  it('undoes a whole desktop batch exactly once, after intervening user edits are undone', async () => {
+    const a = openTestWindow('desk-note', 'A', 'na');
+    const b = openTestWindow('desk-note', 'B', 'nb');
+    const session = { sessionId: 'desktop-session' };
+    const before = useWindowStore.getState();
+    const observation = await observeAgentWindow({ typeId: 'desktop' });
+    const receipt = await actOnAgentWindow({
+      typeId: 'desktop',
+      observationRevision: observation.revision,
+      actions: [
+        { name: 'focusWindow', args: { windowId: a }, targetRef: desktopWindowRef(a) },
+        { name: 'snapWindow', args: { windowId: a, zone: 'left' }, targetRef: desktopWindowRef(a) },
+        { name: 'minimizeWindow', args: { windowId: a }, targetRef: desktopWindowRef(a) },
+      ],
+    }, session);
+    expect(receipt.status).toBe('completed');
+    expect(receipt.undoToken).toBeDefined();
+    const token = receipt.undoToken!;
+    const after = useWindowStore.getState();
+    expect(after.windows[a].minimized).toBe(true);
+    expect((await revertAgentUndo(token, { sessionId: 'different' })).reverted).toBe(false);
+    expect((await revertAgentUndo(token, { ...session, approvalRiskCeiling: 'read' })).reverted).toBe(false);
+    expect(useWindowStore.getState().windows).toBe(after.windows);
+
+    after.moveWindow(b, { ...after.windows[b].frame, x: 123 });
+    expect(await revertAgentUndo(token, session)).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+    expect(useWindowStore.getState().windows[b].frame.x).toBe(123);
+    expect(after.undoLayout()).toBe(true);
+    expect(useWindowStore.getState().windows).toBe(after.windows);
+
+    const publications: unknown[] = [];
+    const unsubscribe = useWindowStore.subscribe(s => publications.push(s.windows));
+    try {
+      expect((await revertAgentUndo(token, session)).reverted).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+    expect(publications).toHaveLength(1);
+    expect(useWindowStore.getState().windows).toBe(before.windows);
+    expect(useWindowStore.getState().focusStack).toBe(before.focusStack);
+    expect(after.undoLayout()).toBe(false);
+    await expect(revertAgentUndo(token, session)).rejects.toMatchObject({ code: 'UNDO_NOT_FOUND' });
+  });
+
+  it('keeps a live layout receipt scoped to the current space and history', async () => {
+    const a = openTestWindow('desk-note', 'A', 'na');
+    const initial = useWindowStore.getState();
+    const session = { sessionId: 'desktop-session' };
+    const receipt = await actOnAgentWindow({
+      typeId: 'desktop',
+      observationRevision: (await observeAgentWindow({ typeId: 'desktop' })).revision,
+      actions: [{ name: 'minimizeWindow', args: { windowId: a }, targetRef: desktopWindowRef(a) }],
+    }, session);
+    const token = receipt.undoToken!;
+    expect(initial.undoLayout()).toBe(true);
+    expect((await revertAgentUndo(token, session)).reverted).toBe(false);
+    expect(initial.redoLayout()).toBe(true);
+    initial.setLayoutSpace('other');
+    expect(await revertAgentUndo(token, session)).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+    initial.setLayoutSpace(initial.spaceId);
+    expect(await revertAgentUndo(token, session)).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+    expect(useWindowStore.getState().windows[a].minimized).toBe(true);
+  });
+
+  it('retains portable inverse descriptors when a layout receipt is reloaded', async () => {
+    const a = openTestWindow('desk-note', 'A', 'na');
+    const session = { sessionId: 'desktop-session' };
+    const receipt = await actOnAgentWindow({
+      typeId: 'desktop',
+      observationRevision: (await observeAgentWindow({ typeId: 'desktop' })).revision,
+      actions: [{ name: 'minimizeWindow', args: { windowId: a }, targetRef: desktopWindowRef(a) }],
+    }, session);
+    expect(receipt.undoDurability).toBe('persistent');
+    resetAgentUndoJournalForTests();
+    expect((await revertAgentUndo(receipt.undoToken!, session)).reverted).toBe(true);
+    expect(useWindowStore.getState().windows[a].minimized).toBe(false);
+  });
+
   it('act：过期 revision 在批次仍可校验时软重基执行', async () => {
     const a = openTestWindow('desk-note', 'A', 'na');
     const before = await observeAgentWindow({ typeId: 'desktop' });

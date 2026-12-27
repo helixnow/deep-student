@@ -796,6 +796,8 @@
     "maximize": "最大化（填满桌面）",
     "restoreOrMinimize": "恢复原尺寸 / 最小化",
     "center": "居中窗口",
+    "undoLayout": "撤销窗口布局",
+    "redoLayout": "重做窗口布局",
     "cycleNext": "循环切换到下一个窗口",
     "cyclePrev": "循环切换到上一个窗口",
     "cycleAppNext": "切换到同应用下一个窗口",

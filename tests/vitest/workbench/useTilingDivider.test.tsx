@@ -16,7 +16,12 @@ import {
   tilingPairKey,
 } from '@/features/workbench/core/tiling';
 import { useWindowStore } from '@/features/workbench/core/windowStore';
+import { makeWindow, seedWindows } from './p6-testUtils';
+import { registerTestApp } from './testUtils';
 import { resetPrefersReducedMotionCacheForTests } from '@/features/workbench/core/pointerEngine';
+
+// These panes can reach the full 20–80% soft-clamp range at 1600px.
+registerTestApp('divider-pane', { minSize: { w: 200, h: 150 } });
 
 const LEFT_ID = 'winL';
 const RIGHT_ID = 'winR';
@@ -114,6 +119,10 @@ beforeEach(() => {
       dispatchEvent: () => false,
     })),
   );
+  seedWindows([
+    makeWindow({ id: LEFT_ID, typeId: 'divider-pane', displayMode: 'tiled-left' }),
+    makeWindow({ id: RIGHT_ID, typeId: 'divider-pane', displayMode: 'tiled-right' }),
+  ]);
   useWindowStore.getState().setDesktopSize({ w: 1600, h: 1000 });
   useWindowStore.getState().setTilingRatio(KEY, 0.5);
   document.body.innerHTML = '';
@@ -293,6 +302,41 @@ describe('useTilingDivider', () => {
     expect(apiRef.current!.ratio).toBe(0.7);
   });
 
+  it('commits the last valid split once when a pane hits its actual minimum width', () => {
+    registerTestApp('wide-divider-pane', { minSize: { w: 600, h: 240 } });
+    seedWindows([
+      makeWindow({ id: LEFT_ID, typeId: 'wide-divider-pane', displayMode: 'tiled-left' }),
+      makeWindow({ id: RIGHT_ID, typeId: 'divider-pane', displayMode: 'tiled-right' }),
+    ]);
+    const left = document.createElement('div');
+    left.setAttribute('data-wb-window-id', LEFT_ID);
+    document.body.append(left);
+    render(<Harness />);
+    const changed = vi.fn();
+    const unsubscribe = useWindowStore.subscribe((s, prev) => {
+      if (s.tilingRatios !== prev.tilingRatios) changed();
+    });
+    try {
+      startDrag(screen.getByTestId('wb-divider'), 800);
+      act(() => {
+        window.dispatchEvent(pointerEvent('pointermove', { clientX: 250 }));
+        flushRaf();
+      });
+      expect(left.style.width).toBe('600px');
+      expect(changed).not.toHaveBeenCalled();
+      act(() => {
+        window.dispatchEvent(pointerEvent('pointerup', { clientX: 250 }));
+        flushSettle();
+      });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(useWindowStore.getState().tilingRatios[KEY]).toBeCloseTo(600 / (1600 - 24));
+      act(() => { expect(useWindowStore.getState().undoLayout()).toBe(true); });
+      expect(useWindowStore.getState().tilingRatios).toEqual({});
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('软区阻尼：越硬界 DOM 映射衰减，释放 settle 回硬约束', () => {
     const left = document.createElement('div');
     left.setAttribute('data-wb-window-id', LEFT_ID);
@@ -341,6 +385,54 @@ describe('useTilingDivider', () => {
     });
     expect(useWindowStore.getState().tilingRatios[KEY]).toBe(0.6);
     expect(apiRef.current!.isDragging()).toBe(false);
+  });
+
+  it('cancelling a drag restores the latest split without overwriting another edit', () => {
+    const left = document.createElement('div');
+    left.setAttribute('data-wb-window-id', LEFT_ID);
+    document.body.append(left);
+    render(<Harness />);
+    startDrag(screen.getByTestId('wb-divider'), 800);
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientX: 1120 }));
+      flushRaf();
+      useWindowStore.getState().setTilingRatio(KEY, 0.6);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(left.style.width).toBe(`${Math.round((1600 - 24) * 0.6)}px`);
+    expect(useWindowStore.getState().tilingRatios[KEY]).toBe(0.6);
+    act(() => { expect(useWindowStore.getState().undoLayout()).toBe(true); });
+    expect(useWindowStore.getState().tilingRatios[KEY]).toBe(0.5);
+  });
+
+  it.each(['space', 'split'])('does not publish a stale settle frame after a new %s', change => {
+    render(<Harness />);
+    startDrag(screen.getByTestId('wb-divider'), 800);
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientX: 1599 }));
+    });
+    expect(rafCallbacks.size).toBeGreaterThan(0);
+    act(() => {
+      const store = useWindowStore.getState();
+      if (change === 'space') store.setLayoutSpace('other');
+      else store.setTilingRatio(KEY, 0.4);
+      // Complete the old frame before React has had a chance to rebind.
+      flushSettle();
+    });
+    expect(useWindowStore.getState().tilingRatios[KEY]).toBe(change === 'space' ? 0.5 : 0.4);
+  });
+
+  it('does not recreate a split after its panes are closed during a gesture', () => {
+    render(<Harness />);
+    startDrag(screen.getByTestId('wb-divider'), 800);
+    act(() => {
+      useWindowStore.getState().closeWindow(LEFT_ID);
+      useWindowStore.getState().closeWindow(RIGHT_ID);
+      window.dispatchEvent(pointerEvent('pointerup', { clientX: 1000 }));
+      flushSettle();
+    });
+    expect(useWindowStore.getState().tilingRatios).toEqual({});
+    expect(useWindowStore.getState().undoLayout()).toBe(false);
   });
 
   it('Esc 取消回退到起始比例', () => {

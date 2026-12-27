@@ -1,16 +1,21 @@
 import { shallow } from 'zustand/vanilla/shallow';
-import { clampTilingRatio, tilingPairKey } from './tiling';
+import { clampTilingRatio, pruneTilingRatios, tilingPairKey } from './tiling';
 import type { DisplayMode, Frame, WorkbenchStoreState, WorkbenchWindow } from './types';
+
+export const WINDOW_Z_BASE = 10;
+export const WINDOW_Z_COMPACT_THRESHOLD = 2000;
 
 export type WindowId = string & { readonly __windowId: unique symbol };
 export type SpaceId = string & { readonly __spaceId: unique symbol };
 
-export function windowId(id: string): WindowId {
+export function isWindowId(id: unknown): id is WindowId {
   // The separator belongs to the persisted left:right pair key.
-  if (!id.trim() || id.includes(':') || Object.hasOwn(Object.prototype, id)) {
-    throw new Error('Invalid window id');
-  }
-  return id as WindowId;
+  return typeof id === 'string' && !!id.trim() && !id.includes(':') && !Object.hasOwn(Object.prototype, id);
+}
+
+export function windowId(id: string): WindowId {
+  if (!isWindowId(id)) throw new Error('Invalid window id');
+  return id;
 }
 
 export function spaceId(id: string): SpaceId {
@@ -23,7 +28,7 @@ export type WorkbenchLayout = Readonly<
   Pick<WorkbenchStoreState, 'windows' | 'focusStack' | 'tilingRatios'> & { spaceId: SpaceId }
 >;
 
-type Edit =
+export type WorkbenchEdit =
   | { kind: 'open'; id: WindowId; typeId: string; instanceKey?: string; title?: string;
       frame: Frame; at: number; maximized?: boolean; background?: boolean }
   | { kind: 'close'; id: WindowId }
@@ -31,9 +36,11 @@ type Edit =
   | { kind: 'minimize'; id: WindowId; minimized: boolean }
   | { kind: 'mode'; id: WindowId; mode: DisplayMode; revealPair?: boolean }
   | { kind: 'drop'; id: WindowId; frame: Frame }
+  | { kind: 'move'; id: WindowId; frame: Frame }
+  | { kind: 'presetRatio'; key: string; ratio: number }
   | { kind: 'split'; left: WindowId; right: WindowId; ratio: number };
 
-export type WorkbenchOp = { spaceId: SpaceId } & (Edit | { kind: 'batch'; edits: readonly Edit[] });
+export type WorkbenchOp = { spaceId: SpaceId } & (WorkbenchEdit | { kind: 'batch'; edits: readonly WorkbenchEdit[] });
 
 // Inverses are process-local. Store immutable slice references, never a clone of the store.
 // The postcondition prevents an old undo from erasing a newer layout or a rehydrated space.
@@ -44,17 +51,19 @@ function layoutOf({ spaceId, windows, focusStack, tilingRatios }: WorkbenchLayou
   return { spaceId, windows, focusStack, tilingRatios };
 }
 
+export class StaleLayoutError extends Error {}
+
 /** setTitle replaces the window and its map but keeps all layout fields by reference. */
 function checkCurrent(state: WorkbenchLayout, expected: WorkbenchLayout): string[] {
   if (state.spaceId !== expected.spaceId || state.focusStack !== expected.focusStack ||
-      state.tilingRatios !== expected.tilingRatios) throw new Error('Stale workbench layout');
+      state.tilingRatios !== expected.tilingRatios) throw new StaleLayoutError('Stale workbench layout');
   if (state.windows === expected.windows) return [];
 
   const ids = Object.keys(state.windows);
   const changed = ids.filter(id => state.windows[id] !== expected.windows[id]);
   if (!changed.length || ids.length !== Object.keys(expected.windows).length ||
       changed.some(id => !shallow(state.windows[id], { ...expected.windows[id], title: state.windows[id].title }))) {
-    throw new Error('Stale workbench layout');
+    throw new StaleLayoutError('Stale workbench layout');
   }
   return changed;
 }
@@ -82,12 +91,13 @@ function copyFrame({ x, y, w, h }: Frame): Frame {
   return { x, y, w, h };
 }
 
-function place(win: WorkbenchWindow, edit: Extract<Edit, { kind: 'mode' | 'drop' }>): WorkbenchWindow {
-  if (edit.kind === 'drop') {
+function place(win: WorkbenchWindow, edit: Extract<WorkbenchEdit, { kind: 'mode' | 'drop' | 'move' }>): WorkbenchWindow {
+  if (edit.kind === 'drop' || edit.kind === 'move') {
     const frame = copyFrame(edit.frame);
     const old = win.frame;
-    if (win.displayMode === 'floating' && !win.preferredPlacement &&
+    if ((edit.kind === 'move' || win.displayMode === 'floating') && !win.preferredPlacement &&
         old.x === frame.x && old.y === frame.y && old.w === frame.w && old.h === frame.h) return win;
+    if (edit.kind === 'move') return { ...win, frame, preferredPlacement: undefined };
     return { ...win, displayMode: 'floating', frame, restoreFrame: null, preferredPlacement: undefined };
   }
   if (edit.mode === win.displayMode) return win;
@@ -116,17 +126,6 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
     else delete windows[id];
   }
 
-  // Presets also store unkeyed divider ratios. Only valid window pairs survive a topology change.
-  function pruneRatios() {
-    for (const key of Object.keys(tilingRatios)) {
-      const [left, right, extra] = key.split(':');
-      if (left && right && extra === undefined &&
-          windows[left]?.displayMode === 'tiled-left' && windows[right]?.displayMode === 'tiled-right') continue;
-      if (tilingRatios === state.tilingRatios) tilingRatios = { ...tilingRatios };
-      delete tilingRatios[key];
-    }
-  }
-
   function topTile(mode: DisplayMode) {
     for (let i = focusStack.length - 1; i >= 0; i--) {
       if (windows[focusStack[i]].displayMode === mode) return focusStack[i];
@@ -136,11 +135,11 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
 
   function raise(win: WorkbenchWindow, at: number) {
     if (!Number.isFinite(at)) throw new Error('Invalid focus time');
-    const zIndex = Object.values(windows).reduce((z, w) => Math.max(z, w.zIndex), 10) + 1;
+    const zIndex = Object.values(windows).reduce((z, w) => Math.max(z, w.zIndex), WINDOW_Z_BASE) + 1;
     setWindow(windowId(win.id), { ...win, minimized: false, lastFocusedAt: at, zIndex });
-    if (zIndex >= 2000) {
+    if (zIndex >= WINDOW_Z_COMPACT_THRESHOLD) {
       Object.values(windows).sort((a, b) => a.zIndex - b.zIndex).forEach((w, i) => {
-        setWindow(windowId(w.id), { ...w, zIndex: 10 + i });
+        setWindow(windowId(w.id), { ...w, zIndex: WINDOW_Z_BASE + i });
       });
     }
     focusStack = [...focusStack.filter(id => id !== win.id), win.id];
@@ -149,13 +148,15 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
   for (const edit of op.kind === 'batch' ? op.edits : [op]) {
     // A prebuilt, scoped command can also be passed as an element of a batch.
     if ('spaceId' in edit && edit.spaceId !== state.spaceId) throw new Error('Wrong workbench space');
-    if (edit.kind === 'split') {
-      if (!Number.isFinite(edit.ratio) ||
-          topTile('tiled-left') !== windowId(edit.left) || topTile('tiled-right') !== windowId(edit.right)) {
+    if (edit.kind === 'split' || edit.kind === 'presetRatio') {
+      if (!Number.isFinite(edit.ratio)) throw new Error('Invalid tiling split');
+      if (edit.kind === 'split' &&
+          (topTile('tiled-left') !== windowId(edit.left) || topTile('tiled-right') !== windowId(edit.right))) {
         throw new Error('Invalid tiling split');
       }
-      const key = tilingPairKey(edit.left, edit.right);
-      const ratio = clampTilingRatio(edit.ratio);
+      const key = edit.kind === 'split' ? tilingPairKey(edit.left, edit.right) : edit.key;
+      if (!key || Object.hasOwn(Object.prototype, key)) throw new Error('Invalid tiling key');
+      const ratio = edit.kind === 'split' ? clampTilingRatio(edit.ratio) : edit.ratio;
       if (tilingRatios[key] === ratio) continue;
       if (tilingRatios === state.tilingRatios) tilingRatios = { ...tilingRatios };
       tilingRatios[key] = ratio;
@@ -179,7 +180,7 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
       case 'close':
         setWindow(id, null);
         if (!win.minimized) focusStack = focusStack.filter(key => key !== id);
-        pruneRatios();
+        tilingRatios = pruneTilingRatios(tilingRatios, windows);
         break;
       case 'focus':
         if (win.minimized || focusStack.at(-1) !== id) raise(win, edit.at);
@@ -192,11 +193,12 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
           : [...focusStack, id].sort((a, b) => windows[a].zIndex - windows[b].zIndex);
         break;
       case 'mode':
+      case 'move':
       case 'drop': {
         const next = place(win, edit);
         if (next === win) break;
         setWindow(id, next);
-        if (win.displayMode !== next.displayMode) pruneRatios();
+        if (win.displayMode !== next.displayMode) tilingRatios = pruneTilingRatios(tilingRatios, windows);
         if (edit.kind !== 'mode' || !edit.revealPair || focusStack.at(-1) !== id) break;
         if (edit.mode !== 'tiled-left' && edit.mode !== 'tiled-right') break;
         const peer = topTile(edit.mode === 'tiled-left' ? 'tiled-right' : 'tiled-left');
@@ -246,7 +248,9 @@ export function applyWorkbenchOp(
   return { next, inverse: { kind: restore, expected: layoutOf(next), previous: layoutOf(state) } };
 }
 
-type Source = 'user' | { sessionId: string; token: string };
+export type LayoutOwner = { sessionId: string; token: string };
+export type LayoutStep = { before: WorkbenchLayout['windows']; after: WorkbenchLayout['windows'] };
+type Source = 'user' | LayoutOwner;
 type Entry = { source: Source; inverse: Inverse };
 
 /** One synchronous layout history per space. Agent authorization stays with the action runtime. */
@@ -258,13 +262,17 @@ export class Sequencer {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid history limit');
   }
 
+  private ownsToken(source: LayoutOwner): boolean {
+    const matches = (entry: Entry) => entry.source !== 'user' &&
+      entry.source.sessionId === source.sessionId && entry.source.token === source.token;
+    return this.past.some(matches) || this.future.some(matches);
+  }
+
   commit(state: WorkbenchLayout, op: WorkbenchOp, source: Source = 'user'): WorkbenchLayout {
     if (state.spaceId !== this.space) throw new Error('Wrong workbench space');
     if (source !== 'user') {
       if (!source.sessionId.trim() || !source.token.trim()) throw new Error('Missing agent undo identity');
-      const reused = (entry: Entry) => entry.source !== 'user' &&
-        entry.source.sessionId === source.sessionId && entry.source.token === source.token;
-      if (this.past.some(reused) || this.future.some(reused)) throw new Error('Duplicate agent undo token');
+      if (this.ownsToken(source)) throw new Error('Duplicate agent undo token');
     }
     const latest = this.past.at(-1) ?? this.future.at(-1);
     if (latest) checkCurrent(state, latest.inverse.expected);
@@ -275,6 +283,23 @@ export class Sequencer {
     if (this.past.length > this.limit) this.past.shift();
     this.future.length = 0;
     return next;
+  }
+
+  /** Only consecutive synchronous edits can be owned by the same action receipt.
+   * A concurrent user edit, another batch or a hydration invalidates the claim. */
+  bindAgent(state: WorkbenchLayout, steps: readonly LayoutStep[], source: LayoutOwner): boolean {
+    if (!steps.length || !source.sessionId.trim() || !source.token.trim() ||
+        state.spaceId !== this.space || this.ownsToken(source)) return false;
+    const entries = this.past.slice(-steps.length);
+    const last = entries.at(-1);
+    if (!last || entries.length !== steps.length || steps.some(({ before, after }, i) => {
+      const { source, inverse } = entries[i];
+      return before === after || source !== 'user' || inverse.previous.windows !== before || inverse.expected.windows !== after;
+    })) return false;
+    if (state.windows !== last.inverse.expected.windows) return false;
+    const inverse = { ...last.inverse, previous: entries[0].inverse.previous };
+    this.past.splice(-steps.length, steps.length, { inverse, source: { ...source } });
+    return true;
   }
 
   undo(state: WorkbenchLayout, source: Source = 'user'): WorkbenchLayout {
@@ -292,7 +317,7 @@ export class Sequencer {
     const owner = entry.source;
     if (source !== 'user' && (owner === 'user' ||
         owner.sessionId !== source.sessionId || owner.token !== source.token)) {
-      throw new Error('Agent undo does not match the latest layout edit');
+      throw new StaleLayoutError('Agent undo does not match the latest layout edit');
     }
     const { next, inverse } = applyWorkbenchOp(state, entry.inverse);
     from.pop();

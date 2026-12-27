@@ -370,6 +370,109 @@ describe('WindowShell 指针契约（stub 驱动 WindowPointerCallbacks）', () 
     resetWorkbenchCursorForTests();
   });
 
+  it.each(['move', 'resize'])('combines a background %s and focus into a single reversible publication', async kind => {
+    const id = openTestWindow();
+    const other = openTestWindow();
+    const { captured, useStub } = makeStubPointer();
+    renderShell(id, { usePointer: useStub });
+    const el = getWinEl(id);
+    const before = useWindowStore.getState();
+    const start = before.windows[id].frame;
+    const target = kind === 'move' ? { ...start, x: 304 } : { ...start, w: 810 };
+    const changed = vi.fn();
+    const unsubscribe = useWindowStore.subscribe((s, prev) => {
+      if (s.windows !== prev.windows || s.focusStack !== prev.focusStack) changed();
+    });
+    try {
+      act(() => {
+        if (kind === 'resize') {
+          fireEvent(el.querySelector('[data-wb-resize="se"]')!,
+            new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+        } else {
+          fireEvent.pointerDown(el);
+          captured.args!.onDragStateChange!(true);
+        }
+        captured.args!.callbacks.onFrameChange(target);
+      });
+      expect(before.windows).toBe(useWindowStore.getState().windows);
+      expect(useWindowStore.getState().focusStack.at(-1)).toBe(other);
+      if (kind === 'resize') expect(el.style.width).toBe('810px');
+      else expect(el.style.transform).toContain('translate3d');
+      expect(changed).not.toHaveBeenCalled();
+      await act(async () => {
+        captured.args!.callbacks.onCommit(target, null);
+        captured.args!.onDragStateChange!(false);
+      });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(useWindowStore.getState().windows[id].frame).toEqual(target);
+      expect(useWindowStore.getState().focusStack.at(-1)).toBe(id);
+      act(() => { expect(before.undoLayout()).toBe(true); });
+      expect(useWindowStore.getState().windows).toBe(before.windows);
+      expect(useWindowStore.getState().focusStack.at(-1)).toBe(other);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('defers focus across the microtask checkpoint before native title-bar handling', async () => {
+    const id = openTestWindow();
+    openTestWindow();
+    const { captured, useStub } = makeStubPointer();
+    renderShell(id, { usePointer: useStub });
+    const before = useWindowStore.getState();
+    const bar = getWinEl(id).querySelector('[data-wb-titlebar]')!;
+    await act(async () => {
+      fireEvent(bar, new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      await Promise.resolve();
+      expect(useWindowStore.getState().windows).toBe(before.windows);
+      captured.args!.onDragStateChange!(true);
+      captured.args!.onMoveCancelled!();
+      captured.args!.onDragStateChange!(false);
+    });
+    await act(async () => { await new Promise<void>(r => requestAnimationFrame(() => r())); });
+    expect(useWindowStore.getState().windows).toBe(before.windows);
+  });
+
+  it('cancels a background resize without publishing the preview or deferred focus', async () => {
+    const id = openTestWindow();
+    openTestWindow();
+    renderShell(id);
+    const el = getWinEl(id);
+    const before = useWindowStore.getState();
+    const handle = el.querySelector('[data-wb-resize="se"]')!;
+    fireEvent(handle, new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 600 }));
+    expect(el.classList.contains('wb-shell-resizing')).toBe(true);
+    fireEvent(window, new MouseEvent('pointermove', { clientX: 760 }));
+    await act(async () => { await new Promise<void>(r => requestAnimationFrame(() => r())); });
+    expect(el.style.width).not.toBe(`${before.windows[id].frame.w}px`);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await act(async () => { await Promise.resolve(); });
+    expect(el.style.width).toBe(`${before.windows[id].frame.w}px`);
+    expect(el.style.zIndex).toBe(String(before.windows[id].zIndex));
+    expect(useWindowStore.getState().windows).toBe(before.windows);
+    expect(before.undoLayout()).toBe(false);
+  });
+
+  it('discards a stale drop if the same window was moved while previewing', () => {
+    const id = openTestWindow();
+    const { captured, useStub } = makeStubPointer();
+    renderShell(id, { usePointer: useStub });
+    const store = useWindowStore.getState();
+    const preview = { ...store.windows[id].frame, x: 200 };
+    const latest = { ...preview, x: 320 };
+    act(() => {
+      captured.args!.onDragStateChange!(true);
+      captured.args!.callbacks.onFrameChange(preview);
+      store.moveWindow(id, latest);
+      captured.args!.callbacks.onCommit(preview, null);
+      captured.args!.onDragStateChange!(false);
+    });
+    expect(getWinEl(id).style.left).toBe('320px');
+    expect(useWindowStore.getState().windows[id].frame).toEqual(latest);
+    act(() => { expect(store.undoLayout()).toBe(true); });
+    expect(useWindowStore.getState().windows).toBe(store.windows);
+  });
+
   it('onFrameChange 直接写 DOM，不进 store（60fps 纪律）', () => {
     const { captured, useStub } = makeStubPointer();
     const id = openTestWindow();

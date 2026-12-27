@@ -711,3 +711,99 @@ describe('windowStore — paired edge drop', () => {
     expectFocusInvariant();
   });
 });
+
+describe('layout history through the window commands', () => {
+  beforeEach(() => resetWindowStoreForTests({ w: 1600, h: 900 }));
+
+  it('replays whole placements and splits without reverting titles or launch data', () => {
+    const payload = { draft: 'unsaved' };
+    const left = store().openWindow({ typeId: 'test-app', payload });
+    const right = store().openWindow({ typeId: 'test-app' });
+    const original = store().windows[left].frame;
+    store().batchSetDisplayModes!([
+      { id: left, mode: 'tiled-left' }, { id: right, mode: 'tiled-right' },
+    ]);
+    const key = `${left}:${right}`;
+    store().setTilingRatio(key, 0.65);
+    store().commitGesture(left, { ...original, x: 222 }, null, true);
+    store().setTitle(left, 'edited');
+    expect(store().focusStack).toEqual([right, left]);
+    expect(store().tilingRatios).toEqual({});
+    expect(store().undoLayout()).toBe(true);
+    expect(store().focusStack).toEqual([left, right]);
+    expect(store().windows[left]).toMatchObject({ displayMode: 'tiled-left', title: 'edited' });
+    expect(store().tilingRatios[key]).toBe(0.65);
+    expect(store().undoLayout()).toBe(true);
+    expect(store().tilingRatios).toEqual({});
+    expect(store().undoLayout()).toBe(true);
+    expect(store().windows[left].frame).toBe(original);
+    expect(store().windows[right].displayMode).toBe('floating');
+    expect(store().undoLayout()).toBe(false);
+    for (let i = 0; i < 3; i++) expect(store().redoLayout()).toBe(true);
+    expect(store().windows[left]).toMatchObject({ title: 'edited', frame: { x: 222 } });
+    expect(store().launchPayloads[left]).toBe(payload);
+    expectFocusInvariant();
+  });
+
+  it('keeps a malformed snapshot window from breaking later layout commands', () => {
+    store().hydrate(['a:b', '   ', 'constructor', '__proto__', 'ok'].map(id => makeWin({ id })), {});
+    expect(Object.keys(store().windows)).toEqual(['ok']);
+    store().setDisplayMode('ok', 'maximized');
+    expect(store().undoLayout()).toBe(true);
+    expect(store().windows.ok.displayMode).toBe('floating');
+  });
+
+  it('rejects duplicate receipts and a false claim on a ratio-only edit', () => {
+    const id = store().openWindow({ typeId: 'test-app' });
+    const owner = { sessionId: 'layout', token: 'receipt' };
+    const initial = store().windows;
+    store().setDisplayMode(id, 'maximized');
+    const placed = store().windows;
+    expect(store().bindAgentLayout([{ before: initial, after: placed }], owner)).toBe(true);
+    store().minimizeWindow(id);
+    expect(store().bindAgentLayout([{ before: placed, after: store().windows }], owner)).toBe(false);
+    store().setTilingRatio('horizontal', 0.6);
+    const same = store().windows;
+    expect(store().bindAgentLayout([{ before: same, after: same }], { ...owner, token: 'next' })).toBe(false);
+    expect(store().undoLayout(owner)).toBe(false);
+    expect(store().undoLayout()).toBe(true);
+    expect(store().undoLayout()).toBe(true);
+    expect(store().undoLayout(owner)).toBe(true);
+    expect(store().windows).toBe(initial);
+  });
+
+  it('does not let an asynchronous batch claim an intervening user edit', () => {
+    const a = store().openWindow({ typeId: 'test-app' });
+    const b = store().openWindow({ typeId: 'test-app' });
+    const before = store().windows;
+    store().setDisplayMode(a, 'tiled-left');
+    const after = store().windows;
+    store().focusWindow(a);
+    const resumed = store().windows;
+    store().setDisplayMode(b, 'tiled-right');
+    const owner = { sessionId: 'layout', token: 'receipt' };
+    expect(store().bindAgentLayout([{ before, after }, { before: resumed, after: store().windows }], owner)).toBe(false);
+    expect(store().undoLayout(owner)).toBe(false);
+    expect(store().undoLayout()).toBe(true);
+    expect(store().windows).toBe(resumed);
+    expect(store().focusStack.at(-1)).toBe(a);
+  });
+
+  it.each(['open', 'close', 'hydrate', 'viewport', 'space'])('invalidates both stacks on %s', boundary => {
+    const id = store().openWindow({ typeId: 'test-app' });
+    store().setDisplayMode(id, 'maximized');
+    store().minimizeWindow(id);
+    expect(store().undoLayout()).toBe(true);
+    switch (boundary) {
+      case 'open': store().openWindow({ typeId: 'test-app' }); break;
+      case 'close': store().closeWindow(id); break;
+      case 'hydrate': store().hydrate(Object.values(store().windows), {}); break;
+      case 'viewport': store().setDesktopSize({ w: 1200, h: 700 }); break;
+      case 'space': store().setLayoutSpace('other'); break;
+    }
+    const live = store().windows;
+    expect(store().undoLayout()).toBe(false);
+    expect(store().redoLayout()).toBe(false);
+    expect(store().windows).toBe(live);
+  });
+});

@@ -36,10 +36,12 @@ import {
 } from '../apps/content/typeMap';
 import { appRegistry } from './appRegistry';
 import { useWindowStore } from './windowStore';
+import type { LayoutStep } from './workbenchOps';
 import {
   consumeAgentUndo,
   getAgentUndo,
   hasAgentUndoFlight,
+  hasLiveLayoutUndo,
   recordAgentUndo,
   runAgentUndoExclusive,
   updateAgentUndo,
@@ -1054,8 +1056,11 @@ function validateActionAgainstObservation(
   action: AgentActionCall,
   capability: AgentCapability,
   observation: AgentObservation,
+  availability: 'current' | 'recorded' = 'current',
 ): AgentRuntimeError | null {
-  if (!observation.availableActions.includes(action.name)) {
+  // In an atomic layout undo, intermediate actions were checked against their
+  // actual post-state while recording. Still validate the target and contract.
+  if (availability === 'current' && !observation.availableActions.includes(action.name)) {
     return new AgentRuntimeError(
       'ACTION_UNAVAILABLE',
       `动作 ${action.name} 当前不可用`,
@@ -1090,7 +1095,7 @@ function validateActionAgainstObservation(
       true,
     );
   }
-  if (descriptor.disabled || !descriptor.actions.has(action.name)) {
+  if (descriptor.disabled || (availability === 'current' && !descriptor.actions.has(action.name))) {
     return new AgentRuntimeError(
       'ACTION_UNAVAILABLE',
       `${action.targetRef} 当前不可执行 ${action.name}`,
@@ -1342,7 +1347,9 @@ export async function actOnAgentWindow(
     inverse: AgentActionCall[];
     label?: string;
     sourceRisk: AgentCapabilityRisk;
+    layout?: LayoutStep;
   }> = [];
+  let layoutValidated = true;
   let sessionUndoRegistrations = 0;
   let currentActionRisk: AgentCapabilityRisk = 'read';
   const registerUndo = options.registerSessionUndo
@@ -1368,7 +1375,12 @@ export async function actOnAgentWindow(
     const sessionUndoBeforeAction = sessionUndoRegistrations;
     try {
       throwIfAgentOperationAborted(options);
-      const result = await executeManifestAction(
+      // Desktop layout commands publish synchronously. Capture only their own turn,
+      // never an unrelated edit while waiting for the manifest's acknowledgement.
+      const prior = options.sessionId && resolved.win.typeId === 'desktop' &&
+        (capability.targetKinds?.includes('desktop-window') || action.name === 'tileWindows')
+        ? useWindowStore.getState().windows : undefined;
+      const pending = executeManifestAction(
         manifest,
         {
           windowId: resolved.win.id,
@@ -1383,6 +1395,9 @@ export async function actOnAgentWindow(
         action,
         options,
       );
+      const after = prior && useWindowStore.getState().windows;
+      const result = await pending;
+      const receiptIndex = persistentUndos.length;
       if (result.handled
         && result.undo?.inverse
         && sessionUndoRegistrations === sessionUndoBeforeAction) {
@@ -1393,9 +1408,17 @@ export async function actOnAgentWindow(
           inverse,
           label: result.undo.label,
           sourceRisk: capability.risk,
+          layout: prior && after && after !== prior ? { before: prior, after } : undefined,
         });
       }
       current = await observeAgentWindow(request, options);
+      const recorded = persistentUndos[receiptIndex];
+      if (recorded?.layout) {
+        layoutValidated &&= recorded.inverse.every(inverse => {
+          const contract = capabilities.get(inverse.name);
+          return contract && !validateActionAgainstObservation(inverse, contract, current);
+        });
+      }
       const verification = verifyExecutedAction(
         action,
         capability,
@@ -1463,6 +1486,14 @@ export async function actOnAgentWindow(
   for (let i = persistentUndos.length - 1; i >= 0; i -= 1) {
     inverse.push(...persistentUndos[i].inverse);
   }
+  const sessionId = options.sessionId;
+  const layoutSteps = persistentUndos.flatMap(step => step.layout ?? []);
+  const layout = sessionId && layoutSteps.length > 0 && layoutSteps.length === persistentUndos.length
+    ? {
+        spaceId: useWindowStore.getState().spaceId,
+        bind: (token: string) => layoutValidated &&
+          useWindowStore.getState().bindAgentLayout(layoutSteps, { sessionId, token }),
+      } : undefined;
   const inverseCapabilities = inverse.map((action) => capabilities.get(action.name));
   const validInverse = inverse.length > 0
     && inverseCapabilities.every(Boolean)
@@ -1493,6 +1524,7 @@ export async function actOnAgentWindow(
         expectedRevision: current.revision,
         expectedState: current.state,
         requiredRisk: requiredUndoRisk,
+        layout,
         label: undoLabel,
         persist: false,
       });
@@ -1520,6 +1552,7 @@ export async function actOnAgentWindow(
       expectedRevision: current.revision,
       expectedState: current.state,
       requiredRisk: requiredUndoRisk,
+      layout,
       label: undoLabel,
       persist: inverseCapabilities.every((capability) => capability?.idempotent === true),
     });
@@ -1676,6 +1709,7 @@ async function revertAgentUndoLocked(
     && observation.revision !== entry.expectedRevision;
   if (
     revisionMismatch
+    || (entry.layoutSpace !== undefined && entry.layoutSpace !== useWindowStore.getState().spaceId)
     || stableSerialize(observation.state) !== stableSerialize(entry.expectedState)
   ) {
     return {
@@ -1688,6 +1722,7 @@ async function revertAgentUndoLocked(
       message: `撤销前状态已变化（期望 revision ${entry.expectedRevision}，当前 ${observation.revision}）；为避免覆盖用户新编辑，令牌已保留`,
     };
   }
+  const liveLayout = hasLiveLayoutUndo(entry);
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
     const action = remaining[0];
@@ -1727,6 +1762,7 @@ async function revertAgentUndoLocked(
       action,
       capability,
       observation,
+      liveLayout && remaining.length < entry.inverse.length ? 'recorded' : 'current',
     );
     if (validationError) {
       return {
@@ -1736,6 +1772,10 @@ async function revertAgentUndoLocked(
         observation,
         message: `${validationError.message}；令牌已保留，可在状态恢复后重试`,
       };
+    }
+    if (liveLayout) {
+      remaining.shift();
+      continue;
     }
     const before = observation;
     let result: AgentActionResult;
@@ -1799,7 +1839,17 @@ async function revertAgentUndoLocked(
     }
     durability = updated.durability;
   }
+  if (liveLayout) {
+    throwIfAgentOperationAborted(options);
+    if (!useWindowStore.getState().undoLayout({ sessionId: entry.sessionId, token: undoToken })) {
+      return {
+        reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false, observation,
+        message: '窗口布局已变化，无法安全撤销',
+      };
+    }
+  }
   consumeAgentUndo(undoToken);
+  if (liveLayout) observation = await observeAgentWindow({ windowId: resolved.win.id }, options);
   return {
     reverted: true,
     undoToken,

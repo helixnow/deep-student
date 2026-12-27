@@ -27,7 +27,7 @@ describe('listWorkbenchShortcuts', () => {
       'move-left', 'move-right', 'move-up', 'move-down',
       'cycle-app-next', 'cycle-app-prev',
       'minimize', 'show-desktop', 'close-all', 'cheatsheet',
-      'expose-app',
+      'expose-app', 'undo-layout', 'redo-layout',
     ]);
     expect(list).toHaveLength(WORKBENCH_SHORTCUT_DEFINITIONS.length);
   });
@@ -51,6 +51,8 @@ describe('listWorkbenchShortcuts', () => {
     expect(byId.get('close-window')).toBe('Ctrl+W');
     expect(byId.get('cycle-prev')).toBe('Ctrl+Shift+Tab');
     expect(byId.get('expose')).toBe('Ctrl+Alt+E');
+    expect(byId.get('undo-layout')).toBe('Ctrl+Alt+Z');
+    expect(byId.get('redo-layout')).toBe('Ctrl+Alt+Shift+Z');
   });
 
   it('formatShortcutBinding 覆盖方向键映射', () => {
