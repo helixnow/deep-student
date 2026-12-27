@@ -131,6 +131,21 @@ export function prepareExternalTool(name: string, serverId: string | null | unde
   };
 }
 
+// Older clients advertise only the foreground command. Keep the same admitted tool and
+// augment its parameters only on the local route. The executor validates the two forms.
+function shellJobParameters(input: unknown): Record<string, unknown> {
+  const schema = normalizeFunctionParameters(input);
+  const properties = isPlainObject(schema.properties) ? schema.properties : {};
+  if (Array.isArray(schema.required)) schema.required = schema.required.filter(key => key !== 'command');
+  return { ...schema, properties: {
+    ...properties,
+    background: { type: 'boolean', description: 'Run command in the background and return its job_id after spawn.' },
+    job_id: { type: 'string', description: 'For an existing shell job in this session. Omit command and background.' },
+    job_action: { type: 'string', enum: ['read', 'cancel'],
+      description: 'With job_id, read new output (default) or cancel and wait for cleanup. Check status and job_success. Read again while has_more is true.' },
+  } };
+}
+
 export interface PreparedExternalToolSchema {
   apiName: string;
   rawToolName: string;
@@ -159,7 +174,7 @@ export function prepareExternalToolSchema(tool: McpToolSchema,
   const trustedInvokeTool = tool.serverId == null && isInvokeToolName(tool.name);
   const bridgeName = trustedInvokeTool ? INVOKE_TOOL_NAME : trustedLoadSkills ? 'load_skills' : tool.name;
   const prepared = prepareExternalTool(bridgeName, tool.serverId, tool.description,
-    tool.inputSchema, {
+    tool.serverId == null && tool.name === 'builtin-local_shell_execute' ? shellJobParameters(tool.inputSchema) : tool.inputSchema, {
       internalPrefix: trustedLoadSkills || trustedInvokeTool ? BUILTIN_NAMESPACE : EXTERNAL_MCP_TOOL_PREFIX,
       preservePrefix: tool.serverId === undefined || tool.serverId === null
         ? BUILTIN_NAMESPACE

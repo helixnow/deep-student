@@ -1,3 +1,4 @@
+import { JobRegistry } from './job-registry.ts';
 import type { KillSwitchStatus } from '../api.ts';
 import type { ChatLogger } from './logger.ts';
 
@@ -85,6 +86,7 @@ class WorkspaceWorkers {
 export class ChatV2State {
   readonly killSwitch = new AgentKillSwitch();
   readonly workspaceWorkers = new WorkspaceWorkers();
+  readonly jobs = new JobRegistry();
   private _active = new Map<string, StreamRegistration>();
   private _nextGeneration = 1n;
   private _tasks = new Set<Promise<unknown>>();
@@ -168,6 +170,7 @@ export class ChatV2State {
     return true;
   }
   cancelAllStreams(): number {
+    this.jobs.cancelAll();
     const active = [...this._active.values()];
     this._active.clear();
     for (const stream of active) stream.token.abort();

@@ -22,7 +22,7 @@ import { rustTrim } from '../../../../platform/util/index.ts';
 import { toolNames, UNRESTRICTED_DEFAULT_TIMEOUT_MS, UNRESTRICTED_DEFAULT_MAX_OUTPUT_BYTES,
   UNRESTRICTED_MAX_OUTPUT_BYTES_HARD_CAP, asStr, asBool, asU64, field, homeDirectory, runtimeDeps,
   readShellCommandPolicy, rootJson, commandAudit, commandAppearsWriteCapable, looksNetworkCapable,
-  networkPolicyJsonForMode, shellSecurityFingerprint, authoritativeShellAuthority,
+  networkPolicyJsonForMode, shellSecurityFingerprint, authoritativeShellAuthority, admittedShellAuthority,
   resolvePreferredRuntimeRootId, resolveCwd, resolveSkillDir, ensureRootWritableForCommand,
   buildSandboxPolicy, defaultShellExecuteOptions, type ShellExecuteContext, type ShellExecuteOptions } from './shell-execute/context.ts';
 import { collectFileSnapshotBlocking, externalSnapshot, fileChangeSummaryJson, type FileSnapshot } from './shell-execute/snapshots.ts';
@@ -30,6 +30,7 @@ import { launchShellCommand, cleanupBackendResources, boundedPipeOutput, drainBo
   appendStderrNotice, type LaunchedShell, type ShellResourceLimiter, type ShellWaitOutcome, type SpawnProcess } from './shell-execute/process.ts';
 import { ShellEnvironmentFailure, errnoCode, sandboxSetupFailure } from './shell-execute/environment-failure.ts';
 import type { NativeSandbox } from '../../../../platform/native/sandbox/api.ts';
+import { backgroundShell, controlShellJob, type BackgroundShell } from './shell-execute/jobs.ts';
 export * from './shell-execute/context.ts';
 export * from './shell-execute/snapshots.ts';
 export * from './shell-execute/process.ts';
@@ -113,29 +114,36 @@ export class LocalShellExecuteExecutor {
     catch (error) { ctx.warn?.(`[LocalShellExecuteExecutor] Failed to save tool block: ${ioMessage(error)}`); }
   }
   async executeShell(args: JsonValue, ctx: ShellExecuteContext): Promise<JsonValue> {
+    this.assertLive();
+    if (field(args, 'job_id') !== undefined || field(args, 'job_action') !== undefined) {
+      return controlShellJob(args, ctx);
+    }
+    if (field(args, 'background') === true) {
+      return backgroundShell(args, ctx, (scoped, background) =>
+        this.track(this.runShell(args, scoped, defaultShellExecuteOptions(), background)));
+    }
     return this.executeShellWithOptions(args, ctx, defaultShellExecuteOptions());
   }
 
   /** Trusted internal options only; never constructed from model JSON arguments. */
   async executeShellWithOptions(args: JsonValue, ctx: ShellExecuteContext, options: ShellExecuteOptions): Promise<JsonValue> {
-    const run = this.runShell(args, ctx, options);
+    return this.track(this.runShell(args, ctx, options));
+  }
+
+  private async track<T extends JsonValue>(run: Promise<T>): Promise<T> {
     this.running.add(run);
     try { return await run; } finally { this.running.delete(run); }
   }
 
-  private async runShell(args: JsonValue, ctx: ShellExecuteContext, options: ShellExecuteOptions): Promise<JsonValue> {
+  private async runShell(args: JsonValue, ctx: ShellExecuteContext, options: ShellExecuteOptions,
+    background?: BackgroundShell): Promise<Record<string, JsonValue>> {
     this.assertLive();
     if (this.getWindowsFiles) ctx = { ...ctx, windowsFiles: this.getWindowsFiles() };
     const rawCommand = asStr(field(args, 'command')) ?? '';
     const command = rustTrim(rawCommand);
     if (command === '') throw new Error('command is required');
     if (Buffer.byteLength(command, 'utf8') > 8192) throw new Error('command is too long for local shell execution');
-    const shellAuthority = authoritativeShellAuthority(ctx);
-    const expectedAuthority = ctx.shellAuthorityAdmission ?? ctx.authority;
-    if (!expectedAuthority) throw new Error('Local shell is missing backend authority admission evidence');
-    if (expectedAuthority[0] !== shellAuthority.authority_mode || expectedAuthority[1] !== shellAuthority.permission_preset) {
-      throw new Error('Session authority or permission preset changed before local shell execution');
-    }
+    const shellAuthority = admittedShellAuthority(ctx);
     const executionMode = hostShellExecutionModeFromAuthority(shellAuthority.authority_mode, shellAuthority.permission_preset);
     const unsandboxed = hostShellExecutionUnsandboxed(executionMode);
     const unrestricted = hostShellExecutionUnrestricted(executionMode);
@@ -286,8 +294,9 @@ export class LocalShellExecuteExecutor {
     }
     const stdoutCapture = boundedPipeOutput();
     const stderrCapture = boundedPipeOutput();
-    const stdoutTask = drainBounded(stdoutReader, stdoutCapture, maxOutputBytes);
-    const stderrTask = drainBounded(stderrReader, stderrCapture, maxOutputBytes);
+    const stdoutTask = drainBounded(background?.observe(stdoutReader) ?? stdoutReader, stdoutCapture, maxOutputBytes);
+    const stderrTask = drainBounded(background?.observe(stderrReader) ?? stderrReader, stderrCapture, maxOutputBytes);
+    background?.started();
     let waitOutcome: ShellWaitOutcome | null = null;
     let waitFailure: string | null = null;
     const waitSignal = ctx.signal ? AbortSignal.any([ctx.signal, this.lifetime.signal]) : this.lifetime.signal;

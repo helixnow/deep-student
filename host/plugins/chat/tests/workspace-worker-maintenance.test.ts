@@ -207,11 +207,12 @@ function subagentTool(host: TestHost, ws: string, tools: ToolExecutor[]) {
   expect(executor).toBeDefined();
   const model = deferred<{ id: string; enabled: boolean }[]>();
   const getApiConfigs = vi.fn(() => model.promise);
-  const call = (args: Record<string, string>) => executor.execute({
+  const call = (args: Record<string, string>, signal = new AbortController().signal) => executor.execute({
     id: 'call', name: 'builtin-subagent_call', arguments: { task: 'test', workspace_id: ws, wait: false, ...args },
   }, {
+    jobs: host.ctx.chatState.jobs.forSession('owner'),
     session_id: 'owner', message_id: 'message', block_id: 'block', chat_v2_db: {}, skill_contents: null, llm_manager: { getApiConfigs },
-    cancellation_token: new AbortController().signal, isCancelled: () => false, services: host.ctx,
+    cancellation_token: signal, isCancelled: () => signal.aborted, services: host.ctx,
     windowRef: () => ({ window: 'main', webview: 'main' }), emitToolCallStart() {}, emitToolCallEnd() {},
     emitToolCallError() {}, saveToolBlock() {},
   } as unknown as ChatExecutionContext);
@@ -245,6 +246,31 @@ it('keeps tool dispatch from creating pending tasks while a backup is draining w
     pipeline.reject(new Error('offline'));
     (await closing).release();
   }
+});
+
+it('removes a cancelled dispatch from the worker queue before a permit becomes available', async () => {
+  const tools: ToolExecutor[] = [];
+  const { host, ws, pipeline, execute, create } = await fixture(tools);
+  await host.install(orchestration);
+  const { call } = subagentTool(host, ws, tools);
+  const coordinator = host.ctx.agentWorkspace;
+  try {
+    for (let i = 0; i < MAX_CONCURRENT_WORKERS; i++) await create(String(i));
+    const controller = new AbortController();
+    const queued = call({}, controller.signal);
+    await vi.waitFor(() => expect(coordinator.listAgents(ws).some(agent => agent.status === 'queued')).toBe(true));
+    const worker = coordinator.listAgents(ws).find(agent => agent.status === 'queued')!;
+    const tasks = coordinator.getTaskManager(ws);
+    const task = tasks.getAgentTask(worker.sessionId)!;
+    expect(task.status).toBe('pending');
+    controller.abort();
+    expect(await queued).toMatchObject({ success: false, error: 'Subagent call cancelled' });
+    expect(coordinator.getAgent(ws, worker.sessionId)?.status).toBe('cancelled');
+    expect(tasks.getTask(task.id)?.status).toBe('cancelled');
+    expect(execute).toHaveBeenCalledTimes(MAX_CONCURRENT_WORKERS);
+  } finally { pipeline.resolve('done'); }
+  await vi.waitFor(() => expect(host.ctx.chatState.trackedTaskCount()).toBe(0));
+  expect(execute).toHaveBeenCalledTimes(MAX_CONCURRENT_WORKERS);
 });
 
 it('allows already queued work to finish without admitting a later worker', async () => {

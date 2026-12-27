@@ -15,6 +15,7 @@ import { ignoresBroadApprovalBypassForArgs, neverRememberApprovalForArgs } from 
 import { LaneToolContribution } from '../src/tools/lane-tool-contributions.ts';
 import type { SandboxLaunch } from '../../../platform/native/sandbox/api.ts';
 import { NPROC_PROBE } from './rlimit-probe.ts';
+import { hostPidsWithArgv, uniqueSleepArgv } from './host-processes.ts';
 import { POSIX_SANDBOX } from './posix-sandbox.ts';
 
 const posix = process.platform !== 'win32';
@@ -121,6 +122,60 @@ describe('local_shell_execute and git_* registration (task 7)', () => {
 });
 
 describe.skipIf(!posixSandbox)('local_shell_execute security through the registered contribution', () => {
+  it('streams one background command across contexts without an observer stealing model output', async () => {
+    const owner = context({ shell_guard_approved: true });
+    const shellTool = 'builtin-local_shell_execute';
+    const result = await run(shellTool, { command: 'printf start; while [ ! -e release-job ]; do sleep 0.05; done; printf end >&2',
+      root_id: 'workspace', background: true, timeout_ms: 20_000, track_file_changes: true }, owner);
+    expect(result, result.error ?? undefined).toMatchObject({ success: true, output: { status: 'running', backgrounded: true } });
+    const id = output(result).job_id as string;
+    const job = owner.jobs.get(id)!;
+    try {
+      await expect.poll(() => job.readAt(0).output, { timeout: 5000 }).toBe('start');
+      expect(job.status).toBe('running');
+      expect(context({ session_id: 'another-session' }).jobs.get(id)).toBeUndefined();
+      expect(await run(shellTool, { job_id: id, job_action: 'read' })).toMatchObject({
+        success: true, output: { status: 'running', output: 'start', dropped: 0 },
+      });
+      expect(output(await run(shellTool, { job_id: id })).output).toBe('');
+      expect((await run(shellTool, { job_id: id, command: 'echo wrong' })).success).toBe(false);
+      fs.writeFileSync(path.join(root, 'release-job'), '');
+      await expect.poll(() => job.status, { timeout: 5000 }).toBe('completed');
+      expect(output(await run(shellTool, { job_id: id }))).toMatchObject({
+        status: 'completed', output: 'end', exit_code: 0, stdout_bytes: 5, stderr_bytes: 3, execution_mode: 'sandboxed',
+      });
+      expect(job.readAt(0).output).toBe('startend');
+    } finally {
+      job.cancel();
+      fs.rmSync(path.join(root, 'release-job'), { force: true });
+    }
+  });
+
+  it('refuses unapproved background work and reaps only the targeted background process', async () => {
+    const tool = 'builtin-local_shell_execute';
+    const refused = await run(tool, { command: 'echo one; echo two', root_id: 'workspace', background: true, track_file_changes: false });
+    expect(refused.error).toContain('Command requires a fresh immutable-guard approval before spawn');
+    const first = uniqueSleepArgv();
+    const second = uniqueSleepArgv();
+    const controller = new AbortController();
+    const start = async (argv: string[]) => {
+      const res = await run(tool, { command: argv.join(' '), root_id: 'workspace', background: true, track_file_changes: false },
+        context({ cancellation_token: controller.signal }));
+      expect(res.success, res.error ?? undefined).toBe(true);
+      return output(res).job_id as string;
+    };
+    try {
+      const [one, two] = await Promise.all([start(first), start(second)]);
+      await expect.poll(() => [first, second].every(argv => hostPidsWithArgv(argv).length > 0), { timeout: 5000 }).toBe(true);
+      expect(output(await run(tool, { job_id: one, job_action: 'cancel' }))).toMatchObject({ status: 'cancelled', cancelled: true });
+      expect(hostPidsWithArgv(first)).toEqual([]);
+      expect(context().jobs.get(two)?.status).toBe('running');
+      controller.abort();
+      await expect.poll(() => context().jobs.get(two)?.status, { timeout: 5000 }).toBe('cancelled');
+      expect(hostPidsWithArgv(second)).toEqual([]);
+    } finally { controller.abort(); }
+  });
+
   it('runs in the sandbox with the session-row authority and the Rust RLIMITs', async () => {
     const result = await run('builtin-local_shell_execute', { command: `ulimit -t; ${NPROC_PROBE}`, root_id: 'workspace', track_file_changes: false },
       context({ shell_guard_approved: true }));

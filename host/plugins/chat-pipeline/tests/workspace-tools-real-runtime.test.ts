@@ -8,6 +8,9 @@ import { createRequire } from 'node:module';
 import { createServer, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import { DEFAULT_TOOL_RESULT_CHAR_BUDGET, withToolResultBudget } from '../../../kernel/agent-api.ts';
+import { allToolResultsToMessages, buildToolRoundMessages } from '../src/history-replay.ts';
+import { messageForModel2 } from '../src/unified-text-stream.ts';
 import { createPipelineHost } from './chat-host.ts';
 import { persistenceStorePort } from './persistence-store-port.ts';
 import { historyStorePort } from './history-store-port.ts';
@@ -146,10 +149,15 @@ describe.skipIf(!hasTokenizer)('workspace tools retirement and subagent runtime 
         subagent_depth: 1, profile_skill_contents: {}, effective_agent_profile: { id: 'worker', skill_ids: [] } } });
     const workspace = host.ctx.agentWorkspace.getWorkspace(output.workspace_id);
     expect(workspace).toMatchObject({ name: '计算 [[1,2],[3,4]] 的行列式', creatorSessionId: sessionId });
-    // The parent loop got the structured result, and the duplicate completion envelope was swallowed.
+    // The foreground tool owns the receipt. Observers can still replay it, without an inbox write.
+    const job = host.ctx.chatState.jobs.forSession(sessionId).get(output.job_id)!;
+    expect(job.readAt(0)).toMatchObject({ status: 'completed', output: '行列式等于 -2' });
+    expect(job.read().output).toBe('');
+    expect(host.ctx.agentCompletionOutbox.getByRunId(output.run_id)?.state).toBe('delivered');
+    expect(host.ctx.agentWorkspace.listMessages(output.workspace_id, 100).filter(item => item.messageType === 'result')).toEqual([]);
     const toolMessage = (mainRequests.at(-1)!.messages ?? []).filter(item => item.role === 'tool').at(-1);
     expect(String(toolMessage?.content)).toContain('行列式等于 -2');
-    expect(host.ctx.agentWorkspace.drainInbox(output.workspace_id, sessionId, 10)
+    expect(host.ctx.agentWorkspace.peekInbox(output.workspace_id, sessionId)
       .filter(item => item.content.includes('agent_completion'))).toEqual([]);
   }, 60_000);
 
@@ -183,6 +191,9 @@ describe.skipIf(!hasTokenizer)('workspace tools retirement and subagent runtime 
       ['builtin-super_message_worker', 'success'], ['builtin-super_close_worker', 'success'],
       ['builtin-super_message_worker', 'error']]);
     const [dispatch, list, follow, close, rejected] = blocks.map(item => item.toolOutput as Record<string, any>);
+    const job = host.ctx.chatState.jobs.forSession(state.sessionId).get(dispatch!.job_id);
+    expect(job).toMatchObject({ kind: 'subagent', awaited: false });
+    expect(host.ctx.chatState.jobs.forSession(workerId).get(dispatch!.job_id)).toBeUndefined();
     expect(dispatch).toMatchObject({ workspace_id: state.workspaceId, worker_id: workerId, agent_session_id: workerId,
       title: '查资料', profile_id: 'explorer', auto_created_workspace: false, resumed: false });
     expect(workerId).toMatch(/^subagent_explorer_/);
@@ -216,3 +227,55 @@ describe.skipIf(!hasTokenizer)('workspace tools retirement and subagent runtime 
   }, 60_000);
 });
 
+
+it('delivers a failed background shell diagnostic through live and replayed model messages across escaped pages', async () => {
+  const shell = host.ctx.agentWorkspaceTools.createShell();
+  const sessionId = 'job_shell';
+  const name = 'builtin-local_shell_execute';
+  const ctx = { sessionId, jobs: host.ctx.chatState.jobs.forSession(sessionId), dataDir: host.ctx.app.dataDir,
+    settings: host.ctx.settings, authority: ['craft', 'full_access'] as ['craft', 'full_access'], shellGuardApproved: true };
+  const command = process.platform === 'win32'
+    ? "[Console]::Error.Write(([string][char]0) * 17000 + 'last diagnostic'); exit 7"
+    : "head -c 17000 /dev/zero >&2; printf 'last diagnostic' >&2; exit 7";
+  const started = await shell.execute({ id: 'launch', name, arguments: { command, root_id: 'temp', background: true,
+    track_file_changes: false } }, ctx);
+  expect(started, started.error).toMatchObject({ success: true, output: { status: 'running' } });
+  const job_id = (started.output as { job_id: string }).job_id;
+  const job = ctx.jobs.get(job_id)!;
+  if (!job.finished.aborted) await new Promise<void>(resolve => job.finished.addEventListener('abort', () => resolve(), { once: true }));
+  const config = (await host.ctx.llm.getApiConfigs())[0]!;
+  const observed = job.readAt(0);
+  expect(observed.output).toBe('\0'.repeat(16384 - 'last diagnostic'.length) + 'last diagnostic');
+  expect(observed.dropped).toBe(17000 + 'last diagnostic'.length - 16384);
+  let received = '';
+  let cursor = 0;
+  for (let i = 0; i < 8; i++) {
+    const result = await shell.execute({ id: 'read_' + i, name, arguments: { job_id } }, ctx);
+    const budgeted = withToolResultBudget(result, DEFAULT_TOOL_RESULT_CHAR_BUDGET);
+    expect(budgeted).toBe(result);
+    const live = allToolResultsToMessages([budgeted], new Map(), new Map());
+    const replay = buildToolRoundMessages(null, undefined, {
+      id: 'blk_read_' + i, messageId: 'msg_shell', type: 'mcp_tool', status: result.success ? 'success' : 'error',
+      toolName: name, toolInput: result.input, toolOutput: result.output, error: result.error,
+    }, null);
+    const wire = (messages: typeof live) => host.ctx.llmModel2Messages.build(config,
+      messages.map(messageForModel2), null, true, []).at(-1) as { role: string; content: string };
+    const message = wire(live);
+    expect(message.role).toBe('tool');
+    expect(wire(replay).content).toBe(message.content);
+    expect(message.content.length).toBeLessThanOrEqual(DEFAULT_TOOL_RESULT_CHAR_BUDGET);
+    const page = JSON.parse(message.content);
+    expect(page).toMatchObject({ success: true, job_success: false, status: 'failed', exit_code: 7, job_id,
+      dropped: i === 0 ? observed.dropped : 0 });
+    expect(page.cursor).toBe(cursor + page.dropped + Buffer.byteLength(page.output));
+    cursor = page.cursor;
+    received += page.output;
+    if (i === 0) expect(page.has_more).toBe(true);
+    if (!page.has_more) break;
+  }
+  expect(received).toBe(observed.output);
+  expect(cursor).toBe(observed.cursor);
+  expect(job.readAt(0)).toEqual(observed);
+  expect((await shell.execute({ id: 'last', name, arguments: { job_id } }, ctx)).output)
+    .toMatchObject({ output: '', cursor, dropped: 0, has_more: false });
+});

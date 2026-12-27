@@ -87,6 +87,11 @@ export class ChatExecutionContext implements ExecutionContext {
       ...(this.question_authoring_config === null ? {} : { questionAuthoring: this.question_authoring_config }),
     };
   }
+  get jobs() {
+    const state = this.services.get('chatState');
+    if (!state) throw new Error('Chat state is unavailable for session jobs');
+    return state.jobs.forSession(this.session_id);
+  }
   get cancel(): AbortSignal {
     return this.cancellation_token ?? new AbortController().signal;
   }
