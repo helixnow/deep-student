@@ -594,14 +594,14 @@ export class ToolLoop {
         ctx.checkHistory?.();
         this.deps.persistence?.checkRequestTarget(ctx);
       },
-      startStream: abandoned => {
+      startStream: (abandoned, streamRoute) => {
         const delivery = projectToolDelivery(foldedMessages, {
           authority: this.deps.evidence, sessionId: ctx.sessionId, initial: ctx.studyContextResolution,
           memoryEnabled: ctx.options.memoryEnabled,
         });
         const history = delivery.messages.map(messageForModel2);
         return this.deps.model2.callUnifiedModel2Stream({
-          context, chatHistory: history,
+          streamRoute, context, chatHistory: history,
           ...(prepared.officeModelScope ? {
             officeSampleForProvider: (id: string, scope: string, vision: boolean) => {
               prepared.officeAuthorScopeRef.value = vision && `${id}:${scope}` === prepared.officeModelScope
@@ -634,7 +634,7 @@ export class ToolLoop {
       resetForRetry: () => adapter.resetStreamState(),
       onTransientRetry: (retry, maxRetries, delayMs, error) => {
         log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry}/${maxRetries} after ${delayMs}ms: ${errorMessage(error)}`);
-        emitter.emitStreamReconnect(ctx.assistantMessageId, retry, maxRetries);
+        emitter.emitStreamReconnect(ctx.assistantMessageId, retry, maxRetries, { code: error.code, status: error.status, delayMs, requestId: error.requestId });
       },
       onOutputSuppressedRetry: () => {
         log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
@@ -692,7 +692,8 @@ export class ToolLoop {
   ): never {
     const { ctx } = turn;
     const { adapter } = prepared;
-    this.deps.log.info(`[ChatV2::pipeline] LLM round ended after external cancellation, mapping to Cancelled (original error: ${originalErrorText})`);
+    this.deps.log.info(`[ChatV2::pipeline] LLM round cancelled (original error: ${originalErrorText})`);
+    adapter.takeToolCalls();
     adapter.discardPreparingBlocks();
     adapter.finalizeAll();
     const content = adapter.getAccumulatedContent();
@@ -737,7 +738,7 @@ export class ToolLoop {
 
     const hasOutput = adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== ''
       || adapter.hasPreparingBlocks() || adapter.hasToolCalls();
-    const recovered = await tryCompactionOrOverflowRecovery({
+    const recovered = outcome.source === 'provider' && await tryCompactionOrOverflowRecovery({
       error: outcome.error,
       hasOutput,
       overflowRecoveryAttempted: turn.overflowRecoveryAttempted,
@@ -763,7 +764,7 @@ export class ToolLoop {
     }
     adapter.onError(text);
     log.error(`[ChatV2::pipeline] LLM call failed: ${text}`);
-    if (llmErrorCodeOf(outcome.error) === LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED) {
+    if (outcome.source === 'provider' && llmErrorCodeOf(outcome.error) === LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED) {
       const details = errorDetails(outcome.error);
       const budget = details !== null && typeof details === 'object' ? (details as { budget?: unknown }).budget ?? null : null;
       throw new ChatV2Error('ContextWindowExceeded', {
@@ -787,7 +788,7 @@ export class ToolLoop {
     const { adapter } = prepared;
     const output = outcome.value;
 
-    log.info(`[ChatV2::pipeline] LLM call succeeded, cancelled=${output.cancelled}, content_len=${utf8ByteLength(output.assistant_message)}`);
+    log.info(`[ChatV2::pipeline] LLM call succeeded, content_len=${utf8ByteLength(output.assistant_message)}`);
     ctx.finalContent = adapter.getAccumulatedContent();
     ctx.finalReasoning = adapter.getAccumulatedReasoning();
     ctx.streamingThinkingBlockId = adapter.getThinkingBlockId();
@@ -812,17 +813,6 @@ export class ToolLoop {
       cacheWriteTokens: usage.cacheWriteTokens ?? null, sessionId: ctx.sessionId, success: true,
       errorMessage: null, protocol: protocolOf(active), tokenSource: usage.source,
     });
-
-    if (output.cancelled) {
-      const dropped = adapter.takeToolCalls();
-      if (dropped.length > 0) {
-        log.warn(`[ChatV2::pipeline] LLM stream cancelled internally, discarding ${dropped.length} pending tool call(s) without execution, session=${ctx.sessionId}`);
-      }
-      ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
-      adapter.finalizeAll();
-      ctx.pendingReasoningForApi = null;
-      throw new ChatV2Error('Cancelled');
-    }
 
     const toolCalls = adapter.takeToolCalls();
     const webSources = adapter.takeWebSearchSources();

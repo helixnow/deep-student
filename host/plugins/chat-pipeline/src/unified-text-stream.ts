@@ -62,7 +62,7 @@ export function createUnifiedTextStream(service: LlmModel2Streaming, manager: LL
         if (request.signal.aborted) { cancel(); await cancellation; }
         const result = await service.callUnifiedModel2Stream({
           ...(request.isDeliveryCurrent ? { isDeliveryCurrent: request.isDeliveryCurrent } : {}),
-          context, chatHistory: request.messages.map(messageForModel2), subject: '',
+          streamRoute: request.streamRoute, context, chatHistory: request.messages.map(messageForModel2), subject: '',
           enableChainOfThought: true, enableThinking: options.enableThinking ?? false,
           taskContext: 'chat_v2', sink: sinkUntilAbandoned(sink, request.signal), streamEvent: request.streamEvent, messageId: request.messageId,
           traceId: null, window, disableTools: true, maxInputTokensOverride: options.contextLimit ?? null,
@@ -73,7 +73,8 @@ export function createUnifiedTextStream(service: LlmModel2Streaming, manager: LL
             maxOutputTokens: options.maxTokens },
           reasoningEffortOverride: options.reasoningEffort ?? null, thinkingBudgetOverride: options.thinkingBudget ?? null,
         });
-        return { cancelled: result.cancelled, assistantMessage: result.assistant_message };
+        if (result.kind !== 'ok') return result;
+        return { kind: 'ok', value: { assistantMessage: result.value.assistant_message } };
       } finally {
         request.signal.removeEventListener('abort', cancel);
         await cancellation;

@@ -8,11 +8,10 @@ import { createSettingsStore } from '../../../platform/settings/index.ts';
 import plugin from '../index.ts';
 import type { AgentAutomationService } from '../api.ts';
 import {
-  createManualRun, listAutomationRuns, loadAutomations, loadRunDeliveries, saveAutomations,
+  completeRun, createManualRun, listAutomationRuns, loadAutomations, loadRunDeliveries, saveAutomations,
   type AutomationDefinition,
 } from '../repository/automations.ts';
 import { formatTimestampMillis, type AutomationSchedule } from '../src/automation-schedule.ts';
-import { SCHEDULER_POLL_SECS } from '../src/automation-runtime.ts';
 import {
   notificationTitleRunning, truncatePromptForNotification,
   type SystemNotificationRequest,
@@ -125,7 +124,7 @@ function agentTurnAutomation(): AutomationDefinition {
   };
 }
 
-async function fixture() {
+async function fixture(gate?: TestStartupGate) {
   const host = await createTestHost({ contracts });
   const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
   const db = storage.database('mistakes');
@@ -136,6 +135,7 @@ async function fixture() {
   const settings = createSettingsStore({ db: () => db, secureStore: () => null, isSensitiveKey: () => false });
   host.ctx.provide('settings', settings);
   host.ctx.provide('storage', storage);
+  if (gate) host.ctx.provide('startupGate', gate);
   await host.install(plugin);
   return { host, storage, db, settings };
 }
@@ -274,8 +274,179 @@ describe('automations.rs command reads and explicit retry', () => {
     } finally { await host.unload('dstu.agent-orchestration'); storage.dispose(); await host.dispose(); }
   });
 
+  it('retries a busy initial write without polling consumed one-shots or invalid calendars', async () => {
+    const gate = createStartupGateFixture();
+    const { host, storage, db } = await fixture(gate);
+    const blocker = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
+    const writer = blocker.database('mistakes');
+    const wakes: number[] = [];
+    host.ctx.provide('backgroundTasks', {
+      get size() { return 0; },
+      spawn<T>(task: () => Promise<T>) { wakes.push(Date.now()); return task(); },
+      async shutdown() {},
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const base = agentTurnAutomation();
+      const done = {
+        ...base, id: 'consumed', last_run_at: formatTimestampMillis(Date.now() - 1_000),
+        schedule: { ...base.schedule, kind: 'after' as const, time: '', after_seconds: 5 },
+      };
+      const invalid = { ...base, id: 'invalid', schedule: { ...base.schedule, time: 'xx' } };
+      saveAutomations(db, [base]);
+      await storage.runStartupFinalizers();
+      db.exec('PRAGMA busy_timeout = 0');
+      writer.exec('BEGIN IMMEDIATE');
+      gate.markStartupReady();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wakes).toHaveLength(1);
+      expect(loadAutomations(db).find((item) => item.id === base.id)?.next_run_at).toBeNull();
+      writer.exec('ROLLBACK');
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(wakes).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(wakes).toHaveLength(2);
+      expect(loadAutomations(db).find((item) => item.id === base.id)?.next_run_at).toBeTruthy();
+
+      saveAutomations(db, [done, invalid]);
+      const service = host.ctx.get('agentAutomation') as AgentAutomationService;
+      service.pauseScheduler();
+      service.resumeScheduler();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(wakes).toHaveLength(3);
+      expect(loadAutomations(db).map((item) => item.next_run_at)).toEqual([null, null]);
+    } finally {
+      blocker.dispose();
+      vi.useRealTimers();
+      await host.unload('dstu.agent-orchestration');
+      storage.dispose();
+      await host.dispose();
+    }
+  });
+
+  it.each([
+    '"notification_pending"', '{"channel":"notification_pending"}',
+    '["\\u006eotification_pending"]', '\n  ["notification_pending"]',
+  ])('wakes a disabled definition only for the exact due receipt %s', async (raw) => {
+    const gate = createStartupGateFixture();
+    const { host, storage, db } = await fixture(gate);
+    const wakes: number[] = [];
+    const sent: number[] = [];
+    host.ctx.provide('backgroundTasks', {
+      get size() { return 0; },
+      spawn<T>(task: () => Promise<T>) { wakes.push(Date.now()); return task(); },
+      async shutdown() {},
+    });
+    host.ctx.provide('systemNotification', {
+      policy: () => 'background',
+      notificationsDisabled: () => false,
+      notify: async () => { sent.push(Date.now()); return { delivered: true, suppressed: null, error: null }; },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const task = { ...agentTurnAutomation(), enabled: false };
+      saveAutomations(db, [task]);
+      const start = Date.now();
+      const add = (value: string, delay: number) => {
+        const { run_id, attempt } = createManualRun(db, task.id, task.version);
+        expect(completeRun(db, run_id, attempt, 'success', [], null, 'done', null)).toBe(true);
+        db.run('UPDATE automation_runs SET delivered_json = ?2, next_attempt_at = ?3 WHERE id = ?1',
+          [run_id, value, formatTimestampMillis(start + delay)]);
+        return run_id;
+      };
+      const id = add(raw, 2_000);
+      add('[{"nested":"notification_pending"}]', 500);
+      add('{"notification_pending":true}', 500);
+      add('["not_notification_pending"]', 500);
+      await storage.runStartupFinalizers();
+      gate.markStartupReady();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(wakes).toHaveLength(1);
+      expect(sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent).toEqual([start + 2_000]);
+      expect(loadRunDeliveries(db, id)).toEqual(['notification']);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(wakes).toHaveLength(2);
+      expect(sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      await host.unload('dstu.agent-orchestration');
+      storage.dispose();
+      await host.dispose();
+    }
+  });
+
+  it('sleeps when idle and follows edits, retries, pause, resume and shutdown at the exact deadline', async () => {
+    const gate = createStartupGateFixture();
+    const { host, storage, db, settings } = await fixture(gate);
+    settings.save('system-notification-policy', 'never');
+    const service = host.ctx.get('agentAutomation') as AgentAutomationService;
+    const wakes: number[] = [];
+    const turns: number[] = [];
+    host.ctx.provide('backgroundTasks', {
+      get size() { return 0; },
+      spawn<T>(task: () => Promise<T>) { wakes.push(Date.now()); return task(); },
+      async shutdown() {},
+    });
+    host.ctx.provide('chatState', { killSwitch: { ensureAllowed() {} } });
+    host.ctx.provide('chatSession', {
+      async runHeadlessTurn() {
+        turns.push(Date.now());
+        if (turns.length === 1) throw new Error('transient');
+        return { sessionId: 'done', assistantMessageId: 'reply', status: 'completed', summary: 'ok', durationMs: 1 };
+      },
+      async runHeadlessAgentTurn() { throw new Error('unused'); },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      await storage.runStartupFinalizers();
+      gate.markStartupReady();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(wakes).toHaveLength(1);
+      const start = Date.now();
+      const { id } = await service.create({
+        name: 'Review', prompt: 'Read notes', actionType: 'agent_turn', maxRetries: 1, retryBackoffSeconds: 5,
+        schedule: { kind: 'after', afterSeconds: 90 },
+      }) as { id: string };
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(wakes).toHaveLength(1);
+      await service.update({ automationId: id, expectedVersion: 1, schedule: { kind: 'after', afterSeconds: 3 } });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(turns).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(turns).toEqual([start + 48_000]);
+      expect(listAutomationRuns(db, id, 10)[0]).toMatchObject({ status: 'retrying', attempt: 1 });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(turns).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(turns).toEqual([start + 48_000, start + 53_000]);
+      expect(loadAutomations(db).find((item) => item.id === id)).toMatchObject({ enabled: false, next_run_at: null });
+      expect(service.summary()).toMatchObject({ onceCompletedCount: 1 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(wakes).toHaveLength(3);
+
+      await service.create({ name: 'Next', prompt: 'Read', actionType: 'agent_turn', schedule: { kind: 'after', afterSeconds: 1 } });
+      service.pauseScheduler();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(turns).toHaveLength(2);
+      service.resumeScheduler();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(turns).toHaveLength(3);
+      await service.create({ name: 'Later', prompt: 'Read', schedule: { kind: 'cron', cron: '* * * * *' } });
+      service.markAppExiting();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(wakes).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+      await host.unload('dstu.agent-orchestration');
+      storage.dispose();
+      await host.dispose();
+    }
+  });
+
   it('starts the scheduler tick only after the startup finalizer and startup gate complete', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -298,16 +469,16 @@ describe('automations.rs command reads and explicit retry', () => {
     try {
       await host.install(plugin);
       expect(lifecycle.finalizers.has('l06.automationSchedulerStartup')).toBe(true);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
 
       await lifecycle.runStartupFinalizers();
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
 
       gate.markStartupReady();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
     } finally {
       await host.unload('dstu.agent-orchestration');
@@ -318,7 +489,7 @@ describe('automations.rs command reads and explicit retry', () => {
   });
 
   it('V09-P1-3 a finalizer name left by an earlier instance (FINALIZER_DUPLICATE) defers initialization and tick to the startup gate', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -348,14 +519,14 @@ describe('automations.rs command reads and explicit retry', () => {
       await host.install(plugin);
       // 注册被拒时不抢在启动收尾之前初始化或启动 tick。
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions')).toBe(0);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions')).toBe(0);
       // startupGate ready（全部 finalizer 成功）之后照常初始化并开始 tick，重装的调度器不会永远停着。
       gate.markStartupReady();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions WHERE id = ?1', ['auto_legacy'])).toBe(1);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
     } finally {
       await host.unload('dstu.agent-orchestration');
@@ -366,7 +537,7 @@ describe('automations.rs command reads and explicit retry', () => {
   });
 
   it('V09-P1-3 a registration after F3 started (FINALIZER_LATE_REGISTRATION) initializes and ticks only once the startup gate is ready', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -395,13 +566,13 @@ describe('automations.rs command reads and explicit retry', () => {
       await host.install(plugin);
       expect(lifecycle.state).toBe('running');
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions')).toBe(0);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions')).toBe(0);
       gate.markStartupReady();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions WHERE id = ?1', ['auto_legacy'])).toBe(1);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
     } finally {
       await host.unload('dstu.agent-orchestration');
@@ -412,7 +583,7 @@ describe('automations.rs command reads and explicit retry', () => {
   });
 
   it('ticks after the real F3 runStartupFinalizers and startup gate ready', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -433,14 +604,14 @@ describe('automations.rs command reads and explicit retry', () => {
     host.ctx.provide('startupGate', gate);
     try {
       await host.install(plugin);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
       // Composition-root order (host/kernel/connection.ts:117-122): real F3 registry, then the gate.
       await storage.runStartupFinalizers();
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
       gate.markStartupReady();
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
     } finally {
       await host.unload('dstu.agent-orchestration');
@@ -451,7 +622,7 @@ describe('automations.rs command reads and explicit retry', () => {
   });
 
   it('V09-P1-3 install -> runStartupFinalizers -> unload -> install again starts the scheduler and the super session startup', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -476,13 +647,13 @@ describe('automations.rs command reads and explicit retry', () => {
       installed = true;
       await storage.runStartupFinalizers();
       gate.markStartupReady();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
 
       await host.unload('dstu.agent-orchestration');
       installed = false;
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(1);
 
       // state.rs:1025-1062 runs on every start; a legacy superagent.db that shows up is migrated by the reinstalled instance.
@@ -495,10 +666,10 @@ describe('automations.rs command reads and explicit retry', () => {
 
       await host.install(plugin);
       installed = true;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
       expect(settings.get('super_agent.enabled')).toBe('false');
       expect(existsSync(join(legacyDir, 'superagent.db.legacy'))).toBe(true);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(2);
     } finally {
       if (installed) await host.unload('dstu.agent-orchestration');
@@ -509,7 +680,7 @@ describe('automations.rs command reads and explicit retry', () => {
   });
 
   it('does not initialize or tick when an earlier startup finalizer fails', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const host = await createTestHost({ contracts });
     const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
     const db = storage.database('mistakes');
@@ -536,7 +707,7 @@ describe('automations.rs command reads and explicit retry', () => {
       await host.install(plugin);
       await expect(lifecycle.runStartupFinalizers()).rejects.toThrow('startup boom');
       expect(db.pluck<number>('SELECT COUNT(*) FROM automation_definitions')).toBe(0);
-      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_SECS * 1000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(spawns).toHaveLength(0);
     } finally {
       await host.unload('dstu.agent-orchestration');

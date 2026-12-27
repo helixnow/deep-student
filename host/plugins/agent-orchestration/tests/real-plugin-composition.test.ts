@@ -18,6 +18,10 @@ import indexPlugin from '../../vfs-index/index.ts';
 import vfsPlugin from '../../vfs/index.ts';
 import { KILL_SWITCH_BLOCKED_MESSAGE } from '../../chat/api.ts';
 import plugin from '../index.ts';
+import { createHeadlessRunner } from '../src/headless-runner.ts';
+import { automationRunHasLiveExecutor } from '../src/automation-run-guard.ts';
+import { AutomationSchedulerState, runAutomationNow, tickAutomations, type AutomationDispatchPort } from '../src/automation-runtime.ts';
+import { listAutomationRuns, loadAutomations } from '../repository/automations.ts';
 
 describe('O2/O3/O8 real L04/L05/L11/L13 plugin composition', () => {
   let host: Awaited<ReturnType<typeof createTestHost>>;
@@ -124,6 +128,78 @@ describe('O2/O3/O8 real L04/L05/L11/L13 plugin composition', () => {
       expect(storage.database('mistakes').get('SELECT status, error FROM automation_runs WHERE id = ?1', [runId]))
         .toEqual({ status: 'error', error: 'Todo delivery failed' });
     } finally { db.exec('DROP TRIGGER l06_reject_receipt'); }
+  });
+
+  it('commits the isolated target before chat creation and recovers it across a lost lease and a failed turn', async () => {
+    const { id } = await host.ctx.agentAutomation.create({
+      name: 'Study reminders', prompt: 'Review', enabled: false, actionType: 'agent_turn',
+      schedule: { kind: 'after', afterSeconds: 60 }, maxRetries: 2,
+    }) as { id: string };
+    const options = { baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir };
+    const log = { info() {}, warn() {}, error() {} };
+    const creations: Array<[string, string | undefined]> = [];
+    const turns: string[] = [];
+    const chat = host.ctx.chatSession;
+    const observer = storage.database('mistakes');
+    let owner = createStorageService(options);
+    let scheduler = new AutomationSchedulerState();
+    const runtime = () => {
+      const runner = createHeadlessRunner({
+        chatSession: {
+          getSession: (sessionId) => chat.getSession(sessionId),
+          getMessageBlocks: (messageId) => chat.getMessageBlocks(messageId),
+          createSession(session) {
+            // This independent connection only sees committed reservations.
+            creations.push([session.id, observer.pluck<string>(
+              "SELECT session_id FROM automation_runs WHERE automation_id = ?1 AND status = 'running'", [id])]);
+            chat.createSession(session);
+          },
+        },
+        chatState: host.ctx.chatState, log,
+        chatPipeline: {
+          async executeWithEmitter(_emitter, request) {
+            turns.push(request.sessionId);
+            if (turns.length === 1) scheduler.markAppExiting();
+            if (turns.length === 2) throw new Error('temporary model failure');
+            return request.assistantMessageId!;
+          },
+        },
+      });
+      const dispatch: AutomationDispatchPort = {
+        runHeadlessTurn: runner.runHeadlessTurn, ensureKillSwitchAllowed() { host.ctx.chatState.killSwitch.ensureAllowed(); },
+        emitChanged() {}, notificationLanguage: () => 'en', emitRunCompleted() {},
+        deliverNotify: async () => { throw new Error('unexpected reminder'); },
+        sendRunNotification: async () => ({ handled: true, deliveredOs: false }),
+        deliverPendingNotifications: async () => 0,
+      };
+      return { db: owner.database('mistakes'), scheduler, dispatch, log, now: () => Date.now() + 3_600_000 };
+    };
+    try {
+      runAutomationNow(runtime(), id, 1);
+      const run = listAutomationRuns(observer, id, 1)[0]!;
+      await expect.poll(() => automationRunHasLiveExecutor(run.id)).toBe(false);
+      expect(run.session_id).toMatch(/^sess_/);
+      expect(creations).toEqual([[run.session_id, run.session_id]]);
+      expect(chat.getSession(run.session_id!)?.metadata).toMatchObject({ headless: true, automation_run_id: run.id });
+      expect(listAutomationRuns(observer, id, 1)[0]?.status).toBe('running');
+      for (const [attempt, status] of [[2, 'retrying'], [3, 'success']] as const) {
+        owner.dispose();
+        owner = createStorageService(options);
+        scheduler = new AutomationSchedulerState();
+        await tickAutomations(runtime());
+        await expect.poll(() => automationRunHasLiveExecutor(run.id)).toBe(false);
+        expect(listAutomationRuns(observer, id, 10)).toEqual([
+          expect.objectContaining({ id: run.id, session_id: run.session_id, attempt, status }),
+        ]);
+      }
+      expect(turns).toEqual([run.session_id, run.session_id, run.session_id]);
+      expect(creations).toHaveLength(1);
+      expect(loadAutomations(observer).find((item) => item.id === id)?.agent_session_id).toBeNull();
+      runAutomationNow(runtime(), id, 1);
+      await expect.poll(() => listAutomationRuns(observer, id, 10).filter((item) => item.status === 'success')).toHaveLength(2);
+      expect(creations).toHaveLength(2);
+      expect(turns[3]).not.toBe(run.session_id);
+    } finally { owner.dispose(); }
   });
 
   // Enables Super mode, so it stays last: the O3 case above relies on the disabled default.

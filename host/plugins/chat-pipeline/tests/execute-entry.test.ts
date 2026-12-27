@@ -149,14 +149,40 @@ describe('pipeline.rs single-variant execute → provider stream → save_result
     expect(t.persistedAtEvent.at(-1)).toBe(true);
   });
 
+  it.each([[429, 'RATE_LIMIT'], [502, 'SERVER_ERROR']] as const)(
+    'bounds HTTP %i retries across the full chat pipeline and publishes structured reconnects', async (status, code) => {
+      const t = session(); requests.length = 0;
+      respond = response => {
+        response.writeHead(status, { 'Retry-After': '0' });
+        response.end(status === 429 ? '请求频率过高' : '网关错误');
+      };
+      await expect(host.ctx.chatPipeline.execute(window, t.request(), new AbortController().signal, null))
+        .rejects.toBeInstanceOf(ChatV2Error);
+      expect(requests).toHaveLength(3);
+      const reconnects = t.events.filter(e => e.eventType === 'stream_reconnect');
+      expect(reconnects).toMatchObject([1, 2].map(retryAttempt => ({
+        messageId: t.assistantId, retryAttempt, retryMax: 2, sequenceId: expect.any(Number),
+        payload: { code, status, delayMs: 0, requestId: expect.any(String) },
+      })));
+      expect(terminals(t.events)).toEqual(['stream_start', 'stream_reconnect', 'stream_reconnect', 'stream_error']);
+    },
+  );
+
+  it('never interprets a permanent HTTP error body as a retry instruction', async () => {
+    const t = session(); requests.length = 0;
+    respond = response => { response.writeHead(400); response.end('connection failed, status: 503'); };
+    await expect(host.ctx.chatPipeline.execute(window, t.request(), new AbortController().signal, null))
+      .rejects.toBeInstanceOf(ChatV2Error);
+    expect(requests).toHaveLength(1);
+    expect(terminals(t.events)).toEqual(['stream_start', 'stream_error']);
+  });
+
   it('does not retry again after a retry streams partial content and then fails', async () => {
     const t = session(); requests.length = 0;
     host.ctx.settings.save('chat.stream.timeout_ms', '1');
     respond = response => {
       if (requests.length === 1) {
-        // A provider-side connection failure reported as a non-retryable HTTP status
-        // reaches L03 directly, without spending L02's separate HTTP retry budget.
-        response.writeHead(400); response.end('connection failed');
+        response.writeHead(502, { 'Retry-After': '0' }); response.end('网关错误');
       } else if (requests.length === 2) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         response.write(data({ choices: [{ delta: { content: 'retry partial' } }] }));

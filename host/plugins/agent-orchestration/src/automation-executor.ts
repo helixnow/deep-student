@@ -12,7 +12,7 @@ import {
 } from '../repository/automations.ts';
 import { isAppError } from '../repository/automation-model.ts';
 import { retryAutomationRunCore } from '../repository/automation-summary.ts';
-import { MAX_AUTOMATIONS, MAX_PROMPT_LEN, computeNextTrigger, formatTimestampMillis, parseTimestampMillis,
+import { MAX_AUTOMATIONS, MAX_PROMPT_LEN, parseTimestampMillis,
   validateAutomationFields, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BACKOFF_SECS, DEFAULT_TIMEOUT_SECS,
   type AutomationSchedule } from './automation-schedule.ts';
 import { serializeAutomationUpdateError } from './automation-errors.ts';
@@ -148,10 +148,7 @@ export class AutomationExecutor {
     this.deps.emitChanged('create', id);
 
     const nowMs = Date.now();
-    let nextTriggerMs: number | null = null;
-    if (enabled) {
-      try { nextTriggerMs = computeNextTrigger(schedule, nowMs); } catch { nextTriggerMs = null; }
-    }
+    const nextTriggerMs = definition.next_run_at === null ? null : parseTimestampMillis(definition.next_run_at);
     const nextTriggerRelative = nextTriggerMs === null ? null : describeRelativeTime(nextTriggerMs, nowMs);
     const scheduleDescription = describeSchedule(schedule);
     const behavior = actionType === 'notify'
@@ -162,7 +159,7 @@ export class AutomationExecutor {
     return {
       status: 'created', id, version, name, enabled, action_type: actionType, session_mode: sessionMode ?? 'isolated',
       model_id: modelId, schedule: scheduleToListItem(schedule), schedule_description: scheduleDescription,
-      next_trigger_at: nextTriggerMs === null ? 'unknown' : formatTimestampMillis(nextTriggerMs),
+      next_trigger_at: definition.next_run_at ?? 'unknown',
       next_trigger_relative: nextTriggerRelative,
       message: `Automation '${name}' created (${scheduleDescription}). ${firstRun} ${behavior} Use automation_list to review or automation_set_enabled to disable.`,
       storage: 'automation_definitions', previous: null, reversible: false, reversibleWithApproval: true,

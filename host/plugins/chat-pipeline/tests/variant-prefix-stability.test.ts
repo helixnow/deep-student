@@ -141,11 +141,11 @@ describe('variant-run-single KV-cache prefix stability', () => {
               tool_call: { id: 'call_b', tool_name: 'builtin-echo', args_json: { x: 2 } },
             });
             hooks?.onComplete?.('', 'shared parallel reasoning');
-            return { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false };
+            return { kind: 'ok' as const, value: { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false } };
           }
           hooks?.onContentChunk?.('done');
           hooks?.onComplete?.('done', null);
-          return { assistant_message: 'done', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'done', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         },
         callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
       },
@@ -271,7 +271,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
             tool_call: { id: 'call_rogue', tool_name: 'builtin-echo', args_json: { x: 1 } },
           });
           hooks?.onComplete?.('No tools allowed', null);
-          return { assistant_message: 'No tools allowed', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'No tools allowed', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         },
         callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
       },
@@ -371,7 +371,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
               tool_call: { id: `call_shot_${round}`, tool_name: 'builtin-browser_screenshot', args_json: {} },
             });
             hooks?.onComplete?.('', null);
-            return { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false };
+            return { kind: 'ok' as const, value: { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false } };
           }
           if (round === 4) {
             hooks?.onToolCall?.({
@@ -379,11 +379,11 @@ describe('variant-run-single KV-cache prefix stability', () => {
               tool_call: { id: 'call_rag_4', tool_name: 'builtin-rag_search', args_json: { q: 'doc' } },
             });
             hooks?.onComplete?.('', null);
-            return { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false };
+            return { kind: 'ok' as const, value: { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false } };
           }
           hooks?.onContentChunk?.('final answer');
           hooks?.onComplete?.('final answer', null);
-          return { assistant_message: 'final answer', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'final answer', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         },
         callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
       },
@@ -557,11 +557,11 @@ describe('variant-run-single KV-cache prefix stability', () => {
               tool_call: { id: 'call_load_1', tool_name: 'builtin-load_skills', args_json: { skills: ['interaction'] } },
             });
             hooks?.onComplete?.('', null);
-            return { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false };
+            return { kind: 'ok' as const, value: { assistant_message: '', raw_response: null, chain_of_thought_details: null, cancelled: false } };
           }
           hooks?.onContentChunk?.('done');
           hooks?.onComplete?.('done', null);
-          return { assistant_message: 'done', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'done', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         },
         callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
       },
@@ -699,7 +699,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
           const hooks = registeredHooks.get(input.streamEvent);
           hooks?.onContentChunk?.('reviewed');
           hooks?.onComplete?.('reviewed', null);
-          return { assistant_message: 'reviewed', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'reviewed', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         },
         callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
       },

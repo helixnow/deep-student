@@ -64,7 +64,7 @@ it('V01-05: a non-tool model with web search enabled gets the registered fallbac
     enableChainOfThought: false, enableThinking: false, taskContext: 'chat_v2', sink: { emit() {} },
     streamEvent: 'chat_v2_event_fallback', window: { window: 'main', webview: 'main' },
   });
-  expect(output.assistant_message).toBe('answered');
+  expect(output).toMatchObject({ kind: 'ok', value: { assistant_message: 'answered' } });
   expect(searches).toEqual(['今天的新闻']);
   expect(replay.requests.map(entry => [entry.path, entry.outcome, entry.status, entry.end]))
     .toEqual([['/s/answered/v1/chat/completions', 'served', 200, 'done']]);

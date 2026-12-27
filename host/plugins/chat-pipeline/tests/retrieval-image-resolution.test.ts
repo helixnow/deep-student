@@ -49,6 +49,37 @@ describe('retrieval_images.rs:288–366 production blob resolution', () => {
     } finally { await host.dispose(); }
   });
 
+  it('keeps the first ranked page and citation when missing and duplicate blobs share a limited request', async () => {
+    const host = await createPipelineHost({ vfs: true });
+    try {
+      const { vfs, vfsRepo, chatPipeline } = host.ctx;
+      const store = (id: number) => vfsRepo.blobs.storeBlob(vfs.database.getConnSafe(), vfs.database.blobsDir(),
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, id]), 'image/png', null).hash;
+      const shared = store(1);
+      const hit = (blobHash: string, index: number, resourceId: string) => ({
+        blobHash, pageIndex: index, title: resourceId, resourceId, sourceId: 'file-' + resourceId,
+        citationTag: '[资料-' + (index + 1) + ']',
+      });
+      const sources = [hit('missing', 0, 'missing'), hit(shared, 3, 'first'), hit(store(2), 4, 'below-limit'),
+        hit(shared, 7, 'duplicate')];
+      const request = { ...result([]), output: { sources } };
+      const budget = chatPipeline.createRetrievalPageImageBudget(1, 0, new Set());
+      const sent = await chatPipeline.buildRetrievalPageImageInjection([request], budget);
+      expect(sent?.metadata).toMatchObject({
+        canonicalContent: [{ resource_id: 'first', source_id: 'file-first', blob_hash: shared }],
+        deliveries: [
+          { fileName: 'missing', status: 'read_failed' },
+          { fileName: 'first', label: '[资料-4] first（第 4 页 / page 4）', status: 'attached' },
+          { fileName: 'below-limit', status: 'skipped_budget' },
+          { fileName: 'duplicate', label: '[资料-8] duplicate（第 8 页 / page 8）', status: 'attached' },
+        ],
+      });
+      expect(sent?.multimodal_content?.[1]).toMatchObject({ type: 'text', text: '[资料-4] first（第 4 页 / page 4）' });
+      expect(sent?.multimodal_content?.filter(part => part.type === 'image_url')).toHaveLength(1);
+      expect(budget.remaining()).toBe(0);
+    } finally { await host.dispose(); }
+  });
+
   it('names the fifth skipped image and reports all five skips for a text model', async () => {
     const host = await createPipelineHost({ vfs: true });
     try {

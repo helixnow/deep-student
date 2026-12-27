@@ -66,7 +66,7 @@ describe('production unified model-2 stream', () => {
     const result = await call({ ...input('chat_v2_event_graph'), context: { prefetched_graph_sources: [
       { chunk_text: null, snippet: 'ignored', title: 'ignored' }, { file_name: null, title: 'ignored', snippet: 'kept' },
     ] } });
-    expect(result.assistant_message).toBe('ok');
+    expect(result).toMatchObject({ kind: 'ok', value: { assistant_message: 'ok' } });
   });
   it('selects the configured model through the public unified entry and applies runtime overrides', async () => {
     await host.ctx.llm.saveApiConfigurations([makeConfig({ id: 'unified-live', name: 'local test', enabled: true,
@@ -79,8 +79,8 @@ describe('production unified model-2 stream', () => {
     };
     const result = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream({ ...input('chat_v2_event_selected'),
       paramOverrides: { temperature: 0.25 } });
-    expect(result.assistant_message).toBe('selected');
-    expect(result.cancelled).toBe(false);
+    expect(result).toMatchObject({ kind: 'ok', value: { assistant_message: 'selected' } });
+    expect(result).toMatchObject({ kind: 'ok', value: { cancelled: false } });
   });
   it('f32 runtime overrides go out as json!(f32) writes them under arbitrary_precision: the shortest f32 decimal', async () => {
     await host.ctx.llm.saveApiConfigurations([makeConfig({ id: 'unified-f32', name: 'local f32', enabled: true,
@@ -97,7 +97,7 @@ describe('production unified model-2 stream', () => {
       presencePenalty: Math.fround(-0.7) };
     for (const paramOverrides of [narrowed, { temperature: 0.3, topP: 0.9, frequencyPenalty: 0.1, presencePenalty: -0.7 }]) {
       const result = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream({ ...input('chat_v2_event_f32'), paramOverrides });
-      expect(result.assistant_message).toBe('f32');
+      expect(result).toMatchObject({ kind: 'ok', value: { assistant_message: 'f32' } });
     }
     expect(raw).toHaveLength(2);
     for (const text of raw) {
@@ -163,8 +163,8 @@ describe('production unified model-2 stream', () => {
       response.end(data({ choices: [{ delta: { content: '你好' } }] }) + data({ choices: [{ delta: { content: '世界' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }) + 'data: [DONE]\n\n');
     };
     const out = await call(input('chat_v2_event_noop_sink_test'));
-    expect(out.assistant_message).toBe('你好世界');
-    expect(out.cancelled).toBe(false);
+    expect(out).toMatchObject({ kind: 'ok', value: { assistant_message: '你好世界' } });
+    expect(out).toMatchObject({ kind: 'ok', value: { cancelled: false } });
     expect(calls).toBe(1);
   });
   it('delivers real adapter tool calls and measured zero-cache usage to the current owner before completion', async () => {
@@ -180,7 +180,7 @@ describe('production unified model-2 stream', () => {
     };
     try {
       const result = await call(input(name));
-      expect(result.cancelled).toBe(false);
+      expect(result).toMatchObject({ kind: 'ok', value: { cancelled: false } });
       expect(received).toEqual([{ prompt_tokens: 3, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 0 } },
         { id: 'call-1', tool_name: 'lookup', args_json: {} }, ['complete', '']]);
     } finally { expect(host.ctx.llmStreamEvents.unregisterStreamHooksIfOwner(name, hooks)).toBe(true); }
@@ -201,7 +201,7 @@ describe('production unified model-2 stream', () => {
       response.write(data({ choices: [{ delta: { content: 'partial' } }] }));
     };
     const result = await call(input(name)); await closed;
-    expect(result).toMatchObject({ assistant_message: '', cancelled: true });
+    expect(result).toEqual({ kind: 'aborted' });
     expect(received).toEqual([]);
     expect(await host.ctx.llm.consumePendingCancel(name)).toBe(false);
     expect(host.ctx.llmStreamEvents.unregisterStreamHooksIfOwner(name, owner)).toBe(false);
@@ -213,8 +213,74 @@ describe('production unified model-2 stream', () => {
       calls++; response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(data({ choices: [{ delta: { content: 'partial' } }] }));
     };
-    await expect(call(input('chat_v2_event_incomplete'))).rejects.toMatchObject({ error_type: 'LLM', message: expect.stringContaining('未收到完整结束标记') });
+    await expect(call(input('chat_v2_event_incomplete'))).resolves.toMatchObject({ kind: 'error', error: { code: 'PARTIAL_RESPONSE', message: expect.stringContaining('未收到完整结束标记') } });
     expect(calls).toBe(1);
+  });
+
+  it('retries a real socket disconnect before receiving response headers', async () => {
+    let calls = 0;
+    handle = (_body, response) => {
+      if (++calls === 1) { response.destroy(); return; }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(data({ choices: [{ delta: { content: 'recovered' } }] }) + 'data: [DONE]\n\n');
+    };
+    const config = makeConfig({ enabled: true, baseUrl, model: 'test-model', apiProtocol: 'openai_chat_completions' });
+    await expect(host.ctx.llmModel2Streaming.callUnifiedModel2StreamWithConfig(config, 1,
+      { ...input('chat_v2_event_socket'), maxDelayMs: 1 })).resolves.toMatchObject({
+      kind: 'ok', value: { assistant_message: 'recovered' },
+    });
+    expect(calls).toBe(2);
+  });
+
+  it('propagates a hook database failure without retrying or changing its identity', async () => {
+    const name = 'chat_v2_event_hook_error';
+    const failure = Object.assign(new Error('database connection timeout, status: 502'), { code: 'NETWORK' });
+    const hooks: LlmStreamHooks = { onUsage: () => { throw failure; } };
+    host.ctx.llmStreamEvents.registerStreamHooks(name, hooks);
+    let calls = 0;
+    handle = (_body, response) => {
+      calls++;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(data({ usage: { prompt_tokens: 1 } }) + 'data: [DONE]\n\n');
+    };
+    try {
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input(name))).rejects.toBe(failure);
+      expect(calls).toBe(1);
+    } finally { host.ctx.llmStreamEvents.unregisterStreamHooksIfOwner(name, hooks); }
+  });
+
+  it.each([429, 503])('returns the full HTTP-date delay on %i when waiting would exceed the budget', async status => {
+    const date = new Date(Date.now() + 120_000).toUTCString();
+    let calls = 0;
+    handle = (_body, response) => {
+      calls++;
+      response.writeHead(status, { 'Retry-After': date });
+      response.end('请稍后重试');
+    };
+    const before = Date.now();
+    const result = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream({
+      ...input('chat_v2_event_delay'), maxRetries: 4, maxDelayMs: 10,
+    });
+    expect(calls).toBe(1);
+    expect(result).toMatchObject({ kind: 'error', error: { status, requestId: expect.any(String) } });
+    if (result.kind !== 'error') throw new Error('expected a failure');
+    expect(result.error.providerRetryAfterMs).toBeGreaterThanOrEqual(Date.parse(date) - Date.now());
+    expect(result.error.providerRetryAfterMs).toBeLessThanOrEqual(Date.parse(date) - before);
+  });
+
+  it('classifies SSE errors before output but never replays a partial tool call', async () => {
+    let calls = 0;
+    handle = (_body, response) => {
+      calls++;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end((calls > 1 ? data({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'pending', type: 'function',
+        function: { name: 'lookup', arguments: '{' } }] } }] }) : '') + data({ error: { status: 502, message: '网关错误' } }));
+    };
+    const result = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream({
+      ...input('chat_v2_event_tool_error'), maxRetries: 3,
+    });
+    expect(result).toMatchObject({ kind: 'error', error: { code: 'PARTIAL_RESPONSE', status: 502 } });
+    expect(calls).toBe(2);
   });
 
   it('binds local desktop image requests to the original model even when chat fallback is enabled', async () => {
@@ -250,8 +316,8 @@ describe('production unified model-2 stream', () => {
         response.writeHead(429, { 'Retry-After': '0' });
         response.end('test rate limit');
       };
-      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(desktop)).rejects.toMatchObject({
-        message: expect.stringContaining('429'),
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(desktop)).resolves.toMatchObject({
+        kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: expect.stringContaining('429') },
       });
       expect(received.length).toBeGreaterThan(0);
       expect(new Set(received)).toEqual(new Set([shared.model]));
@@ -298,7 +364,7 @@ describe('production unified model-2 stream', () => {
       const start = performance.now();
       const failoverResult = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input('chat_v2_event_pr14_429'));
       expect(performance.now() - start).toBeLessThan(1000);
-      expect(failoverResult.assistant_message).toBe('backup-success');
+      expect(failoverResult).toMatchObject({ kind: 'ok', value: { assistant_message: 'backup-success' } });
       expect(seen429).toEqual(['model-primary', 'model-backup']);
 
       // 2. Cancel issued during primary's 429 must NOT be cleared before backup attempt; backup must NOT be called!
@@ -317,7 +383,7 @@ describe('production unified model-2 stream', () => {
         response.end(data({ choices: [{ delta: { content: 'should-not-run' } }] }) + 'data: [DONE]\n\n');
       };
       await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input(cancelEvent)))
-        .rejects.toMatchObject({ message: expect.stringContaining('取消') });
+        .resolves.toEqual({ kind: 'aborted' });
       expect(seenCancel).toEqual(['model-primary']);
 
       // 3. 401 on primary must NOT silently cross-vendor failover to backup!
@@ -329,7 +395,7 @@ describe('production unified model-2 stream', () => {
         response.end('invalid api key');
       };
       await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input('chat_v2_event_pr14_401')))
-        .rejects.toMatchObject({ error_type: 'Configuration', message: expect.stringContaining('401') });
+        .resolves.toMatchObject({ kind: 'error', error: { code: 'AUTH_FAILED', status: 401, message: expect.stringContaining('401') } });
       expect(seen401).toEqual(['model-primary']);
     } finally {
       await host.ctx.llm.saveFailoverPolicy(prevPolicy);

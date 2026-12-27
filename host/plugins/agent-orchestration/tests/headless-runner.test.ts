@@ -292,6 +292,39 @@ describe('B2 headless runner & Run Now composition', () => {
     expect(chatState.hasActiveStream(result.sessionId)).toBe(false);
   });
 
+  it('rejects foreign, inactive or differently authorized isolated targets before registration', async () => {
+    const chatState = new ChatV2State();
+    const sessions = new Map<string, ChatSession>();
+    const entered: string[] = [];
+    const runner = createHeadlessRunner({
+      chatSession: {
+        getSession: (id) => sessions.get(id) ?? null,
+        createSession: (session) => { sessions.set(session.id, session); },
+        getMessageBlocks: () => [],
+      }, chatState, log: { info() {}, warn() {}, error() {} },
+      chatPipeline: { executeWithEmitter: async (_emitter, request) => {
+        entered.push(request.sessionId);
+        return request.assistantMessageId!;
+      } },
+    });
+    const request = { prompt: 'Study', sessionMode: 'isolated' as const, source: 'automation:lesson:schedule' };
+    const target = { run_id: 'run_test', pending_target_session_id: `sess_${globalThis.crypto.randomUUID()}` };
+    const { sessionId } = await runner.runHeadlessTurn(request, target);
+    expect(sessionId).toBe(target.pending_target_session_id);
+    await expect(runner.runHeadlessTurn(request, { ...target, run_id: 'other' })).rejects.toThrow(/does not match/);
+    await expect(runner.runHeadlessTurn({ ...request, trustedProfile: makeTrustedProfile() }, target))
+      .rejects.toThrow(/does not match/);
+    sessions.get(sessionId)!.persistStatus = 'deleted';
+    await expect(runner.runHeadlessTurn(request, target)).rejects.toThrow(/does not match/);
+    await expect(runner.runHeadlessTurn(request, { ...target, pending_target_session_id: '../other' }))
+      .rejects.toThrow(/Invalid isolated/);
+    expect(entered).toEqual([sessionId]);
+    expect(chatState.hasActiveStream(sessionId)).toBe(false);
+    expect(sessions.size).toBe(1);
+    const fresh = await runner.runHeadlessTurn({ ...request, namedSessionId: sessionId });
+    expect(fresh.sessionId).not.toBe(sessionId);
+  });
+
   it('supports named session reuse and runHeadlessAgentTurn on existing sessions', async () => {
     const chatState = new ChatV2State();
     const sessions = new Map<string, ChatSession>();

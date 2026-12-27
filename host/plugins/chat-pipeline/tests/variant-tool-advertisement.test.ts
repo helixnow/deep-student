@@ -62,5 +62,8 @@ describe('multi-variant tool advertisement', () => {
     const names = toolNames(requests[0]);
     expect(names).toEqual(expect.arrayContaining(['builtin-ask_user', 'builtin-todo_get', 'mcp_weather_lookup']));
     expect(names).not.toContain('builtin-no_such_builtin_tool');
+    const messages = JSON.stringify(requests[0]!.messages);
+    expect(messages).toContain('ask_user questions and options');
+    expect(messages).not.toMatch(/insight_recall|include_memory=true/);
   }, 40_000);
 });

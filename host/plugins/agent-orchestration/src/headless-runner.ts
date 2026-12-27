@@ -80,8 +80,14 @@ export interface HeadlessRunnerDeps {
   cancelGraceMs?: number;
 }
 
+/** Internal scheduler capability. Never accept an isolated target from the public request. */
+export interface IsolatedAutomationTarget {
+  run_id: string;
+  pending_target_session_id: string;
+}
+
 export interface HeadlessRunner {
-  runHeadlessTurn(request: HeadlessTurnRequest): Promise<HeadlessTurnResult>;
+  runHeadlessTurn(request: HeadlessTurnRequest, target?: IsolatedAutomationTarget): Promise<HeadlessTurnResult>;
   runHeadlessAgentTurn(request: HeadlessSessionTurn): Promise<HeadlessTurnOutcome>;
 }
 
@@ -213,7 +219,24 @@ function resolveOrCreateSession(
   deps: HeadlessRunnerDeps,
   request: HeadlessTurnRequest,
   sessionMode: 'isolated' | 'named',
+  target?: IsolatedAutomationTarget,
 ): ChatSession {
+  if (target !== undefined) {
+    const id = target.pending_target_session_id;
+    if (sessionMode !== 'isolated' || !/^sess_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) {
+      throw AppError.validation('Invalid isolated automation target');
+    }
+    const existing = deps.chatSession.getSession(id);
+    if (existing !== null) {
+      const metadata = existing.metadata as Record<string, unknown> | null;
+      if (existing.id !== id || existing.persistStatus !== 'active' || metadata?.headless !== true
+        || metadata.automation_run_id !== target.run_id
+        || metadata.trusted_profile_hash !== request.trustedProfile?.profileHash) {
+        throw AppError.validation('Isolated automation session does not match the active run and profile');
+      }
+      return existing;
+    }
+  }
   if (sessionMode === 'named' && request.namedSessionId != null) {
     const candidateId = rustTrim(request.namedSessionId);
     if (candidateId !== '') {
@@ -223,13 +246,14 @@ function resolveOrCreateSession(
       }
     }
   }
-  const sessionId = `sess_${globalThis.crypto.randomUUID()}`;
+  const sessionId = target?.pending_target_session_id ?? `sess_${globalThis.crypto.randomUUID()}`;
   const timestamp = nowRfc3339();
   const trimmedTitle = request.title != null ? rustTrim(request.title) : '';
   const title = trimmedTitle !== '' ? trimmedTitle : `Automation: ${request.source}`;
   const metadata: Record<string, unknown> = {
     headless: true,
     automation_source: request.source,
+    ...(target === undefined ? {} : { automation_run_id: target.run_id }),
     ...(request.trustedProfile != null ? { trusted_profile_hash: request.trustedProfile.profileHash } : {}),
   };
   const session: ChatSession = {
@@ -258,7 +282,7 @@ export function createHeadlessRunner(deps: HeadlessRunnerDeps): HeadlessRunner {
   const cancelGraceMs = deps.cancelGraceMs ?? CANCEL_GRACE_SECS * 1000;
 
   return {
-    async runHeadlessTurn(request: HeadlessTurnRequest): Promise<HeadlessTurnResult> {
+    async runHeadlessTurn(request, target): Promise<HeadlessTurnResult> {
       const startedAt = Date.now();
       const prompt = rustTrim(request.prompt);
       if (prompt === '') {
@@ -267,7 +291,7 @@ export function createHeadlessRunner(deps: HeadlessRunnerDeps): HeadlessRunner {
       const sessionMode = normalizeHeadlessSessionMode(request.sessionMode);
       deps.chatState.killSwitch.ensureAllowed();
 
-      const session = resolveOrCreateSession(deps, request, sessionMode);
+      const session = resolveOrCreateSession(deps, request, sessionMode, target);
       const sessionId = session.id;
 
       const registration = deps.chatState.tryRegisterStreamOwned(sessionId);

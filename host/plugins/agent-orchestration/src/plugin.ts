@@ -8,7 +8,7 @@ import {
 } from './workspace-runtime.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L06-agent-orchestration.ts';
 import type {
-  AutomationCreateCommandRequest, AutomationUpdateCommandRequest, DeliverInboxRequest,
+  DeliverInboxRequest,
   DeliverOutcome,
 } from '../../../../contracts/ipc/generated/L06-agent-orchestration.ts';
 import type {
@@ -28,7 +28,7 @@ import { automationSummary, retryAutomationRun } from '../repository/automation-
 import {
   automationListResponse, automationToListItem, cancelAutomationRun, createAutomation, insertAutomation,
   deleteAutomation, ensureHeartbeatAutomation, listAutomationRuns, loadAutomations,
-  recoverStaleAutomationRuns, setAutomationEnabled, setRunDeliveryMarker, updateAutomationFull,
+  nextAutomationWakeAt, recoverStaleAutomationRuns, setAutomationEnabled, setRunDeliveryMarker, updateAutomationFull,
 } from '../repository/automations.ts';
 import { deliverAutomationTodo, type AutomationTodoRepository } from '../repository/automation-todo.ts';
 import { heartbeatHasPendingWork } from '../repository/automation-heartbeat.ts';
@@ -49,10 +49,10 @@ import {
 } from './headless-runner.ts';
 import { setSessionToolsLogger } from '../repository/session-tools.ts';
 import { automationCommandError, errorMessage } from './automation-errors.ts';
-import { createFieldsFromRequest, updateFieldsFromRequest } from './automation-request.ts';
+import { type CreateRequest, type UpdateRequest, createFieldsFromRequest, updateFieldsFromRequest } from './automation-request.ts';
 import { onceAutomationCompleted } from './automation-schedule.ts';
 import {
-  SCHEDULER_POLL_SECS, AutomationSchedulerState, type AutomationDispatchPort, type AutomationRuntimeDeps,
+  AutomationSchedulerState, type AutomationDispatchPort, type AutomationRuntimeDeps,
   cancelActiveAutomationRunsForEmergencyStop, runAutomationNow, setAutomationRuntimeLogger, tickAutomations,
 } from './automation-runtime.ts';
 import { normalizeTrustedProfile } from './trusted-profile.ts';
@@ -162,8 +162,7 @@ export interface AgentOrchestrationPluginOptions {
   /** runtime root / skill package 根端口；缺省按“无本地文件系统”降级。 */
   workspaceRuntime?: (ctx: Context) => AgentOrchestrationWorkspaceRuntime;
   /**
-   * 自动化调度器（启动恢复 + 15s tick）。缺省开启；移动端没有 `dstu.shell` 的启动门，入口传 `'off'`，
-   * 只保留退出/卸载标记与命令面。
+   * 自动化调度器（启动恢复 + 按到期时间唤醒）。没有启动门的入口可传 `'off'`，只保留退出/卸载标记与命令面。
    */
   automationScheduler?: 'startup-gated' | 'off';
 }
@@ -224,7 +223,9 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
         throw error;
       }
     };
+    const scheduler = new AutomationSchedulerState();
     const emitChanged = (action: string, automationId = '') => {
+      scheduler.onScheduleChange?.();
       try { ctx.backendEvents.emit('chat_v2://automations_changed', { action, automationId }); }
       catch (error) { ctx.logger.warn(`[AutomationScheduler] failed to emit automations_changed (action=${action}, automation=${automationId}): ${errorMessage(error)}`); }
     };
@@ -382,7 +383,6 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
         return { success: true, runId };
       }),
     );
-    const scheduler = new AutomationSchedulerState();
     const runtimeDeps = (): AutomationRuntimeDeps => ({
       db: openDatabase(),
       dispatch: createDispatchPort(),
@@ -421,14 +421,14 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
           try { raw = ctx.settings.get('language'); } catch { raw = null; }
           return notificationLanguage(raw);
         },
-        async runHeadlessTurn(request) {
+        async runHeadlessTurn(request, target) {
           const runner = resolveHeadlessRunner();
           if (runner === null) {
             // 依赖未发布：调度层把该错误落为 spawn_error（不伪装成功）。
             // agentSubagent 的同名能力在没有 runner 时不会发布（见下）。
             throw new Error('Automation agent turn requires the headless pipeline (chatSession.runHeadlessTurn / chatPipeline.runHeadlessTurn), which is not published.');
           }
-          return runner.runHeadlessTurn(request);
+          return runner.runHeadlessTurn(request, target);
         },
         async deliverNotify(claimed, nowMs) {
           // notify 路径的 OS 到点提醒由调度器在调用本方法前发送；这里只负责
@@ -525,16 +525,15 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
       });
     };
     ctx.effect(() => {
-      // automations.rs:5568–5635：启动时先迁移 legacy、回收孤儿、预置心跳，
-      // 完成之后才进入每 15s 的 tick 循环；暂停/退出期间循环仍在但派发为空操作。
+      // 先迁移、恢复、预置心跳。启动门放行后只保留一个到期定时器。
       let initialized = false;
       let disposed = false;
-      let timer: ReturnType<typeof setInterval> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       let ticking = false;
+      let initializationRetryAt: number | null = null;
 
       const initializeScheduler = (): void => {
         if (initialized) return;
-        initialized = true;
         let startup: AutomationRuntimeDeps | null = null;
         try {
           startup = runtimeDeps();
@@ -542,6 +541,7 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
           ctx.logger.warn(`[AutomationScheduler] scheduler startup deferred (database unavailable): ${errorMessage(error)}`);
         }
         if (startup === null) return;
+        initialized = true;
         try {
           migrateLegacyAutomations(ctx.settings, startup.db, insertAutomation);
         } catch (error) {
@@ -563,34 +563,58 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
       };
 
       const runTick = async (): Promise<void> => {
+        let failed = false;
         try {
-          await tickAutomations(runtimeDeps());
+          if (!scheduler.dispatchAllowed()) return;
+          initializeScheduler();
+          initializationRetryAt = await tickAutomations(runtimeDeps());
         } catch (error) {
+          failed = true;
           ctx.logger.warn(`[AutomationScheduler] tick failed: ${errorMessage(error)}`);
         } finally {
           ticking = false;
+          armTimer(failed ? 'failed' : 'settled');
         }
       };
-      const startTicking = (): void => {
-        if (disposed || timer !== null) return;
-        timer = setInterval(() => {
-          // headless 通知/待办投递是异步的；上一轮未结束时跳过本轮到点检查，
-          // 防止同一 run 被并发派发（单飞守卫之外的第二道保险）。
-          if (ticking) return;
-          ticking = true;
-          const background = backgroundTasks();
-          if (background === undefined) {
-            void runTick();
-            return;
-          }
-          // F4 `backgroundTasks`：进程退出时等待在途 tick（Rust spawn_blocking 的准入）。
-          const spawned = background.spawn(runTick);
-          if (spawned === null) {
-            ctx.logger.warn('[AutomationScheduler] tick rejected: background tasks are shutting down');
-            ticking = false;
-          }
-        }, SCHEDULER_POLL_SECS * 1000);
+
+      const wake = (): void => {
+        timer = null;
+        if (ticking || !scheduler.dispatchAllowed()) return;
+        ticking = true;
+        const background = backgroundTasks();
+        if (background === undefined) {
+          void runTick();
+        } else if (background.spawn(runTick) === null) {
+          ticking = false;
+          ctx.logger.warn('[AutomationScheduler] tick rejected: background tasks are shutting down');
+        }
       };
+
+      function armTimer(reason: 'resume' | 'change' | 'settled' | 'failed'): void {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        // A running tick always rereads durable deadlines in finally, including
+        // changes made while an asynchronous delivery was in flight.
+        if (disposed || ticking || !scheduler.dispatchAllowed()) return;
+        let delay = 0;
+        if (reason !== 'resume') {
+          try {
+            const now = Date.now();
+            let due = nextAutomationWakeAt(openDatabase(), now);
+            if (initializationRetryAt !== null && (due === null || initializationRetryAt < due)) {
+              due = initializationRetryAt;
+            }
+            if (due === null && reason !== 'failed') return;
+            // Bound retries on DB failure or a still-blocked overdue claim.
+            if (reason === 'failed') delay = 30_000;
+            else if (due !== null) delay = due > now ? due - now : reason === 'settled' ? 1_000 : 0;
+          } catch (error) {
+            ctx.logger.warn(`[AutomationScheduler] cannot read next deadline: ${errorMessage(error)}`);
+            delay = 30_000;
+          }
+        }
+        timer = setTimeout(wake, Math.min(delay, 2_147_483_647));
+      }
 
       // F3 finalizer 只做恢复初始化；tick 等组合根在 runStartupFinalizers 全部
       // 成功并 markStartupReady 后才启动，避免后续 finalizer 失败时仍然抢跑。
@@ -607,7 +631,8 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
             ctx.logger.error('[AutomationScheduler] startup gate was not marked ready; scheduler tick not started');
             return;
           }
-          startTicking();
+          scheduler.onScheduleChange = (resume) => armTimer(resume ? 'resume' : 'change');
+          armTimer('resume');
         }).catch((error: unknown) => {
           ctx.logger.error(`[AutomationScheduler] failed while waiting for startup gate: ${errorMessage(error)}`);
         });
@@ -621,8 +646,7 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
 
       // D2：F3 `registerFinalizer` 由平台排序执行启动恢复；tick 仍要等 startupGate ready，
       // 重装时（finalizer 已跑过或旧实例的同名登记还在）同样在 ready 之后初始化。
-      // 移动端没有 `dstu.shell` 的启动门：不登记启动恢复与 15s tick（命令面照常注册，
-      // 需要调度器的调用自行报不可用）；退出/卸载标记仍然保留。
+      // 关闭调度器时仍保留命令面与退出/卸载标记。
       const finalizers = new AbortController();
       if (automationSchedulerEnabled) {
         registerStartupHook('l06.automationSchedulerStartup', runStartupFinalizer, finalizers.signal, '[AutomationScheduler]');
@@ -633,7 +657,7 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
         scheduler.markAppExiting();
         finalizers.abort();
         disposed = true;
-        if (timer !== null) clearInterval(timer);
+        delete scheduler.onScheduleChange;
       };
     });
 
@@ -653,13 +677,13 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
     };
     ctx.provide('agentAutomation', {
       list: () => automationListResponse(openDatabase(), readLanguage()) as unknown as Json,
-      create: async (request: AutomationCreateCommandRequest) => automationToListItem(runCommand(() => {
+      create: async (request: CreateRequest) => automationToListItem(runCommand(() => {
         const automation = createAutomation(openDatabase(), createFieldsFromRequest(request,
           request.trustedProfile == null ? null : normalizeTrustedProfile(request.trustedProfile)));
         emitChanged('create', automation.id);
         return automation;
       }), Date.now(), readLanguage()) as unknown as Json,
-      update: async (request: AutomationUpdateCommandRequest) => {
+      update: async (request: UpdateRequest) => {
         const trustedProfile = Object.hasOwn(request, 'trustedProfile')
           ? { value: request.trustedProfile == null ? null : normalizeTrustedProfile(request.trustedProfile) }
           : undefined;

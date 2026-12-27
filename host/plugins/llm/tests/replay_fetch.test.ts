@@ -84,7 +84,7 @@ describe('llm-replay through the real llm plugin', () => {
         context: {}, chatHistory: [{ role: 'user', content: 'unified chat' }], subject: '', enableChainOfThought: false, enableThinking: false,
         taskContext: 'chat_v2', sink: { emit() {} }, streamEvent: 'chat_v2_event_replay', disableTools: true,
       });
-      expect(unified).toMatchObject({ assistant_message: '回放回答', cancelled: false });
+      expect(unified).toMatchObject({ kind: 'ok', value: { assistant_message: '回放回答', cancelled: false } });
 
       vi.spyOn(host.ctx.llm, 'getModel2Config').mockResolvedValue(config);
       expect(await host.invoke('call_llm_for_boundary', { prompt: 'find boundary' })).toMatchObject({ assistant_message: '回放回答' });

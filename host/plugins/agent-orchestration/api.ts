@@ -1,9 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { CreateRequest, UpdateRequest } from './src/automation-request.ts';
 import type { TodoList } from './src/todo.ts';
 import type { TodoTarget } from './src/todo-store.ts';
 import type { PersistedTodoList } from './repository/todo.ts';
 import type {
-  AutomationCreateCommandRequest, AutomationUpdateCommandRequest, DeliverInboxRequest,
+  DeliverInboxRequest,
   DeliverOutcome, HeadlessSessionMode, SuperSessionSettings, SuperSessionState,
 } from '../../../contracts/ipc/generated/L06-agent-orchestration.ts';
 // Decoded Rust struct (u64 fields exact, D3), not the IPC request shape.
@@ -229,8 +230,8 @@ export interface BackgroundResidencyState {
 
 export interface AgentAutomationService {
   list(): Json;
-  create(request: AutomationCreateCommandRequest): Promise<Json>;
-  update(request: AutomationUpdateCommandRequest): Promise<Json>;
+  create(request: CreateRequest): Promise<Json>;
+  update(request: UpdateRequest): Promise<Json>;
   setEnabled(automationId: string, expectedVersion: number, enabled: boolean): Promise<Json>;
   delete(automationId: string, expectedVersion: number): Promise<Json>;
   runNow(automationId: string, expectedVersion: number): Promise<Json>;

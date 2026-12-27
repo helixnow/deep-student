@@ -68,7 +68,7 @@ describe('L02 → live L01 Codex auth integration', () => {
         enableChainOfThought: false, enableThinking: false, taskContext: 'chat_v2', sink: { emit() {} },
         streamEvent: 'chat_v2_event_codex-unified', disableTools: true,
       });
-      expect(unified).toMatchObject({ assistant_message: 'authenticated', cancelled: false });
+      expect(unified).toMatchObject({ kind: 'ok', value: { assistant_message: 'authenticated', cancelled: false } });
       expect(authHeaders).toEqual(['Bearer old', 'Bearer fresh', 'Bearer fresh']);
       expect(refreshed).toBe(1);
       const ocrCandidates = await host.ctx.llmOcrHedge.prepareCandidates('data:image/png;base64,aW1hZ2U=',
