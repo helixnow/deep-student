@@ -130,7 +130,8 @@ export function buildMediaRefDecorations(
 // A selection also exists before the first focus and after blur. Only show
 // editable source text while the editor itself owns the keyboard.
 function setEditorFocus(view: EditorView, focused: boolean) {
-  if (mediaRefKey.getState(view.state)?.focused !== focused) {
+  const state = mediaRefKey.getState(view.state);
+  if (state && state.focused !== focused && state.decorations !== DecorationSet.empty) {
     view.dispatch(view.state.tr.setMeta(mediaRefKey, focused).setMeta('addToHistory', false));
   }
   return false;
@@ -138,13 +139,14 @@ function setEditorFocus(view: EditorView, focused: boolean) {
 
 export function mediaRefPlugin() {
   return $prose(
-    () =>
-      new Plugin<MediaRefState>({
+    () => {
+      let editorFocused = false;
+      return new Plugin<MediaRefState>({
         key: mediaRefKey,
         state: {
           init: (_config, state) => ({ focused: false, decorations: buildMediaRefDecorations(state.doc) }),
           apply(tr, old, _oldState, state) {
-            const focused = tr.getMeta(mediaRefKey) ?? old.focused;
+            const focused = tr.getMeta(mediaRefKey) ?? (tr.docChanged ? editorFocused : old.focused);
             const focusChanged = focused !== old.focused;
             const selectionChanged = old.decorations !== DecorationSet.empty
               && (focusChanged || (focused && tr.selectionSet));
@@ -159,13 +161,20 @@ export function mediaRefPlugin() {
             return mediaRefKey.getState(state)?.decorations;
           },
           handleDOMEvents: {
-            focus: view => setEditorFocus(view, view.editable),
-            blur: view => setEditorFocus(view, false),
+            focus: view => {
+              editorFocused = view.editable;
+              return setEditorFocus(view, editorFocused);
+            },
+            blur: view => {
+              editorFocused = false;
+              return setEditorFocus(view, false);
+            },
             click(view, event) {
               return handleMediaRefClick(view, event);
             },
           },
         },
-      }),
+      });
+    },
   );
 }

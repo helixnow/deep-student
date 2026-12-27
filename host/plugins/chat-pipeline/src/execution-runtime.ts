@@ -891,7 +891,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
         throw new Error('dedicated OCR owner operation is not available');
       },
     };
-  compilePorts.imageCodec = (ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+  compilePorts.imageCodec = (ctx.reflect?.get('nativeImage', false) as typeof webImage | undefined)
     ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
   compilePorts.prepareDeepseekDocuments = turn => prepareDeepseekDocuments(ctx, turn,
     () => owner.getMessageWithConn(chatDb(), turn.userMessageId));
