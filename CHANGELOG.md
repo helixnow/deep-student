@@ -10,6 +10,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.33](https://github.com/helixnow/deep-student/compare/v0.20.32...v0.20.33) (2026-12-27)
+
+
+### Features
+
+* **anki,settings,agent,workbench,study:** large APKG decks, custom model library, agent runtime, UX polish, and architecture cleanup ([#712](https://github.com/helixnow/deep-student/issues/712)) ([5c6b19b](https://github.com/helixnow/deep-student/commit/5c6b19b81dbf865445e542d728e0ea778646278d))
+* **llm,chat,automations,rag:** single-layer stream retry, scoped AGENTS.md, next-fire scheduler, and first-hit image citations ([#705](https://github.com/helixnow/deep-student/issues/705)) ([f421ecc](https://github.com/helixnow/deep-student/commit/f421ecc9a955934e7b4dde2e0855cb811a955c31))
+* **media,office,reading,vfs:** large PPTX/Office/EPUB preview, 4GB media import, chunked encoding, and VFS trash cleanup ([#711](https://github.com/helixnow/deep-student/issues/711)) ([be40630](https://github.com/helixnow/deep-student/commit/be40630e9e5950c3f03b7a97a7ee69d1addf7287))
+* **preview,notes,pdf,chat:** virtualized CodeMirror code reader, math-fence note alignment, anchored PDF zoom, and Markdown/KaTeX quoting ([#704](https://github.com/helixnow/deep-student/issues/704)) ([e52e122](https://github.com/helixnow/deep-student/commit/e52e122a645ad7680c2de8b71614d3f29f06c057))
+* **ui-kernel:** add URI resource service with keep-last-success and owner-scoped teardown ([#700](https://github.com/helixnow/deep-student/issues/700)) ([7ba6059](https://github.com/helixnow/deep-student/commit/7ba605931d010c6729c20923d6a16e456816aaaf))
+
+
+### Bug Fixes
+
+* **backup,automation,settings,llm,notes,media:** harden resumable ZIP imports, governance session binding, editor commands, and LLM/media guards ([#692](https://github.com/helixnow/deep-student/issues/692)) ([d47ef40](https://github.com/helixnow/deep-student/commit/d47ef409f691ccbaf716c8971b4f5c0ca8ea052e))
+* **backup,pomodoro,todo,workshop:** harden restore consent, focus cancel, touch targets, and URL validation ([#697](https://github.com/helixnow/deep-student/issues/697)) ([dc572e2](https://github.com/helixnow/deep-student/commit/dc572e20e618058e470560dcde3731adc49be18f))
+* **chat,workbench,translation,essay:** optimize stream flushes, preserve delayed saves and layouts, and isolate session state ([#689](https://github.com/helixnow/deep-student/issues/689)) ([1ae8b42](https://github.com/helixnow/deep-student/commit/1ae8b42eefe78ffc74d28f5c94a3784c5492fbb8))
+* **chat:** harden streaming progress, draft persistence, selection navigation, and compaction access ([#695](https://github.com/helixnow/deep-student/issues/695)) ([a0334b3](https://github.com/helixnow/deep-student/commit/a0334b3904024e3d72434b62f65a77219bf3cccf))
+* **chat:** reject conversation snapshots that change during export ([#665](https://github.com/helixnow/deep-student/issues/665)) ([7fde999](https://github.com/helixnow/deep-student/commit/7fde99945216771e65140a6824822212464ba3d4))
+* **electron:** allow loopback dynamic port for bilibili bridge opener URLs ([#662](https://github.com/helixnow/deep-student/issues/662)) ([77be1fa](https://github.com/helixnow/deep-student/commit/77be1fa4e13293c82d0ef82c9b4e42d6ae08f446))
+* **electron:** keep Windows title-bar drags in sync during native input fallback ([#666](https://github.com/helixnow/deep-student/issues/666)) ([4df8fd6](https://github.com/helixnow/deep-student/commit/4df8fd6862040c08d7450d9c2a59a808f8c14ef2))
+* **host,browser:** harden shutdown lifecycle, IPC close bounds, browser session recovery, and Starlark deadlines ([#686](https://github.com/helixnow/deep-student/issues/686)) ([f51a263](https://github.com/helixnow/deep-student/commit/f51a2636531804c61f5bcd18466693e752cb5b97))
+* **llm,mcp:** enforce cancellation, deadlines, and stream cleanup across LLM, MCP, RAG, and translation ([#683](https://github.com/helixnow/deep-student/issues/683)) ([0be92ab](https://github.com/helixnow/deep-student/commit/0be92ab4f8261e62d729d360a058c8e93acce9b0))
+* **media,pdf,learning-hub:** harden Office/EPUB/OCR parsing, PDF anchor jumps, media seeks, and shared folder picker state ([#688](https://github.com/helixnow/deep-student/issues/688)) ([13e5b37](https://github.com/helixnow/deep-student/commit/13e5b3721e7e8225ee20f76d2b12be3991015063))
+* **media,preview,library:** stream &gt;100MB & mobile videos cleanly, add oversize doc actions, align 4GB media import ([#703](https://github.com/helixnow/deep-student/issues/703)) ([dee0aa8](https://github.com/helixnow/deep-student/commit/dee0aa88812c688f1b31ce2cb9f29b63a7d32e9e))
+* **mobile,essay,recovery,stats:** harden Android file/share handling, essay mobile/landscape usability, and usage source grouping ([#691](https://github.com/helixnow/deep-student/issues/691)) ([7d83b4c](https://github.com/helixnow/deep-student/commit/7d83b4c9b30a2b066f056779a73e8d263247e7cf))
+* **notes:** isolate pending writes and sync updates across note switches ([#668](https://github.com/helixnow/deep-student/issues/668)) ([3bc1a5f](https://github.com/helixnow/deep-student/commit/3bc1a5fa335e5d98c895c08b7c1228c7a8a29ae9))
+* **notes:** keep live split editors registered when a mirror closes ([#669](https://github.com/helixnow/deep-student/issues/669)) ([2d85a03](https://github.com/helixnow/deep-student/commit/2d85a03498c46f5272b11343ac51ed79e32a0073))
+* **office,qbank,notes,media:** eliminate Office blank flashes, restore question images, fix note title race, speed up transcript navigation ([#709](https://github.com/helixnow/deep-student/issues/709)) ([8beeb01](https://github.com/helixnow/deep-student/commit/8beeb01455303e8dadbc99ff78383bb7d97c2aba))
+* **qbank,dashboard,chat,settings:** restore daily source totals, coarse touch targets, and provider key controls ([#707](https://github.com/helixnow/deep-student/issues/707)) ([a2b553a](https://github.com/helixnow/deep-student/commit/a2b553a67ae0be31a0f4c0c1533a06271d7dc417))
+* **qbank,library,mobile,ui:** harden qbank media/photo guards, Android share EOF, finder moves, and remove retired button audit assets ([#693](https://github.com/helixnow/deep-student/issues/693)) ([4020b52](https://github.com/helixnow/deep-student/commit/4020b52bd61197e5ad8e6c6de01de94476fe2cc9))
+* **storage,sync,files:** harden SQLite upgrade recovery, sync receipts, restore cancellation, and file handle cleanup ([#681](https://github.com/helixnow/deep-student/issues/681)) ([e8b5347](https://github.com/helixnow/deep-student/commit/e8b53474f3c901d15661a541c8e373fd7dd2ef7f))
+* **storage:** release failed operation locks without removing replacement holders ([#664](https://github.com/helixnow/deep-student/issues/664)) ([8dfbfee](https://github.com/helixnow/deep-student/commit/8dfbfee94770e04150263ca8336084a1ab38a290))
+* **study,anki,flashcards:** harden practice grading, APKG history, sprint replay, memory privacy, and available flashcard counts ([#687](https://github.com/helixnow/deep-student/issues/687)) ([851ccc0](https://github.com/helixnow/deep-student/commit/851ccc0fcfe1ee962be80fbe575e6544a3688543))
+* **study:** preserve DOCX math excerpts, subtitle frame alignment, question previews, and essay draft status ([#680](https://github.com/helixnow/deep-student/issues/680)) ([7e047c0](https://github.com/helixnow/deep-student/commit/7e047c05dd6f457277f5d00291d1742ea8576e84))
+* **sync:** slim DSPAIR1 LLM payloads and add QR overflow fallback ([#684](https://github.com/helixnow/deep-student/issues/684)) ([23bab66](https://github.com/helixnow/deep-student/commit/23bab6644c5e74e568f6929372d757e1cc6f10b0))
+* **vfs,storage,backup:** stream large media asynchronously, atomic slot writes, and clean ZIP resume quarantine ([#708](https://github.com/helixnow/deep-student/issues/708)) ([d703667](https://github.com/helixnow/deep-student/commit/d7036671c4a0e086b2fd94b3e57459fba5ce0adb))
+* **vfs:** check external file revisions before atomic replacement ([#701](https://github.com/helixnow/deep-student/issues/701)) ([a2d31a2](https://github.com/helixnow/deep-student/commit/a2d31a2747172cc7c5aae9137fcbf86b8f21f6b9))
+* **vfs:** harden index recovery, profile error reporting, and shared SQLite column readers ([#682](https://github.com/helixnow/deep-student/issues/682)) ([6b6a040](https://github.com/helixnow/deep-student/commit/6b6a040ced91ed4fad0d426ac1aef652b9d89088))
+* **web,vfs:** harden origin trust, protocol stream backpressure, and blob re-import verification ([#706](https://github.com/helixnow/deep-student/issues/706)) ([26afcef](https://github.com/helixnow/deep-student/commit/26afcef9b1ceec92f7278e3f3d29d267683a25d3))
+* **workbench,mindmap,notes,anki,media,ui:** harden layouts, viewport popovers, subtitle scoping, and VFS/Anki guards ([#696](https://github.com/helixnow/deep-student/issues/696)) ([3ee3c55](https://github.com/helixnow/deep-student/commit/3ee3c55c1fa83fe79c7bff25c511c76b4b3d51cb))
+
+
+### Performance Improvements
+
+* **pdf,flashcards,qbank,practice,files:** cut large PDF frame memory, speed up 5k-item exports, CSV parse, and base64 encoding ([#698](https://github.com/helixnow/deep-student/issues/698)) ([4232b34](https://github.com/helixnow/deep-student/commit/4232b34a74d9b6e4d6a91efd0bb5956f60b1efee))
+
 ## [0.20.32](https://github.com/helixnow/deep-student/compare/v0.20.31...v0.20.32) (2026-12-26)
 
 
