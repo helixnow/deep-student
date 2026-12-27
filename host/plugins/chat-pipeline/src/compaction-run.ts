@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, historyDeletionSnapshot, withHistorySnapshot,
   type MessageBlock, type ChatMessage, type ChatSession, type ChatV2Emitter } from '../../chat/api.ts';
 import { flushAuthorization, isAllowedFlushSource } from '../../memory/api.ts';
-import type { ApiConfig, LLMManager, StandardModel2Output } from '../../llm/api.ts';
+import type { ApiConfig, AuxiliaryEffort, AuxiliaryRoute, LLMManager, StandardModel2Output } from '../../llm/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -80,7 +80,7 @@ export interface CompactionDependencies {
   connection(): DatabaseHandle;
   owner: CompactionOwnerStore;
   /** llm_manager.call_agent_compaction_raw_prompt (L02 owner); rejects when unpublished. */
-  summarize(modelConfigId: string, prompt: string, sessionId: string): Promise<StandardModel2Output>;
+  summarize(modelConfigId: string, prompt: string, sessionId: string, effort?: AuxiliaryEffort): Promise<StandardModel2Output>;
   /** compaction/memory_flush.rs worker drain after commit. */
   flushPendingMemorySegments(sessionId: string): Promise<void>;
   /** Captures the originating Study Space scope when compaction enqueues pending memory flushes. */
@@ -235,7 +235,13 @@ export class CompactionRunner {
     signal: AbortSignal | null, emitter: ChatV2Emitter | null): Promise<CompactionOutcome> {
     const deps = this.deps();
     const { log, owner } = deps;
-    const dedicated = await this.compactionModelOverride();
+    let route: AuxiliaryRoute | null | undefined;
+    try { route = await deps.llm.getAuxiliaryModel?.('compaction', requestedModel); }
+    catch (error) {
+      log.warn(`[compaction] cannot resolve summary model: ${text(error)}`);
+      return { kind: 'failed', reason: 'noModel' };
+    }
+    const dedicated = route ? route.config.id : await this.compactionModelOverride();
     const effectiveModelId = validatedCompactionModelId(dedicated ?? requestedModel);
     if (effectiveModelId === null) {
       log.warn('[compaction] no model_id; skip compaction (no fallback)');
@@ -270,7 +276,7 @@ export class CompactionRunner {
           !blocksByMsg.get(message.id)?.some(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY));
         return { messages, blocksByMsg, previous, deleted: historyDeletionSnapshot(tx, sessionId, ids.at(-1)) };
       });
-      const apiConfig = await this.resolveApiConfigById(effectiveModelId);
+      const apiConfig = route?.config ?? await this.resolveApiConfigById(effectiveModelId);
       const modelForTokens = apiConfig?.model ?? effectiveModelId;
       const usable = effectiveUsableTokens(apiConfig, contextLimit);
       if (usable < 4_096) {
@@ -419,7 +425,7 @@ export class CompactionRunner {
               : truncateTextToTokenBudget(rolling, clamp(Math.floor(requestBudget / 3), 256, 12_000), modelForTokens);
             const prompt = buildCompactionPrompt(profile, headText, chunk, rolling);
             if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
-            const result = await race(deps.summarize(effectiveModelId, prompt, sessionId));
+            const result = await race(deps.summarize(effectiveModelId, prompt, sessionId, route?.reasoningEffort));
             if (result === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
             if (result instanceof Error) {
               log.error(`[compaction] summary failed session=${sessionId} chunk=${chunkIndex + 1}/${chunks.length}: ${result.message}`);
@@ -438,7 +444,7 @@ export class CompactionRunner {
                 : `\n\n以下关键标识符缺失，必须逐字出现在摘要中（不得改写、截断或省略）：\n${missing.map(id => `- ${id}`).join('\n')}`;
               const repairPrompt = `${profile.system}\n\n上一次输出未通过结构、长度或标识符保真校验。请完整保留全部 ${profile.requiredHeadings.length} 个规定标题，在不超过约 ${hardCap} tokens 的前提下重新输出；不要解释。${missingSection}\n\n<invalid_summary_data>\n${escapeUntrustedPromptData(repairInput)}\n</invalid_summary_data>`;
               if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
-              const repaired = await race(deps.summarize(effectiveModelId, repairPrompt, sessionId));
+              const repaired = await race(deps.summarize(effectiveModelId, repairPrompt, sessionId, route?.reasoningEffort));
               if (repaired === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
               if (repaired instanceof Error) {
                 log.error(`[compaction] summary repair failed session=${sessionId} chunk=${chunkIndex + 1}/${chunks.length}: ${repaired.message}`);

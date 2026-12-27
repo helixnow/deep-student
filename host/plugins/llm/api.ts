@@ -1,4 +1,6 @@
 /** L02 llm@1. Wire types retain Rust serde names; service methods use camelCase. */
+import type { AuxiliaryEffort, AuxiliaryPolicy, AuxiliaryRoute, AuxiliaryTask } from './src/auxiliary_model.ts';
+export type { AuxiliaryEffort, AuxiliaryPolicy, AuxiliaryRoute, AuxiliaryTask };
 import type { Context } from '@deepseek-ai/cordis';
 import type { OcrEngineType, OcrTaskType } from '../llm-providers/api.ts';
 import type {
@@ -404,7 +406,7 @@ export interface LlmRawPrompt {
   callWithConfigIdRawPrompt(configId: string, prompt: string, signal?: AbortSignal): Promise<StandardModel2Output>;
   /** call_agent_compaction_raw_prompt (model2_pipeline.rs:8692): config by id, then model name, else model2 (warn);
    * force_json=false, caller chat_v2, task 'compaction', failover; the agent session allows OpenCode Go. */
-  callAgentCompactionRawPrompt(configId: string, prompt: string, agentSessionId: string): Promise<StandardModel2Output>;
+  callAgentCompactionRawPrompt(configId: string, prompt: string, agentSessionId: string, effort?: AuxiliaryEffort): Promise<StandardModel2Output>;
   /** call_agent_chat_title_raw_prompt (:8867): chat_title model (→ model2), force_json=true, thinking disabled,
    * caller chat_v2, task 'chat_title', failover, agent session scoped. */
   callAgentChatTitleRawPrompt(prompt: string, agentSessionId: string): Promise<StandardModel2Output>;
@@ -497,6 +499,8 @@ export interface LLMManager extends LlmUnifiedModel2 {
   getModelAssignments(): Promise<ModelAssignments>;
   saveModelAssignments(assignments: ModelAssignments__De): Promise<void>;
   getModel2Config(): Promise<ApiConfig>;
+  getAuxiliaryModel?(task: AuxiliaryTask, primaryId?: string | null): Promise<AuxiliaryRoute | null>;
+  saveAuxiliaryPolicy?(policy: AuxiliaryPolicy): void;
   getTranslationModelConfig(): Promise<ApiConfig>;
   getMemoryDecisionModelConfig(): Promise<ApiConfig>;
   getChatTitleModelConfig(): Promise<ApiConfig>;

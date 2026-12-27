@@ -79,3 +79,23 @@ describe.skipIf(!hasTokenizer)('compaction summary owner (llmRawPrompt)', () => 
     expect((block.toolOutput as { summaryDegraded?: boolean }).summaryDegraded).not.toBe(true);
   });
 });
+
+it('resolves a dedicated summary model before budgeting and rejects an unavailable route without dispatch', async () => {
+  const llm = host.ctx.llm;
+  const current = (await llm.getApiConfigs()).find(config => config.id === 'cmp_live')!;
+  await llm.saveApiConfigurations([current, { ...current, id: 'summary-fast', model: 'fast-model', name: 'fast' }]);
+  const id = createCompactionSession(host.ctx.chatSession, 'cmp_selected_summary');
+  seedCompactible(host.ctx.chatSession, id);
+  const before = requests.length;
+  try {
+    llm.saveAuxiliaryPolicy!({ tasks: { compaction: { mode: 'explicit', modelId: 'absent' } } });
+    await expect(host.ctx.chatPipeline.runCompactionForSession(id, 'cmp_live', 'manual', [], null, false, null))
+      .resolves.toMatchObject({ kind: 'failed', reason: 'noModel' });
+    expect(requests).toHaveLength(before);
+    llm.saveAuxiliaryPolicy!({ modelId: 'summary-fast', tasks: { compaction: { mode: 'auxiliary' } } });
+    await expect(host.ctx.chatPipeline.runCompactionForSession(id, 'cmp_live', 'manual', [], null, false, null))
+      .resolves.toMatchObject({ kind: 'compacted' });
+    expect(requests.length).toBeGreaterThan(before);
+    expect(requests.slice(before).every(request => request.body.model === 'fast-model')).toBe(true);
+  } finally { llm.saveAuxiliaryPolicy!({}); }
+});
