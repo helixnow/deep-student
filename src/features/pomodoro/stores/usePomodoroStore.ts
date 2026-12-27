@@ -947,6 +947,8 @@ export const usePomodoroStore = create<PomodoroState>()(
 
       tick: () => {
         prepareTimerAction();
+        // Settle an expired phase before rolling away the finish day's progress.
+        if (completeExpiredCountdown(get())) return;
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         if (rolloverPatch) {
           set(rolloverPatch);
@@ -1017,6 +1019,7 @@ export const usePomodoroStore = create<PomodoroState>()(
 
       syncCalendarDay: (now: Date = new Date()) => {
         prepareTimerAction();
+        if (get().mode === 'work' && completeExpiredCountdown(get())) return;
         const patch = resolveCalendarDayRolloverPatch(get(), now);
         if (patch) set(patch);
       },
@@ -1100,14 +1103,17 @@ export const usePomodoroStore = create<PomodoroState>()(
             ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
             : (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
 
-          // 跨午夜完成：当天计数从 1 重新开始。正计时不足 1 分钟不计数（防误触）
-          const today = localToday();
-          const yesterday = localYesterday();
+          // The deadline can precede the first foreground tick by a calendar day.
+          const today = localToday(new Date(now));
+          const finishDay = localToday(new Date(endedAt));
+          const finishedToday = finishDay === today;
           const normalizedActive = normalizeLocalDateKey(lastActiveDate);
           const normalizedGoalMet = normalizeLocalDateKey(lastGoalMetDate);
           const countsAsPomodoro = !isCountUpPhase || workSeconds >= 60;
-          const base = normalizedActive === today ? completedPomodorosToday : 0;
+          const base = normalizedActive === finishDay ? completedPomodorosToday : 0;
           const newCompletedCount = countsAsPomodoro ? base + 1 : base;
+          const todayCount = finishedToday ? newCompletedCount
+            : normalizedActive === today ? completedPomodorosToday : 0;
 
           const isLongBreak =
             newCompletedCount > 0 && newCompletedCount % settings.longBreakInterval === 0;
@@ -1137,15 +1143,19 @@ export const usePomodoroStore = create<PomodoroState>()(
             base < settings.dailyGoal &&
             newCompletedCount >= settings.dailyGoal;
 
-          // streak：达成每日目标时更新连续天数（昨天也达成 → +1，否则重置为 1）
-          let nextStreakDays =
-            normalizedGoalMet !== null && normalizedGoalMet !== today && normalizedGoalMet !== yesterday
-              ? 0
-              : streakDays;
+          // Extend the streak at completion, then expire it relative to the wake date.
+          let nextStreakDays = streakDays;
           let nextGoalMetDate = normalizedGoalMet;
-          if (reachedDailyGoal && normalizedGoalMet !== today) {
-            nextStreakDays = normalizedGoalMet === yesterday ? streakDays + 1 : 1;
-            nextGoalMetDate = today;
+          // A clock correction can move today backward. Only historical completions must preserve newer goals.
+          const canCreditGoal = finishedToday
+            ? normalizedGoalMet !== today
+            : normalizedGoalMet === null || normalizedGoalMet < finishDay;
+          if (reachedDailyGoal && canCreditGoal) {
+            nextStreakDays = normalizedGoalMet === shiftLocalDateKey(finishDay, -1) ? streakDays + 1 : 1;
+            nextGoalMetDate = finishDay;
+          }
+          if (nextGoalMetDate && nextGoalMetDate !== today && nextGoalMetDate !== shiftLocalDateKey(today, -1)) {
+            nextStreakDays = 0;
           }
 
           void sendSystemNotification(
@@ -1154,29 +1164,31 @@ export const usePomodoroStore = create<PomodoroState>()(
                   defaultValue: '番茄已完成',
                 })
               : i18n.t(
-                  reachedDailyGoal
+                  finishedToday && reachedDailyGoal
                     ? 'todo:pomodoro.notifications.dailyGoalTitle'
                     : 'todo:pomodoro.notifications.workCompleteTitle',
                 ),
-            away
-              ? i18n.t('todo:pomodoro.notifications.awayWorkCompleteBody', {
-                  value: newCompletedCount,
-                  defaultValue:
-                    '这个番茄在你离开期间完成了（今日 {{value}} 个）。休息计时未自动开始',
-                })
-              : i18n.t(
-                  reachedDailyGoal
-                    ? 'todo:pomodoro.notifications.dailyGoalBody'
-                    : 'todo:pomodoro.notifications.workCompleteBody',
-                  { value: newCompletedCount },
-                ),
+            !finishedToday
+              ? i18n.t('todo:pomodoro.notifications.androidBackgroundWorkBody')
+              : away
+                ? i18n.t('todo:pomodoro.notifications.awayWorkCompleteBody', {
+                    value: newCompletedCount,
+                    defaultValue:
+                      '这个番茄在你离开期间完成了（今日 {{value}} 个）。休息计时未自动开始',
+                  })
+                : i18n.t(
+                    reachedDailyGoal
+                      ? 'todo:pomodoro.notifications.dailyGoalBody'
+                      : 'todo:pomodoro.notifications.workCompleteBody',
+                    { value: newCompletedCount },
+                  ),
             { pomodoroDeadline: notificationDeadline },
           );
 
           // 离开期间完成：不自动开始休息，避免唤醒后发现休息也早已「跑完」的连锁错乱
           const autoStart = !away && settings.autoStartBreaks;
           set({
-            completedPomodorosToday: newCompletedCount,
+            completedPomodorosToday: todayCount,
             lastActiveDate: today,
             mode: nextMode,
             status: autoStart ? 'running' : 'paused',
@@ -1358,6 +1370,10 @@ export const usePomodoroStore = create<PomodoroState>()(
             merged.phaseEndsAt = Date.now() + elapsedOrRemaining;
           }
         }
+        // Rehydration precedes syncWallClock. Preserve the pending work phase's
+        // original count and streak until it can be settled exactly once.
+        if (merged.mode === 'work' && merged.status === 'running' &&
+            merged.phaseEndsAt != null && merged.phaseEndsAt <= Date.now()) return merged;
         const rolloverPatch = resolveCalendarDayRolloverPatch(merged);
         return rolloverPatch ? { ...merged, ...rolloverPatch } : merged;
       },

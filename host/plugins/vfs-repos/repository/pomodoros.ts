@@ -19,7 +19,7 @@ import {
 } from '../api.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { databaseResult } from './errors.ts';
-import { utcTimestamp } from './timestamps.ts';
+import { utcTimestamp, utcTimestampFromMillis } from './timestamps.ts';
 
 const VALID_POMODORO_TYPES = ['work', 'short_break', 'long_break'] as const;
 const VALID_POMODORO_STATUSES = ['completed', 'interrupted'] as const;
@@ -219,6 +219,20 @@ function parseTimestamp(value: string): Date | null {
   const parsed = parseRfc3339(value);
   return parsed === null ? null : new Date(parsed.millis);
 }
+
+// The timer creates its journal entry when a phase ends. A later retry must
+// keep that instant for calendar queries, while updated_at tracks the write.
+function recordCreatedAt(params: CreatePomodoroRecordParams, writtenAt: string): string {
+  if (!params.requestId || !params.endTime) return writtenAt;
+  const start = parseRfc3339(params.startTime);
+  const end = parseRfc3339(params.endTime);
+  if (!start || !end || end.epochNanos < start.epochNanos) return writtenAt;
+
+  // Keep the indexed UTC millisecond format even for offset or fractional input.
+  const finishedAt = utcTimestampFromMillis(end.millis);
+  return finishedAt.length === writtenAt.length && finishedAt <= writtenAt ? finishedAt : writtenAt;
+}
+
 function parseYmd(param: string, value: string): LocalDate {
   const match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(value);
   if (match === null) {
@@ -304,15 +318,16 @@ export class PomodoroRepo implements PomodoroRepository {
       // 只有计时器携带稳定的阶段 ID。兼容旧调用方，同一时间可以有两条独立记录。
       const recordId = `pd_${params.requestId ?? nanoid(10)}`;
       const now = utcTimestamp();
+      const createdAt = recordCreatedAt(params, now);
       const todoItemId = params.todoItemId ?? null;
       const endTime = params.endTime ?? null;
       conn.exec('SAVEPOINT pomodoro_create');
       try {
         const inserted = conn.run(`INSERT INTO pomodoro_records
             (id, todo_item_id, start_time, end_time, duration, actual_duration, type, status, created_at, updated_at)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) ON CONFLICT(id) DO NOTHING`,
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO NOTHING`,
         [recordId, todoItemId, params.startTime, endTime, params.duration,
-          params.actualDuration, params.type, params.status, now]);
+          params.actualDuration, params.type, params.status, createdAt, now]);
         if (inserted.changes === 0) {
           // 重试可能晚于删除。返回原回执，绝不复活记录或改写派生计数。
           const row = conn.get<Row>(`SELECT ${RECORD_COLUMNS} FROM pomodoro_records WHERE id = ?1`, [recordId]);
@@ -346,7 +361,7 @@ export class PomodoroRepo implements PomodoroRepository {
         actualDuration: params.actualDuration,
         type: params.type,
         status: params.status,
-        createdAt: now,
+        createdAt,
         updatedAt: now,
       };
     });
