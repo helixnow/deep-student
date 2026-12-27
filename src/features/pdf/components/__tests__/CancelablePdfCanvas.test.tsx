@@ -37,6 +37,7 @@ function createMockPage(widthPt: number, heightPt: number) {
 
   const page = {
     pageNumber: 1,
+    cleanup: vi.fn(),
     getViewport: ({ scale, rotation = 0 }: { scale: number; rotation?: number }) => {
       const swapped = rotation % 180 !== 0;
       return {
@@ -193,14 +194,31 @@ describe('CancelablePdfCanvas heavy vector / CAD lifecycle', () => {
     await act(async () => {
       await Promise.resolve();
     });
+    expect(mock.page.cleanup).toHaveBeenCalledTimes(1);
     expect(mockPage2.tasks).toHaveLength(1);
 
     const canvas = document.querySelector('canvas.react-pdf__Page__canvas') as HTMLCanvasElement;
     expect(canvas).not.toBeNull();
     unmount();
     expect(mockPage2.tasks[0]!.cancel).toHaveBeenCalledTimes(1);
+    expect(mockPage2.tasks[0]!.cancel).toHaveBeenCalledBefore(vi.mocked(mockPage2.page.cleanup));
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
+  });
+
+  it('keeps decoded resources until the last view of a page is removed', async () => {
+    const { page, tasks } = createMockPage(600, 800);
+    const reader = render(<CancelablePdfCanvas pageContext={makePageContext(page)} />);
+    const preview = render(<CancelablePdfCanvas pageContext={makePageContext(page, { scale: 0.25 })} />);
+    await act(async () => {
+      tasks[0]!.resolve();
+      tasks[1]!.resolve();
+    });
+
+    preview.unmount();
+    expect(page.cleanup).not.toHaveBeenCalled();
+    reader.unmount();
+    expect(page.cleanup).toHaveBeenCalledTimes(1);
   });
 
   it('clears the loading overlay cleanly when page.render() rejects with a real error', async () => {
@@ -330,6 +348,7 @@ describe('CancelablePdfCanvas heavy vector / CAD lifecycle', () => {
       await Promise.resolve();
     });
     expect(drawImage).toHaveBeenCalledTimes(1);
+    expect(mock.page.cleanup).not.toHaveBeenCalled();
   });
 
   it('defers unpainted background window renders and cancels in-flight renders when PdfWindowActiveContext is false', async () => {
@@ -400,6 +419,7 @@ describe('CancelablePdfCanvas heavy vector / CAD lifecycle', () => {
       await Promise.resolve();
     });
     expect(mock.tasks).toHaveLength(2);
+    expect(mock.page.cleanup).not.toHaveBeenCalled();
   });
 });
 
