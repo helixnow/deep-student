@@ -162,6 +162,58 @@ describe('G23 zero-key search quality assessment & parsers', () => {
 });
 
 describe('G23 zero-key automatic fallback orchestration in doSearch', () => {
+  it.each([null, 'example.org'])('keeps provider failures when every eligible request is refused (site %s)', async site => {
+    const logs: string[] = [];
+    const discarded = vi.fn();
+    const fetcher: typeof fetch = async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('private response')); },
+      pull(controller) { controller.close(); },
+      cancel: discarded,
+    }), { status: 403 });
+    const result = await doSearch(uncachedConfig(), searchInput({ query: 'winter sky', site }),
+      message => logs.push(message), undefined, fetcher);
+
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('403') } });
+    expect(JSON.stringify([result, logs])).not.toContain('private response');
+    expect(discarded).toHaveBeenCalledTimes(site ? 4 : 5);
+  });
+
+  it.each(['html', 'lite'])('distinguishes empty %s results from a complete transport failure', async endpoint => {
+    const fetcher: typeof fetch = async url => String(url).includes(`//${endpoint}.duckduckgo.com/`)
+      ? new Response('<html></html>') : new Response(null, { status: 403 });
+    const result = await doSearch(uncachedConfig(), searchInput({ query: 'winter sky' }), undefined, undefined, fetcher);
+    expect(result).toMatchObject({ ok: true, citations: [], usage: { degraded: true } });
+  });
+
+  it('can reach the lite endpoint after a failed connection', async () => {
+    const fetcher: typeof fetch = async url => {
+      if (String(url).includes('//html.duckduckgo.com/')) throw new TypeError('connection lost');
+      if (String(url).includes('//lite.duckduckgo.com/')) {
+        return new Response('<a class="result-link" href="https://example.org/sky">Winter sky</a>');
+      }
+      return new Response(null, { status: 403 });
+    };
+    const result = await doSearch(uncachedConfig(), searchInput({ query: 'winter sky' }), undefined, undefined, fetcher);
+    expect(result).toMatchObject({ ok: true, result: { fallback_provider: 'ddg_html' } });
+    expect(result.citations).toHaveLength(1);
+  });
+
+  it('does not start another request after cancellation during the first HTML fallback', async () => {
+    const controller = new AbortController();
+    const visited: string[] = [];
+    const fetcher: typeof fetch = async url => {
+      visited.push(String(url));
+      if (String(url).includes('//html.duckduckgo.com/')) {
+        controller.abort(new Error('stopped'));
+        return new Response('<html></html>');
+      }
+      return new Response(null, { status: 403 });
+    };
+    await expect(doSearch(uncachedConfig(), searchInput({ query: 'winter sky' }),
+      undefined, controller.signal, fetcher)).rejects.toThrow('stopped');
+    expect(visited).toHaveLength(2);
+  });
+
   it('falls back to DuckDuckGo HTML when Bing RSS truncates multi-token query "weather in Tokyo today"', async () => {
     const visited: string[] = [];
     const fetcher = vi.fn(async (inputUrl: string | URL) => {

@@ -366,6 +366,13 @@ export function assessZeroKeySearchQuality(
   };
 }
 
+// Refused responses must not become empty hits or echo a server's error page in diagnostics.
+function requireSearchResponse(provider: string, response: Response): void {
+  if (isSuccess(response.status)) return;
+  void response.body?.cancel().catch(() => undefined);
+  throw new ToolError('provider', `${provider} http ${statusDisplay(response.status)}`);
+}
+
 class BingRssProvider extends HttpProvider implements Provider {
   name(): string { return 'bing_rss'; }
   async search(
@@ -387,8 +394,8 @@ class BingRssProvider extends HttpProvider implements Provider {
       },
     }, timeoutOf(config), signal);
     const latency = Math.trunc(performance.now() - started);
+    requireSearchResponse('bing_rss', response);
     const body = await responseText(response);
-    if (!isSuccess(response.status)) throw providerError('bing_rss', response.status, textChars(body, 512));
     const items = parseBingRss(body);
     if (items.length === 0 && !body.includes('<rss')) throw new ToolError('provider', 'bing_rss parse error: response was not RSS');
     return {
@@ -585,7 +592,7 @@ export async function searchZeroKeyFallback(
   fetcher: typeof fetch = globalThis.fetch,
   _log: (message: string) => void = () => undefined,
   signal?: AbortSignal,
-): Promise<ZeroKeyFallbackCandidate> {
+): Promise<ZeroKeyFallbackCandidate | null> {
   const baseQuery = input.query.trim();
   const site = input.site?.trim() ?? '';
   const scopedQuery = site !== '' ? `site:${site} ${baseQuery}` : baseQuery;
@@ -602,22 +609,28 @@ export async function searchZeroKeyFallback(
       `https://html.duckduckgo.com/html/?q=${encodeURIComponent(scopedQuery)}`,
       `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(scopedQuery)}`,
     ];
-    let lastStatus = 0;
+    let emptyStatus: number | undefined;
     for (const endpoint of endpoints) {
-      const response = await send(fetcher, endpoint, { method: 'GET', headers }, fallbackTimeout, signal);
-      lastStatus = response.status;
-      if (!isSuccess(response.status)) continue;
-      const body = await responseText(response);
-      const parsed = parseDuckDuckGoHtml(body);
-      if (parsed.length > 0) {
-        return {
-          backend, items: parsed, raw: { format: 'html', fallback_backend: backend, endpoint },
-          latencyMs: Math.trunc(performance.now() - started),
-        };
+      if (signal?.aborted) throw abortReason(signal);
+      try {
+        const response = await send(fetcher, endpoint, { method: 'GET', headers }, fallbackTimeout, signal);
+        requireSearchResponse(backend, response);
+        const parsed = parseDuckDuckGoHtml(await responseText(response));
+        if (parsed.length > 0) {
+          return {
+            backend, items: parsed, raw: { format: 'html', fallback_backend: backend, endpoint },
+            latencyMs: Math.trunc(performance.now() - started),
+          };
+        }
+        emptyStatus = response.status;
+      } catch (error) {
+        if (signal?.aborted) throw abortReason(signal);
+        if (!(error instanceof ToolError)) throw error;
       }
     }
+    if (emptyStatus === undefined) throw new ToolError('provider', 'No search endpoint responded successfully');
     return {
-      backend, items: [], raw: { format: 'html', fallback_backend: backend, status: lastStatus },
+      backend, items: [], raw: { format: 'html', fallback_backend: backend, status: emptyStatus },
       latencyMs: Math.trunc(performance.now() - started),
     };
   }
@@ -634,19 +647,15 @@ export async function searchZeroKeyFallback(
         'User-Agent': BROWSER_USER_AGENT,
       },
     }, fallbackTimeout, signal);
+    requireSearchResponse(backend, response);
     const body = await responseText(response);
-    if (!isSuccess(response.status)) {
-      throw providerError('bing_html', response.status, textChars(body, 512));
-    }
     return {
       backend, items: parseBingHtml(body), raw: { format: 'html', fallback_backend: backend },
       latencyMs: Math.trunc(performance.now() - started),
     };
   }
 
-  if (site !== '' && !site.toLowerCase().includes('wikipedia.org')) {
-    return { backend, items: [], raw: { skipped: 'site_filter' }, latencyMs: 0 };
-  }
+  if (site !== '' && !site.toLowerCase().includes('wikipedia.org')) return null;
   const wikiHost = hasCjkText(baseQuery) ? 'zh.wikipedia.org' : 'en.wikipedia.org';
   const wikiUrl = new URL(`https://${wikiHost}/w/api.php`);
   wikiUrl.searchParams.set('action', 'query');
@@ -662,9 +671,7 @@ export async function searchZeroKeyFallback(
       'User-Agent': WIKIPEDIA_USER_AGENT,
     },
   }, fallbackTimeout, signal);
-  if (!isSuccess(response.status)) {
-    throw providerError('wikipedia_opensearch', response.status, textChars(await responseText(response), 512));
-  }
+  requireSearchResponse(backend, response);
   const raw = await responseJson(response);
   return {
     backend, items: parseMediaWikiSearch(raw, wikiHost),
