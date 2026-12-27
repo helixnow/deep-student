@@ -1,16 +1,15 @@
 import { JsonReader } from '../../../platform/util/api.ts';
-import type { AutomationSchedule, ScheduleKind } from './automation-schedule.ts';
+import { SCHEDULE_KINDS, type AutomationSchedule, type ScheduleKind } from './automation-schedule.ts';
 
-const KINDS: readonly ScheduleKind[] = ['daily', 'weekly', 'weekdays', 'monthly', 'interval', 'once'];
 const FIELDS = ['kind', 'time', 'weekday', 'weekdays', 'day_of_month', 'interval_minutes', 'date', 'timezone'] as const;
 
 function readKind(r: JsonReader): ScheduleKind {
   const map = r.peekKind() === 'object';
   if (map) r.beginObject();
   const variant = map ? r.readEnumVariant() : r.readString('string or map');
-  const kind = KINDS.find((name) => name === variant);
+  const kind = SCHEDULE_KINDS.find((name) => name === variant);
   if (kind === undefined) {
-    throw r.error(`unknown variant \`${variant}\`, expected one of ${KINDS.map((name) => `\`${name}\``).join(', ')}`);
+    throw r.error(`unknown variant \`${variant}\`, expected one of ${SCHEDULE_KINDS.map((name) => `\`${name}\``).join(', ')}`);
   }
   if (map) { r.readNull(); r.endEnumObject(); }
   return kind;
@@ -27,8 +26,9 @@ export function decodeAutomationSchedule(text: string): AutomationSchedule {
   let intervalMinutes: number | null = null;
   let date: string | null = null;
   let timezone: string | null = null;
+  const extra: Pick<AutomationSchedule, 'after_seconds' | 'cron'> = {};
   const seen = new Set<string>();
-  const readField = (field: typeof FIELDS[number]): void => {
+  const readField = (field: typeof FIELDS[number] | 'after_seconds' | 'cron'): void => {
     switch (field) {
       case 'kind': kind = readKind(r); break;
       case 'time': time = r.readString(); break;
@@ -44,6 +44,10 @@ export function decodeAutomationSchedule(text: string): AutomationSchedule {
       case 'interval_minutes': intervalMinutes = r.readOptionNone() ? null : Number(r.readUnsigned('u32', 0xffff_ffffn)); break;
       case 'date': date = r.readOptionNone() ? null : r.readString(); break;
       case 'timezone': timezone = r.readOptionNone() ? null : r.readString(); break;
+      case 'after_seconds':
+        if (!r.readOptionNone()) extra.after_seconds = Number(r.readUnsigned('u32', 0xffff_ffffn));
+        break;
+      case 'cron': if (!r.readOptionNone()) extra.cron = r.readString(); break;
     }
   };
   if (r.peekKind() === 'array') {
@@ -63,7 +67,8 @@ export function decodeAutomationSchedule(text: string): AutomationSchedule {
   } else {
     r.beginObject('struct AutomationSchedule');
     for (let key = r.nextKey(); key !== null; key = r.nextKey()) {
-      const field = FIELDS.find((name) => name === key);
+      // New variants are object-only. Keep the eight-slot legacy tuple strict.
+      const field = key === 'after_seconds' || key === 'cron' ? key : FIELDS.find((name) => name === key);
       if (field === undefined) { r.skipValue(); continue; }
       if (seen.has(field)) throw r.fieldError(`duplicate field \`${field}\``);
       seen.add(field);
@@ -73,5 +78,5 @@ export function decodeAutomationSchedule(text: string): AutomationSchedule {
   if (kind === undefined) throw r.error('missing field `kind`');
   r.end();
   return { kind, time, weekday, weekdays, day_of_month: dayOfMonth,
-    interval_minutes: intervalMinutes, date, timezone };
+    interval_minutes: intervalMinutes, date, timezone, ...extra };
 }

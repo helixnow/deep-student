@@ -34,6 +34,8 @@ function scheduleObject(schedule: AutomationSchedule): Record<string, unknown> {
   if (schedule.day_of_month !== null) value.day_of_month = schedule.day_of_month;
   if (schedule.interval_minutes !== null) value.interval_minutes = schedule.interval_minutes;
   if (schedule.date !== null) value.date = schedule.date;
+  if (schedule.after_seconds !== undefined) value.after_seconds = schedule.after_seconds;
+  if (schedule.cron !== undefined) value.cron = schedule.cron;
   if (schedule.timezone !== null) value.timezone = schedule.timezone;
   return value;
 }
@@ -384,6 +386,8 @@ export function updateAutomationFull(
       if (fields.name !== undefined) current.name = rustTrim(fields.name);
       if (fields.schedule !== undefined) {
         current.schedule = fields.schedule;
+        // An explicit new delay starts a fresh one-shot, even on a previously consumed definition.
+        if (current.schedule.kind === 'after') current.last_run_at = null;
         if (current.enabled) {
           try { current.next_run_at = formatTimestampMillis(computeNextTrigger(current.schedule, Date.now())); }
           catch { current.next_run_at = null; }
@@ -430,12 +434,12 @@ export function updateAutomationFull(
               agent_prompt = ?6, session_mode = ?7, model_id = ?8,
               agent_session_id = ?9, catch_up_policy = ?10, max_retries = ?11,
               retry_backoff_seconds = ?12, timeout_seconds = ?13,
-              next_run_at = ?14, trusted_profile_json = ?15, updated_at = ?16, version = version + 1
+              next_run_at = ?14, trusted_profile_json = ?15, updated_at = ?16, last_run_at = ?18, version = version + 1
           WHERE id = ?1 AND version = ?17`,
         [automationId, current.name, scheduleJson, current.prompt, current.action_type,
           current.agent_prompt, current.session_mode, current.model_id, current.agent_session_id,
           current.catch_up_policy, current.max_retries, current.retry_backoff_seconds,
-          current.timeout_seconds, current.next_run_at, trustedProfileJson, nowString(), versionDb]).changes;
+          current.timeout_seconds, current.next_run_at, trustedProfileJson, nowString(), versionDb, current.last_run_at]).changes;
       } catch (error) {
         throw dbError('Failed to update automation', error);
       }
@@ -730,6 +734,8 @@ export function scheduleSkewThreshold(schedule: AutomationSchedule): number | nu
     case 'weekdays': return 6 * 86_400_000;
     case 'interval': return schedule.interval_minutes === null ? null : schedule.interval_minutes * 2 * 60_000;
     case 'monthly':
+    case 'after':
+    case 'cron':
     case 'once': return null;
   }
 }
@@ -739,6 +745,7 @@ export { DEFAULT_HEARTBEAT_INTERVAL_MINUTES, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_
 export function initializeNextRun(db: SqlExecutor, automation: AutomationDefinition): void {
   if (!automation.enabled || automation.next_run_at !== null) return;
   const now = Date.now();
+  if (automation.schedule.kind === 'after' && automation.last_run_at !== null) return;
   if (automation.schedule.kind === 'once') {
     let consumed = false;
     try {
@@ -746,7 +753,8 @@ export function initializeNextRun(db: SqlExecutor, automation: AutomationDefinit
     } catch { consumed = false; }
     if (consumed) return;
   }
-  const next = formatTimestampMillis(computeNextTrigger(automation.schedule, now));
+  const base = automation.schedule.kind === 'after' ? parseTimestampMillis(automation.created_at) ?? now : now;
+  const next = formatTimestampMillis(computeNextTrigger(automation.schedule, base));
   db.run('UPDATE automation_definitions SET next_run_at = ?2, updated_at = ?3 WHERE id = ?1 AND enabled = 1 AND next_run_at IS NULL',
     [automation.id, next, nowString()]);
 }

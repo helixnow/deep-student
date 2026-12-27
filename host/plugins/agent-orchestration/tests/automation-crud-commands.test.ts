@@ -228,7 +228,7 @@ describe('automations.rs list/create/update/delete commands', () => {
       ['non-string timezone', '{"kind":"daily","timezone":false}', 'invalid type: boolean `false`, expected a string'],
       ['non-array weekdays', '{"kind":"weekly","weekdays":2}', 'invalid type: integer `2`, expected a sequence'],
       ['case-sensitive kind', '{"kind":"DAILY"}',
-        'unknown variant `DAILY`, expected one of `daily`, `weekly`, `weekdays`, `monthly`, `interval`, `once`'],
+        'unknown variant `DAILY`, expected one of `daily`, `weekly`, `weekdays`, `monthly`, `interval`, `once`, `after`, `cron`'],
     ];
 
     it.each(badFinalValues)('rejects %s at the list command instead of silently dropping/defaulting it', async (_label, raw, reason) => {

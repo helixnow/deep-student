@@ -3,6 +3,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import { parseStoredJson } from './session-tools.ts';
 import { isAppError } from './automation-model.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
+import { isOneShot } from '../src/automation-schedule.ts';
 import { automationCommandError, errorMessage } from '../src/automation-errors.ts';
 
 /** chrono `Utc::now().to_rfc3339()`（AutoSi 小数秒，UTC 写 `+00:00`）。 */
@@ -32,7 +33,7 @@ export function automationSummary(db: SqlExecutor) {
     for (const { id } of completed) {
       const raw = db.pluck<string>('SELECT schedule_json FROM automation_definitions WHERE id = ?1', [id]);
       const schedule = parseStoredJson(raw ?? null, 'automation_definitions.schedule_json', id);
-      if (schedule && typeof schedule === 'object' && 'kind' in schedule && schedule.kind === 'once') onceCompleted++;
+      if (schedule && typeof schedule === 'object' && 'kind' in schedule && isOneShot(schedule.kind)) onceCompleted++;
     }
     const lastFailedRunAt = db.pluck<string | null>(`SELECT MAX(finished_at) FROM automation_runs
       WHERE status IN ('error', 'timeout', 'spawn_error') AND finished_at >= ?1`,

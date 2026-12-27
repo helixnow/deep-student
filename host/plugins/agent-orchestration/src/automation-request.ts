@@ -2,13 +2,19 @@ import type { Commands } from '../../../../contracts/ipc/generated/L06-agent-orc
 import { AppError } from '../../../platform/errors/api.ts';
 import type { ActionType, AutomationCreateFields, AutomationUpdateFields, HeadlessSessionMode, OptionalValue } from '../repository/automations.ts';
 import type { TrustedAutomationProfile } from './trusted-profile.ts';
-import type { AutomationSchedule, CatchUpPolicy, ScheduleKind } from './automation-schedule.ts';
+import { SCHEDULE_KINDS, type AutomationSchedule, type CatchUpPolicy, type ScheduleKind } from './automation-schedule.ts';
 
-type CreateRequest = Commands['chat_v2_automation_create']['args']['request'];
-type UpdateRequest = Commands['chat_v2_automation_update']['args']['request'];
-type ScheduleRequest = CreateRequest['schedule'];
+type CreateCommand = Commands['chat_v2_automation_create']['args']['request'];
+type UpdateCommand = Commands['chat_v2_automation_update']['args']['request'];
+// Host service extensions. The generated window command contract stays unchanged.
+type ScheduleRequest = Omit<CreateCommand['schedule'], 'kind'> & {
+  kind: CreateCommand['schedule']['kind'] | 'after' | 'cron';
+  afterSeconds?: number;
+  cron?: string;
+};
+export type CreateRequest = Omit<CreateCommand, 'schedule'> & { schedule: ScheduleRequest };
+export type UpdateRequest = Omit<UpdateCommand, 'schedule'> & { schedule?: ScheduleRequest | null };
 
-const SCHEDULE_KINDS: readonly ScheduleKind[] = ['daily', 'weekly', 'weekdays', 'monthly', 'interval', 'once'];
 const CATCH_UP_POLICIES: readonly CatchUpPolicy[] = ['skip', 'run_once', 'catch_up_all'];
 const ACTION_TYPES: readonly ActionType[] = ['notify', 'agent_turn'];
 const SESSION_MODES: readonly HeadlessSessionMode[] = ['isolated', 'named'];
@@ -42,6 +48,8 @@ export function scheduleFromRequest(request: ScheduleRequest): AutomationSchedul
     interval_minutes: request.intervalMinutes ?? null,
     date: request.date ?? null,
     timezone: request.timezone ?? null,
+    ...(request.afterSeconds === undefined ? {} : { after_seconds: request.afterSeconds }),
+    ...(request.cron === undefined ? {} : { cron: request.cron }),
   };
 }
 
