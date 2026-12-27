@@ -93,6 +93,107 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
   const upload = (params: Record<string, unknown>) => host.invoke<FileResult>('vfs_upload_file', { params });
   const paper = (params: Record<string, unknown>) => host.invoke<PaperResult>('vfs_download_paper', { params });
 
+  describe('external file synchronization', () => {
+    const linkOriginal = async (body: string) => {
+      const dir = fs.mkdtempSync(path.join(root, 'source-'));
+      const file = path.join(dir, 'chapter.txt');
+      fs.writeFileSync(file, body);
+      const { sourceId: id } = await upload({
+        name: 'chapter.txt', mimeType: 'text/plain', base64Content: Buffer.from(body).toString('base64'),
+      });
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      db.run('UPDATE files SET original_path = ?1 WHERE id = ?2', [file, id]);
+      const save = (text: string, syncOriginalPath = true) =>
+        host.invoke('vfs_update_file_content', { params: {
+          fileId: id, base64Content: Buffer.from(text).toString('base64'), syncOriginalPath,
+        } });
+      return { id, dir, file, save, read: () => host.ctx.vfsRepo.files.getFile(db, id)?.extractedText };
+    };
+
+    it('atomically replaces an unchanged original only when requested', async () => {
+      const { file, save, dir } = await linkOriginal('source chapter');
+      const before = fs.statSync(file);
+      await expect(save('saved chapter')).resolves.toMatchObject({ originalPathSynced: true });
+      expect(fs.readFileSync(file, 'utf8')).toBe('saved chapter');
+      expect(fs.statSync(file).ino).not.toBe(before.ino);
+      await expect(save('private chapter', false)).resolves.toMatchObject({ originalPathSynced: false });
+      expect(fs.readFileSync(file, 'utf8')).toBe('saved chapter');
+      expect(fs.readdirSync(dir)).toEqual(['chapter.txt']);
+    });
+
+    it('preserves a same-size external edit made before the save, even with restored mtime', async () => {
+      const { file, save, dir, read } = await linkOriginal('draft one');
+      const before = fs.statSync(file);
+      fs.writeFileSync(file, 'draft two');
+      fs.utimesSync(file, before.atime, before.mtime);
+      await expect(save('VFS draft')).resolves.toMatchObject({
+        originalPathSynced: false, originalPathError: 'CONFLICT(vfs.file.original_changed)',
+      });
+      expect(read()).toBe('VFS draft');
+      expect(fs.readFileSync(file, 'utf8')).toBe('draft two');
+      expect(fs.readdirSync(dir)).toEqual(['chapter.txt']);
+    });
+
+    it.each(['external', 'VFS'])('rechecks the %s version after the temporary file is durable', async source => {
+      const body = 'before ' + source;
+      const { id, file, save, dir } = await linkOriginal(body);
+      const open = fs.promises.open;
+      let flushed = false;
+      const hook = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (path.dirname(String(args[0])) === dir && args[1] === 'wx') {
+          const sync = handle.sync.bind(handle);
+          vi.spyOn(handle, 'sync').mockImplementationOnce(async () => {
+            await sync();
+            flushed = true;
+            if (source === 'external') fs.writeFileSync(file, 'another revision');
+            else host.ctx.vfsDatabase.getConnSafe().run('UPDATE files SET original_path = NULL WHERE id = ?1', [id]);
+          });
+        }
+        return handle;
+      });
+      try {
+        await expect(save('after ' + source)).resolves.toMatchObject({
+          originalPathSynced: false,
+          originalPathError: source === 'external' ? 'CONFLICT(vfs.file.original_changed)' : 'CONFLICT(vfs.file.version)',
+        });
+        expect(flushed).toBe(true);
+        expect(fs.readFileSync(file, 'utf8')).toBe(source === 'external' ? 'another revision' : body);
+        expect(fs.readdirSync(dir)).toEqual(['chapter.txt']);
+      } finally {
+        hook.mockRestore();
+      }
+    });
+
+    it.each(['replace', 'delete', 'edit'])('detects a concurrent %s during blob persistence', async action => {
+      const body = 'local ' + action;
+      const { file, dir, read, save } = await linkOriginal(body);
+      const { blobs } = host.ctx.vfsRepo;
+      const persist = blobs.persistBlob.bind(blobs);
+      const hook = vi.spyOn(blobs, 'persistBlob').mockImplementationOnce(async (...args) => {
+        const result = await persist(...args);
+        if (action === 'delete') fs.unlinkSync(file);
+        if (action === 'edit') fs.writeFileSync(file, 'other ' + action);
+        if (action === 'replace') {
+          fs.writeFileSync(file + '.new', body);
+          fs.renameSync(file + '.new', file);
+        }
+        return result;
+      });
+      try {
+        await expect(save('internal ' + action)).resolves.toMatchObject({
+          originalPathSynced: false, originalPathError: 'CONFLICT(vfs.file.original_changed)',
+        });
+        expect(hook).toHaveBeenCalledOnce();
+        expect(read()).toBe('internal ' + action);
+        expect(fs.readdirSync(dir)).toEqual(action === 'delete' ? [] : ['chapter.txt']);
+        if (action !== 'delete') expect(fs.readFileSync(file, 'utf8')).toBe(action === 'edit' ? 'other edit' : body);
+      } finally {
+        hook.mockRestore();
+      }
+    });
+  });
+
   describe('shared updates and independent imports', () => {
     const folder = async (title: string, parentId?: string) =>
       (await host.invoke<{ id: string }>('dstu_folder_create', { title, parentId })).id;

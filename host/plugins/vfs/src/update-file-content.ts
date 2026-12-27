@@ -17,9 +17,8 @@ import type { UnitBuilderService } from '../../vfs-index/api.ts';
 import { sharedUpdateFingerprint } from '../repository/file-sharing.ts';
 import { updatedEvent } from './dstu-types.ts';
 import { VfsError } from './error.ts';
-import { fs, LocalRuntimeUnavailableError } from './local-runtime.ts';
+import { localRuntime } from './local-runtime.ts';
 import { emitDstuWatchEvent, type LocationDeps } from './locations.ts';
-import { nanoid } from './nanoid.ts';
 import { fileToDstuNode } from './node-converters.ts';
 import { decodeStandardBase64 } from './upload-attachment.ts';
 import {
@@ -112,36 +111,17 @@ function normalizeWritableLocalPath(rawPath: string): string | null {
   return candidate;
 }
 
-function syncOriginalFileAtomically(
-  rawOriginalPath: string,
-  bytes: Uint8Array,
-  log: Context['logger'],
-): { synced: boolean; error?: string } {
-  const localPath = normalizeWritableLocalPath(rawOriginalPath);
-  if (localPath === null) {
-    return { synced: false, error: 'Original path is virtual or hidden and cannot be overwritten' };
-  }
-  const tempPath = `${localPath}.${nanoid(8)}.dstu-tmp`;
+function prepareOriginalSync(file: VfsFile) {
+  const prepare = localRuntime().prepareFileReplacement;
+  if (!prepare || !file.originalPath) return;
+  const path = normalizeWritableLocalPath(file.originalPath);
+  if (!path) return { error: 'Original path is virtual or hidden and cannot be overwritten' };
   try {
-    if (fs.existsSync(localPath)) {
-      const stat = fs.lstatSync(localPath);
-      if (stat.isDirectory() || stat.isSymbolicLink()) {
-        return { synced: false, error: 'Original path is a directory or symlink' };
-      }
-    }
-    fs.writeFileSync(tempPath, bytes);
-    fs.renameSyncWithRetry(tempPath, localPath);
-    return { synced: true };
+    // Independent copies may have a uniqueness suffix in files.sha256. The blob key is the raw digest.
+    return { write: prepare(path, file.size, file.blobHash ?? file.sha256) };
   } catch (error) {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch (cleanupError) {
-      log.warn('[VFS::handlers] Failed to clean temp original file %s: %s', tempPath, message(cleanupError));
-    }
-    if (error instanceof LocalRuntimeUnavailableError) {
-      return { synced: false };
-    }
-    return { synced: false, error: message(error) };
+    // External sync is optional. An unavailable or changed original must not prevent saving the VFS copy.
+    return { error: message(error) };
   }
 }
 
@@ -191,6 +171,7 @@ async function updateFileContent(
     }).message);
   }
 
+  const original = params.syncOriginalPath !== false ? prepareOriginalSync(current) : undefined;
   const sha256 = toHex(await createWebCrypto().digest('SHA-256', content));
   const assertSharedUpdate = (file: VfsFile) => {
     const token = sharedUpdateFingerprint(conn, file, sha256, params.syncOriginalPath !== false);
@@ -325,15 +306,23 @@ async function updateFileContent(
   }
 
   let originalPathSynced = false;
-  let originalPathError: string | undefined;
-  if (params.syncOriginalPath !== false && updatedFile.originalPath) {
-    const syncOutcome = syncOriginalFileAtomically(updatedFile.originalPath, content, log);
-    originalPathSynced = syncOutcome.synced;
-    if (syncOutcome.error !== undefined) {
-      originalPathError = syncOutcome.error;
-      log.warn('[VFS::handlers] Original path overwrite skipped/failed for %s (%s): %s',
-        updatedFile.id, updatedFile.originalPath, syncOutcome.error);
+  let originalPathError = original?.error;
+  if (original?.write) {
+    try {
+      await original.write(content, () => {
+        const latest = repos.files.getFile(deps.conn(), fileId);
+        if (!latest || latest.status !== 'active' || latest.deletedAt || latest.originalPath !== updatedFile.originalPath
+          || latest.blobHash !== updatedFile.blobHash || latest.updatedAt !== updatedFile.updatedAt) {
+          throw new Error('CONFLICT(vfs.file.version)');
+        }
+      });
+      originalPathSynced = true;
+    } catch (error) {
+      originalPathError = message(error);
     }
+  }
+  if (originalPathError !== undefined) {
+    log.warn('[VFS::handlers] Original sync failed for %s: %s', updatedFile.id, originalPathError);
   }
 
   try {

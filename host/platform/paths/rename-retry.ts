@@ -35,8 +35,14 @@ export function retryRenameSync(platform: string, renameOnce: () => void): void 
   }
 }
 
-export async function retryRename(platform: string, renameOnce: () => Promise<void>): Promise<void> {
+export async function retryRename(
+  platform: string,
+  renameOnce: () => Promise<void>,
+  assertUnchanged?: () => Promise<void>,
+): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
+    // A target can change during backoff. Validation failures are never retryable.
+    if (assertUnchanged) await assertUnchanged();
     try {
       await renameOnce();
       return;
