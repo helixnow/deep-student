@@ -124,9 +124,10 @@ export function failoverToNextAllowed(cls: LlmErrorClass, current: PlannedAttemp
   if (cls === 'Cancelled' || cls === 'NonRetryable') return false;
   return cls !== 'AuthFailed' || next.modelIdx === current.modelIdx;
 }
-export function resolveEnabledTextModel<T extends Pick<ApiConfig, 'id' | 'enabled' | 'isEmbedding' | 'isReranker'> & Partial<Pick<ApiConfig, 'model'>>>(configs: T[], candidateIds: Iterable<string>): T | null {
+export function resolveEnabledTextModel<T extends Pick<ApiConfig, 'id' | 'enabled' | 'isEmbedding' | 'isReranker'>
+  & Partial<Pick<ApiConfig, 'model' | 'isImageGeneration'>>>(configs: T[], candidateIds: Iterable<string>): T | null {
   for (const id of candidateIds) {
-    const found = configs.find(c => c.id === id && c.enabled && !c.isEmbedding && !c.isReranker
+    const found = configs.find(c => c.id === id && c.enabled && !c.isEmbedding && !c.isReranker && !c.isImageGeneration
       && c.model !== 'deepseek-asr' && c.model !== 'deepseek-ocr');
     if (found) return found;
   }

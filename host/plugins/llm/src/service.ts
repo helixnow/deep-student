@@ -12,6 +12,7 @@ import type {
 import { resolveEnabledTextModel, resolvePurposeModelId, isKnownUtilityPurpose } from './routing.ts';
 import type { LlmControl } from './control.ts';
 import { ConfigError, type LlmConfigStore, modelProfileFromDe, vendorConfigFromDe } from './config_store.ts';
+import { applyAuxiliaryEffort, selectAuxiliaryRoute, type AuxiliaryRoute, type AuxiliaryTask } from './auxiliary_model.ts';
 import { logWarn } from './logging.ts';
 
 function configFailure(error: unknown): never {
@@ -39,8 +40,22 @@ export function createLlmService(store: LlmConfigStore, control: LlmControl): Ll
     if (config === null) throw new CommandError(AppError.configuration(failure));
     return config;
   };
+  const getAuxiliaryModel = async (task: AuxiliaryTask, primaryId?: string | null): Promise<AuxiliaryRoute | null> => {
+    try {
+      const policy = store.getAuxiliaryPolicy();
+      if (!policy.modelId && !policy.tasks?.[task]) return null;
+      const route = selectAuxiliaryRoute(policy, task, await store.getModelAssignments(), primaryId);
+      if (!route) return null;
+      const config = await enabledTextModel([route.id], '辅助任务指定的模型不可用');
+      const { mode, reasoningEffort } = route;
+      return { mode, reasoningEffort, config: applyAuxiliaryEffort(config, reasoningEffort) };
+    } catch (error) { configFailure(error); }
+  };
   return {
-    getApiConfigs,
+    getApiConfigs, getAuxiliaryModel,
+    saveAuxiliaryPolicy: policy => {
+      try { store.saveAuxiliaryPolicy(policy); } catch (error) { configFailure(error); }
+    },
     saveApiConfigurations: async (configs: ApiConfig__De[]) => {
       try { await store.saveApiConfigurations(configs); } catch (error) { configFailure(error); }
     },
@@ -72,6 +87,8 @@ export function createLlmService(store: LlmConfigStore, control: LlmControl): Ll
       );
     },
     getTranslationModelConfig: async () => {
+      const auxiliary = await getAuxiliaryModel('translation');
+      if (auxiliary) return auxiliary.config;
       const assignments = await store.getModelAssignments();
       const modelId = assignments.translation_model_config_id ?? assignments.model2_config_id;
       if (modelId === null) {
@@ -93,6 +110,8 @@ export function createLlmService(store: LlmConfigStore, control: LlmControl): Ll
       return enabledTextModel(candidates, '没有已启用的有效记忆决策模型（禁止使用嵌入/重排序模型）');
     },
     getChatTitleModelConfig: async () => {
+      const auxiliary = await getAuxiliaryModel('title');
+      if (auxiliary) return auxiliary.config;
       const assignments = await store.getModelAssignments();
       const candidates = [assignments.chat_title_model_config_id, assignments.model2_config_id]
         .filter((id): id is string => id !== null);
@@ -112,6 +131,13 @@ export function createLlmService(store: LlmConfigStore, control: LlmControl): Ll
         );
         applyOverrides(config);
         return [config, config.isReasoning];
+      }
+      const purpose = task === 'chat_title' || task === 'tag_generation' ? 'title' :
+        task === 'translation' || task === 'compaction' ? task : null;
+      const auxiliary = purpose ? await getAuxiliaryModel(purpose) : null;
+      if (auxiliary) {
+        applyOverrides(auxiliary.config);
+        return [auxiliary.config, auxiliary.reasoningEffort === 'inherit' && auxiliary.config.isReasoning];
       }
       const assignments = await store.getModelAssignments();
       const configs = await getApiConfigs();

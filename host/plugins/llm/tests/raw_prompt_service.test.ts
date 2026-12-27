@@ -250,3 +250,51 @@ describe('llmRawPrompt agent-scoped exits (model2_pipeline.rs:8692 / :8867)', ()
     expect(usage.at(-1)).toMatchObject({ callerType: 'chat_v2', model: 'gpt-4o-mini', success: true });
   });
 });
+
+it('uses the selected title and summary effort without modifying the next foreground request', async () => {
+  const main = rawPromptConfig({ id: 'main', model: 'main-model' });
+  const fast = rawPromptConfig({ id: 'quick', model: 'o3', isReasoning: true,
+    reasoningEffort: 'high', enableThinking: true, baseUrl: 'https://fast.example/v1' });
+  const { host } = await rawHost([main, fast], main.id);
+  const llm = host.ctx.llm;
+  llm.saveAuxiliaryPolicy!({ modelId: fast.id, tasks: { title: { mode: 'auxiliary' },
+    compaction: { mode: 'explicit', modelId: fast.id, reasoningEffort: 'inherit' } } });
+  const seen = captureFetch(() => jsonResponse(200, OK_BODY));
+  await host.ctx.llmRawPrompt.callAgentChatTitleRawPrompt('short title', 'session-title');
+  expect(seen[0]!.url).toContain('fast.example');
+  expect(seen[0]!.body).toMatchObject({ model: 'o3', reasoning_effort: 'low' });
+  const route = await llm.getAuxiliaryModel!('compaction', main.id);
+  await host.ctx.llmRawPrompt.callAgentCompactionRawPrompt(route!.config.id, 'summary', 'session-summary', route!.reasoningEffort);
+  expect(seen[1]!.body).toMatchObject({ model: 'o3', reasoning_effort: 'high' });
+  expect((await llm.getApiConfigs()).find(config => config.id === fast.id)?.reasoningEffort).toBe('high');
+  expect((await llm.getModel2Config()).id).toBe(main.id);
+  await expect(host.ctx.llmRawPrompt.callAgentCompactionRawPrompt('missing', 'private', 'session-summary', 'lowest'))
+    .rejects.toMatchObject({ message: '压缩任务指定的模型不可用' });
+  expect(seen).toHaveLength(2);
+});
+
+it('rechecks text capability when a saved fallback now generates images', async () => {
+  const main = rawPromptConfig({ id: 'main', model: 'main-model' });
+  const saved = rawPromptConfig({ id: 'saved', model: 'saved-model' });
+  const next = rawPromptConfig({ id: 'next', model: 'text-model' });
+  const { host } = await rawHost([main, saved, next], main.id);
+  const chain = [saved.id, next.id];
+  await host.invoke('llm_set_failover_policy', { policy: {
+    enabled: true, taskFallbacks: { chat_title: chain, compaction: chain },
+  } });
+  const { llm: manager, llmRawPrompt: raw } = host.ctx;
+  const task = { mode: 'auxiliary' } as const;
+  manager.saveAuxiliaryPolicy!({ modelId: main.id, tasks: { title: task, compaction: task } });
+  const seen = captureFetch(index => index % 2 ? jsonResponse(503, '{"error":"unavailable"}') : jsonResponse(200, OK_BODY));
+  for (const image of [false, true]) {
+    const backup = image ? { ...saved, model: 'image-only', isImageGeneration: true } : saved;
+    await manager.saveApiConfigurations([main, backup, next]);
+    const start = seen.length;
+    await raw.callAgentChatTitleRawPrompt('title', 'title-session');
+    const route = await manager.getAuxiliaryModel!('compaction', main.id);
+    await raw.callAgentCompactionRawPrompt(route!.config.id, 'summary', 'summary-session', route!.reasoningEffort);
+    const target = image ? next.model : saved.model;
+    expect(seen.slice(start).map(request => request.body.model)).toEqual([main.model, target, main.model, target]);
+  }
+  expect((await manager.getFailoverPolicy()).taskFallbacks.compaction).toEqual(chain);
+});

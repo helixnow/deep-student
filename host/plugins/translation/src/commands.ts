@@ -419,9 +419,13 @@ async function runChatTranslation(
   const emit = (payload: ChatTranslationEvent): void => {
     emitEvent(events, eventName, payload);
   };
+  const options = popoverStreamOptions();
   let config;
   try {
-    config = await llm.getTranslationModelConfig();
+    const route = await llm.getAuxiliaryModel?.('translation');
+    config = route?.config ?? await llm.getTranslationModelConfig();
+    // The task policy already resolved the effective effort on this copy.
+    if (route) options.enableThinking = null;
   } catch (error) {
     const message = `翻译模型未配置：${messageOf(error)}`;
     emit({ type: 'error', message });
@@ -442,7 +446,7 @@ async function runChatTranslation(
   try {
     status = await streamTranslate({
       config, apiKey, systemPrompt: prompts.system, userPrompt: prompts.user,
-      streamEvent: eventName, control: llm, options: popoverStreamOptions(), runtime,
+      streamEvent: eventName, control: llm, options, runtime,
       onChunk: (chunk) => {
         accumulatedChars += charLength(chunk);
         emit({ type: 'chunk', delta: chunk });

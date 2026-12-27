@@ -2,6 +2,7 @@
  * Every exit composes the real L01 provider adapter, shared request preparation (Codex/remote
  * images), the failover driver, the RAW_PROMPT audit log and F3 usage records.
  */
+import { applyAuxiliaryEffort, type AuxiliaryEffort } from './auxiliary_model.ts';
 import { delay } from './delay.ts';
 import { AppError, type JsonValue } from '../../../platform/errors/api.ts';
 import { redactSensitiveText } from '../../../platform/log/redact.ts';
@@ -35,7 +36,7 @@ export function callerTypeToString(value: LlmCallerType): string {
 
 export interface RawPromptRuntime {
   manager: Pick<LLMManager, 'getModel2Config' | 'getApiConfigs' | 'getFailoverPolicy' | 'getChatTitleModelConfig'
-    | 'getMemoryDecisionModelConfig'>;
+    | 'getMemoryDecisionModelConfig' | 'getAuxiliaryModel'>;
   candidateApiKeysFor(config: ApiConfig): Promise<string[]>;
   adapters: LlmAdapterService;
   codex: LlmCodexAuthService | undefined;
@@ -221,7 +222,8 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
    * OpenCode Go and becomes its `x-opencode-session` (prepare_agent_provider_request). */
   async function withFailover(config: ApiConfig, prompt: string, images: ImagePayload[] | null,
     opts: RawPromptOptions, callerType: LlmCallerType, task: string,
-    agentSessionId: string | null = null, signal: AbortSignal | null = null): Promise<StandardModel2Output> {
+    agentSessionId: string | null = null, signal: AbortSignal | null = null,
+    effort?: AuxiliaryEffort): Promise<StandardModel2Output> {
     // Stop at the same await boundaries as dropping the Rust failover future. The shared
     // driver retains its policy/key/model decisions; only its caller-owned waits are cancellable.
     async function checked<T>(operation: () => Promise<T>): Promise<T> {
@@ -240,7 +242,8 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
     }, {
       task, scenario: 'BackgroundTask', userPinned: false, attemptsHandle429Internally: false,
       requiredIsMultimodal: images !== null && images.length > 0 ? true : null,
-    }, config, (candidate, establishRetries) => attempt(candidate, prompt, images, opts, callerType, establishRetries, signal,
+    }, config, (candidate, establishRetries) => attempt(
+      effort ? applyAuxiliaryEffort(candidate, effort) : candidate, prompt, images, opts, callerType, establishRetries, signal,
       agentSessionId));
   }
 
@@ -262,19 +265,22 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
 
   /** model2_pipeline.rs:8702 call_with_config_id_raw_prompt_scoped, shared by both public exits. */
   async function withConfigIdScoped(configId: string, prompt: string, agentSessionId: string | null,
-    signal: AbortSignal | null = null, disableThinking = false): Promise<StandardModel2Output> {
+    signal: AbortSignal | null = null, disableThinking = false, effort?: AuxiliaryEffort): Promise<StandardModel2Output> {
     checkVisualCancellation(signal);
     const configs = await runtime.manager.getApiConfigs();
     checkVisualCancellation(signal);
-    let config = configs.find((candidate) => candidate.id === configId)
-      ?? configs.find((candidate) => candidate.model === configId);
+    let config = configs.find((candidate) => candidate.id === configId);
+    if (effort && (!config?.enabled || config.isEmbedding || config.isReranker || config.isImageGeneration)) {
+      throw AppError.configuration('压缩任务指定的模型不可用');
+    }
+    config ??= configs.find((candidate) => candidate.model === configId);
     if (config === undefined) {
       logWarn(`[compaction] config_id/model '${configId}' 未找到，回退到 Model2 默认配置`);
       config = await runtime.manager.getModel2Config();
     }
     // CR-R2-01: force_json=false so gpt-* models keep Markdown summaries.
     return withFailover(structuredClone(config), prompt, null, { forceJson: false, disableThinking }, 'chat_v2',
-      'compaction', agentSessionId, signal);
+      'compaction', agentSessionId, signal, effort);
   }
 
   return {
@@ -289,13 +295,14 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
       }
     },
     /** model2_pipeline.rs:8692, retaining the real agent session. */
-    callAgentCompactionRawPrompt: (configId, prompt, agentSessionId) =>
-      withConfigIdScoped(configId, prompt, agentSessionId, null, true),
+    callAgentCompactionRawPrompt: (configId, prompt, agentSessionId, effort) =>
+      withConfigIdScoped(configId, prompt, agentSessionId, null, effort === undefined, effort),
     /** model2_pipeline.rs:8867 → :8876 call_chat_title_raw_prompt_scoped. */
     async callAgentChatTitleRawPrompt(prompt, agentSessionId) {
-      const config = await runtime.manager.getChatTitleModelConfig();
-      return withFailover(config, prompt, null, { forceJson: true, disableThinking: true }, 'chat_v2', 'chat_title',
-        agentSessionId);
+      const route = await runtime.manager.getAuxiliaryModel?.('title');
+      const config = route?.config ?? await runtime.manager.getChatTitleModelConfig();
+      return withFailover(config, prompt, null, { forceJson: true, disableThinking: !route }, 'chat_v2', 'chat_title',
+        agentSessionId, null, route?.reasoningEffort);
     },
     async callModel2RawPrompt(prompt, images, callerType) {
       const config = await runtime.manager.getModel2Config();
