@@ -3,11 +3,12 @@
  */
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { AnkiLibraryCard } from '@/types';
 import { CardMathText, renderAnkiCardPreviewHtml, renderCardPreviewMathHtml, summarizeCardMedia } from '../../cardMathPreview';
 import { cardDisplayFront } from '../../cardDisplay';
-import { LibraryCardRow } from '../LibraryCardRow';
+import { LibraryCardRow, type LibraryCardRowProps } from '../LibraryCardRow';
 
 vi.mock('@/hooks/useAnkiTemplateLoader', () => ({
   useAnkiTemplateLoader: () => ({ template: null }),
@@ -181,7 +182,7 @@ describe('LibraryCardRow preview', () => {
     suspended: false,
   } as unknown as AnkiLibraryCard;
 
-  function renderRow(card: AnkiLibraryCard) {
+  function renderRow(card: AnkiLibraryCard, props: Partial<LibraryCardRowProps> = {}) {
     const noop = () => {};
     return render(
       <ul>
@@ -200,15 +201,129 @@ describe('LibraryCardRow preview', () => {
           onRequestDelete={noop}
           onCancelDelete={noop}
           onConfirmDelete={noop}
-          onSaveEdit={async () => {}}
+          onSaveEdit={async () => true}
           onUndoReview={noop}
           onResetProgress={noop}
           onRowKeyDown={noop}
           rowRef={noop}
+          {...props}
         />
       </ul>,
     );
   }
+
+  function renderDeferredRow(front: string, props: Partial<LibraryCardRowProps> = {}) {
+    const onToggleExpand = vi.fn();
+    let reveal: () => void = () => {};
+    const { container } = renderRow({ ...card, front }, {
+      index: 99,
+      rowWindow: {
+        initialRows: 10,
+        estimatedHeight: 114,
+        observe: (_, listener) => {
+          reveal = () => listener(null);
+          return () => {};
+        },
+      },
+      onToggleExpand,
+      ...props,
+    });
+    const row = container.querySelector('li')!;
+    const title = row.querySelector<HTMLElement>('.wb-fc-row-front')!;
+    expect(row.querySelector('.fc-lib-row-main')).toBeNull();
+    return { row, title, onToggleExpand, reveal: () => act(reveal) };
+  }
+
+  it.each(['touch', 'mouse', 'click'])('expands a deferred row exactly once on the first %s', async (input) => {
+    const user = userEvent.setup();
+    const { row, title, onToggleExpand } = renderDeferredRow('题目');
+    if (input === 'touch') await user.pointer({ keys: '[TouchA]', target: title });
+    if (input === 'mouse') await user.click(title);
+    if (input === 'click') fireEvent.click(title);
+    expect(onToggleExpand).toHaveBeenCalledExactlyOnceWith(card.id);
+    if (input !== 'click') expect(row.querySelector('.fc-lib-row-main')).not.toBeNull();
+  });
+
+  it('keeps the activation target when a row becomes visible during a press', async () => {
+    const user = userEvent.setup();
+    const { title, reveal, onToggleExpand } = renderDeferredRow('题目');
+    await user.pointer({ keys: '[TouchA>]', target: title });
+    reveal();
+    expect(onToggleExpand).not.toHaveBeenCalled();
+    await user.pointer({ keys: '[/TouchA]', target: title });
+    expect(onToggleExpand).toHaveBeenCalledExactlyOnceWith(card.id);
+  });
+
+  it('leaves scrolling, selection, and explicit actions independent from row activation', async () => {
+    const user = userEvent.setup();
+    const onToggleSelect = vi.fn();
+    const { row, title, reveal, onToggleExpand } = renderDeferredRow('题目', { onToggleSelect });
+    fireEvent.pointerDown(title, { pointerType: 'touch' });
+    fireEvent.pointerMove(title, { pointerType: 'touch', clientY: 90 });
+    fireEvent.pointerCancel(title, { pointerType: 'touch' });
+    reveal();
+    await user.click(row.querySelector<HTMLElement>('[role="checkbox"]')!);
+    expect(onToggleSelect).toHaveBeenCalledOnce();
+    expect(onToggleExpand).not.toHaveBeenCalled();
+    await user.click(row.querySelector<HTMLElement>('button[aria-expanded]')!);
+    expect(onToggleExpand).toHaveBeenCalledExactlyOnceWith(card.id);
+  });
+
+  it('keeps HTML and math questions readable before typesetting without exposing media or cloze answers', () => {
+    const html = renderDeferredRow('<b>颜色 &amp; 光谱</b><script>hidden()</script> [sound:voice.wav] {{c1::蓝色}}');
+    expect(html.title).toHaveTextContent('颜色 & 光谱');
+    expect(html.title).not.toHaveTextContent(/hidden|voice|蓝色|<b>/);
+    const formula = renderDeferredRow('$$x^2 + y^2 = 25$$');
+    expect(formula.title).toHaveTextContent('x^2 + y^2 = 25');
+    expect(formula.title).not.toHaveTextContent('$');
+    expect(formula.row.querySelector('.katex')).toBeNull();
+    expect(renderDeferredRow('\\(x < y\\)').title).toHaveTextContent('x < y');
+    expect(renderDeferredRow('价格 $5 到 $10').title).toHaveTextContent('价格 $5 到 $10');
+    const media = renderDeferredRow('<img src="figure.png"> [sound:voice.wav]');
+    expect(media.title).not.toBeEmptyDOMElement();
+    expect(media.title).not.toHaveTextContent(/figure|voice/);
+    expect(media.row.querySelector('img, audio, iframe')).toBeNull();
+  });
+
+  it.each([
+    ['$0<x<1$, 证明 $x^2>0$', '0<x<1, 证明 x^2>0'],
+    ['$$x<y, z>t$$', 'x<y, z>t'],
+    ['比较 x<y 和 z>t', '比较 x<y 和 z>t'],
+    ['<b>数学</b>：若 $0<x<1$，则 $x^2>0$', '数学：若 0<x<1，则 x^2>0'],
+    ['<em>比较</em> x<y 和 z>t &amp; a<b>c', '比较 x<y 和 z>t & a<b>c'],
+    ['<b>比较</b> a<b 和 c>d', '比较 a<b 和 c>d'],
+    ['<div>\\(a<b\\) 或 \\[c>d\\]</div><span hidden>答案</span>', 'a<b 或 c>d'],
+  ])('preserves comparisons in the unrendered question %s', (front, expected) => {
+    const { title } = renderDeferredRow(front);
+    expect(title.textContent).toBe(expected);
+  });
+
+  it('parses markup only when the summary is shown and reuses it across scrolls', () => {
+    const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+    try {
+      let setHeight: (height: number | null) => void = () => {};
+      const { container } = renderRow({ ...card, front: '<strong>题面</strong><span hidden>答案</span>' }, {
+        index: 0,
+        rowWindow: {
+          initialRows: 10,
+          estimatedHeight: 114,
+          observe: (_, listener) => {
+            setHeight = listener;
+            return () => {};
+          },
+        },
+      });
+      expect(parse).not.toHaveBeenCalled();
+      act(() => setHeight(114));
+      expect(container.querySelector('.wb-fc-row-front')?.textContent).toBe('题面');
+      expect(parse).toHaveBeenCalledOnce();
+      act(() => setHeight(null));
+      act(() => setHeight(114));
+      expect(parse).toHaveBeenCalledOnce();
+    } finally {
+      parse.mockRestore();
+    }
+  });
 
   it('shows the existing footnote heading before a shared question without changing either card face', () => {
     const question = '志愿队抽查 600 次借阅记录，如何确定分母？';

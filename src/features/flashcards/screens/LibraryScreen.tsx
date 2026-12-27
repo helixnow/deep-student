@@ -62,6 +62,7 @@ import { useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { acceptsManualCard, getTemplateEditFields, type ReviewEditTemplate } from '../reviewCardEditFields';
 import { hasMissingTemplateFields, TemplateFieldInputs } from '../components/TemplateFieldInputs';
 import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
+import { createLibraryRowWindow } from '../library/libraryRowWindow';
 import { LibraryCardRow } from '../library/LibraryCardRow';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 import {
@@ -488,8 +489,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     });
   }, []);
 
-  // Track list scroll offset passively so returning from review/edit/tab switch restores exact position.
-  useEffect(() => {
+  // Capture the last offset before React detaches the viewport. A detached
+  // scroller reports zero even when the learner was near the end of a page.
+  useLayoutEffect(() => {
     const viewport = scrollViewportRef.current;
     if (!viewport) return;
     const onScroll = () => {
@@ -641,6 +643,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     () => [...inboxItems, ...scheduledItems],
     [inboxItems, scheduledItems],
   );
+  const rowWindow = useMemo(
+    () => createLibraryRowWindow(scrollViewportRef, isSmallScreen),
+    [isSmallScreen],
+  );
   const scheduledDueCount = useMemo(() => countDueCards(scheduledItems), [scheduledItems]);
 
   // isDue 和筛选计数均来自同一次查询。在本页下一张卡到期时一起刷新，
@@ -694,14 +700,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     return counts;
   }, [deferredItems, statusCounts]);
 
-  const deckOptions = useMemo(() => flattenDeckTree(buildDeckTree(decks ?? [])), [decks]);
+  const needsDeckPaths = composerOpen || moveTarget !== null || importPanelMode === 'csv';
   const namedDeckPaths = useMemo(
-    () => deckOptions.map((node) => node.path).filter((path) => path.length > 0),
-    [deckOptions],
+    () => needsDeckPaths
+      ? flattenDeckTree(buildDeckTree(decks ?? [])).map((node) => node.path).filter(Boolean)
+      : [],
+    [decks, needsDeckPaths],
   );
   // 存在具名牌组、≥2 个分组或已选中牌组时展示牌组筛选，确保新建首个牌组后立即可按牌组筛选
   const showDeckFilter =
-    (decks?.length ?? 0) >= 2 || namedDeckPaths.length > 0 || deckFilter !== null;
+    (decks?.length ?? 0) >= 2 || Boolean(decks?.[0]?.name.trim()) || deckFilter !== null;
 
   const csvTargetDeckSelectOptions = useMemo<AppSelectOption[]>(() => {
     const opts: AppSelectOption[] = [
@@ -1934,10 +1942,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   }
 
   // 两个队列分区共用同一行渲染（行为完全一致，仅容器视觉不同）。
-  const renderCardRow = (card: AnkiLibraryCard) => (
+  const renderCardRow = (card: AnkiLibraryCard, index: number) => (
     <MemoizedLibraryCardRow
       key={card.id}
       card={card}
+      index={index}
+      rowWindow={rowWindow && visibleItems.length > rowWindow.initialRows ? rowWindow : undefined}
       busy={rowBusy}
       deleting={busyCardId === card.id}
       selected={selectedIds.has(card.id)}
@@ -2164,7 +2174,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             </div>
           ) : null}
           <ul className="wb-fc-list-ul">
-            {scheduledItems.map(renderCardRow)}
+            {scheduledItems.map((card, index) => renderCardRow(card, inboxItems.length + index))}
           </ul>
         </section>
       ) : null}

@@ -22,7 +22,6 @@ import {
   DECK_SEPARATOR,
   flattenDeckTree,
   getDeckAncestorPaths,
-  type DeckTreeNode,
 } from './deckTree';
 
 export interface LibraryDeckFilterProps {
@@ -63,16 +62,17 @@ export const LibraryDeckFilter: React.FC<LibraryDeckFilterProps> = ({
     });
   }, [value]);
 
-  const tree = useMemo(() => buildDeckTree(decks ?? []), [decks]);
-  const allNodes = useMemo(() => flattenDeckTree(tree), [tree]);
-  const nodeByPath = useMemo(() => {
-    const map = new Map<string, DeckTreeNode>();
-    for (const node of allNodes) map.set(node.path, node);
-    return map;
-  }, [allNodes]);
+  // Hidden filters still receive updates from the card list. Only an active
+  // selection needs the rolled-up count before the menu is opened.
+  const needsTree = open || value !== null;
+  const tree = useMemo(() => needsTree ? buildDeckTree(decks ?? []) : [], [decks, needsTree]);
+  const selectedNode = useMemo(
+    () => value === null ? undefined : flattenDeckTree(tree).find((node) => node.path === value),
+    [tree, value],
+  );
   const visibleNodes = useMemo(
-    () => collectVisibleDeckNodes(tree, expandedPaths),
-    [tree, expandedPaths],
+    () => open ? collectVisibleDeckNodes(tree, expandedPaths) : [],
+    [open, tree, expandedPaths],
   );
   const hasHierarchy = useMemo(
     () => tree.some((node) => node.children.length > 0),
@@ -85,7 +85,6 @@ export const LibraryDeckFilter: React.FC<LibraryDeckFilterProps> = ({
 
   const ungroupedLabel = t('library.deck.ungrouped');
   const allDecksLabel = t('library.deck.all');
-  const selectedNode = value !== null ? nodeByPath.get(value) : undefined;
   const missingSelectedDeck = value !== null && !selectedNode;
 
   const triggerLabel = value === null

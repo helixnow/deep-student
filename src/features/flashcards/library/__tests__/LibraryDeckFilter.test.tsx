@@ -36,6 +36,19 @@ const SAMPLE_DECKS: AnkiLibraryDeckCount[] = [
 ];
 
 describe('LibraryDeckFilter (Issue #624 collapsible deck tree)', () => {
+  it('defers grouping inactive decks until opened and uses the latest counts', () => {
+    const readName = vi.fn(() => '数学::代数');
+    const decks = [{ ...SAMPLE_DECKS[0], get name() { return readName(); } }];
+    const { rerender } = render(<LibraryDeckFilter value={null} decks={decks} onChange={vi.fn()} />);
+    expect(readName).not.toHaveBeenCalled();
+    const refreshed = [{ ...SAMPLE_DECKS[0], name: '数学::几何', all: 8 }];
+    rerender(<LibraryDeckFilter value={null} decks={refreshed} onChange={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('fc-lib-deck-select'));
+    expect(screen.getByTestId('fc-lib-deck-option-数学')).toHaveTextContent('8');
+    fireEvent.click(screen.getByTestId('fc-lib-deck-toggle-数学'));
+    expect(screen.getByTestId('fc-lib-deck-option-数学::几何')).toBeInTheDocument();
+  });
+
   it('collapses all parent decks by default when opening the dropdown', () => {
     const onChange = vi.fn();
     render(<LibraryDeckFilter value={null} decks={SAMPLE_DECKS} onChange={onChange} />);
