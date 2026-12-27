@@ -30,26 +30,7 @@ import type { ResourceCreatedHooks } from './resource-created-hooks.ts';
 import type { UploadSaga } from './upload-saga.ts';
 import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression, recoverReusedUploadUnits,
   type MediaKindFn } from './upload-attachment.ts';
-
-type StagedFile = ReturnType<typeof fs.takeStagedUpload>;
-
-function* localFileChunks(filePath: string, label: string): Generator<Uint8Array> {
-  let fd: number;
-  try { fd = fs.openSync(filePath, 'r'); }
-  catch (error) { throw new Error(`Failed to open ${label}: ${message(error)}`); }
-  try {
-    const buffer = new Uint8Array(256 * 1024);
-    for (;;) {
-      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (read === 0) return;
-      yield buffer.subarray(0, read);
-    }
-  } finally { fs.closeSync(fd); }
-}
-
-function* stagedFileChunks(staged: StagedFile): Generator<Uint8Array> {
-  yield* localFileChunks(staged.path(), 'staged upload');
-}
+import { stageMediaBlob } from './media-upload.ts';
 
 export type VfsItemPlacementKind = 'canonical' | 'mounted';
 
@@ -207,6 +188,7 @@ export interface FileUploadDeps {
   docs(): PlainTextCodeExtensions;
   log: Context['logger'];
   mediaKind?: MediaKindFn;
+  diskBackedMedia?: boolean;
   bindImportedSubtitle?: DocsService['bindImportedSubtitle'];
 }
 
@@ -421,10 +403,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     throw new Error('INVALID_ARGUMENT: base64Content or stagedUploadId is required');
   }
   const staged = uploadId !== null && uploadId !== '' ? fs.takeStagedUpload(uploadId) : undefined;
-  const blobsDir = deps.blobsDir();
-  const mediaKind = deps.mediaKind ?? ownerMediaKind();
-  const kind = mediaKind(params.mimeType, params.name);
-  const isMedia = kind !== null && kind !== undefined;
+  let blobsDir: string;
+  let isMedia: boolean;
 
   let content: Uint8Array | null = null;
   let stagedBlob: StagedBlob | null = null;
@@ -432,6 +412,9 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   let size: number;
 
   try {
+    blobsDir = deps.blobsDir();
+    const kind = (deps.mediaKind ?? ownerMediaKind())(params.mimeType, params.name);
+    isMedia = kind !== null && kind !== undefined;
     if (staged === undefined && (localSourcePath === null || localSourcePath === '')) {
       try { content = decodeStandardBase64(params.base64Content ?? ''); }
       catch (error) { throw new Error(message(error)); }
@@ -445,14 +428,12 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     }
 
     const maxSize = repos.attachments.maxUploadSizeBytes(params.mimeType);
-    if (staged !== undefined && isMedia) {
-      // Stream large audio/video staged uploads directly into a staged blob without buffering >2 GiB in RAM.
-      stagedBlob = repos.blobs.stageStream(blobsDir, stagedFileChunks(staged), maxSize);
-      sha256 = stagedBlob.hash;
-      size = stagedBlob.size;
-    } else if (localSourcePath !== null && localSourcePath !== '' && isMedia) {
-      // Stream pre-authorized local audio/video sources directly into a staged blob without base64 or full-buffer reads.
-      stagedBlob = repos.blobs.stageStream(blobsDir, localFileChunks(localSourcePath, 'local upload source'), maxSize);
+    const mediaSource = staged ?? localSourcePath;
+    if (isMedia && mediaSource) {
+      const limit = deps.diskBackedMedia
+        ? repos.attachments.maxUploadSizeBytes(params.mimeType, { name: params.name })
+        : maxSize;
+      stagedBlob = stageMediaBlob(repos.blobs, blobsDir, mediaSource, limit);
       sha256 = stagedBlob.hash;
       size = stagedBlob.size;
     } else {
@@ -482,8 +463,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   const isImage = params.mimeType.startsWith('image/');
   const blobExtension = extensionForMime(params.name, params.mimeType);
 
-  let conn = deps.conn();
   try {
+  let conn = deps.conn();
   const fileKey = fileImportKey(sha256, params.duplicateMode);
   const existing = repos.files.getBySha256(conn, fileKey);
   if (existing !== null && existing.status === 'active') {

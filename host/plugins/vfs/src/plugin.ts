@@ -187,6 +187,8 @@ const exportCommands = ['dstu_export', 'dstu_export_formats'] as const;
 /** 平台差异部分：桌面入口注入本地运行时与工作台桥，移动端入口不注入。 */
 export interface VfsPluginOptions {
   platforms?: readonly PluginPlatform[];
+  /** Set only when both the upload and blob staging areas are disk-backed. */
+  diskBackedMedia?: boolean;
   /** `() => port` 在 apply 时求值并安装；缺省用无本地文件系统的端口。 */
   localRuntime?: (ctx: Context) => LocalRuntime;
   /** `() => port` 在 apply 时求值并安装；缺省没有前端 ACR 桥。 */
@@ -213,6 +215,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
   // without the unit-builder service.
   inject: ['storage', 'notes', 'vfsRepo', 'vfsIndex'],
   apply(ctx) {
+    const { diskBackedMedia } = options;
     setLocalRuntime(options.localRuntime?.(ctx) ?? null);
     setWorkbenchBridge(options.workbenchBridge?.() ?? null);
     ctx.effect(() => () => {
@@ -339,6 +342,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       return () => registration.dispose();
     });
     ctx.commands.register<{ params: VfsUploadAttachmentParamsExt }>('vfs_upload_attachment', ({ params }) => uploadAttachmentCommand({
+      diskBackedMedia,
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
       repos: ctx.vfsRepo,
@@ -349,6 +353,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       log: ctx.logger,
     }, params));
     const fileUploadDeps = (): FileUploadDeps => ({
+      diskBackedMedia,
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
       repos: ctx.vfsRepo,
@@ -397,7 +402,9 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     // The Rust context only locates managed state (window_ref), which this host resolves from ctx.
     const dstuUploadPort: DstuUploadPort = {
       isSupportedUploadType: (name, mimeType) => ctx.vfsRepo.attachments.isSupportedUploadType(name, mimeType),
-      maxUploadSizeBytes: mimeType => ctx.vfsRepo.attachments.maxUploadSizeBytes(mimeType),
+      maxUploadSizeBytes: (mimeType, name) => ctx.vfsRepo.attachments.maxUploadSizeBytes(
+        mimeType, diskBackedMedia ? { name } : undefined,
+      ),
       upload: params => uploadFileCommand(fileUploadDeps(), params),
     };
     ctx.provide('dstuUpload', dstuUploadPort);
@@ -533,7 +540,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     ctx.commands.register<{ path: string; options: DstuCreateOptions }>(
       'dstu_create',
       ({ path, options }) => createCommand(
-        { database, repos: ctx.vfsRepo, blobs: ctx.vfsRepo.blobs, log: ctx.logger, emit: (event, payload) => ctx.backendEvents.emit(event, payload) },
+        { database, diskBackedMedia, repos: ctx.vfsRepo, blobs: ctx.vfsRepo.blobs, log: ctx.logger, emit: (event, payload) => ctx.backendEvents.emit(event, payload) },
         path,
         options,
       ),

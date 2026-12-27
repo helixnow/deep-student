@@ -11,7 +11,7 @@ import { repairReusedUploadMime, resolveUploadMimeType } from './upload-mime.ts'
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-type StagedFile = ReturnType<typeof fs.takeStagedUpload>;
+import { mediaChunks } from './media-upload.ts';
 import * as vfsReposApi from '../../vfs-repos/api.ts';
 import type { VfsReposService, VfsUploadAttachmentParams, VfsUploadAttachmentResult } from '../../vfs-repos/api.ts';
 import type { VfsUploadAttachmentResult as UploadAttachmentWireResult } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
@@ -36,6 +36,7 @@ export interface VfsUploadAttachmentParamsExt {
 export type MediaKindFn = (mimeType: string, fileName: string) => unknown;
 
 export interface UploadAttachmentDeps {
+  diskBackedMedia?: boolean;
   conn(): SqlExecutor;
   blobsDir(): string;
   repos: VfsReposService;
@@ -88,8 +89,10 @@ export function ownerMediaKind(): MediaKindFn {
 }
 
 /** base64 STANDARD engine: canonical alphabet with required padding. */
-export function decodeStandardBase64(input: string): Uint8Array {
+export function decodeStandardBase64(input: string, maxBytes = Number.MAX_SAFE_INTEGER): Uint8Array {
   if (input.length % 4 !== 0) throw new Error('Base64 decode failed: Invalid input length');
+  const padding = input.endsWith('==') ? 2 : input.endsWith('=') ? 1 : 0;
+  if (input.length / 4 * 3 - padding > maxBytes) throw new Error('File too large: decoded media exceeds the upload limit');
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(input)) throw new Error('Base64 decode failed: Invalid symbol');
   const decoded = decodeBase64Standard(input);
   if (decoded.error !== undefined) throw new Error('Base64 decode failed: Invalid symbol');
@@ -135,20 +138,6 @@ export function imageNeedsCompression(repos: VfsReposService, conn: SqlExecutor,
   try { return repos.blobs.getBlobPath(conn, blobsDir, hash) === null; } catch { return true; }
 }
 
-function* stagedChunks(staged: StagedFile): Generator<Uint8Array> {
-  let fd: number;
-  try { fd = fs.openSync(staged.path(), 'r'); }
-  catch (error) { throw new Error(`Failed to open staged upload: ${message(error)}`); }
-  try {
-    const buffer = new Uint8Array(64 * 1024);
-    for (;;) {
-      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (read === 0) return;
-      yield buffer.subarray(0, read);
-    }
-  } finally { fs.closeSync(fd); }
-}
-
 export async function uploadAttachmentCommand(deps: UploadAttachmentDeps, params: VfsUploadAttachmentParamsExt) {
   try { return await uploadAttachment(deps, { ...params, mimeType: resolveUploadMimeType(params.name, params.mimeType) }); }
   catch (error) { throw error instanceof CommandError ? error : new CommandError(message(error)); }
@@ -167,13 +156,19 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
 
   const mediaKind = deps.mediaKind ?? ownerMediaKind();
   const kind = mediaKind(params.mimeType, params.name);
-  const isMedia = kind !== null && kind !== undefined;
+  const mime = params.mimeType.split(';', 1)[0]!.trim().toLowerCase();
+  const isMedia = kind != null && (mime.startsWith('audio/') || mime.startsWith('video/')
+    || vfsReposApi.isLinkItem(mime, params.name)
+    || ((mime === 'application/octet-stream' || mime === 'binary/octet-stream') && !/\.ts$/i.test(params.name)));
 
   const uploadId = params.stagedUploadId ?? null;
   const staged = uploadId !== null && uploadId !== '' ? fs.takeStagedUpload(uploadId) : undefined;
   let result: VfsUploadAttachmentResult;
   let deferredPdfBytes: Uint8Array | undefined;
   try {
+    if ((kind != null && mime.startsWith('image/')) || (isMedia && params.attachmentType === 'image')) {
+      throw new Error('Image type conflicts with the declared attachment type');
+    }
     let stagedBytes: Uint8Array | undefined;
     if (staged !== undefined && !isMedia) {
       stagedBytes = staged.readBounded(repos.attachments.maxUploadSizeBytes(params.mimeType));
@@ -187,9 +182,12 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     const conn = deps.conn();
     const blobsDir = deps.blobsDir();
     if (isMedia) {
-      const chunks: Iterable<Uint8Array> = staged !== undefined
-        ? stagedChunks(staged)
-        : [decodeStandardBase64(uploadParams.base64Content.trim())];
+      const limit = staged && deps.diskBackedMedia
+        ? repos.attachments.maxUploadSizeBytes(params.mimeType, { name: params.name })
+        : repos.attachments.maxUploadSizeBytes(params.mimeType);
+      const chunks: Iterable<Uint8Array> = staged
+        ? mediaChunks(staged, limit)
+        : [decodeStandardBase64(uploadParams.base64Content.trim(), limit)];
       result = await repos.attachments.uploadMediaStreamPersisted(conn, blobsDir, uploadParams, chunks, targetFolderId);
     } else if (stagedBytes !== undefined) {
       result = await repos.attachments.uploadBytesWithFolderConn(conn, blobsDir, uploadParams, stagedBytes, targetFolderId);

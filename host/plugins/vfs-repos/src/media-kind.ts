@@ -6,10 +6,10 @@ export type VfsMediaKind = 'Audio' | 'Video';
 
 export const AUDIO_EXTENSIONS: readonly string[] = [
   'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf',
-  'weba',
+  'weba', 'mka',
 ];
 export const VIDEO_EXTENSIONS: readonly string[] = [
-  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', '3gp', 'ts', 'mts', 'm2ts',
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg', '3gp', 'ts', 'mts', 'm2ts',
 ];
 export const BILIBILI_LINK_MIME = 'video/x-bilibili';
 export const BILIBILI_LINK_EXTENSION = 'bilibili';

@@ -6,7 +6,7 @@ import { rustTrim } from '../../../platform/util/portable.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { VfsDatabase } from '../api.ts';
-import type { VfsReposService } from '../../vfs-repos/api.ts';
+import type { StagedBlob, VfsReposService } from '../../vfs-repos/api.ts';
 import type { DstuCreateOptions, DstuNode } from '../api.ts';
 import { DstuFailure } from './dstu-error.ts';
 import {
@@ -35,7 +35,8 @@ import {
   setTranslationQualityRatingWithConn,
   storeBlobWithConn,
 } from '../repository/create.ts';
-import type { StagedFile } from '../../../platform/storage/staged-upload.ts';
+import { stageMediaBlob } from './media-upload.ts';
+import { resolveUploadMimeType } from './upload-mime.ts';
 import { fs } from './local-runtime.ts';
 import { fileImportKey } from './file-import-mode.ts';
 import { ensureVfsItemFolderPlacement } from './upload-file.ts';
@@ -47,6 +48,7 @@ const MAX_IMAGE_SIZE = 50 * 1024 * 1024;
 const MAX_FILE_SIZE = 200 * 1024 * 1024;
 
 export interface DstuCreateDeps {
+  readonly diskBackedMedia?: boolean;
   readonly database: VfsDatabase;
   readonly blobs: VfsReposService['blobs'];
   readonly repos: VfsReposService;
@@ -207,14 +209,29 @@ async function createMedia(
 ): Promise<DstuNode> {
   const maxFileSize = resourceType === 'images' ? MAX_IMAGE_SIZE : MAX_FILE_SIZE;
 
-  let staged: ReturnType<typeof fs.takeStagedUpload> | undefined;
-  const uploadId = optionalString(options.stagedUploadId);
-  if (uploadId !== undefined && uploadId !== '') staged = fs.takeStagedUpload(uploadId);
+  const defaultMime = resourceType === 'images' ? 'image/jpeg' : 'application/octet-stream';
+  const rawMime = optionalString(metadata.mimeType) ?? defaultMime;
+  const resolved = resolveUploadMimeType(options.name, rawMime);
+  const mimeType = resourceType === 'images'
+    ? (rawMime.startsWith('image/') ? rawMime : defaultMime)
+    : /^(audio|video)\//.test(resolved) ? resolved : (rawMime.includes('/') ? rawMime : defaultMime);
+  const extension = extensionForMime(mimeType, options.name);
 
-  let fileData: Uint8Array;
+  const conn = deps.database.getConnSafe();
+  const uploadId = optionalString(options.stagedUploadId);
+  const staged = uploadId ? fs.takeStagedUpload(uploadId) : undefined;
+  let fileData: Uint8Array | StagedBlob;
+  let dir: string;
   if (staged !== undefined) {
-    try { fileData = staged.readBounded(maxFileSize); }
-    finally { staged.dispose(); }
+    try {
+      dir = deps.database.blobsDir();
+      const limit = deps.diskBackedMedia && resourceType === 'files'
+        ? deps.repos.attachments.maxUploadSizeBytes(mimeType, { name: options.name })
+        : maxFileSize;
+      fileData = limit > maxFileSize
+        ? stageMediaBlob(deps.blobs, dir, staged, limit)
+        : staged.readBounded(maxFileSize);
+    } finally { staged.dispose(); }
   } else {
     const fileBase64 = optionalString(options.fileBase64);
     if (fileBase64 === undefined || fileBase64 === '') {
@@ -230,33 +247,23 @@ async function createMedia(
     catch (error) {
       throw new Error(`Invalid base64 data: ${error instanceof Error ? error.message : String(error)}`);
     }
+    dir = deps.database.blobsDir();
   }
 
-  if (fileData.length > maxFileSize) {
+  if (fileData instanceof Uint8Array && fileData.length > maxFileSize) {
     throw new Error(`File size exceeds limit: ${fileData.length} bytes (max: ${maxFileSize} bytes)`);
   }
 
-  const defaultMime = resourceType === 'images' ? 'image/jpeg' : 'application/octet-stream';
-  const rawMime = optionalString(metadata.mimeType) ?? defaultMime;
-  const mimeType = resourceType === 'images'
-    ? (rawMime.startsWith('image/') ? rawMime : defaultMime)
-    : (rawMime.includes('/') ? rawMime : defaultMime);
-  const extension = extensionForMime(mimeType, options.name);
-
-  const conn = deps.database.getConnSafe();
-  const dir = deps.database.blobsDir();
-  let persisted: string | undefined;
-  try {
-    persisted = await deps.blobs.persistBlob(conn, dir, fileData, extension);
-  } catch (error) {
-    throw new Error(`Failed to store blob: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return conn.transaction(tx => {
+  const commit = (persisted: string | undefined) => conn.transaction(tx => {
     let blob;
     try {
-      blob = persisted === undefined
-        ? storeBlobWithConn(tx, dir, fileData, mimeType, extension)
-        : deps.blobs.storeBlob(tx, dir, fileData, mimeType, extension, persisted);
+      if (fileData instanceof Uint8Array) {
+        blob = persisted === undefined
+          ? storeBlobWithConn(tx, dir, fileData, mimeType, extension)
+          : deps.blobs.storeBlob(tx, dir, fileData, mimeType, extension, persisted);
+      } else {
+        blob = deps.blobs.storeStagedBlob(tx, dir, fileData, mimeType, extension, persisted);
+      }
     } catch (error) {
       throw new Error(`Failed to store blob: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -278,7 +285,7 @@ async function createMedia(
     const { file, created } = createFileInFolderWithConn(tx, {
       sha256: fileKey,
       fileName,
-      size: fileData.length,
+      size: blob.size,
       fileType: resourceType === 'images' ? 'image' : 'file',
       mimeType,
       blobHash: blob.hash,
@@ -294,6 +301,25 @@ async function createMedia(
       ? withNodeMetadata(node, { ...metadataObject(node.metadata), createdForShare: true })
       : node;
   }, { behavior: 'immediate' });
+
+  if (fileData instanceof Uint8Array) {
+    let persisted: string | undefined;
+    try { persisted = await deps.blobs.persistBlob(conn, dir, fileData, extension); }
+    catch (error) {
+      throw new Error(`Failed to store blob: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return commit(persisted);
+  }
+  try {
+    return commit(await deps.blobs.persistStagedBlob(conn, dir, fileData, extension));
+  } catch (error) {
+    // The blob may already have moved out of staging before the transaction rolled back.
+    if (fileData.path === null) {
+      try { deps.blobs.removeUnregisteredBlobFile(conn, dir, fileData.hash); }
+      catch (cleanupError) { deps.log.warn('Failed to remove unregistered media blob', cleanupError); }
+    }
+    throw error;
+  } finally { fileData.dispose(); }
 }
 
 /** `dstu_create` (handlers.rs:727-1437). `path` only feeds the folderId fallback. */
