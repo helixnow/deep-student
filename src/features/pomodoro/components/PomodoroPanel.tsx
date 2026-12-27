@@ -241,9 +241,14 @@ const SettingsToggleRow: React.FC<{
   </label>
 );
 
-export const PomodoroSettingsContent: React.FC<{ size?: SettingsRowSize }> = ({ size = 'sm' }) => {
+export const PomodoroSettingsContent = React.memo(function PomodoroSettingsContent({
+  size = 'sm',
+}: { size?: SettingsRowSize }) {
   const { t } = useTranslation('todo');
-  const { mode, settings, updateSettings, noiseEnabled } = usePomodoroStore();
+  const phaseActive = usePomodoroStore((s) => s.mode !== 'idle');
+  const settings = usePomodoroStore((s) => s.settings);
+  const updateSettings = usePomodoroStore((s) => s.updateSettings);
+  const noiseEnabled = usePomodoroStore((s) => s.noiseEnabled);
 
   const noiseAutoWithFocus = settings.noiseAutoWithFocus;
   const volumePct = Math.round(settings.noiseVolume * 100);
@@ -251,7 +256,7 @@ export const PomodoroSettingsContent: React.FC<{ size?: SettingsRowSize }> = ({ 
   return (
     <div className={cn('flex flex-col', size === 'md' ? 'gap-4' : 'gap-3')}>
       <SettingsSection label={t('pomodoro.settings.sections.duration')}>
-        {mode !== 'idle' && (
+        {phaseActive && (
           <p
             data-testid="pomodoro-settings-next-round-hint"
             className="mb-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground"
@@ -441,7 +446,7 @@ export const PomodoroSettingsContent: React.FC<{ size?: SettingsRowSize }> = ({ 
       </SettingsSection>
     </div>
   );
-};
+});
 
 interface ModeInfo {
   label: string;
