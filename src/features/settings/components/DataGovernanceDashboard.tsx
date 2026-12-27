@@ -105,6 +105,8 @@ import {
   extractRestoreRestartNotices,
   extractSnapshotName,
   type RestoreRestartNotices,
+  RestoreImpactNotice,
+  RestoreSaveWorkWarning,
   RestoreSyncGuardNotice,
   canConfirmRestoreWithGuard,
   classifyRestoreManagedReview,
@@ -923,8 +925,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     error: boolean;
   } | null>(null);
   const restoreSyncCheckGen = useRef(0);
-  const [recoveryPendingOverwriteAck, setRecoveryPendingOverwriteAck] = useState(false);
-  const [importPendingOverwriteAck, setImportPendingOverwriteAck] = useState(false);
+  const [recoveryPendingOverwriteAck, setRecoveryPendingOverwriteAck] = useState<number | null>(null);
+  const [importPendingOverwriteAck, setImportPendingOverwriteAck] = useState<number | null>(null);
   const [pendingManagedReview, setPendingManagedReview] = useState<{
     backup: BackupInfoResponse;
     backupId: string;
@@ -932,7 +934,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     snapshotTime: string;
     managedRecordCount: number;
     managedReviewId: string;
-    allowPendingOverwrite: boolean;
+    acknowledgedCount: number | null;
     generation: number;
     returnFocusBackupId?: string;
     returnFocusElement?: HTMLElement | null;
@@ -1060,10 +1062,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   );
 
   useEffect(() => {
-    if (restoreSyncGuard.kind !== 'pending_changes') {
-      setRecoveryPendingOverwriteAck(false);
-      setImportPendingOverwriteAck(false);
-    }
+    setRecoveryPendingOverwriteAck(null);
+    setImportPendingOverwriteAck(null);
     if (
       restoreSyncGuard.kind === 'managed_pending' ||
       restoreSyncGuard.kind === 'status_unknown' ||
@@ -1071,7 +1071,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     ) {
       setManagedReviewAckChecked(false);
     }
-  }, [restoreSyncGuard.kind]);
+  }, [restoreSyncGuard]);
   const [isRestarting, setIsRestarting] = useState(false);
   const restartingRef = useRef(false);
 
@@ -1111,14 +1111,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [showRecoveryImportDialog, setShowRecoveryImportDialog] = useState(false);
   const [pendingRecoveryRestore, setPendingRecoveryRestore] = useState<BackupInfoResponse | null>(null);
   useEffect(() => {
-    setRecoveryPendingOverwriteAck(false);
+    setRecoveryPendingOverwriteAck(null);
     if (pendingRecoveryRestore) {
       cancelManagedReview();
       void recheckRestoreSyncGuard();
     }
   }, [pendingRecoveryRestore, cancelManagedReview, recheckRestoreSyncGuard]);
   useEffect(() => {
-    setImportPendingOverwriteAck(false);
+    setImportPendingOverwriteAck(null);
     if (restorePrompt) {
       cancelManagedReview();
       void recheckRestoreSyncGuard();
@@ -1711,7 +1711,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     return outcome.success;
   }, [startJob, t, describeBackupError, showRestoreBlockedNotice]);
 
-  const confirmRestoreSync = useCallback(async (generation: number, allowPendingOverwrite: boolean) => {
+  const confirmRestoreSync = useCallback(async (generation: number, acknowledgedCount: number | null) => {
     const preStore = useGlobalSyncStore.getState();
     if (preStore.isSyncing || isSyncRunning) {
       showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
@@ -1740,9 +1740,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       syncStatusLoaded: true,
       syncStatusError: freshSync.error,
     });
-    if (!canConfirmRestoreWithGuard(liveGuard, allowPendingOverwrite)) {
-      setRecoveryPendingOverwriteAck(false);
-      setImportPendingOverwriteAck(false);
+    if (!canConfirmRestoreWithGuard(liveGuard, acknowledgedCount)) {
       const warnText = liveGuard.kind === 'managed_pending'
         ? t('data:governance.restore_blocked_managed_sync_pending')
         : liveGuard.kind === 'syncing'
@@ -1756,13 +1754,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       showGlobalNotification('warning', warnText);
       return false;
     }
-    return true;
+    return { acknowledgedCount: liveGuard.kind === 'pending_changes' ? liveGuard.pendingCount : null };
   }, [isSyncRunning, recheckRestoreSyncGuard, t]);
 
   // 恢复备份（异步，含同步状态防误覆盖预检、磁盘空间预检查与桌面受管记录二次核对）
   const restoreBackup = useCallback(async (
     backupId: string,
-    options?: { allowPendingOverwrite?: boolean },
+    acknowledgedCount: number | null,
   ): Promise<boolean | 'blocked_closed'> => {
     // 每次发起新的恢复流程都会使任何旧的受管覆盖核对失效（禁止沿用上次确认）
     const reviewGen = ++managedReviewGenRef.current;
@@ -1790,7 +1788,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       return false;
     }
 
-    if (!await confirmRestoreSync(reviewGen, options?.allowPendingOverwrite === true)) return false;
+    let confirmed = await confirmRestoreSync(reviewGen, acknowledgedCount);
+    if (!confirmed) return false;
 
     // Task 1: 恢复前磁盘空间与桌面受管记录检查
     setRestoreBlockedNotice(null);
@@ -1804,23 +1803,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         stopTabLoading('backup');
         return false;
       }
-      const postDiskStore = useGlobalSyncStore.getState();
-      const postDiskStrategyUnavailable = isSyncStrategyUnavailable(postDiskStore);
-      if (
-        postDiskStore.isSyncing
-        || hasLiveManagedSyncPending(postDiskStore.progress)
-        || postDiskStrategyUnavailable
-      ) {
+      // Other windows can save edits while the host inspects the snapshot.
+      confirmed = await confirmRestoreSync(reviewGen, confirmed.acknowledgedCount);
+      if (!confirmed) {
         closeShortcutDialogs = false;
-        const msg = hasLiveManagedSyncPending(postDiskStore.progress)
-          ? t('data:governance.restore_blocked_managed_sync_pending')
-          : postDiskStrategyUnavailable
-            ? t('data:governance.restore_guard_status_unknown')
-            : t('data:governance.restore_guard_syncing');
-        if (hasLiveManagedSyncPending(postDiskStore.progress)) {
-          setRestoreBlockedNotice(msg);
-        }
-        showGlobalNotification('warning', msg);
         stopTabLoading('backup');
         return false;
       }
@@ -1897,7 +1883,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         snapshotTime: recoverySnapshotAriaLabels.get(backupId) ?? formatTimestamp(verifiedCurrent.created_at),
         managedRecordCount: reviewDecision.count,
         managedReviewId: reviewDecision.reviewId,
-        allowPendingOverwrite: options?.allowPendingOverwrite === true,
+        acknowledgedCount: confirmed.acknowledgedCount,
         generation: reviewGen,
         returnFocusBackupId: opener?.backupId,
         returnFocusElement: opener?.element ?? null,
@@ -1938,7 +1924,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     // Single-use review token: consume immediately and capture confirmGen so any
     // cancel, entry switch, target change, or unmount during the async recheck aborts.
     const confirmGen = ++managedReviewGenRef.current;
-    const confirmed = await confirmRestoreSync(confirmGen, review.allowPendingOverwrite);
+    const confirmed = await confirmRestoreSync(confirmGen, review.acknowledgedCount);
     if (confirmGen !== managedReviewGenRef.current) return;
     cancelManagedReview();
     if (!confirmed) return;
@@ -2454,7 +2440,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               onConfirm={() => {
                 const targetId = pendingRecoveryRestoreId;
                 if (targetId && !unavailable && canConfirmRestoreWithGuard(restoreSyncGuard, recoveryPendingOverwriteAck)) {
-                  void restoreBackup(targetId, { allowPendingOverwrite: recoveryPendingOverwriteAck });
+                  void restoreBackup(targetId, recoveryPendingOverwriteAck);
                 }
               }}
             >
@@ -2473,23 +2459,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                     databases: coveredDbsText,
                   })}
                 </p>
-                {unavailable && <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>}
+                {unavailable && <p role="alert" className="font-medium text-foreground">{t('data:backup_import.error_get_backup_info')}</p>}
                 {checkingRestore && <p role="status">{t('data:governance.backup_stage_prepare')}</p>}
                 <RestoreSyncGuardNotice
                   guard={restoreSyncGuard}
-                  pendingAckChecked={recoveryPendingOverwriteAck}
+                  acknowledgedCount={recoveryPendingOverwriteAck}
                   onPendingAckChange={setRecoveryPendingOverwriteAck}
                   onRecheck={() => void recheckRestoreSyncGuard()}
                 />
-                <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
-                  {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
-                </p>
-                <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
-                <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
-                <p>{t('data:governance.restore_dialog_reload_notice')}</p>
-                <p className="text-warning font-medium">
-                  {t('data:governance.restore_save_work_warning')}
-                </p>
+                <RestoreImpactNotice />
+                <RestoreSaveWorkWarning />
               </div>
             </DsAlertDialog>
           );
@@ -2619,7 +2598,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         disabled={backupLoading || isBackupRunning || isAutoVerifying || !importReady || !canConfirmRestoreWithGuard(restoreSyncGuard, importPendingOverwriteAck)}
         onConfirm={() => {
           if (!importReady || !restorePrompt || !canConfirmRestoreWithGuard(restoreSyncGuard, importPendingOverwriteAck)) return;
-          void restoreBackup(restorePrompt.id, { allowPendingOverwrite: importPendingOverwriteAck });
+          void restoreBackup(restorePrompt.id, importPendingOverwriteAck);
         }}
       >
         <div className="space-y-2 text-sm text-foreground">
@@ -2649,22 +2628,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                 })}</p>
                 <RestoreSyncGuardNotice
                   guard={restoreSyncGuard}
-                  pendingAckChecked={importPendingOverwriteAck}
+                  acknowledgedCount={importPendingOverwriteAck}
                   onPendingAckChange={setImportPendingOverwriteAck}
                   onRecheck={() => void recheckRestoreSyncGuard()}
                 />
-                <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
-                  {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
-                </p>
-                <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
-                <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
-                <p>{t('data:governance.restore_dialog_reload_notice')}</p>
+                <RestoreImpactNotice />
               </>
             )}
           {restorePrompt?.legacyPartialEncryption && (
             <p className="font-medium">{t('data:governance.legacy_zip_partial_encryption')}</p>
           )}
-          <p className="font-medium">{t('data:governance.restore_save_work_warning')}</p>
+          <RestoreSaveWorkWarning />
         </div>
       </DsAlertDialog>
       <DsAlertDialog
@@ -2685,7 +2659,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           || backupLoading
           || isBackupRunning
           || isAutoVerifying
-          || !canConfirmRestoreWithGuard(restoreSyncGuard, pendingManagedReview.allowPendingOverwrite)
+          || !canConfirmRestoreWithGuard(restoreSyncGuard, pendingManagedReview.acknowledgedCount)
         }
         onConfirm={() => void confirmManagedRestoreReview()}
       >
@@ -2710,7 +2684,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               || restoreSyncGuard.kind === 'syncing') && (
               <RestoreSyncGuardNotice
                 guard={restoreSyncGuard}
-                pendingAckChecked={false}
+                acknowledgedCount={null}
                 onPendingAckChange={() => undefined}
                 onRecheck={() => void recheckRestoreSyncGuard()}
               />

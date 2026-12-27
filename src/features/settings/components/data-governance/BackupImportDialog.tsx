@@ -564,26 +564,28 @@ export function evaluateRestoreSyncGuard(input: {
   return { kind: 'clear' };
 }
 
+// null means no consent. A zero count acknowledges the explicit warning
+// for pending changes whose count the host could not provide.
 export function canConfirmRestoreWithGuard(
   guard: RestoreSyncGuardState | undefined,
-  explicitPendingOverwriteChecked: boolean,
+  acknowledgedCount: number | null,
 ): boolean {
   if (!guard) return true;
   if (guard.kind === 'clear') return true;
-  if (guard.kind === 'pending_changes') return explicitPendingOverwriteChecked;
+  if (guard.kind === 'pending_changes') return acknowledgedCount === guard.pendingCount;
   return false;
 }
 
 export interface RestoreSyncGuardNoticeProps {
   guard?: RestoreSyncGuardState;
-  pendingAckChecked: boolean;
-  onPendingAckChange: (checked: boolean) => void;
+  acknowledgedCount: number | null;
+  onPendingAckChange: (count: number | null) => void;
   onRecheck?: () => void;
 }
 
 export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
   guard,
-  pendingAckChecked,
+  acknowledgedCount,
   onPendingAckChange,
   onRecheck,
 }) => {
@@ -601,7 +603,7 @@ export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
   if (guard.kind === 'syncing') {
     return (
       <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
-        <p role="alert" data-testid="restore-sync-guard-syncing" className="font-medium text-warning">
+        <p role="alert" data-testid="restore-sync-guard-syncing" className="font-medium text-foreground">
           {t('data:governance.restore_guard_syncing')}
         </p>
         {onRecheck && (
@@ -616,7 +618,7 @@ export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
   if (guard.kind === 'managed_pending') {
     return (
       <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
-        <p role="alert" data-testid="restore-dialog-managed-sync-pending-alert" className="font-medium text-warning">
+        <p role="alert" data-testid="restore-dialog-managed-sync-pending-alert" className="font-medium text-foreground">
           {t('data:governance.restore_blocked_managed_sync_pending')}
         </p>
         {onRecheck && (
@@ -637,7 +639,7 @@ export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
   if (guard.kind === 'status_unknown') {
     return (
       <div className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5">
-        <p role="alert" data-testid="restore-dialog-sync-status-unknown-alert" className="font-medium text-destructive">
+        <p role="alert" data-testid="restore-dialog-sync-status-unknown-alert" className="font-medium text-foreground">
           {t('data:governance.restore_guard_status_unknown')}
         </p>
         {onRecheck && (
@@ -658,18 +660,18 @@ export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
   const hasCount = guard.pendingCount > 0;
   return (
     <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
-      <p role="alert" data-testid="restore-dialog-pending-changes-alert" className="font-medium text-warning">
+      <p role="alert" data-testid="restore-dialog-pending-changes-alert" className="font-medium text-foreground">
         {hasCount
           ? t('data:governance.restore_guard_pending_changes', { count: guard.pendingCount })
           : t('data:governance.restore_guard_pending_changes_unknown_count')}
       </p>
-      <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
+      <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:items-center">
         <input
           type="checkbox"
           data-testid="restore-pending-overwrite-ack"
           className="mt-0.5"
-          checked={pendingAckChecked}
-          onChange={(e) => onPendingAckChange(e.target.checked)}
+          checked={acknowledgedCount === guard.pendingCount}
+          onChange={(e) => onPendingAckChange(e.target.checked ? guard.pendingCount : null)}
         />
         <span>
           {hasCount
@@ -691,6 +693,29 @@ export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
     </div>
   );
 };
+
+export function RestoreImpactNotice() {
+  const { t } = useTranslation('data');
+  return (
+    <>
+      <p data-testid="restore-unconfirmed-and-managed-notice" className="font-medium text-foreground">
+        {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
+      </p>
+      <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
+      <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
+      <p>{t('data:governance.restore_dialog_reload_notice')}</p>
+    </>
+  );
+}
+
+export function RestoreSaveWorkWarning() {
+  const { t } = useTranslation('data');
+  return (
+    <p className="font-medium text-foreground">
+      {t('data:governance.restore_save_work_warning')}
+    </p>
+  );
+}
 
 export function isPreRestoreSafetySnapshot(
   backup: Pick<BackupInfoResponse, 'path'>
