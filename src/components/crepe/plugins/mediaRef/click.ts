@@ -13,7 +13,13 @@ import { parseMediaRefHref } from './protocol';
 export const MEDIA_REF_ANCHOR_ATTR = 'data-media-ref-id';
 export const MEDIA_REF_SECONDS_ATTR = 'data-media-ref-seconds';
 
+export function isMediaActivation(event: MouseEvent): boolean {
+  return !event.defaultPrevented && event.button === 0
+    && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+}
+
 export function handleMediaRefClick(view: EditorView, event: MouseEvent): boolean {
+  if (!isMediaActivation(event)) return false;
   const target = event.target;
   if (!(target instanceof Element)) return false;
 
@@ -29,7 +35,7 @@ export function handleMediaRefClick(view: EditorView, event: MouseEvent): boolea
   }
 
   const marker = target.closest(`[${MEDIA_REF_ANCHOR_ATTR}]`);
-  if (marker && view.dom.contains(marker)) {
+  if (marker instanceof HTMLElement && !marker.isContentEditable && view.dom.contains(marker)) {
     const resourceId = marker.getAttribute(MEDIA_REF_ANCHOR_ATTR);
     const seconds = Number(marker.getAttribute(MEDIA_REF_SECONDS_ATTR));
     if (resourceId && Number.isFinite(seconds) && seconds >= 0) {

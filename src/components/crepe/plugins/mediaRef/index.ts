@@ -7,12 +7,12 @@
 
 import { Plugin, PluginKey } from '@milkdown/prose/state';
 import type { Node as ProseNode } from '@milkdown/prose/model';
-import { Decoration, DecorationSet } from '@milkdown/prose/view';
+import { Decoration, DecorationSet, type EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import i18next from 'i18next';
 
 import { formatMediaRefTimestamp } from '@/features/learning-hub/apps/views/media/mediaRefTime';
-import { handleMediaRefClick, MEDIA_REF_ANCHOR_ATTR, MEDIA_REF_SECONDS_ATTR } from './click';
+import { handleMediaRefClick, isMediaActivation, MEDIA_REF_ANCHOR_ATTR, MEDIA_REF_SECONDS_ATTR } from './click';
 import { findMediaRefMarkers } from './protocol';
 import './mediaRef.css';
 
@@ -25,7 +25,12 @@ export {
 } from './protocol';
 export { handleMediaRefClick } from './click';
 
-export const mediaRefKey = new PluginKey<DecorationSet>('crepeMediaRef');
+interface MediaRefState {
+  focused: boolean;
+  decorations: DecorationSet;
+}
+
+export const mediaRefKey = new PluginKey<MediaRefState>('crepeMediaRef');
 
 /** 扫描文档中的 `[媒体@…]` 标记生成 inline 装饰（代码块内不处理） */
 /** 徽章上显示的文字（不含资源 id）；完整标记只在光标进入时露出供编辑 */
@@ -90,17 +95,30 @@ export function buildMediaRefDecorations(
         Decoration.widget(
           from,
           () => {
-            const badge = document.createElement('span');
+            const badge = document.createElement('button');
+            badge.type = 'button';
+            // Moving the selection into the marker replaces this widget before click.
+            // Leave touch scrolling alone and activate only via the native click.
+            badge.addEventListener('mousedown', event => {
+              if (isMediaActivation(event)) event.preventDefault();
+            });
             badge.className = 'crepe-media-ref crepe-media-ref--badge';
             badge.appendChild(createPlayIconSvg());
             badge.appendChild(document.createTextNode(time));
             badge.setAttribute(MEDIA_REF_ANCHOR_ATTR, m.resourceId);
             badge.setAttribute(MEDIA_REF_SECONDS_ATTR, String(m.seconds));
             badge.setAttribute('title', title);
+            badge.setAttribute('aria-label', title);
             badge.setAttribute('contenteditable', 'false');
             return badge;
           },
-          { side: -1, key: `media-ref:${m.resourceId}:${m.seconds}:${from}`, ignoreSelection: true },
+          {
+            side: -1,
+            key: `media-ref:${m.resourceId}:${m.seconds}:${from}`,
+            ignoreSelection: true,
+            // Let the button handle Enter and Space without editing the note.
+            stopEvent: event => event instanceof KeyboardEvent,
+          },
         ),
       );
     }
@@ -109,23 +127,40 @@ export function buildMediaRefDecorations(
   return DecorationSet.create(doc, decorations);
 }
 
+// A selection also exists before the first focus and after blur. Only show
+// editable source text while the editor itself owns the keyboard.
+function setEditorFocus(view: EditorView, focused: boolean) {
+  if (mediaRefKey.getState(view.state)?.focused !== focused) {
+    view.dispatch(view.state.tr.setMeta(mediaRefKey, focused).setMeta('addToHistory', false));
+  }
+  return false;
+}
+
 export function mediaRefPlugin() {
   return $prose(
     () =>
-      new Plugin<DecorationSet>({
+      new Plugin<MediaRefState>({
         key: mediaRefKey,
         state: {
-          init: (_config, state) => buildMediaRefDecorations(state.doc, state.selection),
-          apply: (tr, old, _oldState, newState) =>
-            tr.docChanged || (tr.selectionSet && old !== DecorationSet.empty)
-              ? buildMediaRefDecorations(newState.doc, newState.selection)
-              : old,
+          init: (_config, state) => ({ focused: false, decorations: buildMediaRefDecorations(state.doc) }),
+          apply(tr, old, _oldState, state) {
+            const focused = tr.getMeta(mediaRefKey) ?? old.focused;
+            const focusChanged = focused !== old.focused;
+            const selectionChanged = old.decorations !== DecorationSet.empty
+              && (focusChanged || (focused && tr.selectionSet));
+            if (tr.docChanged || selectionChanged) {
+              return { focused, decorations: buildMediaRefDecorations(state.doc, focused ? state.selection : undefined) };
+            }
+            return focusChanged ? { ...old, focused } : old;
+          },
         },
         props: {
           decorations(state) {
-            return mediaRefKey.getState(state);
+            return mediaRefKey.getState(state)?.decorations;
           },
           handleDOMEvents: {
+            focus: view => setEditorFocus(view, view.editable),
+            blur: view => setEditorFocus(view, false),
             click(view, event) {
               return handleMediaRefClick(view, event);
             },
