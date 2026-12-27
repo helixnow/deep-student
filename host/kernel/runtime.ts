@@ -37,7 +37,7 @@ import { BackendEventService, UiEventService } from './events.ts';
 import { findNonJson, toWireJson } from './json.ts';
 import { FIBER_ACTIVE, isWithin, KERNEL_ONLY_SERVICES, type HostOutbound, type InstalledPlugin, type KernelState } from './kernel.ts';
 import type { EventTarget, ProtocolChunk, ProtocolRequest, ProtocolResponse, ShellResponse, WindowLifecycle } from './protocol.ts';
-import { ProtocolService } from './protocols.ts';
+import { ProtocolService, type ProtocolReady } from './protocols.ts';
 import { resolvePluginConfig, withDeclaredSettings } from './plugin-config.ts';
 import { parseDegradedReason, PluginLoadError } from './plugin-load-error.ts';
 import type { PluginManifest } from './manifest.ts';
@@ -833,8 +833,12 @@ export class HostRuntime {
     this.ctx.emit('host/window', { ...message.ref }, message.state);
   }
 
-  serveProtocol(request: ProtocolRequest, send: (message: ProtocolResponse | ProtocolChunk) => void): Promise<void> {
-    return this.protocols._serve(request, send);
+  serveProtocol(
+    request: ProtocolRequest,
+    send: (message: ProtocolResponse | ProtocolChunk) => void,
+    ready?: ProtocolReady,
+  ): Promise<void> {
+    return this.protocols._serve(request, send, ready);
   }
 
   resolveShell(response: ShellResponse): boolean {

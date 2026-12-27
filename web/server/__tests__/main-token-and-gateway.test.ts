@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HOST_PROTOCOL_VERSION, type MainToHostMessage } from '../../../host/kernel/protocol.ts';
 import type { HostTransport } from '../../../host/kernel/serve.ts';
-import { SESSION_COOKIE_NAME } from '../auth.ts';
+import { sessionCookieName } from '../auth.ts';
 
 const hostCapture = vi.hoisted(() => ({
   messages: [] as MainToHostMessage[],
@@ -85,7 +85,7 @@ describe('WebUI query-token 303 redirect and streaming protocol abort cleanup', 
     expect(exchangeRes.headers.get('cache-control')).toBe('private, no-store');
     expect(exchangeRes.headers.get('vary')).toBe('Cookie');
     const setCookie = exchangeRes.headers.get('set-cookie') ?? '';
-    expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(setCookie).toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(setCookie).toContain('HttpOnly');
 
     const cookiePair = setCookie.split(';')[0]!;
@@ -96,25 +96,21 @@ describe('WebUI query-token 303 redirect and streaming protocol abort cleanup', 
     expect(cleanFollowUp.status).toBe(200);
     expect(await cleanFollowUp.text()).toContain('READY_SPA');
 
-    // Double-slash and encoded slash/backslash paths must never produce protocol-relative open redirects
-    for (const hostilePath of ['//evil-host/', '/%2fevil-host/', '/%5cevil-host/']) {
-      const hostileRes = await fetch(
-        `${baseOrigin}${hostilePath}?token=${encodeURIComponent(secretToken)}`,
-        { redirect: 'manual' },
-      );
-      expect(hostileRes.status).toBe(303);
-      const loc = hostileRes.headers.get('location') ?? '';
-      expect(loc.startsWith('/')).toBe(true);
-      expect(loc.startsWith('//')).toBe(false);
-      expect(loc.startsWith('/\\')).toBe(false);
-      expect(loc).not.toContain(secretToken);
+    for (const path of ['//elsewhere/', '/%2felsewhere/', '/%5celsewhere/', '/index.html', '/app-icon.png',
+      '/api/health', '/api/files/export', '/api/protocol/asset']) {
+      const res = await fetch(`${baseOrigin}${path}?token=${encodeURIComponent(secretToken)}`, {
+        headers: { Cookie: cookiePair },
+        redirect: 'manual',
+      });
+      expect(res.status, path).toBe(401);
+      expect(res.headers.get('set-cookie')).toBeNull();
+      expect(res.headers.get('location')).toBeNull();
     }
-
-    // API endpoints still exchange query token in-place with 200
-    const apiExchange = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(secretToken)}`, {
-      redirect: 'manual',
-    });
-    expect(apiExchange.status).toBe(200);
+    for (const method of ['POST', 'HEAD']) {
+      const res = await fetch(running.url, { method, redirect: 'manual' });
+      expect(res.status).toBe(401);
+      expect(res.headers.get('set-cookie')).toBeNull();
+    }
   });
 
   it('cleans up pendingProtocols and sends abandon when client aborts a streaming protocol request mid-flight', async () => {

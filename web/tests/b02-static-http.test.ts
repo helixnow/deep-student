@@ -12,7 +12,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 // Static HTTP is real; no Host database/runtime is needed for this fixture.
 vi.mock('../server/gateway.ts', () => ({
-  createWebHostGateway: () => ({ ready: Promise.resolve(), shutdown: async () => {} }),
+  createWebHostGateway: ({ appDataDir }: { appDataDir: string }) => ({ appDataDir, ready: Promise.resolve(), shutdown: async () => {} }),
 }));
 
 import { startWebServer, type RunningWebServer } from '../server/main.ts';
@@ -41,7 +41,7 @@ describe('B02 production static HTTP', () => {
     await mkdir(join(root, 'assets'));
     await writeFile(join(root, 'assets', 'cold-abc123.js'), source);
     await writeFile(join(root, 'index.html'), source);
-    running = await startWebServer({ host: '127.0.0.1', port: 0, prod: true, distDir: root, token, log: () => {} });
+    running = await startWebServer({ host: '127.0.0.1', port: 0, prod: true, distDir: root, appDataDir: join(root, 'data'), trustedHosts: 'study.example.com', token, log: () => {} });
   });
 
   afterAll(async () => {
@@ -109,7 +109,9 @@ describe('B02 production static HTTP', () => {
     const cookie = session.headers['set-cookie']![0]!;
     expect(cookie).toContain('Secure');
     expect(cookie).toContain('HttpOnly');
-    const authenticated = await get('/index.html', { Authorization: '', Cookie: cookie.split(';')[0]! });
+    const credentials = { Authorization: '', Cookie: cookie.split(';')[0]! };
+    expect((await get('/index.html', credentials)).status).toBe(401);
+    const authenticated = await get('/index.html', { ...headers, ...credentials });
     expect(authenticated.status).toBe(200);
     expect(authenticated.headers['cache-control']).toBe('private, no-cache');
     const foreign = await get('/api/auth/session', { ...headers, Origin: 'https://foreign.example' }, 'POST', JSON.stringify({ token }));

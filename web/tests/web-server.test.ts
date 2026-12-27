@@ -16,10 +16,12 @@ import {
   createSessionToken,
   createWebAuth,
   isSameOriginRequest,
+  sessionCookieName,
   revokeAllSessions,
   revokeSessionToken,
   verifySessionToken,
 } from '../server/auth.ts';
+import { parseTrustedHosts } from '../server/request-trust.ts';
 import { createWebHostGateway } from '../server/gateway.ts';
 import { startWebServer, type RunningWebServer } from '../server/main.ts';
 import { decodeMainMessage, decodeRendererMessage, encodeRendererMessage } from '../shared/wire.ts';
@@ -330,6 +332,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       distDir: join(process.cwd(), 'public'),
       appDataDir,
       token: 'test-secret-webui-token-2026',
+      trustedHosts: 'study.example.com',
       maxStageUploadBytes: STAGE_LIMIT_BYTES,
       safeMode: true,
       log: () => undefined,
@@ -355,10 +358,10 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     const gateBody = await unauthHtml.text();
     expect(gateBody).toContain('Deep Student WebUI');
 
-    const tokenExchange = await fetch(`${baseOrigin}/api/health?token=${running.token}`);
-    expect(tokenExchange.status).toBe(200);
+    const tokenExchange = await fetch(running.url, { redirect: 'manual' });
+    expect(tokenExchange.status).toBe(303);
     const setCookie = tokenExchange.headers.get('set-cookie') ?? '';
-    expect(setCookie).toContain('ds_web_session=');
+    expect(setCookie).toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(setCookie).toContain('HttpOnly');
     expect(setCookie).toContain('SameSite=Strict');
     // 会话 Cookie 必须是独立签名的 HMAC 令牌，绝不能直接明文存放根访问令牌
@@ -367,7 +370,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
 
     // 拿着根访问令牌冒充 Cookie 必须被拒绝（401），但 Authorization: Bearer 仍正常放行
     const rawTokenAsCookie = await fetch(`${baseOrigin}/api/health`, {
-      headers: { Cookie: `ds_web_session=${encodeURIComponent(running.token!)}` },
+      headers: { Cookie: `${sessionCookieName(new URL(baseOrigin))}=${encodeURIComponent(running.token!)}` },
     });
     expect(rawTokenAsCookie.status).toBe(401);
 
@@ -421,7 +424,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
 
   it('answers conditional static requests with 304 Not Modified once the weak ETag matches', async () => {
     // 不依赖前序用例留下的 cookie：自己换一次会话，保证单跑（-t）也能通过
-    const tokenExchange = await fetch(`${baseOrigin}/api/health?token=${running.token}`);
+    const tokenExchange = await fetch(running.url, { redirect: 'manual' });
     const cookie = (tokenExchange.headers.get('set-cookie') ?? '').split(';')[0]!;
 
     const first = await fetch(`${baseOrigin}/logo-black.svg`, { headers: { Cookie: cookie } });
@@ -608,28 +611,31 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
   // ==========================================================================
 
   it('marks the session cookie Secure when the request arrives over an HTTPS reverse proxy', async () => {
-    const plain = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`);
-    expect(plain.status).toBe(200);
+    const plain = await fetch(running.url, { redirect: 'manual' });
+    expect(plain.status).toBe(303);
     expect(plain.headers.get('set-cookie') ?? '').not.toContain('Secure');
 
-    const viaProxy = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`, {
+    const viaProxy = await fetch(running.url, {
+      redirect: 'manual',
       headers: { 'X-Forwarded-Proto': 'https' },
     });
-    expect(viaProxy.status).toBe(200);
+    expect(viaProxy.status).toBe(303);
     const cookie = viaProxy.headers.get('set-cookie') ?? '';
-    expect(cookie).toContain('ds_web_session=');
+    expect(cookie).toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(cookie).toContain('HttpOnly');
     expect(cookie).toContain('SameSite=Strict');
     expect(cookie).toContain('Secure');
 
     // 多级代理会给出逗号分隔列表，取第一段
-    const chained = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`, {
+    const chained = await fetch(running.url, {
+      redirect: 'manual',
       headers: { 'X-Forwarded-Proto': 'https, http' },
     });
     expect(chained.headers.get('set-cookie') ?? '').toContain('Secure');
 
     // `https` 前缀不匹配（如 `https-fake`）不能误判
-    const bogus = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`, {
+    const bogus = await fetch(running.url, {
+      redirect: 'manual',
       headers: { 'X-Forwarded-Proto': 'http' },
     });
     expect(bogus.headers.get('set-cookie') ?? '').not.toContain('Secure');
@@ -648,7 +654,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(login.status).toBe(303);
     expect(login.headers.get('location')).toBe('/');
     const loginCookie = login.headers.get('set-cookie') ?? '';
-    expect(loginCookie).toContain('ds_web_session=');
+    expect(loginCookie).toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(loginCookie).toContain('HttpOnly');
     expect(loginCookie).toContain('SameSite=Strict');
     expect(loginCookie).not.toContain('Secure');
@@ -895,8 +901,8 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
 
   /** 单独换一次会话：`-t` 单跑时不依赖前序用例留下的 cookie。 */
   async function freshCookie(): Promise<string> {
-    const res = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`);
-    expect(res.status).toBe(200);
+    const res = await fetch(running.url, { redirect: 'manual' });
+    expect(res.status).toBe(303);
     return (res.headers.get('set-cookie') ?? '').split(';')[0]!;
   }
 
@@ -954,12 +960,13 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(font.headers.get('content-encoding')).toBe('br');
     expect((await font.arrayBuffer()).byteLength).toBeGreaterThan(1024);
 
-    // `?token=` 换会话时响应会带 `Set-Cookie`：静态内容必须 private + no-store，
-    // 否则 CDN / 企业代理会拿着别人的会话把私有资源缓存一年。
-    const viaQueryToken = await fetch(`${baseOrigin}/logo-black.svg?token=${encodeURIComponent(running.token!)}`);
-    expect(viaQueryToken.status).toBe(200);
-    expect(viaQueryToken.headers.get('set-cookie') ?? '').toContain('ds_web_session=');
-    expect(viaQueryToken.headers.get('cache-control')).toBe('private, no-store');
+    // Static assets cannot exchange credentials or redirect a launch token.
+    const viaQueryToken = await fetch(`${baseOrigin}/logo-black.svg?token=${encodeURIComponent(running.token!)}`, {
+      redirect: 'manual',
+    });
+    expect(viaQueryToken.status).toBe(401);
+    expect(viaQueryToken.headers.get('set-cookie')).toBeNull();
+    expect(viaQueryToken.headers.get('cache-control')).toBe('no-store');
     await viaQueryToken.arrayBuffer();
   });
 
@@ -1005,7 +1012,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     });
     expect(proxied.status).toBe(303);
     const proxiedCookie = proxied.headers.get('set-cookie') ?? '';
-    expect(proxiedCookie).toContain('ds_web_session=');
+    expect(proxiedCookie).toContain('ds_web_session_443=');
     expect(proxiedCookie).toContain('Secure');
 
     // `X-Forwarded-Host` 不能把任意跨站 Origin 洗白
@@ -1025,6 +1032,8 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     const proxiedFor = await fetch(`${baseOrigin}/api/health`, {
       headers: {
         Cookie: proxiedCookie.split(';')[0]!,
+        'X-Forwarded-Host': 'study.example.com',
+        'X-Forwarded-Proto': 'https',
         'X-Forwarded-For': '198.51.100.7, 10.0.0.1',
       },
     });
@@ -1220,7 +1229,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(blocked.status).toBe(429);
 
     // 带错误 `?token=` 的普通请求同样在封禁期内 429
-    const blockedQuery = await fetch(`${baseOrigin}/api/health?token=nope`, {
+    const blockedQuery = await fetch(`${baseOrigin}/?token=nope`, {
       headers: { 'X-Forwarded-For': clientIp },
     });
     expect(blockedQuery.status).toBe(429);
@@ -1336,18 +1345,19 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       const previousTrustProxy = process.env.DS_WEB_TRUST_PROXY;
       delete process.env.DS_WEB_TRUST_PROXY;
       try {
+        const trustedHosts = parseTrustedHosts('study.example.com');
         const proxied = {
           origin: 'https://study.example.com',
           host: '127.0.0.1:1428',
           'x-forwarded-host': 'study.example.com',
           'x-forwarded-proto': 'https',
         };
-        expect(isSameOriginRequest(fakeRequest(proxied, '127.0.0.1'))).toBe(true);
-        expect(isSameOriginRequest(fakeRequest(proxied, '::1'))).toBe(true);
-        expect(isSameOriginRequest(fakeRequest(proxied, '::ffff:127.0.0.1'))).toBe(true);
+        expect(isSameOriginRequest(fakeRequest(proxied, '127.0.0.1'), { trustedHosts })).toBe(true);
+        expect(isSameOriginRequest(fakeRequest(proxied, '::1'), { trustedHosts })).toBe(true);
+        expect(isSameOriginRequest(fakeRequest(proxied, '::ffff:127.0.0.1'), { trustedHosts })).toBe(true);
         // 公网直连时伪造的头一律不认
-        expect(isSameOriginRequest(fakeRequest(proxied, '203.0.113.9'))).toBe(false);
-        expect(isSameOriginRequest(fakeRequest(proxied, '203.0.113.9'), { trustProxy: true })).toBe(true);
+        expect(isSameOriginRequest(fakeRequest(proxied, '203.0.113.9'), { trustedHosts })).toBe(false);
+        expect(isSameOriginRequest(fakeRequest(proxied, '203.0.113.9'), { trustedHosts, trustProxy: true })).toBe(true);
 
         // 直接同源（Host 与 Origin 一致）不需要代理头
         expect(
@@ -1360,9 +1370,10 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
           ),
         ).toBe(false);
         // 非浏览器客户端不带 Origin
-        expect(isSameOriginRequest(fakeRequest({}, '203.0.113.9'))).toBe(true);
+        expect(isSameOriginRequest(fakeRequest({}, '203.0.113.9'))).toBe(false);
+        expect(isSameOriginRequest(fakeRequest({ host: 'localhost' }, '203.0.113.9'))).toBe(true);
         expect(isSameOriginRequest(fakeRequest({ origin: 'https://127.0.0.1:1428', host: '127.0.0.1:1428' }, '203.0.113.9'))).toBe(false);
-        expect(isSameOriginRequest(fakeRequest({ origin: 'http://study.example.com', host: 'study.example.com:80' }, '203.0.113.9'))).toBe(true);
+        expect(isSameOriginRequest(fakeRequest({ origin: 'http://study.example.com', host: 'study.example.com:80' }, '203.0.113.9'), { trustedHosts })).toBe(true);
       } finally {
         if (previousTrustProxy === undefined) delete process.env.DS_WEB_TRUST_PROXY;
         else process.env.DS_WEB_TRUST_PROXY = previousTrustProxy;
@@ -1424,41 +1435,41 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       }
     });
 
-    it('issues signed revocable HMAC session tokens instead of exposing the root token', () => {
+    it('issues signed revocable HMAC session tokens instead of exposing the root token', async () => {
       const auth = createWebAuth({ token: 'root-secret-token-for-hmac-test' });
       const otherAuth = createWebAuth({ token: 'root-secret-token-for-hmac-test' });
       const nowMs = 1_750_000_000_000;
 
-      const sessionA = createSessionToken(auth, { ttlSec: 600, nowMs });
-      const sessionB = createSessionToken(auth, { ttlSec: 600, nowMs });
+      const sessionA = createSessionToken(auth, baseOrigin, { ttlSec: 600, nowMs });
+      const sessionB = createSessionToken(auth, baseOrigin, { ttlSec: 600, nowMs });
 
       expect(sessionA).not.toBe(auth.token);
       expect(sessionA).not.toContain(auth.token!);
       expect(sessionA).not.toBe(sessionB);
 
-      expect(verifySessionToken(sessionA, auth, nowMs + 1000)).toBe(true);
-      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(true);
+      expect(verifySessionToken(sessionA, auth, baseOrigin, nowMs + 1000)).toBe(true);
+      expect(verifySessionToken(sessionB, auth, baseOrigin, nowMs + 1000)).toBe(true);
       // 原始根令牌不能作为会话 Cookie 通过验证
-      expect(verifySessionToken(auth.token!, auth, nowMs + 1000)).toBe(false);
+      expect(verifySessionToken(auth.token!, auth, baseOrigin, nowMs + 1000)).toBe(false);
       // 不同实例的密钥不能互认
-      expect(verifySessionToken(sessionA, otherAuth, nowMs + 1000)).toBe(false);
+      expect(verifySessionToken(sessionA, otherAuth, baseOrigin, nowMs + 1000)).toBe(false);
       // 篡改任意载荷或签名必须失败
       const parts = sessionA.split('.');
       parts[4] = String(Number(parts[4]) + 3600);
-      expect(verifySessionToken(parts.join('.'), auth, nowMs + 1000)).toBe(false);
+      expect(verifySessionToken(parts.join('.'), auth, baseOrigin, nowMs + 1000)).toBe(false);
       // 过期必须失败
-      expect(verifySessionToken(sessionA, auth, nowMs + 601_000)).toBe(false);
+      expect(verifySessionToken(sessionA, auth, baseOrigin, nowMs + 601_000)).toBe(false);
 
       // 单会话吊销仅作废目标会话
-      expect(revokeSessionToken(sessionA, auth)).toBe(true);
-      expect(verifySessionToken(sessionA, auth, nowMs + 1000)).toBe(false);
-      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(true);
+      expect(await revokeSessionToken(sessionA, auth, baseOrigin)).toBe(true);
+      expect(verifySessionToken(sessionA, auth, baseOrigin, nowMs + 1000)).toBe(false);
+      expect(verifySessionToken(sessionB, auth, baseOrigin, nowMs + 1000)).toBe(true);
 
       // 全量吊销作废之前所有会话，且之后新签发的会话继续可用
-      revokeAllSessions(auth);
-      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(false);
-      const sessionC = createSessionToken(auth, { ttlSec: 600, nowMs });
-      expect(verifySessionToken(sessionC, auth, nowMs + 1000)).toBe(true);
+      await revokeAllSessions(auth);
+      expect(verifySessionToken(sessionB, auth, baseOrigin, nowMs + 1000)).toBe(false);
+      const sessionC = createSessionToken(auth, baseOrigin, { ttlSec: 600, nowMs });
+      expect(verifySessionToken(sessionC, auth, baseOrigin, nowMs + 1000)).toBe(true);
     });
   });
 
@@ -1573,7 +1584,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
     }, [], { destroyAfterWriteMs: 2000 });
     expect(response.status).toBe(400);
-    const health = await fetch(`${baseOrigin}/api/health?token=${encodeURIComponent(running.token!)}`);
+    const health = await fetch(`${baseOrigin}/api/health`, { headers: { Cookie: await freshCookie() } });
     expect(health.status).toBe(200);
   });
 

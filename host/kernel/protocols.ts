@@ -9,6 +9,8 @@ import type { ProtocolReply, ProtocolRegistry, ProtocolRequestInfo } from './api
 import { assertKernelSurface, describeError, type KernelState } from './kernel.ts';
 import type { ProtocolChunk, ProtocolRequest, ProtocolResponse } from './protocol.ts';
 
+export type ProtocolReady = (id: string) => boolean | Promise<boolean>;
+
 type Handler = (req: ProtocolRequestInfo) => ProtocolReply | Promise<ProtocolReply>;
 
 const SCHEME = /^[a-z][a-z0-9+.-]*$/;
@@ -59,7 +61,11 @@ export class ProtocolService extends Service implements ProtocolRegistry {
    * 流式响应体：先发头（`final: false`，空 body），每个分块一条 `final: false` 的 chunk，最后一条
    * `final: true` 的空 chunk；产出过程抛错时最后一条带 `error`。
    */
-  async _serve(request: ProtocolRequest, send: (message: ProtocolResponse | ProtocolChunk) => void): Promise<void> {
+  async _serve(
+    request: ProtocolRequest,
+    send: (message: ProtocolResponse | ProtocolChunk) => void,
+    ready?: ProtocolReady,
+  ): Promise<void> {
     const logger = this._kernel.root.logger('protocols');
     const handler = this._handlers.get(request.scheme);
     if (!handler) {
@@ -97,6 +103,8 @@ export class ProtocolService extends Service implements ProtocolRegistry {
         if (!(chunk instanceof Uint8Array)) throw new TypeError('protocol body stream yielded a non-Uint8Array chunk');
         if (chunk.byteLength === 0) continue;
         send({ kind: 'protocol-chunk', id: request.id, body: chunk, final: false });
+        // Exiting the loop also calls return() on the producer, releasing file handles.
+        if (ready && !await ready(request.id)) return;
       }
     } catch (error) {
       const text = describeError(error);

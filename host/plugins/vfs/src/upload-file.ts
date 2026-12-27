@@ -489,7 +489,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   if (existing !== null && existing.status === 'active') {
     if (existing.blobHash) {
       if (stagedBlob !== null) {
-        await repos.blobs.persistStagedBlob(conn, blobsDir, stagedBlob, blobExtension);
+        await repos.blobs.persistStagedBlob(conn, blobsDir, stagedBlob, blobExtension, existing.blobHash);
       } else if (content !== null) {
         await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension, existing.blobHash);
       }

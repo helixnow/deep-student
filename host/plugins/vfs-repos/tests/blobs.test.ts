@@ -10,6 +10,7 @@ import { createVfsTestStorage } from './support/vfs-test-storage.ts';
 import type { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
+import { setVfsReposLocalRuntime, vfsReposLocalRuntime } from '../src/local-runtime.ts';
 import { buildBlobPath, computeBlobHash } from '../repository/blobs.ts';
 
 let root: string;
@@ -64,6 +65,154 @@ describe('blob_repo.rs', { timeout: 120_000 }, () => {
     const prefixDir = join(blobsDir, blob1.hash.slice(0, 2));
     const count = readdirSync(prefixDir).filter(name => name.startsWith(blob1.hash)).length;
     expect(count).toBe(1);
+  });
+
+  it('repairs same-size damage before adding a reference and preserves the registered path', () => {
+    const data = Buffer.from('same file, another reference');
+    const first = repo().storeBlob(db, blobsDir, data, null, 'txt');
+    const file = join(blobsDir, first.relativePath);
+    writeFileSync(file, Buffer.alloc(data.length));
+    const second = repo().storeBlob(db, blobsDir, data, null, 'bin');
+    expect(second).toMatchObject({ relativePath: first.relativePath, refCount: 2 });
+    expect(readFileSync(file)).toEqual(data);
+  });
+
+  it('keeps the existing payload and reference on a failed repair or inconsistent upload', async () => {
+    const data = Buffer.from('a registered recording');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'mp4');
+    const file = join(blobsDir, blob.relativePath);
+    const damaged = Buffer.alloc(data.length);
+    writeFileSync(file, damaged);
+    await expect(repo().persistBlob(db, blobsDir, damaged, 'bin', blob.hash)).rejects.toThrow(/do not match/);
+    const staged = repo().stageStream(blobsDir, [data], data.length);
+    try {
+      writeFileSync(staged.path!, damaged);
+      await expect(repo().persistStagedBlob(db, blobsDir, staged, 'bin', blob.hash)).rejects.toThrow(/changed/);
+      vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('rename failed'); });
+      await expect(repo().persistBlob(db, blobsDir, data, 'bin', blob.hash)).rejects.toThrow(/rename failed/);
+    } finally {
+      vi.restoreAllMocks();
+      staged.dispose();
+    }
+    expect(readFileSync(file)).toEqual(damaged);
+    expect(repo().getBlob(db, blob.hash)?.refCount).toBe(1);
+    expect(readdirSync(join(blobsDir, blob.hash.slice(0, 2)))).toHaveLength(1);
+    await repo().persistBlob(db, blobsDir, data, 'bin', blob.hash);
+    expect(readFileSync(file)).toEqual(data);
+  });
+
+  it('refuses to publish a repair if the registered path changes during verification', async () => {
+    const data = Buffer.from('a document');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'txt');
+    const file = join(blobsDir, blob.relativePath);
+    const damaged = Buffer.alloc(data.length);
+    writeFileSync(file, damaged);
+    const pending = repo().persistBlob(db, blobsDir, data, 'bin', blob.hash);
+    const moved = blob.relativePath + '.moved';
+    db.run('UPDATE blobs SET relative_path = ?1 WHERE hash = ?2', [moved, blob.hash]);
+    await expect(pending).rejects.toThrow(/blob.reimport/);
+    expect(readFileSync(file)).toEqual(damaged);
+    expect(existsSync(join(blobsDir, moved))).toBe(false);
+    expect(repo().getBlob(db, blob.hash)?.refCount).toBe(1);
+  });
+
+  it('never republishes a blob pending deletion', async () => {
+    const data = Buffer.from('pending deletion');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'txt');
+    repo().decrementRef(db, blob.hash);
+    repo().prepareBlobDeletion(db, blobsDir, repo().getBlob(db, blob.hash)!);
+    await expect(repo().persistBlob(db, blobsDir, data, 'txt', blob.hash)).rejects.toThrow(/deletion_prepared/);
+    expect(repo().getBlob(db, blob.hash)).toBeNull();
+  });
+
+  it.each(['replacement', 'redirect'])('checks the staged file after asynchronous hashing (%s)', async change => {
+    const data = Buffer.from('recording to recover');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'mp4');
+    const file = join(blobsDir, blob.relativePath);
+    rmSync(file);
+    const staged = repo().stageStream(blobsDir, [data], data.length);
+    const initial = staged.path!;
+    const other = initial + '.other';
+    writeFileSync(other, Buffer.alloc(data.length));
+    const runtime = vfsReposLocalRuntime();
+    setVfsReposLocalRuntime({
+      ...runtime,
+      async hashFile(path) {
+        const hash = await runtime.hashFile!(path);
+        if (change === 'replacement') fs.renameSync(other, initial);
+        else staged.path = other;
+        return hash;
+      },
+    });
+    try {
+      await expect(repo().persistStagedBlob(db, blobsDir, staged, 'mp4', blob.hash)).rejects.toThrow(/changed/);
+      expect(existsSync(file)).toBe(false);
+      expect(repo().getBlob(db, blob.hash)?.refCount).toBe(1);
+    } finally {
+      setVfsReposLocalRuntime(runtime);
+      staged.path = initial;
+      staged.dispose();
+    }
+  });
+
+  it('only registers the repaired recording once and checks its identity at commit', async () => {
+    const data = Buffer.from('a missing recording');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'mp4');
+    const target = join(blobsDir, blob.relativePath);
+    for (const replace of [true, false]) {
+      rmSync(target);
+      const staged = repo().stageStream(blobsDir, [data], data.length);
+      try {
+        const verified = await repo().persistStagedBlob(db, blobsDir, staged, 'mp4');
+        expect(verified).toBe(target);
+        const commit = () => repo().storeStagedBlob(db, blobsDir, staged, null, 'mp4', verified);
+        if (replace) {
+          writeFileSync(target + '.other', Buffer.alloc(data.length));
+          fs.renameSync(target + '.other', target);
+          expect(commit).toThrow(/persisted_path/);
+          expect(repo().getBlob(db, blob.hash)?.refCount).toBe(1);
+        } else {
+          expect(commit().refCount).toBe(2);
+          expect(commit).toThrow(/consumed/);
+          await expect(repo().persistStagedBlob(db, blobsDir, staged, 'mp4')).rejects.toThrow(/consumed/);
+          expect(repo().getBlob(db, blob.hash)?.refCount).toBe(2);
+        }
+      } finally { staged.dispose(); }
+    }
+  });
+
+  it('consumes the staged copy when registering verified, unchanged bytes', async () => {
+    const data = Buffer.from('a complete recording');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'mp4');
+    const staged = repo().stageStream(blobsDir, [data], data.length);
+    const verified = await repo().persistStagedBlob(db, blobsDir, staged, 'mp4');
+    expect(repo().storeStagedBlob(db, blobsDir, staged, null, 'mp4', verified).refCount).toBe(2);
+    expect(staged.path).toBeNull();
+    expect(() => repo().storeStagedBlob(db, blobsDir, staged)).toThrow(/consumed/);
+    await expect(repo().persistStagedBlob(db, blobsDir, staged, 'mp4')).rejects.toThrow(/consumed/);
+    expect(repo().getBlob(db, blob.hash)?.refCount).toBe(2);
+  });
+
+  it('rejects altered staging bytes and a registration changed during a durable write', async () => {
+    const data = Buffer.from('mobile recording');
+    const blob = repo().storeBlob(db, blobsDir, data, null, 'mp4');
+    const staged = repo().stageStream(blobsDir, [data], data.length);
+    const runtime = vfsReposLocalRuntime();
+    const write = vi.fn(async () => {
+      db.run('UPDATE blobs SET relative_path = ?1 WHERE hash = ?2', [blob.relativePath + '.moved', blob.hash]);
+    });
+    setVfsReposLocalRuntime({ ...runtime, writeDurableFile: write });
+    try {
+      writeFileSync(staged.path!, Buffer.alloc(data.length));
+      await expect(repo().persistStagedBlob(db, blobsDir, staged, 'mp4', blob.hash)).rejects.toThrow(/changed/);
+      expect(write).not.toHaveBeenCalled();
+      await expect(repo().persistBlob(db, blobsDir, data, 'mp4', blob.hash)).rejects.toThrow(/blob.reimport/);
+      expect(write).toHaveBeenCalledOnce();
+      expect(repo().getBlob(db, blob.hash)?.refCount).toBe(1);
+    } finally {
+      setVfsReposLocalRuntime(runtime);
+      staged.dispose();
+    }
   });
 
   it('test_get_blob_path', () => {
