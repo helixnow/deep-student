@@ -89,7 +89,7 @@ import {
   persistWorkbenchModeEnabled,
   readWorkbenchModeEnabled,
 } from '@/features/settings/components/workbenchMode';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { isWorkbenchHostEnabled, subscribeWorkbenchHost } from '@/shared/workbenchHost';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { formatShortcut } from '@/command-palette/registry/shortcutUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -1116,7 +1116,9 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     dragEnd: clearRecentGroupDragState,
   });
 
-  const canOpenSessionInNewWindow = workbenchBus.isEnabled();
+  const canOpenSessionInNewWindow = React.useSyncExternalStore(
+    subscribeWorkbenchHost, isWorkbenchHostEnabled, isWorkbenchHostEnabled,
+  );
   const renderRecentSessionRow = useCallback((session: ChatSession, collapsed = false, variant?: 'super') => (
     <SessionRow
       key={session.id}

@@ -6,7 +6,8 @@
  * 关闭时联动 browser_close；失败回滚；外部 mode-changed 事件同步行状态。
  */
 import React from 'react';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest';
+import { addAppEventListener, APP_EVENTS } from '@/events';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 
 const { invokeMock, notifyMock } = vi.hoisted(() => ({
@@ -29,6 +30,7 @@ vi.mock('@/components/UnifiedNotification', () => ({
 import { WorkbenchModeSwitchRow } from '../WorkbenchModeSwitchRow';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
+  persistWorkbenchModeEnabled,
   WORKBENCH_MODE_MIGRATED_KEY,
   WORKBENCH_MODE_SETTING_KEY,
 } from '@/features/settings/components/workbenchMode';
@@ -86,8 +88,9 @@ describe('WorkbenchModeSwitchRow', () => {
     await waitFor(() => expect(row).toHaveAttribute('aria-checked', 'false'));
 
     const events: boolean[] = [];
-    const listener = (e: Event) => events.push((e as CustomEvent).detail.enabled);
-    window.addEventListener('workbench:mode-changed', listener);
+    onTestFinished(addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, detail => {
+      events.push(detail.enabled);
+    }));
 
     fireEvent.click(row);
     await waitFor(() =>
@@ -96,8 +99,6 @@ describe('WorkbenchModeSwitchRow', () => {
     expect(row).toHaveAttribute('aria-checked', 'true');
     expect(workbenchBus.isEnabled()).toBe(true);
     expect(events).toEqual([true]);
-
-    window.removeEventListener('workbench:mode-changed', listener);
   });
 
   it('持久化失败：回滚乐观态并通知', async () => {
@@ -117,6 +118,25 @@ describe('WorkbenchModeSwitchRow', () => {
     await waitFor(() => expect(notifyMock).toHaveBeenCalled());
     expect(row).toHaveAttribute('aria-checked', 'false');
     expect(workbenchBus.isEnabled()).toBe(false);
+  });
+
+  it('停用事务加载失败时保持开启且不写设置', async () => {
+    workbenchBus.setEnabled(true);
+    const changed = vi.fn();
+    onTestFinished(addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, changed));
+    vi.doMock('@/features/workbench/core/deactivationTransaction', () => {
+      throw new Error('Unavailable');
+    });
+    try {
+      await expect(persistWorkbenchModeEnabled(false)).resolves.toBe(false);
+      expect(workbenchBus.isEnabled()).toBe(true);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+      expect(notifyMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('@/features/workbench/core/deactivationTransaction');
+      workbenchBus.setEnabled(false);
+    }
   });
 
   it('外部 workbench:mode-changed 事件同步行状态', async () => {

@@ -1,10 +1,13 @@
+import { addAppEventListener, APP_EVENTS } from '@/events';
 import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { listenMock, showGlobalNotificationMock, workbenchLaunchMock } = vi.hoisted(() => ({
+const { listenMock, showGlobalNotificationMock, workbenchLaunchMock, enabled, navigate } = vi.hoisted(() => ({
   listenMock: vi.fn(),
   showGlobalNotificationMock: vi.fn(),
   workbenchLaunchMock: vi.fn(),
+  enabled: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -15,11 +18,12 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: (...args: unknown[]) => showGlobalNotificationMock(...args),
 }));
 
-vi.mock('@/features/workbench/core/workbenchBus', () => ({
-  workbenchBus: {
-    launch: (...args: unknown[]) => workbenchLaunchMock(...args),
-  },
+vi.mock('@/shared/workbenchHost', () => ({
+  isWorkbenchHostEnabled: enabled,
+  launchWorkbenchApp: workbenchLaunchMock,
 }));
+
+vi.mock('@/shared/pendingChatNavigation', () => ({ requestChatSessionNavigation: navigate }));
 
 vi.mock('react-i18next', () => {
   const dict: Record<string, string> = {
@@ -54,11 +58,41 @@ describe('useAutomationRunNotifications', () => {
     handler = null;
     showGlobalNotificationMock.mockReset();
     workbenchLaunchMock.mockReset();
+    enabled.mockReset();
+    navigate.mockReset();
     listenMock.mockReset();
     listenMock.mockImplementation(async (_event: string, cb: (e: { payload: AutomationRunCompletedPayload }) => void) => {
       handler = cb;
       return () => undefined;
     });
+  });
+
+  it.each([true, false])('uses the current shell when the session action is clicked (desktop: %s)', async desktop => {
+    const view = vi.fn();
+    const stop = addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, view);
+    try {
+      enabled.mockReturnValue(!desktop);
+      renderHook(() => useAutomationRunNotifications());
+      await vi.waitFor(() => expect(handler).not.toBeNull());
+      handler!({ payload: {
+        automationId: 'morning', runId: String(desktop), attempt: 1, status: 'success',
+        sessionId: 'session-a', osNotificationDelivered: false,
+      } });
+      enabled.mockReturnValue(desktop);
+      showGlobalNotificationMock.mock.calls[0][3].action.onClick();
+      if (desktop) {
+        expect(workbenchLaunchMock).toHaveBeenCalledWith({ typeId: 'chat', instanceKey: 'session-a', reason: 'api' });
+        expect(view).not.toHaveBeenCalled();
+        expect(navigate).not.toHaveBeenCalled();
+      } else {
+        expect(workbenchLaunchMock).not.toHaveBeenCalled();
+        expect(view.mock.calls[0][0]).toEqual({ view: 'chat-v2' });
+        expect(navigate).toHaveBeenCalledWith('session-a');
+        expect(view.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]);
+      }
+    } finally {
+      stop();
+    }
   });
 
   it('shows an error toast with reason for spawn_error including heartbeat runs', async () => {

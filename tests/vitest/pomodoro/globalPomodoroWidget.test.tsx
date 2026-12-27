@@ -13,6 +13,7 @@ import { GlobalPomodoroWidget } from '@/features/pomodoro/components/GlobalPomod
 import { setPomodoroMiniWindowOpen } from '@/features/pomodoro/miniWindow';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import { DEFAULT_POMODORO_SETTINGS } from '@/features/pomodoro/types';
+import { resetWindowStoreForTests, useWindowStore } from '@/features/workbench/core/windowStore';
 import { useViewStore } from '@/stores/viewStore';
 
 // react-i18next 全局 mock 无 todo 命名空间 → 文案回退为 key，本测试用 key 查询
@@ -39,6 +40,7 @@ describe('GlobalPomodoroWidget 药丸可见性', () => {
   });
 
   afterEach(() => {
+    resetWindowStoreForTests();
     usePomodoroStore.setState({ mode: 'idle', status: 'paused', isImmersive: false });
     setPomodoroMiniWindowOpen(false);
   });
@@ -51,6 +53,15 @@ describe('GlobalPomodoroWidget 药丸可见性', () => {
   it('workbench 激活时不显示药丸（状态由菜单栏 / 番茄窗投射）', () => {
     render(<GlobalPomodoroWidget workbenchActive />);
     expect(screen.queryByLabelText(PILL_MAIN_LABEL)).toBeNull();
+  });
+
+  it.each(['todo', 'pomodoro'])('切回经典壳后，保留的 %s 窗口不再遮挡药丸', (typeId) => {
+    const id = useWindowStore.getState().openWindow({ typeId });
+    const { rerender } = render(<GlobalPomodoroWidget workbenchActive />);
+    expect(screen.queryByLabelText(PILL_MAIN_LABEL)).toBeNull();
+    rerender(<GlobalPomodoroWidget workbenchActive={false} />);
+    expect(useWindowStore.getState().windows[id].minimized).toBe(false);
+    expect(screen.getByLabelText(PILL_MAIN_LABEL)).toBeInTheDocument();
   });
 
   it('todo 页与 idle 态维持既有隐藏行为', () => {

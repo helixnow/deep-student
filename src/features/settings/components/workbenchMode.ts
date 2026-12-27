@@ -8,20 +8,11 @@
  * - 写：save_setting →（关闭时联动 browser_close）→ workbenchBus.setEnabled(v) →
  *   CustomEvent 'workbench:mode-changed' { enabled }
  *
- * 刻意保持零 UI 依赖（仅 bus + invoke），避免把设置页组件链拖进侧边栏 bundle。
+ * 读取偏好不需要窗口状态。只有切换模式时才加载工作台事务。
  */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { getSetting, saveSetting } from '@/utils/settingsApi';
 import i18n from '@/i18n';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
-// 停用事务（缝一）：本模块是设置页之外所有模式开关入口（侧边栏快捷开关 /
-// 品牌菜单「退出学习桌面」等）的唯一写通道，停用预检必须在这里收口，
-// 否则这些入口会绕过逐窗 canClose 直接卸壳（App.tsx 已静态引入同一模块，
-// 不新增首屏体积）。
-import { runWorkbenchDeactivationTransaction } from '@/features/workbench/core/deactivationTransaction';
-// 接缝三 handoff（r5 边界审阅接线）：停用成功后、卸壳前采集焦点窗
-// descriptor 落独立 key 并对齐经典壳视图；模块已在 App.tsx 静态图中。
-import { handoffWorkbenchToLegacyShell } from '@/features/workbench/core/legacyNavigationMap';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -129,17 +120,33 @@ async function closeBrowserForDisabledGate(): Promise<void> {
   }
 }
 
+// 先准备事务和总线，再写入偏好。加载失败时保留当前模式和未保存窗口。
+async function loadModeChangeRuntime() {
+  const [{ workbenchBus }, { runWorkbenchDeactivationTransaction }, { handoffWorkbenchToLegacyShell }] =
+    await Promise.all([
+      import('@/features/workbench/core/workbenchBus'),
+      import('@/features/workbench/core/deactivationTransaction'),
+      import('@/features/workbench/core/legacyNavigationMap'),
+    ]);
+  return { workbenchBus, runWorkbenchDeactivationTransaction, handoffWorkbenchToLegacyShell };
+}
+
 /**
  * 持久化总开关并按契约广播；失败时通知并返回 false（调用方负责回滚乐观态）。
  */
 export async function persistWorkbenchModeEnabled(enabled: boolean): Promise<boolean> {
+  const runtime = await loadModeChangeRuntime().catch(error => {
+    showGlobalNotification('error', getErrorMessage(error));
+    return null;
+  });
+  if (!runtime) return false;
   if (!enabled) {
     // 停用前先走共享停用事务（逐窗 canClose 预检，可取消；single-flight）。
     // 事务 ok 之前不产生任何副作用：不 persist、不动 bus、不派发事件——
     // 取消即返回 false，调用方按「未保存」回滚乐观 UI（事务内部已向用户提示）。
     let precheckOk = false;
     try {
-      precheckOk = (await runWorkbenchDeactivationTransaction('mode-off')).ok;
+      precheckOk = (await runtime.runWorkbenchDeactivationTransaction('mode-off')).ok;
     } catch {
       // 事务内部的取消 toast 只在「窗口拒绝关闭」分支发出；promise 意外
       // reject（canClose 回调抛错等）时内部无任何提示，这里兜底通知一次，
@@ -166,13 +173,13 @@ export async function persistWorkbenchModeEnabled(enabled: boolean): Promise<boo
     // 窗口尚未卸载，采集完整（legacyNavigationMap 头注的调用点契约）。
     // 交接是尽力而为的增强，失败绝不阻塞停用本身。
     try {
-      handoffWorkbenchToLegacyShell();
+      runtime.handoffWorkbenchToLegacyShell();
     } catch (error) {
       console.warn('[workbenchMode] focus handoff failed:', getErrorMessage(error));
     }
     await closeBrowserForDisabledGate();
   }
-  workbenchBus.setEnabled(enabled);
+  runtime.workbenchBus.setEnabled(enabled);
   try {
     dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled });
   } catch {

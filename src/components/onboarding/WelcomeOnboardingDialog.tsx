@@ -31,7 +31,7 @@ import './WelcomeOnboardingDialog.css';
 import { getTabbableElements } from '@/hooks/useFocusTrap';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { APP_EVENTS, dispatchAppEvent, dispatchTypedEvent } from '@/events';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { activateWorkbenchApp, isWorkbenchHostEnabled } from '@/shared/workbenchHost';
 import {
   readLegalConsentRecord,
   type LegalConsentRecord,
@@ -212,8 +212,8 @@ interface WelcomeOnboardingDialogProps {
 export function launchOnboardingStarterApp(focus: OnboardingStarterFocus): void {
   updateStarter(focus, 'select');
   const { typeId, action, view } = STARTER_TARGETS[focus];
-  if (workbenchBus.isEnabled()) {
-    void workbenchBus.activate({
+  if (isWorkbenchHostEnabled()) {
+    void activateWorkbenchApp({
       typeId,
       instanceKey: '',
       action,

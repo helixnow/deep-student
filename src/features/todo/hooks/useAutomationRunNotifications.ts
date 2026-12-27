@@ -3,7 +3,9 @@ import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
+import { requestChatSessionNavigation } from '@/shared/pendingChatNavigation';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { getSystemNotificationPolicy } from '@/utils/systemNotification';
 import type { AutomationRunCompletedPayload } from '@/features/settings/components/automationSettingsApi';
 
@@ -122,11 +124,14 @@ export function useAutomationRunNotifications(): void {
               ? {
                 action: {
                   label: translate('automation.viewSession'),
-                  onClick: () => workbenchBus.launch({
-                    typeId: 'chat',
-                    instanceKey: sessionId,
-                    reason: 'api',
-                  }),
+                  onClick: () => {
+                    if (isWorkbenchHostEnabled()) {
+                      launchWorkbenchApp({ typeId: 'chat', instanceKey: sessionId, reason: 'api' });
+                      return;
+                    }
+                    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
+                    requestChatSessionNavigation(sessionId);
+                  },
                 },
               }
               : undefined,
