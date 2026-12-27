@@ -16,6 +16,7 @@ import { webImage } from '../../../platform/native/image/web.ts';
 import type { FilesService } from '../../../platform/files/api.ts';
 import { preBudgetOutput } from '../../../kernel/agent-api.ts';
 import { readAllBytes } from './local-fs.ts';
+import { isBrowserScreenshotTool } from './screenshot-output.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { BlobRepository } from '../../vfs-repos/api.ts';
 import type {
@@ -593,13 +594,6 @@ export async function buildRetrievalPageImageInjection(results: readonly ToolRes
     ({ candidate, status: statuses.get(candidate.blobHash) ?? 'attached' })));
 }
 
-function isBrowserScreenshotTool(toolName: string): boolean {
-  return toolName === 'builtin-browser_screenshot'
-    || toolName === 'browser_screenshot'
-    || toolName === 'builtin-browser_capture_region'
-    || toolName === 'browser_capture_region';
-}
-
 function isBrowserRegionCaptureTool(toolName: string): boolean {
   return toolName === 'builtin-browser_capture_region' || toolName === 'browser_capture_region';
 }
@@ -717,7 +711,8 @@ export function collectBrowserScreenshotCandidate(
     if (rawOutput === null || typeof rawOutput !== 'object' || Array.isArray(rawOutput)) continue;
     const record = rawOutput as Record<string, unknown>;
     if (record.ok !== true || record.available !== true) continue;
-    const rawPath = record.artifact_path;
+    // Pre-upgrade and region captures can carry their local path in the receipt itself.
+    const rawPath = (rawOutput as Record<symbol, unknown>)[Symbol.for('dstu.browser.screenshotArtifactPath')] ?? record.artifact_path;
     const artifactPath = typeof rawPath === 'string' ? rustTrim(rawPath) : '';
     if (artifactPath === '') continue;
     const rawUrl = textField(record, 'url') ?? 'about:blank';

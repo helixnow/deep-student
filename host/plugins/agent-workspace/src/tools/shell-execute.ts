@@ -13,7 +13,7 @@ import { recordExternalChanges } from '../workspace-change-set.ts';
 import { commandMentionsSkillsDirectory, hostShellExecutionModeFromAuthority,
   hostShellExecutionUnsandboxed, hostShellExecutionUnrestricted } from './shell-authority.ts';
 import { buildEnvPlanUnrestricted, buildEnvPlanWithInheritDefault, envFromPlan, envPolicyJson } from './shell-env.ts';
-import { decodeShellOutput, failureErrorForLlm, normalizePlatformShellStderr, platformExitDetails } from './shell-output.ts';
+import { failureErrorForLlm, normalizePlatformShellStderr, platformExitDetails } from './shell-output.ts';
 import { enforceForCall } from './shell-policy.ts';
 import { sandboxAfterExit, shellBackendForExecutionMode, type SandboxBackend, type SandboxPolicy } from './shell-sandbox.ts';
 import type { JsonValue, ToolCall, ToolResultInfo, ToolSensitivity } from './shared.ts';
@@ -26,7 +26,8 @@ import { toolNames, UNRESTRICTED_DEFAULT_TIMEOUT_MS, UNRESTRICTED_DEFAULT_MAX_OU
   resolvePreferredRuntimeRootId, resolveCwd, resolveSkillDir, ensureRootWritableForCommand,
   buildSandboxPolicy, defaultShellExecuteOptions, type ShellExecuteContext, type ShellExecuteOptions } from './shell-execute/context.ts';
 import { collectFileSnapshotBlocking, externalSnapshot, fileChangeSummaryJson, type FileSnapshot } from './shell-execute/snapshots.ts';
-import { launchShellCommand, cleanupBackendResources, boundedPipeOutput, drainBounded, finishDrainTask, spawnSandboxCommand,
+import { SpillStore } from './shell-execute/spill-store.ts';
+import { launchShellCommand, visiblePipeText, cleanupBackendResources, boundedPipeOutput, drainBounded, finishDrainTask, spawnSandboxCommand,
   appendStderrNotice, type LaunchedShell, type ShellResourceLimiter, type ShellWaitOutcome, type SpawnProcess } from './shell-execute/process.ts';
 import { ShellEnvironmentFailure, errnoCode, sandboxSetupFailure } from './shell-execute/environment-failure.ts';
 import type { NativeSandbox } from '../../../../platform/native/sandbox/api.ts';
@@ -95,7 +96,13 @@ export class LocalShellExecuteExecutor {
     const result: ToolResultInfo = { toolName: call.name, input: redactedArguments, output, success, durationMs };
     if (call.id !== '') result.toolCallId = call.id;
     if (ctx.blockId) result.blockId = ctx.blockId;
-    if (!success) result.error = failureErrorForLlm(output);
+    if (!success) {
+      result.error = failureErrorForLlm(output);
+      for (const key of ['stdout_spill', 'stderr_spill']) {
+        const locator = field(output, key);
+        if (locator) result.error += `\n${key}: ${JSON.stringify(locator)}`;
+      }
+    }
     this.saveBlock(ctx, result);
     return result;
   }
@@ -292,14 +299,16 @@ export class LocalShellExecuteExecutor {
       cleanupBackendResources(sandboxBackend, spec);
       throw new ShellEnvironmentFailure('process_io', 'Failed to capture local shell stderr', null);
     }
+    const waitSignal = ctx.signal ? AbortSignal.any([ctx.signal, this.lifetime.signal]) : this.lifetime.signal;
     const stdoutCapture = boundedPipeOutput();
     const stderrCapture = boundedPipeOutput();
-    const stdoutTask = drainBounded(background?.observe(stdoutReader) ?? stdoutReader, stdoutCapture, maxOutputBytes);
-    const stderrTask = drainBounded(background?.observe(stderrReader) ?? stderrReader, stderrCapture, maxOutputBytes);
+    const stdoutTask = drainBounded(background?.observe(stdoutReader) ?? stdoutReader, stdoutCapture, maxOutputBytes,
+      new SpillStore(ctx.dataDir, ctx.sessionId), waitSignal);
+    const stderrTask = drainBounded(background?.observe(stderrReader) ?? stderrReader, stderrCapture, maxOutputBytes,
+      new SpillStore(ctx.dataDir, ctx.sessionId), waitSignal);
     background?.started();
     let waitOutcome: ShellWaitOutcome | null = null;
     let waitFailure: string | null = null;
-    const waitSignal = ctx.signal ? AbortSignal.any([ctx.signal, this.lifetime.signal]) : this.lifetime.signal;
     try { waitOutcome = await child.wait({ timeoutMs, signal: waitSignal, warn: ctx.warn }); }
     catch (error) { waitFailure = ioMessage(error); }
     cleanupBackendResources(sandboxBackend, spec);
@@ -316,8 +325,8 @@ export class LocalShellExecuteExecutor {
     const durationMs = Math.trunc(performance.now() - startedAt);
     const stdoutBytes = stdoutCapture.total_bytes;
     const stderrBytes = stderrCapture.total_bytes;
-    const stdout = decodeShellOutput(stdoutCapture.visible);
-    let [stderr, actualShellKind] = normalizePlatformShellStderr(decodeShellOutput(stderrCapture.visible));
+    const stdout = visiblePipeText(stdoutCapture);
+    let [stderr, actualShellKind] = normalizePlatformShellStderr(visiblePipeText(stderrCapture));
     if (timedOut) stderr = appendStderrNotice(stderr, maxOutputBytes, `Command timed out after ${timeoutMs}ms`);
     else if (cancelled) stderr = appendStderrNotice(stderr, maxOutputBytes, 'Command cancelled; sandbox process tree was terminated');
     const stdoutTruncated = stdoutBytes > stdoutCapture.visible.length;
@@ -385,6 +394,8 @@ export class LocalShellExecuteExecutor {
       success,
       stdout,
       stderr,
+      ...(stdoutCapture.spill && { stdout_spill: stdoutCapture.spill }),
+      ...(stderrCapture.spill && { stderr_spill: stderrCapture.spill }),
       stdout_bytes: stdoutBytes,
       stderr_bytes: stderrBytes,
       stdout_truncated: stdoutTruncated,

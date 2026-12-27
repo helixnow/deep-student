@@ -7,6 +7,7 @@ import {
 } from '../../chat/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
+import { encodeToolBlockReplay } from './deferred-tool-contracts.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { errorMessage } from './tool-loop.ts';
 import { StorageError, type SqlExecutor } from '../../../platform/storage/api.ts';
@@ -100,6 +101,19 @@ function writeBlocks(owner: PersistDeps['owner'], tx: SqlExecutor, messageId: st
   variantRetryResult.checkSavedBlocks(tx, messageId, ids);
 }
 
+/** Only the receipts verified by this variant's commit can receive a model view. */
+function persistToolViews(owner: PersistDeps['owner'], tx: SqlExecutor, reserved: VariantReservation, ctx: VariantExecution) {
+  const receipts = reserved.tools.get(ctx.variantId());
+  for (const [id, view] of ctx.budgetedToolViews ?? []) {
+    const receipt = receipts?.get(id);
+    // Only a verified provisional guard can be cleared. Explicit null is a
+    // real model result and is encoded as such.
+    if (!receipt || (view.output === undefined && !receipt.pending)) continue;
+    owner.updateBlockReplayWithConn(tx, id, { toolCallId: view.toolCallId, roundText: null,
+      llmContent: encodeToolBlockReplay(null, null, view.output) });
+  }
+}
+
 /** Persist the question exactly once. Rebuilding it at completion would
  * overwrite edits, change its ordering and recreate a deleted question. */
 export function reserveParallel(deps: PersistDeps, skeleton: ChatMessage, prior: VariantReservation | null,
@@ -174,6 +188,7 @@ export function saveMultiVariantResults(deps: PersistDeps, reserved: VariantRese
         activeVariantId: active, variants, sharedContext: structuredClone(shared) };
       variantRetryResult.commit(tx, reserved, variants, ids, active, assistant);
       writeBlocks(owner, tx, assistantMessageId, pending);
+      for (const ctx of contexts) persistToolViews(owner, tx, reserved, ctx);
     });
   } catch (error) {
     log.warn(`[ChatV2::pipeline] Multi-variant save rolled back: ${errorMessage(error)}`);
@@ -201,6 +216,7 @@ export function updateVariantAfterRetry(deps: PersistDeps, messageId: string, ct
       ? result.id : null;
     const applied = variantRetryResult.commit(tx, reserved, [result], blocks.map(b => b.id), activate);
     writeBlocks(deps.owner, tx, messageId, blocks);
+    persistToolViews(deps.owner, tx, reserved, ctx);
     return applied;
   });
   // A later batch failure can settle only the reservations still outstanding.

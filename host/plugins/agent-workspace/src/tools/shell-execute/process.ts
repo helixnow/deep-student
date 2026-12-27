@@ -1,6 +1,7 @@
 /** Shell process lifecycle and bounded output drainage (local_shell_execute_executor.rs). */
 import { spawn, type ChildProcess } from 'node:child_process';
-import type { Readable } from 'node:stream';
+import { completeUtf8End, formatRetentionNotice, TextRetainer } from '../../../../../platform/util/output-retention.ts';
+import type { SpillLocator, SpillStore } from './spill-store.ts';
 import type { NativeSandbox, SandboxBackend as NativeSandboxBackend, SandboxedProcess } from '../../../../../platform/native/sandbox/api.ts';
 import { ioMessage } from '../../runtime-paths.ts';
 import type { SandboxBackend, SandboxCommand } from '../shell-sandbox.ts';
@@ -9,7 +10,12 @@ const PROCESS_CLEANUP_GRACE_MS = 10_000;
 const WINDOWS_PROCESS_CLEANUP_HARD_LIMIT_MS = 30_000;
 const DRAIN_CLOSE_TIMEOUT_MS = 5_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-export interface BoundedPipeOutput { visible: Buffer; total_bytes: number }
+export interface BoundedPipeOutput {
+  visible: Buffer;
+  total_bytes: number;
+  split?: number;
+  spill?: SpillLocator;
+}
 export function boundedPipeOutput(): BoundedPipeOutput { return { visible: Buffer.alloc(0), total_bytes: 0 }; }
 export type ShellWaitOutcome =
   | { kind: 'exited'; exitCode: number | null; signalCode: NodeJS.Signals | null; success: boolean }
@@ -18,36 +24,63 @@ export interface BoundedDrainTask { promise: Promise<void>; cancel(): void }
 
 export type ShellOutputStream = AsyncIterable<unknown> & { destroy?(): void };
 
-export function drainBounded(reader: ShellOutputStream, capture: BoundedPipeOutput, maxBytes: number): BoundedDrainTask {
+export function drainBounded(reader: ShellOutputStream, capture: BoundedPipeOutput, maxBytes: number,
+  spill?: SpillStore, signal?: AbortSignal): BoundedDrainTask {
   let cancelled = false;
-  let backing = Buffer.alloc(0);
+  const retained = new TextRetainer(maxBytes);
   const iterate = async (): Promise<void> => {
+    let writing = false;
     try {
       for await (const chunk of reader) {
         if (cancelled) return;
-        const bytes = Buffer.isBuffer(chunk) ? chunk
-          : chunk instanceof Uint8Array ? Buffer.from(chunk) : Buffer.from(String(chunk), 'utf8');
+        const bytes = chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), 'utf8');
         capture.total_bytes += bytes.length;
-        const length = capture.visible.length;
-        const take = Math.min(bytes.length, Math.max(0, maxBytes - length));
-        if (take > 0) {
-          // Doubling growth keeps the copy linear; one concat per chunk is quadratic up to the 256 MiB cap.
-          if (length + take > backing.length) {
-            const grown = Buffer.alloc(Math.min(maxBytes, Math.max(length + take, backing.length * 2)));
-            capture.visible.copy(grown);
-            backing = grown;
+        if (spill && capture.total_bytes > maxBytes) {
+          try {
+            // Only open a file on overflow. The retained prefix is still byte-for-byte intact here.
+            if (!writing) await spill.write(retained.finishBytes().head, signal);
+            writing = true;
+            await spill.write(bytes, signal);
+          } catch {
+            await spill.discard();
+            spill = undefined;
           }
-          bytes.copy(backing, length, 0, take);
-          capture.visible = backing.subarray(0, length + take);
         }
+        retained.append(bytes);
+      }
+      if (spill && writing && !cancelled) {
+        try { capture.spill = await spill.finish(signal); }
+        catch { await spill.discard(); spill = undefined; }
       }
     } catch (error) { throw new Error(`Failed to read local shell output: ${ioMessage(error)}`); }
+    finally {
+      if (spill && writing && (!capture.spill || cancelled)) {
+        delete capture.spill;
+        await spill.discard();
+      }
+      const { head, tail, omittedBytes } = retained.finishBytes();
+      if (omittedBytes) capture.split = head.length;
+      capture.visible = !tail.length || head.length === tail.byteOffset
+        ? Buffer.from(head.buffer, head.byteOffset, head.length + tail.length) : Buffer.concat([head, tail]);
+    }
   };
   const guarded = iterate();
   // Retain the original rejection for finishDrainTask while attaching a handler immediately.
   guarded.then(() => undefined, () => undefined);
   return { promise: guarded, cancel: () => { cancelled = true; reader.destroy?.(); } };
 }
+
+/** Keep the diagnostic suffix intact, including when the omission marker must fit the byte budget. */
+export function visiblePipeText(capture: BoundedPipeOutput): string {
+  const { visible, total_bytes: total, split } = capture;
+  if (split === undefined) return visible.toString('utf8');
+  const tail = visible.subarray(split);
+  const reserved = Buffer.byteLength(`\n${formatRetentionNotice(total)}\n`);
+  const end = completeUtf8End(visible.subarray(0, Math.max(0, split - reserved)));
+  const notice = formatRetentionNotice(total - end - tail.length);
+  return `${visible.toString('utf8', 0, end)}\n${notice}\n${tail.toString('utf8')}`;
+}
+
 export async function finishDrainTaskWithTimeout(task: BoundedDrainTask, timeoutMs: number, streamName: string): Promise<string | null> {
   let timer: NodeJS.Timeout | null = null;
   const timedOut = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); });
@@ -249,5 +282,5 @@ export function appendStderrNotice(stderr: string, maxBytes: number, message: st
   if (byteLength >= maxBytes) return stderr;
   const remaining = maxBytes - byteLength;
   const suffix = Buffer.from(`\n${message}`, 'utf8');
-  return stderr + suffix.subarray(0, Math.min(suffix.length, remaining)).toString('utf8');
+  return stderr + suffix.toString('utf8', 0, completeUtf8End(suffix.subarray(0, remaining)));
 }

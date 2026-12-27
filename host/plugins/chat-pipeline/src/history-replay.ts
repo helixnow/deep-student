@@ -7,6 +7,7 @@ import type { LegacyChatMessage } from './microcompact.ts';
 import { nowEpochNanos, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { applyToolResultBudget, cloneAgentJson, DEFAULT_TOOL_RESULT_CHAR_BUDGET, isRawJsonAtom, type AgentJson } from '../../../kernel/agent-api.ts';
 import { needsToolEvidence } from './tool-evidence.ts';
+import { screenshotErrorForModel, screenshotOutputForModel, workspaceScreenshotsForModel } from './screenshot-output.ts';
 
 export function historyMessage(role: string, content: string): LegacyChatMessage {
   return { role, content, timestamp: toRfc3339Opts(nowEpochNanos(), 'AutoSi', true),
@@ -33,7 +34,7 @@ export interface PartitionedWorkspaceInjections {
 }
 
 function buildWorkspaceInjectionMessage(block: MessageBlock): LegacyChatMessage {
-  const message = historyMessage('user', block.content!);
+  const message = historyMessage('user', workspaceScreenshotsForModel(block.content!));
   const meta = block.toolOutput as Record<string, unknown> | null | undefined;
   message.metadata = { workspace_injection: true, workspace_id: meta?.workspace_id ?? null };
   return message;
@@ -93,7 +94,7 @@ export function modelToolOutput(name: string, output: unknown): unknown {
       record.hint = '是否可观察原图，以本次请求实际附带的图片和送达回执为准。';
     }
   }
-  return projected;
+  return screenshotOutputForModel(name, projected);
 }
 
 function toolPair(id: string, name: string, input: unknown, output: unknown, success: boolean,
@@ -109,6 +110,7 @@ function toolPair(id: string, name: string, input: unknown, output: unknown, suc
   if (toolRoundId != null && toolRoundId !== '') assistantMeta.tool_round_id = toolRoundId;
   assistant.metadata = Object.keys(assistantMeta).length > 0 ? assistantMeta : null;
   const projected = modelToolOutput(name, output);
+  error = screenshotErrorForModel(name, error);
   const content = !success && error != null && error !== '' ? `Error: ${error}` : JSON.stringify(projected) ?? '';
   const tool = historyMessage('tool', content);
   tool.tool_result = { call_id: id, ok: success, error, error_details: null,
@@ -124,9 +126,11 @@ export function buildToolRoundMessages(meta: MessageMeta | null | undefined, rep
   block: MessageBlock, entryThinking: string | null, replayReasoning = true): [LegacyChatMessage, LegacyChatMessage] {
   const id = replay?.toolCallId == null || replay.toolCallId === '' ? `tc_${block.id.replaceAll('blk_', '')}` : replay.toolCallId;
   const result = meta?.toolResults?.find(value => value.blockId === block.id || value.toolCallId === id);
-  const { wire, toolRoundId } = decodeToolBlockReplay(replay?.llmContent);
-  // The load_skills executor uses the default budget, while its UI block retains the full catalog.
-  const output = block.toolName === 'builtin-load_skills'
+  const { wire, toolRoundId, budgetedOutput } = decodeToolBlockReplay(replay?.llmContent);
+  // Legacy catalogs have no stored view. Keep their original budget behavior.
+  const unreadable = replay?.llmContent != null && !wire && !toolRoundId && budgetedOutput === undefined;
+  const output = unreadable ? { requiresReread: true }
+    : budgetedOutput !== undefined ? budgetedOutput : block.toolName === 'builtin-load_skills'
     ? applyToolResultBudget((block.toolOutput ?? null) as AgentJson, DEFAULT_TOOL_RESULT_CHAR_BUDGET)
     : block.toolOutput ?? null;
   return toolPair(id, block.toolName ?? '', block.toolInput ?? null, output,

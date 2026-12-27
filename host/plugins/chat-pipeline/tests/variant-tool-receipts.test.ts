@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ChatMessage, MessageBlock, Variant } from '../../chat/api.ts';
+import { resolveExecutionOwnerStore } from '../src/execution-runtime.ts';
 import { createPipelineHost } from './chat-host.ts';
 
 type History = { messages: ChatMessage[]; blocks: MessageBlock[] };
@@ -106,6 +107,49 @@ function turn(fresh = false) {
     .map(e => (e.payload as { eventType: string }).eventType).filter(name => name.startsWith('stream_'));
   return { sessionId, messageId, question, original, send, retry, one, batch, select, remove, read, reopen, events };
 }
+
+it.each(['single', 'parallel'])('reopens the full UI receipt but replays the bounded %s output by block', async mode => {
+  const t = turn(true);
+  const source = (model: string) => model + 'x'.repeat(36_000) + '终';
+  respond = (res, model) => tool(res, model, 'attempt_completion', { result: source(model) });
+  if (mode === 'parallel') await t.send();
+  else await host.invoke('chat_v2_send_message', { request: { sessionId: t.sessionId, content: 'question',
+    userMessageId: 'user_' + t.messageId, assistantMessageId: t.messageId, options } }, window);
+  await drain();
+
+  const { message, blocks, forVersion } = await t.reopen();
+  const loader = host.ctx.chatPipeline.createHistoryLoader(resolveExecutionOwnerStore(host.ctx.chatSession));
+  const versions = mode === 'parallel' ? message.variants! : [null];
+  expect(versions).toHaveLength(mode === 'parallel' ? 2 : 1);
+  const paths = new Set<string>();
+  for (const version of versions) {
+    if (version) await t.select(version.id);
+    const model = version?.configId?.slice(4) ?? 'alpha';
+    const receipt = (version ? forVersion(version) : blocks).find(block => block.toolName === 'attempt_completion')!;
+    expect(receipt.toolOutput).toMatchObject({ result: source(model) });
+    const next = host.ctx.chatPipeline.createPipelineContext({ sessionId: t.sessionId, content: 'next' });
+    await loader.loadChatHistory(next);
+    const variant = await loader.loadVariantChatHistory(t.sessionId, null, false);
+    const output = (messages: typeof next.chatHistory) => {
+      const tools = messages.filter(m => m.tool_result);
+      expect(tools).toHaveLength(1);
+      const view = JSON.parse(tools[0]!.content);
+      expect(view).toMatchObject({ truncated: true, result: expect.stringContaining(model), spill: { root_id: 'temp' } });
+      expect(view.result).not.toContain('终');
+      expect(tools[0]!.content.length).toBeLessThanOrEqual(30_000);
+      return view;
+    };
+    const view = output(next.chatHistory);
+    expect(output(variant)).toEqual(view);
+    paths.add(view.spill.path);
+    const read = await host.ctx.agentWorkspaceTools.createWorkspaceFs().execute({ name: 'builtin-workspace_file_read',
+      id: 'read', arguments: { root_id: 'temp', path: view.spill.path } },
+    { sessionId: t.sessionId, dataDir: host.ctx.app.dataDir, settings: host.ctx.settings });
+    expect(read.success).toBe(true);
+    expect((read.output as { content: string }).content).toContain(model);
+  }
+  expect(paths.size).toBe(versions.length);
+});
 
 it.each(['send', 'retry', 'one', 'batch'] as const)('keeps each tool in its own version after %s, switch and reopen', async kind => {
   const t = turn(kind === 'send');

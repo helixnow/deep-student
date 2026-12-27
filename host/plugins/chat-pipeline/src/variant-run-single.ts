@@ -564,25 +564,44 @@ async function handleVariantSuccess(
   if (authoring !== null && options.maxTokens != null) authoring.maxOutputTokens = options.maxTokens;
   const calls = toolCalls.map(call => ({ id: call.id, name: call.name, arguments: call.arguments as JsonValue }));
   const receipts = reservation && variantRetryResult.toolRound(reservation, ctx.variantId(), ctx.blockIds().length);
+  const saved = (result: ToolResultInfo) => result.blockId != null
+    && receipts?.saved(result.blockId, result.success, preBudgetOutput(result), result.error);
   let results: ToolResultInfo[] = [];
   try {
     const executed = await deps.toolRounds.executeToolCalls(calls, ctx.emitter(), {
       sessionId, messageId: ctx.messageId(), variantId: ctx.variantId(), options,
       cancellation: ctx.cancelToken(), checkToolBlock: receipts?.check,
     }, prepared.roundId, authoring, state.mapping);
-    // The receipt checkpoint closes in finally, even after Stop. Give it
-    // the call order before leaving this round.
     results = mergeRoundResultsInCallOrder(calls, executed, []);
-    if (ctx.isCancelled()) { ctx.cancel(); return { kind: 'stop' }; }
-    if (receipts) {
+    if (receipts && !ctx.isCancelled()) {
       for (const result of results) {
-        if (result.blockId == null || receipts.saved(result.blockId, result.success, preBudgetOutput(result), result.error)) continue;
+        if (result.blockId == null || saved(result)) continue;
         compile.addToolBlock(result, ctx.messageId());
         receipts.save(deps.connection(), compile.interleavedBlocks.at(-1)!);
       }
+      receipts.verify();
     }
-    receipts?.verify();
   } finally { receipts?.close(results); }
+  const verified = reservation?.tools.get(ctx.variantId());
+  const retainOutput = (result: ToolResultInfo) => {
+    const { blockId, toolCallId } = result;
+    const output = budgetEvidenceRows(result).output;
+    const bounded = preBudgetOutput(result) !== output;
+    // A completed tool with its own budget can retain the full receipt. Record
+    // the reset here too, before Stop bypasses the next model round.
+    if (blockId && toolCallId && (bounded || (result.success && verified?.get(blockId)?.pending))) {
+      (ctx.budgetedToolViews ??= new Map()).set(blockId, { toolCallId, output: bounded ? output : undefined });
+    }
+    return output;
+  };
+  // Stop can race dispatch. Only project results checkpointed by this round.
+  if (ctx.isCancelled()) {
+    for (const result of results) {
+      if (saved(result)) retainOutput(result);
+    }
+    ctx.cancel();
+    return { kind: 'stop' };
+  }
   log.info(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} tool execution: ${results.filter(r => r.success).length}/${results.length} succeeded`);
 
   const pendingBatches = applyProgressiveSkillDisclosure({
@@ -627,7 +646,7 @@ async function handleVariantSuccess(
   });
 
   results.forEach((result, index) => {
-    const projected = modelToolOutput(result.toolName, budgetEvidenceRows(result).output);
+    const projected = modelToolOutput(result.toolName, retainOutput(result));
     const content = result.success ? JSON.stringify(projected) ?? '{}' : `Error: ${result.error ?? 'Unknown error'}`;
     messages.push({
       ...messageForTemplate('tool', content),

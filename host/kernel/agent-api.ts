@@ -1,5 +1,6 @@
 /** dstu-agent-api: provider registry, policy descriptors, typed service keys and result budget. */
-import { rustTrim } from '../platform/util/portable.ts';
+import { charCount, rustTrim, takeChars } from '../platform/util/portable.ts';
+import { detachRetainedText, retainText } from '../platform/util/output-retention.ts';
 import { isJsonNumberAtom } from './serde.ts';
 export type ToolSensitivity = 'low' | 'medium' | 'high';
 export type ToolConcurrency = 'read_only' | 'safe_parallel' | 'serial';
@@ -153,26 +154,51 @@ export class AgentServices {
 export const DEFAULT_TOOL_RESULT_CHAR_BUDGET = 30_000;
 export const TRUNCATION_MARKER = '…[truncated]';
 export type AgentJson = null | boolean | number | string | AgentJson[] | { [key: string]: AgentJson };
-export function serializedCharLen(value: AgentJson): number { return [...JSON.stringify(value)].length; }
+export function serializedCharLen(value: AgentJson): number { return charCount(JSON.stringify(value)); }
 export function applyToolResultBudget(output: AgentJson, requestedBudget: number): AgentJson {
-  const budget = Math.max(requestedBudget, 1024), originalChars = serializedCharLen(output);
-  if (originalChars <= budget) return output;
-  const leafCap = Math.max(Math.floor(budget / 8), 256); let changed = false;
-  const truncate = (value: AgentJson): AgentJson => {
-    if (typeof value === 'string' && [...value].length > leafCap) { changed = true; return [...value].slice(0, leafCap).join('') + TRUNCATION_MARKER; }
-    // Native raw atoms are Value::Number (budget.rs `_ => false`), not maps to walk.
+  return withToolResultBudget({ output }, requestedBudget).output;
+}
+
+function shortenToolOutput(output: AgentJson, budget: number, originalChars: number, spill?: AgentJson): AgentJson {
+  const leafCap = Math.max(Math.floor(budget / 8), 256);
+  let changed = false;
+  const truncate = (value: AgentJson, key?: string): AgentJson => {
+    if (typeof value === 'string' && value.length > leafCap) {
+      const prefix = takeChars(value, leafCap);
+      if (prefix.length === value.length) return value;
+      changed = true;
+      // The outer result budget must not drop the diagnostics kept by the pipe reader.
+      if (key === 'stdout' || key === 'stderr') {
+        const { head, tail } = retainText(value, leafCap);
+        return head + TRUNCATION_MARKER + tail;
+      }
+      return detachRetainedText(prefix) + TRUNCATION_MARKER;
+    }
     if (isJsonNumberAtom(value)) return value;
-    if (Array.isArray(value)) return value.map(truncate);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, truncate(v)]));
+    if (Array.isArray(value)) return value.map(item => truncate(item));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, truncate(v, k)]));
     return value;
   };
   const working = truncate(output);
-  if (changed && serializedCharLen(working) <= budget) {
+  const metadata = { truncated: true, original_chars: originalChars, ...(spill !== undefined && { spill }) };
+  if (changed) {
     const object = working !== null && typeof working === 'object' && !Array.isArray(working);
-    const metadata = { truncated: true, original_chars: originalChars, truncation_note: `Tool output exceeded the ${budget}-char result budget; long string ${object ? 'fields were' : 'content was'} shortened. The full output was persisted before truncation.` };
-    return object ? { ...working, ...metadata } : { ...metadata, result: working };
+    const truncation_note = `Tool output exceeded the ${budget}-char result budget; long string ${object ? 'fields were' : 'content was'} shortened.`;
+    const result = object ? { ...working, ...metadata, truncation_note } : { ...metadata, truncation_note, result: working };
+    if (serializedCharLen(result) <= budget) return result;
   }
-  return { truncated: true, original_chars: originalChars, budget_chars: budget, truncation_note: 'Tool output exceeded the result budget; showing a JSON preview. The full output was persisted before truncation.', preview: [...JSON.stringify(working)].slice(0, budget).join('') };
+  const result = { ...metadata, budget_chars: budget,
+    truncation_note: 'Tool output exceeded the result budget; showing a JSON preview.', preview: '' };
+  // The preview is a JSON string: escaped quotes and the locator consume the same budget.
+  let remaining = budget - serializedCharLen(result);
+  for (const ch of JSON.stringify(working)) {
+    // Control characters and unpaired surrogates were already escaped in the inner JSON.
+    remaining -= ch === '"' || ch === '\\' ? 2 : 1;
+    if (remaining < 0) break;
+    result.preview += ch;
+  }
+  result.preview = detachRetainedText(result.preview);
+  return result;
 }
 
 /**
@@ -183,8 +209,22 @@ export function applyToolResultBudget(output: AgentJson, requestedBudget: number
 export const PRE_BUDGET_OUTPUT: unique symbol = Symbol.for('dstu.agent.preBudgetOutput');
 export type BudgetedToolResult<T extends { output: unknown }> = T & { [PRE_BUDGET_OUTPUT]?: unknown };
 export function withToolResultBudget<T extends { output: unknown }>(result: T, budget: number): BudgetedToolResult<T> {
-  const output = applyToolResultBudget(result.output as AgentJson, budget);
-  return output === result.output ? result : { ...result, output, [PRE_BUDGET_OUTPUT]: result.output };
+  return prepareToolResultBudget(result, budget)?.finish() ?? result;
+}
+
+/** Serialize once. Desktop callers may store the full JSON before finalizing the model-facing view. */
+export function prepareToolResultBudget<T extends { output: unknown }>(result: T, requestedBudget: number) {
+  const budget = Math.max(requestedBudget, 1024);
+  const serialized = JSON.stringify(result.output);
+  const originalChars = charCount(serialized);
+  if (originalChars <= budget) return null;
+  return {
+    serialized,
+    finish(spill?: AgentJson): BudgetedToolResult<T> {
+      const output = shortenToolOutput(result.output as AgentJson, budget, originalChars, spill);
+      return { ...result, output, [PRE_BUDGET_OUTPUT]: result.output };
+    },
+  };
 }
 export function preBudgetOutput(result: { output: unknown }): unknown {
   const original = (result as { [PRE_BUDGET_OUTPUT]?: unknown })[PRE_BUDGET_OUTPUT];

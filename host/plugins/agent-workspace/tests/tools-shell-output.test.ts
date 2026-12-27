@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import {
   failureErrorForLlm, platformExitDetails, posixSyntaxHintsForPowershell,
-  normalizePlatformShellStderr, truncateOutput, WINDOWS_SHELL_KIND_MARKER,
+  normalizePlatformShellStderr, tailChars, truncateOutput, WINDOWS_SHELL_KIND_MARKER,
 } from '../src/tools/shell-output.ts';
 
 it('truncates_stdout_by_bytes', () => {
@@ -16,8 +16,14 @@ it('truncated_utf8_output_keeps_valid_utf8_prefix', () => {
   const [text, truncated, total] = truncateOutput(bytes, bytes.length - 1);
   expect(truncated).toBe(true);
   expect(total).toBe(bytes.length);
-  expect(text.startsWith('prefix-')).toBe(true);
-  expect(text).not.toContain('涓');
+  expect(text).toBe('prefix-');
+});
+
+it('keeps complete characters in failure excerpts', () => {
+  const text = 'x'.repeat(100_000) + '🔥报错';
+  expect(tailChars(text, 3)).toBe('🔥报错');
+  expect(tailChars(text, 2)).toBe('报错');
+  expect(tailChars(text, 0)).toBe('');
 });
 
 const windowsIt = process.platform === 'win32' ? it : it.skip;

@@ -242,7 +242,7 @@ export function checkToolBlock(db: TransactionScope, state: Checkpoint, sessionI
     identity = replyIdentity(message, version, [...ids, block.id]);
   }
   // The retry loop may annotate the returned output in place after saving.
-  const receipt = toolReceipt(block, previousReceipt?.position ?? state.order.length);
+  const receipt = toolReceipt(db, block, previousReceipt?.position ?? state.order.length);
   db.afterCommit(() => {
     state.identity = identity;
     state.receipts.set(block.id, receipt);

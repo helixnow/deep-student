@@ -14,7 +14,16 @@ const ABOVE_2_53 = '9007199254740993';
 const U64_MAX = '18446744073709551615';
 const raw = (token: string) => nativeJson.rawJSON(token) as unknown as AgentJson;
 const atomsAt = (value: unknown, path: (string | number)[]) => path.reduce<unknown>((v, k) => (v as Record<string | number, unknown>)[k], value);
-const NOTE_PREVIEW = 'Tool output exceeded the result budget; showing a JSON preview. The full output was persisted before truncation.';
+const NOTE_PREVIEW = 'Tool output exceeded the result budget; showing a JSON preview.';
+
+function expectPreview(output: unknown, text: string, budget: number, original = text.length) {
+  const result = output as Record<string, AgentJson> & { preview: string };
+  expect(result).toEqual({ truncated: true, original_chars: original, budget_chars: budget,
+    truncation_note: NOTE_PREVIEW, preview: expect.any(String) });
+  expect(result.preview).toBe(text.slice(0, result.preview.length));
+  expect(serializedCharLen(result)).toBeLessThanOrEqual(budget);
+  expect(serializedCharLen({ ...result, preview: text.slice(0, result.preview.length + 1) })).toBeGreaterThan(budget);
+}
 
 function nested() {
   return { id: raw(ABOVE_2_53), stats: { max: raw(U64_MAX), list: [raw(ABOVE_2_53), { deep: raw(U64_MAX) }] } };
@@ -49,7 +58,7 @@ describe('applyToolResultBudget keeps raw JSON number atoms (budget.rs:23-117)',
     expectAtoms(budgeted, NESTED_PATHS);
     const leaf = 'x'.repeat(256) + TRUNCATION_MARKER;
     expect(JSON.stringify(budgeted)).toBe(`${NESTED_TEXT.slice(0, -1)},"content":${JSON.stringify(leaf)},"truncated":true,`
-      + `"original_chars":${original},"truncation_note":"Tool output exceeded the 2048-char result budget; long string fields were shortened. The full output was persisted before truncation."}`);
+      + `"original_chars":${original},"truncation_note":"Tool output exceeded the 2048-char result budget; long string fields were shortened."}`);
   });
 
   it('result_budget_shrinks_long_string_leaves_but_keeps_structure: array root wraps result and counts chars, not UTF-16 units', () => {
@@ -61,14 +70,14 @@ describe('applyToolResultBudget keeps raw JSON number atoms (budget.rs:23-117)',
     const budgeted = applyToolResultBudget(output, 4096);
     expectAtoms(budgeted, [[['result', 0], U64_MAX], [['result', 2, 'n'], ABOVE_2_53]]);
     expect(JSON.stringify(budgeted)).toBe(`{"truncated":true,"original_chars":${original},"truncation_note":"Tool output exceeded the 4096-char result budget; `
-      + `long string content was shortened. The full output was persisted before truncation.","result":[${U64_MAX},${JSON.stringify('😀'.repeat(512) + TRUNCATION_MARKER)},{"n":${ABOVE_2_53}}]}`);
+      + `long string content was shortened.","result":[${U64_MAX},${JSON.stringify('😀'.repeat(512) + TRUNCATION_MARKER)},{"n":${ABOVE_2_53}}]}`);
   });
 
   it('result_budget_falls_back_to_preview_for_huge_arrays of raw atoms without rawJSON wrappers', () => {
     const output = Array.from({ length: 3_000 }, (_, i) => (i % 2 ? { v: raw(U64_MAX) } : [raw(ABOVE_2_53)])) as AgentJson;
     const text = JSON.stringify(output);
     const budgeted = applyToolResultBudget(output, 2048);
-    expect(budgeted).toEqual({ truncated: true, original_chars: [...text].length, budget_chars: 2048, truncation_note: NOTE_PREVIEW, preview: text.slice(0, 2048) });
+    expectPreview(budgeted, text, 2048);
     expect((budgeted as Record<string, string>).preview).not.toContain('rawJSON');
   });
 
@@ -78,13 +87,13 @@ describe('applyToolResultBudget keeps raw JSON number atoms (budget.rs:23-117)',
     const budgeted = applyToolResultBudget(output, 1024) as Record<string, AgentJson>;
     const expected = JSON.stringify({ text: 'y'.repeat(256) + TRUNCATION_MARKER, rows: Array.from({ length: 200 }, () => ({ big: raw(U64_MAX), at: raw(ABOVE_2_53) })) });
     expect(expected).toContain(`{"big":${U64_MAX},"at":${ABOVE_2_53}}`);
-    expect(budgeted).toEqual({ truncated: true, original_chars: original, budget_chars: 1024, truncation_note: NOTE_PREVIEW, preview: expected.slice(0, 1024) });
+    expectPreview(budgeted, expected, 1024, original);
   });
 
   it('a root raw scalar over budget is previewed as its number token, not {rawJSON}', () => {
     const digits = '9'.repeat(40_000);
     const budgeted = applyToolResultBudget(raw(digits), 30_000);
-    expect(budgeted).toEqual({ truncated: true, original_chars: 40_000, budget_chars: 30_000, truncation_note: NOTE_PREVIEW, preview: digits.slice(0, 30_000) });
+    expectPreview(budgeted, digits, 30_000);
   });
 });
 
@@ -123,6 +132,6 @@ describe('ToolExecutorRegistry.execute default budget keeps raw atoms (executor_
   it('over 30000 chars without shrinkable strings previews digits verbatim', async () => {
     const output = Array.from({ length: 2_000 }, () => ({ v: [raw(U64_MAX), raw(ABOVE_2_53)] }));
     const text = JSON.stringify(output);
-    expect(await run(output)).toEqual({ truncated: true, original_chars: text.length, budget_chars: 30_000, truncation_note: NOTE_PREVIEW, preview: text.slice(0, 30_000) });
+    expectPreview(await run(output), text, 30_000);
   });
 });

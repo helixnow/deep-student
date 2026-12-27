@@ -4,6 +4,8 @@ import { ChatV2Error, withHistorySnapshot, type ChatMessage } from '../../chat/a
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { decodeBase64Standard, decodeUtf8Strict, rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import type { HistoryContext } from './history-vfs-context.ts';
+import type { RuntimeRootsService } from '../../agent-workspace/api.ts';
+import { createToolOutputReplay } from './tool-output-replay.ts';
 import type { PipelineHistoryStore } from './history-port.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -11,7 +13,7 @@ import {
   advanceMicrocompactAnchor, imagePart, microcompactBatchEligibleTurns, microcompactOldToolOutputs, textPart,
   type LegacyChatMessage, type MicrocompactAnchor, type MultimodalContentPart,
 } from './microcompact.ts';
-import { makeSummarySystemMessage } from './compaction-prompts.ts';
+import { makeSummarySystemMessage, unverifiedHistory } from './compaction-prompts.ts';
 import { activeVariantArtifactsByUser, buildToolRoundMessages, canonicalContentForHistory,
   filterBlocksForActiveVariant, historyMessage, isToolCallBlock, partitionWorkspaceInjections,
   repairToolChain, validateToolChain } from './history-replay.ts';
@@ -21,6 +23,7 @@ import { sourceUserBeforeAssistant } from './multi-variant.ts';
 import { sniffImageMime } from './images.ts';
 import { insertTransientSkillMessages, parseSkillInjectionAnchors, rebuildAnchoredSkillMessagesGated } from './skill-injection.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
+import { screenshotProjection } from './screenshot-output.ts';
 import { filteredSummary, hasProtectedTool, projectToolDelivery, RECHECK_TOOL, type EvidenceAuthority } from './tool-evidence.ts';
 
 export const DEFAULT_MAX_MICROCOMPACT_ANCHORS = 256;
@@ -84,6 +87,7 @@ function inlineImages(uploads: Upload[], provided: readonly string[]) {
 type Logger = Pick<Context['logger'], 'warn' | 'info' | 'debug'>;
 export interface HistoryDependencies {
   evidence?: EvidenceAuthority;
+  runtimeRoots?(): Pick<RuntimeRootsService, 'restoreToolOutput'> | undefined;
   getConnection(): DatabaseHandle;
   getVfsConnection(): SqlExecutor | null;
   resolveSnapshots(messages: readonly ChatMessage[], conn: SqlExecutor): Promise<Map<string, HistoryContext>>;
@@ -194,12 +198,12 @@ export class PipelineHistoryLoader {
     }
     if (record === null) return [null, ids, null];
     let summary = '';
-    let filtered = false;
+    let metadata: unknown;
     try {
       const [blocks] = this.store.getHistoryBlocksWithReplayWithConn(conn, [record.summaryMessageId]);
       const block = blocks.get(record.summaryMessageId)?.find(b => b.type === 'compaction_summary');
       summary = block?.content ?? '';
-      filtered = filteredSummary(block?.toolOutput);
+      metadata = block?.toolOutput;
     }
     catch (error) { log.warn(`[compaction] apply_compaction_view: read summary blocks failed for session=${session} msg=${record.summaryMessageId}: ${errorText(error)}`); }
     if (rustTrim(summary) === '') {
@@ -214,10 +218,16 @@ export class PipelineHistoryLoader {
       return [null, ids, null];
     }
     const start = index + (summaryOnly ? 1 : 0);
-    if (!filtered) {
+    const filtered = filteredSummary(metadata);
+    const projection = screenshotProjection(metadata, summary);
+    if (projection === 'changed') summary = RECHECK_TOOL;
+    else if (!filtered || projection === 'legacy') {
       try {
-        const [covered] = this.store.getHistoryBlocksWithReplayWithConn(conn, ids.slice(0, start));
-        if (!start || hasProtectedTool(covered.values())) summary = RECHECK_TOOL;
+        const sourceIds = ids.slice(0, start);
+        const messages = this.store.getMessagesByIdsWithConn(conn, session, sourceIds);
+        const [covered] = this.store.getHistoryBlocksWithReplayWithConn(conn, sourceIds);
+        if (!start || messages.length < start || (!filtered && hasProtectedTool(covered.values()))
+          || unverifiedHistory(record, messages, covered, projection === 'legacy' ? summary : null)) summary = RECHECK_TOOL;
       } catch { summary = RECHECK_TOOL; }
     }
     // A retry can target an earlier question already included in the summary.
@@ -469,6 +479,7 @@ export class PipelineHistoryLoader {
       (ctx.options.skipAssistantMessageSave === true || ctx.options.targetVariantId != null || ctx.options.streamGeneration == null);
     const snapshot = this.readHistory(ctx.sessionId, ctx.assistantMessageId, inferSource, ctx);
     ctx.checkHistory = snapshot?.check;
+    const restore = createToolOutputReplay(ctx.sessionId, this.deps.runtimeRoots?.(), ctx.cancellationToken?.());
     ctx.continuedUserIndex = -1;
     if (!snapshot) {
       log.debug(`[ChatV2::pipeline] No chat history found for session=${ctx.sessionId}`);
@@ -568,6 +579,7 @@ export class PipelineHistoryLoader {
       if (message.role === 'assistant') {
         for (const [index, [reasoning, tool]] of tools.entries()) {
           const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, reasoning, !continuing);
+          await restore(pair[1], tool, replay.get(tool.id));
           history.push(...pair);
           const callId = pair[1].tool_result!.call_id;
           const rest = [];
@@ -654,6 +666,7 @@ export class PipelineHistoryLoader {
       ? batch.snapshot : this.readHistory(sessionId, assistantMessageId, inferSource);
     if (batch) batch.snapshot = snapshot;
     if (execution) execution.checkHistory = snapshot?.check;
+    const restore = createToolOutputReplay(sessionId, this.deps.runtimeRoots?.(), execution?.cancellationToken?.());
     if (!snapshot) {
       log.debug(`[ChatV2::pipeline] No variant chat history found for session=${sessionId}`);
       return [];
@@ -703,6 +716,7 @@ export class PipelineHistoryLoader {
       if (message.role === 'assistant') {
         for (const [index, tool] of tools.entries()) {
           const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, null);
+          await restore(pair[1], tool, replay.get(tool.id));
           history.push(...pair);
           const callId = pair[1].tool_result!.call_id;
           const anchoredWs = wsInjections?.byToolCallId.get(callId);

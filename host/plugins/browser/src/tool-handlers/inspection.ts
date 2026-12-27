@@ -1,7 +1,6 @@
 // Inspection, screenshot, content extraction, and console/network observation handlers:
 // `browser_snapshot`, `browser_screenshot`, `browser_extract_content`, `browser_observe`.
 
-import { PRE_BUDGET_OUTPUT } from '../../../../kernel/agent-api.ts';
 import {
   TaskObjectHandleBuilder, derivedEdge, hashTransformParams, managedLocator, withParamsHash,
   type TaskObjectHandle,
@@ -157,7 +156,10 @@ async function handleScreenshot(
   let objectHandle: TaskObjectHandle | null = null;
 
   if (rootDir !== null) {
-    const written = await runtime.writeScreenshotArtifact(rootDir, fileName, shot.dataBase64);
+    const written = await runtime.writeScreenshotArtifact(rootDir, fileName, shot.dataBase64).catch(error => {
+      runtime.log('warn', '[BrowserToolExecutor] screenshot write failed: ' + errorText(error));
+      throw formatToolError('BROWSER_SCREENSHOT_SAVE_FAILED', '截图文件保存失败');
+    });
     artifactPath = written.artifactPath;
     locator = `runtime://artifacts/${relativeDisplay}`;
     const handleSourceUri = exposedUrl || 'about:blank';
@@ -192,9 +194,8 @@ async function handleScreenshot(
     locator, object_handle: objectHandle as unknown as JsonValue,
   };
   if (artifactPath !== null) {
-    Object.defineProperty(publicOutput, PRE_BUDGET_OUTPUT, {
-      value: { ...publicOutput, artifact_path: artifactPath }, enumerable: false, configurable: true,
-    });
+    // The local image reader needs the full path only during this round. Even the unbudgeted receipt is persisted.
+    Object.defineProperty(publicOutput, Symbol.for('dstu.browser.screenshotArtifactPath'), { value: artifactPath });
   }
   return publicOutput;
 }

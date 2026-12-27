@@ -4,14 +4,15 @@ import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import { VfsRepositoryError, type AnswerSubmission, type CreateQuestionParams, type JsonValue, type MistakeListFilters,
   type MistakeListResult, type Question, type QuestionBankStats, type QuestionDailyProgress, type QuestionFilters,
-  type QuestionGroupMembershipPatch, type QuestionHistory, type QuestionListResult, type QuestionMaterial,
+  type QuestionGroupMembershipPatch, type QuestionHistory, type QuestionImage, type QuestionListResult, type QuestionMaterial,
   type QuestionMetadataPatch, type QuestionRepository, type QuestionSearchFilters, type QuestionSearchListResult,
   type ReparseQuestionParams, type SubmissionSnapshot, type UpdateQuestionParams, type VerdictApplyOutcome } from '../api.ts';
 import { rustTrim, stringifyJsonValue } from '../../../platform/util/index.ts';
+import { idAliasRepository } from './id-alias.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
-import { databaseResult, rollbackIgnoringFailure } from './errors.ts';
+import { databaseMessage, databaseResult, rollbackIgnoringFailure } from './errors.ts';
 import { utcNow } from './timestamps.ts';
-import { mapSkippingErrors, parseImages, parseJson, parseSourceRefs, rowToQuestion, rowToSyncQuestion, selectQuestionColumns,
+import { decodeImages, mapSkippingErrors, parseImages, parseJson, parseSourceRefs, questionImageMime, rowToQuestion, rowToSyncQuestion, selectQuestionColumns,
   syncQuestionColumns, type SyncQuestion } from './question-row.ts';
 import { StorageError } from '../../../platform/storage/api.ts';
 
@@ -45,17 +46,34 @@ const historyVisible = (questionIdSql: string) => `NOT EXISTS (
   WHERE q.id=${questionIdSql} AND e.deleted_at IS NOT NULL)`;
 const questionSubmissions = `question_id=?1 AND deleted_at IS NULL AND ${historyVisible('?1')}`;
 
+const versionedReads = new WeakSet<SqlExecutor>();
+
 // Counts, pages and ID chunks must see the same parent state if sync commits
 // a deletion or restore on another connection between two SELECTs.
 function readSnapshot<T>(conn: SqlExecutor, read: () => T): T {
   return databaseResult(() => {
-    if (conn.inTransaction) return read();
+    if (conn.inTransaction || versionedReads.has(conn)) return read();
     try { conn.exec('SAVEPOINT qbank_read'); }
     catch (error) {
-      // The host blocks exec while an async writer owns the slot, but permits
-      // synchronous WAL reads of the last committed state.
-      if (error instanceof StorageError && error.code === 'BUSY') return read();
-      throw error;
+      if (!(error instanceof StorageError && error.code === 'BUSY')) throw error;
+      // A separate async writer can block SAVEPOINT while still allowing WAL reads.
+      // Check the same connection around the entire read, including nested lookups.
+      const version = () => {
+        const value = conn.pluck('PRAGMA data_version');
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw error;
+        return value;
+      };
+      versionedReads.add(conn);
+      try {
+        let before = version();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = read();
+          const after = version();
+          if (after === before) return result;
+          before = after;
+        }
+        throw error;
+      } finally { versionedReads.delete(conn); }
     }
     try { return read(); }
     finally { conn.exec('RELEASE SAVEPOINT qbank_read'); }
@@ -164,9 +182,158 @@ function questionTotals(conn: SqlExecutor, examId: string): Omit<QuestionBankSta
   return { exam_id: examId, ...row, correct_rate: row.total_attempts > 0 ? row.total_correct / row.total_attempts : 0 };
 }
 
+// Older databases may lack optional tables. A failed lookup must still abort the read.
+function contextTableExists(conn: SqlExecutor, table: string): boolean {
+  const present = conn.pluck("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table]);
+  if (present !== 0 && present !== 1) throw databaseMessage('Invalid question context table lookup');
+  return present === 1;
+}
+
+const imageFileId = /^(att|file|tb)_[\w-]+$/;
+// An optional display name is not required by the attachment reader.
+const completeImage = (image: QuestionImage) => Boolean(image.hash && image.mime);
+
+// Follow only missing identities. A persisted row, even a tombstone, ends an alias chain.
+function imageAliases(conn: SqlExecutor, table: 'files' | 'resources', missing: string[]): Map<string, string> {
+  const aliases = new Map<string, string>();
+  if (!missing.length || !contextTableExists(conn, '__sync_id_aliases')) return aliases;
+  const rows = conn.all<{ remote_id: string; canonical_id: string }>(`WITH RECURSIVE links AS (
+    SELECT remote_id,canonical_id FROM __sync_id_aliases
+      WHERE table_name=?1 AND remote_id IN (SELECT value FROM json_each(?2))
+        AND NOT EXISTS (SELECT 1 FROM ${table} WHERE id=remote_id)
+    UNION
+    SELECT a.remote_id,a.canonical_id FROM __sync_id_aliases a
+      JOIN links ON links.canonical_id=a.remote_id WHERE a.table_name=?1
+      AND NOT EXISTS (SELECT 1 FROM ${table} WHERE id=a.remote_id)
+  ) SELECT remote_id,canonical_id FROM links`, [table, JSON.stringify(missing)]);
+  const links = new Map(rows.map(row => [row.remote_id, row.canonical_id]));
+  for (const id of missing) {
+    if (!links.has(id)) continue;
+    const target = idAliasRepository.resolveAliasWithLookup(table, id, key => links.get(key) ?? null);
+    if (target !== id) aliases.set(id, target);
+  }
+  return aliases;
+}
+
+function imageFileIds(conn: SqlExecutor, ids: string[]): Map<string, string> {
+  const lookup = new Map<string, string>();
+  for (const id of ids) if (imageFileId.test(id)) lookup.set(id, id);
+  const resources = ids.filter(id => id.startsWith('res_'));
+  if (!resources.length || !contextTableExists(conn, 'resources')) return lookup;
+
+  // A direct file link takes precedence over the older source_id fallback.
+  // Keep inactive matches until loadImageFiles can reject them without redirecting.
+  type Link = { id: string; file_id: string | null; source_id: string | null };
+  const links = new Map<string, Link>();
+  const load = (keys: string[]) => {
+    if (!keys.length) return;
+    const rows = conn.all<Link>(`SELECT r.id, f.id AS file_id, trim(r.source_id) AS source_id
+      FROM resources r LEFT JOIN files f ON f.resource_id=r.id
+      WHERE r.id IN (SELECT value FROM json_each(?1)) AND r.deleted_at IS NULL
+      ORDER BY (f.status='active' AND f.deleted_at IS NULL) DESC, f.id`, [JSON.stringify(keys)]);
+    for (const row of rows) if (!links.has(row.id)) links.set(row.id, row);
+  };
+  load(resources);
+  const aliases = imageAliases(conn, 'resources', resources.filter(id => !links.has(id)));
+  load([...aliases.values()]);
+  const viaResource = new Map<string, string>();
+  for (const id of resources) {
+    const link = links.get(aliases.get(id) ?? id);
+    const target = link?.file_id ?? link?.source_id;
+    if (target && imageFileId.test(target)) lookup.set(id, target);
+    else if (target?.startsWith('res_') && !link?.file_id) viaResource.set(id, target);
+  }
+  load([...viaResource.values()].filter(id => !links.has(id)));
+  for (const [id, target] of viaResource) {
+    const file = links.get(target)?.file_id;
+    if (file && imageFileId.test(file)) lookup.set(id, file);
+  }
+  return lookup;
+}
+
+function loadImageFiles(conn: SqlExecutor, ids: string[], files: Map<string, QuestionImage | null>): void {
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const rows = conn.all(`SELECT id, resource_id, status, deleted_at, COALESCE(NULLIF(name,''),file_name) AS name, mime_type AS mime,
+      COALESCE(NULLIF(blob_hash,''),NULLIF(content_hash,''),sha256) AS hash
+      FROM files WHERE id IN (${chunk.map(() => '?').join(',')})`, chunk);
+    // A direct row, even a tombstone, takes precedence over a sync alias.
+    for (const row of rows) if (typeof row.id === 'string') files.set(row.id, null);
+    // A linked file needs its own live resource, even when reached by file ID.
+    const active = rows.filter(row => row.status === 'active' && row.deleted_at === null);
+    const owners = active.flatMap(row => typeof row.resource_id === 'string' ? [row.resource_id] : []);
+    const live = new Set(owners.length && contextTableExists(conn, 'resources')
+      ? conn.all<{ id: string }>('SELECT id FROM resources WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?1))',
+        [JSON.stringify(owners)]).map(row => row.id)
+      : []);
+    const available = active.filter(row => row.resource_id === null ||
+      (typeof row.resource_id === 'string' && live.has(row.resource_id)));
+    for (const file of decodeImages(available)) {
+      if (completeImage(file) && /^[0-9a-f]{64}$/i.test(file.hash)) files.set(file.id, file);
+    }
+  }
+}
+
+function imageMetadata(conn: SqlExecutor, requested: string[]): Map<string, QuestionImage | null> {
+  const files = new Map<string, QuestionImage | null>();
+  if (!requested.length || !contextTableExists(conn, 'files')) return files;
+  const lookup = imageFileIds(conn, requested);
+  const ids = [...new Set(lookup.values())];
+  loadImageFiles(conn, ids, files);
+  const missing = ids.filter(id => !files.has(id));
+  const aliases = imageAliases(conn, 'files', missing);
+  const targets = new Set<string>();
+  for (const [id, fileId] of lookup) {
+    const canonical = aliases.get(fileId);
+    if (canonical && imageFileId.test(canonical)) {
+      lookup.set(id, canonical);
+      if (!files.has(canonical)) targets.add(canonical);
+    }
+  }
+  loadImageFiles(conn, [...targets], files);
+  for (const [id, fileId] of lookup) if (id !== fileId) files.set(id, files.get(fileId) ?? null);
+  return files;
+}
+
+// Resolve missing metadata in the caller's space without loading previews or bytes.
+// Imported img_ references have no file row. Only a stored digest can identify their blob.
+function hydrateImageMetadata(conn: SqlExecutor, owners: { images: QuestionImage[] }[]): void {
+  const incomplete = owners.filter(owner => !owner.images.every(completeImage));
+  if (!incomplete.length) return;
+  const pending = new Set<string>();
+  const blobs = new Set<string>();
+  for (const { images } of incomplete) {
+    for (const image of images) {
+      if (completeImage(image)) continue;
+      if (image.id.startsWith('img_')) {
+        if (/^[0-9a-f]{64}$/i.test(image.hash)) blobs.add(image.hash);
+      } else pending.add(image.id);
+    }
+  }
+  const files = imageMetadata(conn, [...pending]);
+  const mimes = new Map<string, string>();
+  if (blobs.size && contextTableExists(conn, 'blobs')) {
+    const rows = conn.all<{ hash: string; mime_type: string | null }>(
+      'SELECT hash,mime_type FROM blobs WHERE hash IN (SELECT value FROM json_each(?1))', [JSON.stringify([...blobs])]);
+    for (const row of rows) mimes.set(row.hash, questionImageMime(row.mime_type));
+  }
+  for (const owner of incomplete) {
+    owner.images = owner.images.flatMap(image => {
+      if (completeImage(image)) return [image];
+      if (image.id.startsWith('img_')) {
+        const mime = mimes.get(image.hash);
+        return mime ? [{ ...image, mime }] : [];
+      }
+      const file = files.get(image.id);
+      if (!file || (image.hash && image.hash.toLowerCase() !== file.hash.toLowerCase())) return [];
+      return [{ ...image, id: file.id, hash: file.hash, name: image.name || file.name, mime: file.mime }];
+    });
+  }
+}
+
 export class QuestionRepo implements QuestionRepository {
   getQuestion(conn: SqlExecutor, id: string): Question | null {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE id=?1 AND ${liveQuestion}`, [id]);
       if (!row) return null;
       const question = rowToQuestion(row);
@@ -175,7 +342,7 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   getQuestionByCardId(conn: SqlExecutor, examId: string, cardId: string): Question | null {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE ${liveInExam} AND (card_id=?2 OR id=?2)`, [examId, cardId]);
       if (!row) return null;
       const question = rowToQuestion(row);
@@ -195,10 +362,12 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   hydrateQuestionContext(conn: SqlExecutor, questions: Question[]): void {
-    databaseResult(() => {
-      if (!questions.length || !exists(conn, 'qbank_groups') || !exists(conn, 'qbank_materials')) return;
-      const ids = [...new Set(questions.flatMap(q => q.group_id === null ? [] : [q.group_id]))].sort();
-      if (!ids.length) return;
+    const hydrated = readSnapshot(conn, () => {
+      // Keep changes private until the material queries and snapshot checks have succeeded.
+      const rows = questions.map(({ images, group_id, group_label, materials }) => ({ images, group_id, group_label, materials }));
+      hydrateImageMetadata(conn, rows);
+      const ids = [...new Set(rows.flatMap(q => q.group_id === null ? [] : [q.group_id]))].sort();
+      if (!ids.length || !contextTableExists(conn, 'qbank_groups') || !contextTableExists(conn, 'qbank_materials')) return rows;
       const labels = new Map<string, string>();
       const materials = new Map<string, QuestionMaterial[]>();
       for (let i = 0; i < ids.length; i += 500) {
@@ -208,14 +377,14 @@ export class QuestionRepo implements QuestionRepository {
           else logWarn('[VFS::QuestionRepo] Row parse error (skipped): group label');
         }
       }
-      if (exists(conn, 'qbank_group_materials')) {
+      if (contextTableExists(conn, 'qbank_group_materials')) {
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
-          const rows = conn.all(`SELECT gm.group_id,m.id,m.content,m.images_json,m.source_refs_json,m.local_version
+          const materialRows = conn.all(`SELECT gm.group_id,m.id,m.content,m.images_json,m.source_refs_json,m.local_version
             FROM qbank_group_materials gm JOIN qbank_materials m ON m.id=gm.material_id AND m.exam_id=gm.exam_id
             WHERE gm.group_id IN (${chunk.map(() => '?').join(',')}) AND gm.deleted_at IS NULL AND m.deleted_at IS NULL
             ORDER BY gm.group_id ASC,gm.position ASC,gm.id ASC`, chunk);
-          for (const row of rows) {
+          for (const row of materialRows) {
             if (typeof row.group_id !== 'string' || typeof row.id !== 'string' || typeof row.content !== 'string' || typeof row.local_version !== 'number'
               || (row.images_json !== null && typeof row.images_json !== 'string') || (row.source_refs_json !== null && typeof row.source_refs_json !== 'string')) {
               logWarn('[VFS::QuestionRepo] Row parse error (skipped): material'); continue;
@@ -227,12 +396,17 @@ export class QuestionRepo implements QuestionRepository {
           }
         }
       }
-      for (const question of questions) {
+      hydrateImageMetadata(conn, [...materials.values()].flat());
+      for (const question of rows) {
         if (question.group_id === null) continue;
         question.group_label = labels.get(question.group_id) ?? null;
         const groupMaterials = materials.get(question.group_id);
         if (groupMaterials) question.materials = structuredClone(groupMaterials);
       }
+      return rows;
+    });
+    hydrated.forEach(({ images, group_label, materials }, i) => {
+      Object.assign(questions[i]!, { images, group_label, materials });
     });
   }
   listQuestions(conn: SqlExecutor, examId: string, filters: QuestionFilters, page: number, pageSize: number): QuestionListResult {
@@ -746,7 +920,7 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   randomQuestions(conn: SqlExecutor, examId: string, filters: QuestionFilters, exclude: readonly string[], limit: number): Question[] {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       const { conditions, params } = randomFilter(examId, filters, exclude, null);
       const questions = mapSkippingErrors(conn.all(`SELECT ${selectQuestionColumns()} FROM questions WHERE ${conditions.join(' AND ')} ORDER BY RANDOM() LIMIT ?${params.length + 1}`, [...params, limit]), rowToQuestion);
       this.hydrateQuestionContext(conn, questions);

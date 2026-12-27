@@ -8,6 +8,7 @@ import { toRfc3339 } from '../../../platform/time/index.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { ChatV2StreamingAdapter } from './llm-adapter.ts';
+import { workspaceScreenshotsForModel } from './screenshot-output.ts';
 import { checkRetryToolTarget } from './incremental-persistence.ts';
 
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'debug'>;
@@ -31,7 +32,7 @@ export class WorkspaceInjectionRuntime {
   apply(ctx: PipelineContext, emitter: ChatV2Emitter, workspaceId: string,
     messages: readonly WorkspaceMessage[], roundId: string | null): void {
     const formatted = WorkspaceInjector.formatInjectedMessages(messages);
-    const injected = ctx.injectWorkspaceMessages(formatted, this.log);
+    const injected = ctx.injectWorkspaceMessages(workspaceScreenshotsForModel(formatted), this.log);
     const lastToolCallId = ctx.toolResults.at(-1)?.toolCallId;
     const afterToolCallId = injected
       ? (ctx.tailWorkspaceInjections.at(-1)?.afterToolCallId ?? null)

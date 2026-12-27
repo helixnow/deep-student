@@ -325,12 +325,14 @@ describe('SubagentExecutor / SuperSessionExecutor executor contract', () => {
       output: 'visited page',
       host_facts: {
         verified_by: 'host',
+        latestScreenshot: { path: 'shot.png', locator: facts.latestScreenshot.locator },
         sessionId: 'bs-99',
         visitedOrigins: ['https://example.com'],
         finalUrl: 'https://example.com/done',
       },
     });
 
+    expect(facts.latestScreenshot.path).not.toBe('shot.png');
     getBrowserHostFacts.mockClear();
     const workerResult = await executor.execute(
       { id: 'c_worker', name: 'subagent_call', arguments: { task: 'normal work', profile: 'worker' } },

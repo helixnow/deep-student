@@ -1,9 +1,12 @@
 /** Bounded filesystem snapshots and change summaries for shell execution. */
 import * as fs from 'node:fs';
 import path from 'node:path';
+import { createHasherSync } from '../../../../../platform/crypto/sync.ts';
+import { ItemRetainer } from '../../../../../platform/util/output-retention.ts';
 import type { RuntimeRoot } from '../../../api.ts';
 import type { JsonValue } from '../shared.ts';
-import { isWithin, sha256Hex } from '../../runtime-paths.ts';
+import { canonicalPath, isWithin, sessionRoot, sha256Hex } from '../../runtime-paths.ts';
+import { sessionRootDirectory } from '../../runtime-path-values.ts';
 import type { ExternalFileSnapshot } from '../../workspace-change-set.ts';
 
 const MAX_FILE_SNAPSHOT_ENTRIES = 1_000;
@@ -125,27 +128,28 @@ export function fileChangeSummaryJson(root: RuntimeRoot, before: FileSnapshot | 
   let created = 0;
   let modified = 0;
   let deleted = 0;
-  const changes: JsonValue[] = [];
+  const changes = new ItemRetainer<JsonValue>(MAX_FILE_CHANGE_ENTRIES, 'head');
   if (before !== null && after !== null) {
     for (const file of sorted(after.files.keys())) {
       const entry = after.files.get(file)!;
       const previous = before.files.get(file);
       if (previous === undefined) {
         created += 1;
-        if (changes.length < MAX_FILE_CHANGE_ENTRIES) changes.push({ op: 'created', root_id: root.id, relative_path: file, bytes: entry.bytes });
+        changes.append({ op: 'created', root_id: root.id, relative_path: file, bytes: entry.bytes });
       } else if (!snapshotEntriesEqual(previous, entry)) {
         modified += 1;
-        if (changes.length < MAX_FILE_CHANGE_ENTRIES) changes.push({ op: 'modified', root_id: root.id, relative_path: file, bytes: entry.bytes });
+        changes.append({ op: 'modified', root_id: root.id, relative_path: file, bytes: entry.bytes });
       }
     }
     for (const file of sorted(before.files.keys())) {
       if (after.files.has(file)) continue;
       deleted += 1;
-      if (changes.length < MAX_FILE_CHANGE_ENTRIES) changes.push({ op: 'deleted', root_id: root.id, relative_path: file, bytes: before.files.get(file)!.bytes });
+      changes.append({ op: 'deleted', root_id: root.id, relative_path: file, bytes: before.files.get(file)!.bytes });
     }
   }
-  return { created, modified, deleted, changes,
-    changes_truncated: created + modified + deleted > MAX_FILE_CHANGE_ENTRIES,
+  const { items, omitted } = changes.finish();
+  return { created, modified, deleted, changes: items,
+    changes_truncated: omitted > 0,
     tracked_files_before: before === null ? 0 : before.files.size,
     tracked_files_after: after === null ? 0 : after.files.size,
     snapshot_truncated: (before?.truncated ?? false) || (after?.truncated ?? false),
@@ -194,4 +198,125 @@ export function pathHolders(target: string, maxLinks = PATH_HOLDERS_MAX_LINKS): 
   const absolute = path.resolve(target);
   walk(path.parse(absolute).root, absolute);
   return holders;
+}
+
+const OUTPUT_DIRECTORY = 'tool-output';
+export const OUTPUT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const OUTPUT_NAME = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:\.[1-9][0-9]*\.txt|\.sha256)$/;
+
+function privateOutputDirectory(directory: string): boolean {
+  const stat = fs.lstatSync(directory);
+  return stat.isDirectory() && canonicalPath(directory) === directory
+    && (path.sep === '\\' || (stat.mode & 0o077) === 0);
+}
+
+function sameOutputFile(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+  return a.isFile() && a.nlink === 1n && a.dev === b.dev && a.ino === b.ino
+    && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+/** Validate the session's own files just before publishing a locator. This does
+ * not lock them against a subsequent edit by the workspace owner. */
+export async function currentOutputSnapshot(dataDir: string, sessionId: string,
+  stored: { path: string; bytes: number; parts: number }, signal?: AbortSignal, expected?: string): Promise<boolean> {
+  const directory = path.join(sessionRoot(dataDir, sessionId, 'temp', false).path, OUTPUT_DIRECTORY);
+  const first = stored.path.slice(OUTPUT_DIRECTORY.length + 1);
+  if (!OUTPUT_NAME.test(first) || !first.endsWith('.1.txt') || !privateOutputDirectory(directory)) return false;
+  const prefix = path.join(directory, first.slice(0, -'.1.txt'.length));
+  const hash = createHasherSync('SHA-256');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const seen = new Map<string, fs.BigIntStats>();
+  let remaining = stored.bytes;
+  // Copied receipts are checked against the authorized JSON. The original's
+  // private checksum is neither copied nor looked up in the source session.
+  for (let part = expected === undefined ? 0 : 1; part <= stored.parts; part++) {
+    signal?.throwIfAborted();
+    const target = part === 0 ? prefix + '.sha256' : prefix + '.' + part + '.txt';
+    const before = fs.lstatSync(target, { bigint: true });
+    if (!before.isFile() || before.nlink !== 1n || Number(before.mtimeMs) < Date.now() - OUTPUT_MAX_AGE_MS
+      || (path.sep !== '\\' && (before.mode & 0o077n) !== 0n)) return false;
+    const size = Number(before.size);
+    if (part === 0 ? size !== 64 : size <= 0 || size > remaining) return false;
+    const flags = fs.constants.O_RDONLY | (process.platform === 'win32' ? 0 : fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const file = await fs.promises.open(target, flags);
+    try {
+      if (!sameOutputFile(before, await file.stat({ bigint: true })) || !privateOutputDirectory(directory)) return false;
+      for (let offset = 0; offset < size;) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+        if (bytesRead === 0) return false;
+        if (part === 0) expected = (expected ?? '') + buffer.toString('latin1', 0, bytesRead);
+        else hash.update(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      if (part > 0) remaining -= size;
+      seen.set(target, before);
+    } finally { await file.close(); }
+  }
+  signal?.throwIfAborted();
+  if (remaining !== 0 || expected !== hash.digestHex() || !privateOutputDirectory(directory)) return false;
+  for (const [target, before] of seen) {
+    if (!sameOutputFile(before, fs.lstatSync(target, { bigint: true }))) return false;
+  }
+  return true;
+}
+
+/** Session paths come from the same resolver as the workspace reader, never from the tool input. */
+export async function openOutputSnapshot(dataDir: string, sessionId: string, id: string, part: number | 'sha256') {
+  const name = id + (part === 'sha256' ? '.sha256' : '.' + part + '.txt');
+  if (!sessionId.trim() || !dataDir || !OUTPUT_NAME.test(name)) throw new Error('Invalid output snapshot');
+  const root = sessionRoot(dataDir, sessionId, 'temp', true).path;
+  const directory = path.join(root, OUTPUT_DIRECTORY);
+  try { fs.mkdirSync(directory, { mode: 0o700 }); }
+  catch (error) { if ((error as { code?: string }).code !== 'EEXIST') throw error; }
+  if (!privateOutputDirectory(directory)) throw new Error('Unsafe output directory');
+  const target = path.join(directory, name);
+  const handle = await fs.promises.open(target, 'wx', 0o600);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    const isCurrent = () => {
+      const now = fs.lstatSync(target, { bigint: true });
+      return now.isFile() && now.nlink === 1n && now.ino === opened.ino && now.dev === opened.dev
+        && privateOutputDirectory(directory);
+    };
+    if (!isCurrent()) throw new Error('Output path changed');
+    return {
+      handle, path: `${OUTPUT_DIRECTORY}/${name}`, isCurrent,
+      async readText() {
+        if (!isCurrent()) throw new Error('Output snapshot changed');
+        const reader = await fs.promises.open(target, 'r');
+        try {
+          const stat = await reader.stat({ bigint: true });
+          if (stat.ino !== opened.ino || stat.dev !== opened.dev || !isCurrent()) throw new Error('Output snapshot changed');
+          return await reader.readFile('utf8');
+        } finally { await reader.close(); }
+      },
+      remove() {
+        try { if (isCurrent()) fs.unlinkSync(target); } catch { return; /* Startup cleanup retries stale files. */ }
+      },
+    };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+/** Remove only old, owned files. Never traverse links, recurse or clear the rest of a session. */
+export async function collectExpiredOutputSnapshots(dataDir: string): Promise<void> {
+  const cutoff = Date.now() - OUTPUT_MAX_AGE_MS;
+  const container = path.join(canonicalPath(dataDir), sessionRootDirectory('', 'temp'));
+  if (!fs.existsSync(container) || canonicalPath(container) !== container) return;
+  for await (const session of await fs.promises.opendir(container)) {
+    if (!session.isDirectory() || !/^v2-[a-z0-9_-]+-[a-f0-9]{32}$/.test(session.name)) continue;
+    const directory = path.join(container, session.name, OUTPUT_DIRECTORY);
+    try {
+      if (!privateOutputDirectory(directory)) continue;
+      for await (const entry of await fs.promises.opendir(directory)) {
+        if (!entry.isFile() || !OUTPUT_NAME.test(entry.name)) continue;
+        const target = path.join(directory, entry.name);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (stat?.isFile() && stat.mtimeMs < cutoff && privateOutputDirectory(directory)) fs.unlinkSync(target);
+      }
+    } catch { continue; /* Missing, inaccessible or concurrently removed session. */ }
+  }
 }

@@ -1,6 +1,6 @@
 /** Rust tools/executor_registry.rs:24-515. Ordered dispatch, scoped cancellation and watchdogs. */
 import { DEFAULT_TOOL_RESULT_CHAR_BUDGET } from '../../../kernel/api.ts';
-import { toAgentJson, withToolResultBudget } from '../../../kernel/agent-api.ts';
+import { prepareToolResultBudget, toAgentJson, type AgentJson } from '../../../kernel/agent-api.ts';
 import { is_external_mcp_tool_name, with_localized_message } from '../../../platform/errors/api.ts';
 import { lookupToolDescriptor } from './tool-descriptors.ts';
 import { MCP_SERVER_UPDATE, MCP_SERVER_SET_ENABLED, MCP_SERVER_REMOVE, MCP_SERVER_PROPOSE } from '../../../kernel/agent-tool-descriptors.ts';
@@ -12,6 +12,8 @@ import type { ChatLogger } from './logger.ts';
 export interface ToolApprovalPolicyPort {
   ignoresBroadApprovalBypassForArgs(toolName: string, args: unknown): boolean;
   neverRememberApprovalForArgs(toolName: string, args: unknown): boolean;
+  /** Absent on hosts without a model-readable session store. */
+  canSpillToolOutput?(toolName: string, output: unknown): boolean;
 }
 export interface ToolRiskSnapshot {
   toolName: string; baseSensitivity: ToolSensitivity; dynamic: boolean; protected: boolean; neverRemember: boolean;
@@ -112,6 +114,7 @@ export class ToolExecutorRegistry {
     const scoped = context.scopedWithCancellationToken(signal);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onCancelled: (() => void) | undefined;
+    let timeoutError: string | undefined;
     try {
       const futures = [executor.execute(call, scoped)];
       if (seconds === 0) this.log.debug(`[ToolExecutorRegistry] Tool '${call.name}' timeout disabled`);
@@ -120,10 +123,12 @@ export class ToolExecutorRegistry {
         futures.push(new Promise<ToolResultInfo>((_resolve, reject) => {
           timer = setTimeout(() => {
             this.log.error(`[ToolExecutorRegistry] ${managesCancellation ? 'Self-cancelling tool' : 'Tool'} execution timeout after ${seconds}s: ${call.name} (id=${call.id})`);
-            controller.abort();
-            reject(new Error(managesCancellation
+            const message = managesCancellation
               ? `RESULT_UNKNOWN: Tool '${call.name}' execution timed out after ${seconds}s; terminal result unknown`
-              : registryTimeoutError(call.name, seconds)));
+              : registryTimeoutError(call.name, seconds);
+            if (!signal.aborted) timeoutError = message;
+            controller.abort();
+            reject(new Error(message));
           }, seconds * 1000);
         }));
       }
@@ -140,8 +145,25 @@ export class ToolExecutorRegistry {
       // RUST-FIX(RF-W02-agent-json-bigint): bigint output threw in budgeting and history; Value has no such state.
       const result = output === raced.output ? raced : { ...raced, output };
       const budget = executor.resultCharBudget === undefined ? DEFAULT_TOOL_RESULT_CHAR_BUDGET : executor.resultCharBudget(call.name);
-      // RUST-FIX(RF-W02-loaded-skill-ids-truncation): withToolResultBudget carries the pre-budget output for the loop.
-      return budget === null ? result : withToolResultBudget(result, budget);
+      const pending = budget === null ? null : prepareToolResultBudget(result, budget);
+      if (!pending) return result;
+      let spill: AgentJson | undefined;
+      if (!signal.aborted && this.approval.canSpillToolOutput?.(call.name, output)
+        && (call.name === result.toolName || this.approval.canSpillToolOutput(result.toolName, output))) {
+        const roots = context.services.get('runtimeRoots');
+        try { spill = await roots?.spillToolOutput?.(context.session_id, pending.serialized, signal); }
+        catch {
+          if (!signal.aborted) this.log.warn('Temporary tool output was unavailable. Using the bounded preview.');
+        }
+        // The executor already returned. Wait for storage cleanup and keep its original
+        // receipt, but never publish a locator that arrived after cancellation.
+        if (signal.aborted) {
+          return { ...pending.finish(), success: false, error: timeoutError ?? registryCancelledError(call.name) };
+        }
+      }
+      const budgeted = pending.finish(spill);
+      if (spill && !budgeted.success && budgeted.error) budgeted.error += `\nOutput: ${JSON.stringify(spill)}`;
+      return budgeted;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (onCancelled !== undefined) parent?.removeEventListener('abort', onCancelled);

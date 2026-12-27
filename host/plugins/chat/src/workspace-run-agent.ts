@@ -353,6 +353,10 @@ export function formatBrowserHostFactsReceipt(facts: BrowserHostFacts): Record<s
     verified_by: 'host',
     note: 'Host-verified deterministic browser session facts (not LLM-generated)',
     ...facts,
+    latestScreenshot: facts.latestScreenshot && {
+      ...facts.latestScreenshot,
+      path: facts.latestScreenshot.path?.endsWith('…') ? null : facts.latestScreenshot.path?.split(/[\\/]/u).pop() || null,
+    },
   };
 }
 

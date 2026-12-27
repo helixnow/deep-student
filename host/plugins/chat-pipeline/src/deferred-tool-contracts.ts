@@ -1,5 +1,6 @@
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import { cloneAgentJson, isRawJsonAtom, type AgentToolCall } from '../../../kernel/agent-api.ts';
+import { cloneAgentJson, DEFAULT_TOOL_RESULT_CHAR_BUDGET, isRawJsonAtom, serializedCharLen,
+  type AgentJson, type AgentToolCall } from '../../../kernel/agent-api.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 import type { DispatchToolCall } from './tool-round.ts';
 import {
@@ -10,6 +11,7 @@ import {
 export const DEFERRED_TOOLS_TAG = '<skill_tools>';
 export const DEFERRED_TOOLS_END_TAG = '</skill_tools>';
 export const WIRE_TOOL_REPLAY_PREFIX = '__ds_wire_tool_v1__:';
+export const TOOL_OUTPUT_REPLAY_PREFIX = '__ds_tool_output_v1__:';
 export const TOOL_ROUND_REPLAY_PREFIX = '__ds_tool_round_v1__:';
 
 export interface WireToolReplayEnvelope {
@@ -56,18 +58,40 @@ export function decodeWireToolReplay(raw: string | null | undefined): WireToolRe
 export interface DecodedToolBlockReplay {
   wire: WireToolReplayEnvelope | null;
   toolRoundId: string | null;
+  budgetedOutput?: unknown;
 }
 
 export function encodeToolBlockReplay(
   wire: WireToolReplayEnvelope | null | undefined,
-  toolRoundId?: string | null,
+  toolRoundId?: string | null, budgetedOutput?: unknown,
 ): string | null {
   const roundId = typeof toolRoundId === 'string' && toolRoundId.trim() !== '' ? toolRoundId.trim() : null;
-  if (wire != null) return encodeWireToolReplay(roundId ? { ...wire, toolRoundId: roundId } : wire);
-  return roundId === null ? null : TOOL_ROUND_REPLAY_PREFIX + roundId;
+  const replay = wire != null ? encodeWireToolReplay(roundId ? { ...wire, toolRoundId: roundId } : wire)
+    : roundId === null ? null : TOOL_ROUND_REPLAY_PREFIX + roundId;
+  return budgetedOutput === undefined ? replay
+    : TOOL_OUTPUT_REPLAY_PREFIX + JSON.stringify({ replay, budgetedOutput });
 }
 
 export function decodeToolBlockReplay(raw: string | null | undefined): DecodedToolBlockReplay {
+  if (raw?.startsWith(TOOL_OUTPUT_REPLAY_PREFIX)) {
+    let call: DecodedToolBlockReplay = { wire: null, toolRoundId: null };
+    // Losing a result must not change a verified call's arguments or round.
+    const unreadable = () => ({ ...call, budgetedOutput: { requiresReread: true } });
+    try {
+      const value = record(parseWireJson(raw.slice(TOOL_OUTPUT_REPLAY_PREFIX.length), true));
+      if (!value || (value.replay !== null && typeof value.replay !== 'string')) return unreadable();
+      call = decodeToolCall(value.replay);
+      if (value.replay !== null && !call.wire && !call.toolRoundId) return unreadable();
+      if (!Object.hasOwn(value, 'budgetedOutput')) return unreadable();
+      if (raw.length > DEFAULT_TOOL_RESULT_CHAR_BUDGET
+        && serializedCharLen(value.budgetedOutput as AgentJson) > DEFAULT_TOOL_RESULT_CHAR_BUDGET) return unreadable();
+      return { ...call, budgetedOutput: value.budgetedOutput };
+    } catch { return unreadable(); }
+  }
+  return decodeToolCall(raw);
+}
+
+function decodeToolCall(raw: string | null | undefined): DecodedToolBlockReplay {
   if (raw?.startsWith(TOOL_ROUND_REPLAY_PREFIX)) {
     return { wire: null, toolRoundId: raw.slice(TOOL_ROUND_REPLAY_PREFIX.length).trim() || null };
   }
