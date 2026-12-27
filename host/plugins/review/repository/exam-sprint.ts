@@ -8,7 +8,7 @@
  * - Hydrates active FSRS card states and `anki_cards` content for Smart Triage and Sprint playback.
  */
 import type { IdAliasRepository } from '../../vfs-repos/api.ts';
-import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import type { Row, SqlExecutor, SyncTransaction } from '../../../platform/storage/api.ts';
 import { readConfigObjectExact } from '../src/config-json.ts';
 import { appError, errorText } from '../src/errors.ts';
 import { DEFAULT_DECK_ID } from '../src/fsrs-types.ts';
@@ -23,6 +23,7 @@ import {
   writeConfigJson,
 } from './fsrs.ts';
 import { parseJsonArray, parseJsonObject } from './fsrs-json.ts';
+import { isSprintTime } from './study-time.ts';
 import type { SprintSessionSettlement } from '../src/examHorizonScheduler.ts';
 
 export const DEFAULT_SPACE_CONFIG_KEY = '__default__';
@@ -145,24 +146,65 @@ export function readSprintMindmapSignal(db: SqlExecutor, operationId: string, it
     AND id = ?2 || ':concept:' || concept_key AND deleted_at IS NULL LIMIT 1`, [itemId, operationId]) ?? null;
 }
 
-export function readSprintSettlement(db: SqlExecutor, sessionId: string): SprintSessionSettlement | null {
-  const config = parseJsonRecord(readConfigJsonText(db, DEFAULT_DECK_ID));
-  const receipts = config?.sprint_session_receipts;
-  if (!isPlainRecord(receipts)) return null;
-  const receipt = receipts[sessionId];
-  return isPlainRecord(receipt) ? receipt as unknown as SprintSessionSettlement : null;
+function isSettlement(value: unknown, sessionId: string): value is SprintSessionSettlement {
+  if (!isPlainRecord(value) || value.planSessionId !== sessionId) return false;
+  const { byKind, readinessDeltaPctPoints: delta } = value;
+  const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  return isPlainRecord(value.readinessBefore) && isPlainRecord(value.readinessAfter) &&
+    (delta === null || Number.isFinite(delta)) && Array.isArray(value.conceptDeltas) && isPlainRecord(byKind) &&
+    [value.totalCompleted, value.passedCount, value.againCount, value.masteryEventsWritten,
+      byKind.fsrsCards, byKind.mistakes, byKind.variantsSolved, byKind.mindmapNodes].every(count) &&
+    [value.unconfirmedCount, value.firstRatingPassedCount, value.aiHelpOpenedCount, value.firstRatingWithoutAiCount]
+      .every(n => n === undefined || count(n)) && isSprintTime(value);
 }
 
-export function writeSprintSettlement(db: SqlExecutor, settlement: SprintSessionSettlement, nowRfc: string): void {
+function findSprintReceipt(db: SqlExecutor, sessionId: string) {
+  // A pre-migration settlement may have no local marker. For a deleted deck,
+  // query only whether it holds this key, without returning its contents.
+  const row = db.get<{ active: string | null; hidden: number }>(`SELECT
+    CASE WHEN deleted_at IS NULL THEN config_json END AS active,
+    CASE WHEN deleted_at IS NOT NULL AND json_valid(config_json) THEN EXISTS (
+      SELECT 1 FROM json_each(config_json, '$.sprint_session_receipts') WHERE key = ?2
+    ) ELSE 0 END AS hidden
+    FROM anki_decks WHERE id = ?1`, [DEFAULT_DECK_ID, sessionId]);
+  if (row?.hidden) return { hidden: true, receipt: null };
+  const receipts = parseJsonRecord(row?.active ?? null)?.sprint_session_receipts;
+  if (receipts === undefined || (isPlainRecord(receipts) && !Object.hasOwn(receipts, sessionId))) return null;
+  return { hidden: false, receipt: isPlainRecord(receipts) ? receipts[sessionId] : null };
+}
+
+/** Historical summaries can be inspected even when they lack the fields needed for replay. */
+export function readSprintSettlement(db: SqlExecutor, sessionId: string) {
+  const receipt = findSprintReceipt(db, sessionId)?.receipt;
+  return isPlainRecord(receipt) && receipt.planSessionId === sessionId ? receipt : null;
+}
+
+/** Only an absent key permits a new settlement. */
+export function replaySprintSettlement(db: SqlExecutor, sessionId: string): SprintSessionSettlement | null {
+  const stored = findSprintReceipt(db, sessionId);
+  if (stored === null) return null;
+  if (stored.hidden) throw appError('Conflict', 'Sprint settlement receipt was not persisted to an active deck');
+  if (!isSettlement(stored.receipt, sessionId)) throw appError('Conflict', 'Invalid sprint settlement receipt');
+  return stored.receipt;
+}
+
+export function writeSprintSettlement(db: SyncTransaction, settlement: SprintSessionSettlement, nowRfc: string): void {
   ensureDefaultDeck(db, nowRfc);
-  const config = readConfigObjectExact(readConfigJsonText(db, DEFAULT_DECK_ID));
-  const parsed = parseJsonRecord(readConfigJsonText(db, DEFAULT_DECK_ID));
+  const raw = readConfigJsonText(db, DEFAULT_DECK_ID);
+  const config = readConfigObjectExact(raw);
+  const parsed = parseJsonRecord(raw);
   const existing = parsed?.sprint_session_receipts;
   config.sprint_session_receipts = {
     ...(isPlainRecord(existing) ? existing : {}),
     [settlement.planSessionId]: settlement,
   };
   writeConfigJson(db, DEFAULT_DECK_ID, config, nowRfc);
+  // A soft-deleted deck still owns its ID and the guarded update can affect
+  // zero rows. Verify the exact receipt before committing or notifying listeners.
+  const stored = readSprintSettlement(db, settlement.planSessionId);
+  if (!isSettlement(stored, settlement.planSessionId) || JSON.stringify(stored) !== JSON.stringify(settlement)) {
+    throw appError('Database', 'Sprint settlement receipt was not persisted');
+  }
 }
 
 function decodePersistedEntry(raw: unknown): PersistedExamHorizonEntry | null {

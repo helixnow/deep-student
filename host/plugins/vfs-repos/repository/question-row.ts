@@ -1,4 +1,5 @@
 import { logWarn } from './logger.ts';
+import { win32 } from '../../../platform/util/path.ts';
 import type { Row } from '../../../platform/storage/api.ts';
 import { JsonSyntaxError, parseJsonDocument, type JsonNode } from '../../../platform/util/index.ts';
 import { VfsRepositoryError, type JsonValue, type Question, type QuestionImage, type QuestionOption, type SourceRef } from '../api.ts';
@@ -21,13 +22,29 @@ export function parseJson(raw: string | null): JsonValue {
 export function parseImages(raw: string | null): QuestionImage[] {
   return decodeImages(parseJson(raw));
 }
-/** serde `Vec<QuestionImage>` 解码；不符合时为 `[]`（调用方的 `unwrap_or_default`）。 */
+export function questionImageMime(value: unknown): string {
+  const mime = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return /^image\/[\w.+-]+$/.test(mime) ? mime : '';
+}
+// A broken sibling must not hide usable figures. Leave absent display
+// fields for the connection-bound lookup. Sync uses its own strict decoder.
 export function decodeImages(value: unknown): QuestionImage[] {
-  if (!Array.isArray(value) || !value.every(v => record(v) && ['id', 'name', 'mime', 'hash'].every(k => typeof v[k] === 'string') && (v.role == null || typeof v.role === 'string'))) return [];
-  return value.map(v => {
-    const row = v as Record<string, JsonValue>;
-    return { id: row.id as string, name: row.name as string, mime: row.mime as string, hash: row.hash as string, ...(row.role == null ? {} : { role: row.role as string }) };
-  });
+  if (!Array.isArray(value)) return [];
+  const result: QuestionImage[] = [];
+  for (const row of value) {
+    if (!record(row) || typeof row.id !== 'string' || !/^[\w-]+$/.test(row.id)
+        || [row.name, row.mime, row.hash, row.role].some(v => v != null && typeof v !== 'string')) continue;
+    const name = typeof row.name === 'string' && !/^data:/i.test(row.name) ? win32.basename(row.name.trim()) : '';
+    const mime = questionImageMime(row.mime);
+    const hash = typeof row.hash === 'string' ? row.hash.trim() : '';
+    // Role spelling is part of existing submission snapshots.
+    const role = typeof row.role === 'string' ? row.role : undefined;
+    if ((hash && !/^[\w-]+$/.test(hash)) || (role && /[\\/:]/.test(role))) continue;
+    // A malformed digest must not turn into an unverified current-file read.
+    if (hash.length === 64 && !/^[0-9a-f]{64}$/i.test(hash)) continue;
+    result.push({ id: row.id, name, mime, hash, ...(role == null ? {} : { role }) });
+  }
+  return result;
 }
 export function parseSourceRefs(value: unknown): SourceRef[] {
   if (!Array.isArray(value) || !value.every(v => record(v) && typeof v.source_id === 'string'

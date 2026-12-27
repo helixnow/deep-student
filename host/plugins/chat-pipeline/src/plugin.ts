@@ -350,6 +350,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
         };
     return new PipelineHistoryLoader(wiredStore, {
       evidence: evidenceAuthority(this.ctx),
+      runtimeRoots: () => this.ctx.get('runtimeRoots'),
       getConnection: () => this.ctx.chatSession.database.getConnSafe(),
       getVfsConnection: () => this.ctx.get('vfs')?.database.getConnSafe() ?? null,
       resolveSnapshots: this.resolveSnapshots,

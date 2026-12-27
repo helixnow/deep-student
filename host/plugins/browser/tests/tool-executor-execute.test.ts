@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
-import type { ExecutionContext } from '../../../kernel/agent-api.ts';
+import { preBudgetOutput, type ExecutionContext } from '../../../kernel/agent-api.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
@@ -834,6 +834,17 @@ describe('BrowserToolExecutor extended 18-tool surface', () => {
       expect(fs.existsSync(String(recordedPath))).toBe(true);
       expect(fs.readFileSync(String(recordedPath)).toString()).toBe('fake-png-bytes');
       expect(String(recordedPath).endsWith(String(shotOut.artifact_path))).toBe(true);
+      expect(preBudgetOutput(shot)).toBe(shotOut);
+      expect(Reflect.get(shotOut, Symbol.for('dstu.browser.screenshotArtifactPath'))).toBe(recordedPath);
+      expect(JSON.stringify(shot)).not.toContain(JSON.stringify(recordedPath));
+      const blocked = new BrowserToolExecutor({
+        service: () => service, settings: settings as unknown as SettingsStore, featureFlagEnabled,
+        artifactRoot: () => String(recordedPath),
+      });
+      const failed = await blocked.execute(call('builtin-browser_screenshot'), ctx);
+      expect(failed.success).toBe(false);
+      expect(failed.error).toContain('BROWSER_SCREENSHOT_SAVE_FAILED');
+      expect(failed.error).not.toContain(String(recordedPath));
       expect(String(shotOut.locator)).toMatch(/^runtime:\/\/artifacts\/browser-screenshots\/.+\.png$/);
       expect((shotOut.object_handle as Record<string, unknown>).kind).toBe('file');
 

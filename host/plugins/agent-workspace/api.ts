@@ -68,6 +68,12 @@ export interface RuntimeRootLookupContext {
 }
 /** DstuUploadRoots port: lookup never creates artifact/temp directories. */
 export interface RuntimeRootsService {
+  /** Available only where the session's workspace reader can retrieve temporary files. */
+  spillToolOutput?(sessionId: string, text: string, signal: AbortSignal): Promise<import('./src/tools/shell-execute/spill-store.ts').SpillLocator>;
+  /** Only a branch can supply a copy of a visible receipt. Original files are never renewed. */
+  restoreToolOutput?(sessionId: string, locator: unknown,
+    copy?: { text: string; blockId: string; recordedAt: number }, signal?: AbortSignal):
+    Promise<import('./src/tools/shell-execute/spill-store.ts').SpillLocator | null>;
   rootById(rootId: string, context: RuntimeRootLookupContext): RuntimeRoot;
   revalidate(root: RuntimeRoot): string;
   /** `Path::is_dir` for AGENTS.md root candidates (group project root, workspace root); false on any metadata error. */

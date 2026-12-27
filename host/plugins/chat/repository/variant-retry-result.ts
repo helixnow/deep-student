@@ -184,7 +184,7 @@ export function toolRound(reserved: Reservation, variantId: string, textCount: n
     if (current.sharedIds.includes(block.id)
       || current.variants.some(v => v.id !== variantId && v.blockIds.includes(block.id))) changed();
     const previous = tools.get(block.id);
-    const receipt = toolReceipt(block, textCount);
+    const receipt = toolReceipt(db, block, textCount);
     let next = entry.identity;
     if (previous) {
       if (!written.has(block.id) || previous.input !== receipt.input) changed();

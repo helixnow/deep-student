@@ -51,6 +51,7 @@ export class PipelineContext {
   turnVolatileContext: string | null = null;
   options: BackendSendOptions;
   toolResults: ToolResultInfo[] = [];
+  readonly budgetedToolBlockIds = new Set<string>();
   finalContent = '';
   finalReasoning: string | null = null;
   aborted = false;
@@ -150,6 +151,11 @@ export class PipelineContext {
   }
 
   addToolResults(results: readonly ToolResultInfo[]): void {
+    // Cloning deliberately drops the host-only original. Capture the block
+    // identity first, since provider call IDs may repeat across rounds.
+    for (const result of results) {
+      if (result.blockId && preBudgetOutput(result) !== result.output) this.budgetedToolBlockIds.add(result.blockId);
+    }
     const owned = cloneAgentJson(results);
     for (const result of owned) {
       if (result.blockId !== undefined && result.blockId !== null) {

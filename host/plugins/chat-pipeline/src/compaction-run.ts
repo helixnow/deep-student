@@ -2,6 +2,7 @@
  * L03 owns ordering (summary → one transaction → memory flush), lineage, cooldown and locks.
  * Chat rows are written only through the L04 owner methods with the caller's transaction.
  */
+import { hasScreenshotSource, screenshotProjection, screenshotTextDigest } from './screenshot-output.ts';
 import { filteredSummary, hasProtectedTool, RECHECK_TOOL } from './tool-evidence.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, historyDeletionSnapshot, withHistorySnapshot,
@@ -22,7 +23,7 @@ import {
   IDENTIFIER_AUDIT_MAX, IDENTIFIER_AUDIT_RECENT_MESSAGES, actualModelFromRawResponse, buildCompactionPrompt,
   buildStaticFallbackSummary, compactionProfileForMode, escapeUntrustedPromptData, extractOpaqueIdentifiers,
   missingIdentifiers, renderMessagesForPrompt, splitTextToTokenBudget, summaryIsStructurallyValid,
-  truncateTextToTokenBudget,
+  truncateTextToTokenBudget, unverifiedHistory,
 } from './compaction-prompts.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
 import { buildMemoryFlushSegmentId, splitMemoryFlushSegment } from './memory-flush.ts';
@@ -333,11 +334,16 @@ export class CompactionRunner {
         && owner.getSessionMessageIdsWithConn(tx, sessionId).includes(rangeEnd.id)
         && historyDeletionSnapshot(tx, sessionId, rangeEnd.id)(rangeEnd.id, !tailStart) === excludedHistoryDigest;
       log.debug(`[compaction] tail_start=${tailBoundaryId} idx=${tail.tailStartIdx} tail_tokens~${tail.tailTokens} budget=${tailBudget}`);
-      if (previous !== null) {
+      if (previous !== null && previousSummary) {
         const prior = blocksByMsg.get(previous.summaryMessageId)?.find(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY);
-        if (previousSummary && !filteredSummary(prior?.toolOutput)) {
-          const covered = messages.slice(0, visibleStart).map(message => blocksByMsg.get(message.id));
-          if (!covered.length || covered.some(blocks => !blocks || hasProtectedTool([blocks]))) {
+        const filtered = filteredSummary(prior?.toolOutput);
+        const projection = screenshotProjection(prior?.toolOutput, previousSummary);
+        if (projection === 'changed') previousSummary = RECHECK_TOOL;
+        else if (!filtered || projection === 'legacy') {
+          const prefix = messages.slice(0, visibleStart);
+          const covered = prefix.map(message => blocksByMsg.get(message.id) ?? []);
+          if (!prefix.length || (!filtered && hasProtectedTool(covered))
+            || unverifiedHistory(previous, prefix, blocksByMsg, projection === 'legacy' ? previousSummary : null)) {
             previousSummary = RECHECK_TOOL;
           }
         }
@@ -389,6 +395,8 @@ export class CompactionRunner {
         flushSegments = splitMemoryFlushSegment(flushText).map((segment, ordinal) => [ordinal,
           buildMemoryFlushSegmentId(sessionId, previous?.id ?? null, messages[middleStart]!.id, rangeEnd.id, ordinal), segment]);
       }
+      const stampFlush = flushScope?.policy !== undefined || (flushSegments.length > 0
+        && messages.slice(middleStart, middleEnd).some(message => hasScreenshotSource([blocksByMsg.get(message.id) ?? []])));
       const previousSummaryTokens = previousSummary === null ? 0 : estimateTokensWithModel(previousSummary, modelForTokens);
       const tokensBefore = Math.min(messages.slice(previousVisible ?? 0)
         .reduce((sum, message) => sum + estimate(message), previousSummaryTokens), U32_MAX);
@@ -485,6 +493,7 @@ export class CompactionRunner {
             summaryMessage: { id: summaryMessageId, sessionId, role: 'assistant', blockIds: [summaryBlockId], timestamp: now },
             summaryBlock: { id: summaryBlockId, messageId: summaryMessageId, type: BLOCK_TYPE_COMPACTION_SUMMARY,
               status: 'success', content: summaryText, toolOutput: { sessionId, compactionId, toolEvidenceFiltered: true,
+                screenshotTextDigest: screenshotTextDigest(summaryText),
                 ...(excludedHistoryDigest === null ? {} : { excludedHistoryDigest }),
                 previousCompactionId: previous?.id ?? null, reason, createdAt: now,
                 rangeStartMessageId: messages[middleStart]!.id, rangeEndMessageId: rangeEnd.id,
@@ -500,8 +509,8 @@ export class CompactionRunner {
               sessionId,
               segmentOrdinal: ordinal,
               segmentText,
-              extractionJson: flushScope?.policy === undefined ? null
-                : JSON.stringify({ phase: 'queued', policy: flushScope.policy, toolEvidenceFiltered: true }),
+              extractionJson: !stampFlush ? null : JSON.stringify({ phase: 'queued', policy: flushScope?.policy,
+                toolEvidenceFiltered: flushScope?.policy !== undefined, screenshotTextDigest: screenshotTextDigest(segmentText) }),
               factsCompleted: 0,
               activitiesCompleted: 0,
               ...(flushScope === null ? {} : {

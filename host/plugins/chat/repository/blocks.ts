@@ -7,13 +7,14 @@ export type StoredBlock = MessageBlock & { blockIndex: number };
 export type BlockInput = MessageBlock & { blockIndex?: number };
 import { defineQuery, type DatabaseHandle, type SqlExecutor, type SqlParam, type SqlValue,
   type TransactionScope } from '../../../platform/storage/api.ts';
-import { JsonReader, JsonSyntaxError } from '../../../platform/util/index.ts';
+import { charCount, JsonReader, JsonSyntaxError } from '../../../platform/util/index.ts';
 import { ChatV2Error } from '../src/error.ts';
 import { errorText, type ChatLogger } from '../src/logger.ts';
 import { databaseOperation } from './errors.ts';
 import { isMissingReplayColumn } from './block-replay.ts';
 import { liveRowSql, readableSessionSql } from './sessions.ts';
 import { now } from '../../../platform/time/index.ts';
+import { DEFAULT_TOOL_RESULT_CHAR_BUDGET } from '../../../kernel/agent-api.ts';
 import { databaseNow } from '../src/types.ts';
 
 export const BLOCK_COLUMNS = 'id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at';
@@ -79,14 +80,28 @@ export function rowToBlock(row: BlockRow): StoredBlock {
   return block;
 }
 
-const UPSERT_BLOCK = `INSERT INTO chat_v2_blocks (id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at)
-  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-  ON CONFLICT(id) DO UPDATE SET
+const upsertBlock = (pending: boolean) => `INSERT INTO chat_v2_blocks (id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at${pending ? ', llm_content' : ''})
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14${pending ? ", ''" : ''})
+  ON CONFLICT(id) DO UPDATE SET${pending ? ' llm_content = excluded.llm_content,' : ''}
     message_id = excluded.message_id, block_type = excluded.block_type, status = excluded.status,
     block_index = excluded.block_index, content = excluded.content, tool_name = excluded.tool_name,
     tool_input_json = excluded.tool_input_json, tool_output_json = excluded.tool_output_json,
     citations_json = excluded.citations_json, error = excluded.error, started_at = excluded.started_at,
     ended_at = excluded.ended_at, first_chunk_at = excluded.first_chunk_at`;
+
+const UPSERT_BLOCK = upsertBlock(false);
+const UPSERT_PENDING_TOOL = upsertBlock(true);
+
+// The executor can checkpoint before budgeting or before a final write rolls
+// back. Mark large receipts in that very INSERT, without changing legacy rows.
+function pendingReplay(db: SqlExecutor, params: SqlParam[]): boolean {
+  const output = params[8];
+  // Match the executor's Unicode count. Only the ambiguous range needs a scan.
+  const limit = DEFAULT_TOOL_RESULT_CHAR_BUDGET;
+  return typeof output === 'string' && output.length > limit
+    && (output.length > 2 * limit || charCount(output) > limit)
+    && !!db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_blocks') WHERE name = 'llm_content'");
+}
 
 function jsonParam(block: BlockInput, key: 'toolInput' | 'toolOutput' | 'citations'): SqlParam {
   // Rust Option<Value>: `Some(Null)` persists "null", only `None` maps to SQL NULL.
@@ -115,8 +130,10 @@ export function checkpointBlocks(db: SqlExecutor, messageId: string, ids: readon
     b.error, b.started_at, b.ended_at, b.first_chunk_at, b.variant_id, b.llm_content, b.tool_call_id, b.round_text])]));
 }
 
-export function toolReceipt(block: BlockInput, position: number) {
-  return { position, blockIndex: block.blockIndex ?? 0, snapshot: JSON.stringify([...blockParams(block), null, null, null, null]),
+export function toolReceipt(db: SqlExecutor, block: BlockInput, position: number) {
+  const params = blockParams(block);
+  const pending = pendingReplay(db, params);
+  return { position, pending, blockIndex: block.blockIndex ?? 0, snapshot: JSON.stringify([...params, null, pending ? '' : null, null, null]),
     input: JSON.stringify([block.toolName, block.toolInput]),
     result: JSON.stringify([block.status, block.toolOutput, block.error]) };
 }
@@ -143,7 +160,8 @@ export function saveToolBlockRaw(db: DatabaseHandle, sessionId: string, block: B
       [block.messageId, sessionId]) || tx.pluck(`SELECT 1 FROM chat_v2_blocks b WHERE b.id = ? AND NOT (${liveRowSql(tx, 'b')})`,
       [block.id])) throw new ChatV2Error('MessageNotFound', block.messageId);
     }
-    if (!tx.run(UPSERT_BLOCK + ' WHERE chat_v2_blocks.message_id = excluded.message_id', params).changes) {
+    const statement = pendingReplay(tx, params) ? UPSERT_PENDING_TOOL : UPSERT_BLOCK;
+    if (!tx.run(statement + ' WHERE chat_v2_blocks.message_id = excluded.message_id', params).changes) {
       throw new ChatV2Error('Validation', 'Could not save the tool result for this reply.');
     }
     if (check) {

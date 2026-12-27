@@ -134,7 +134,8 @@ export function persistReplaySidecar(conn: SqlExecutor, execution: PipelineConte
     if (toolCallId == null || toolCallId === '') continue;
     const wire = execution.wireToolReplayByToolCallId.get(toolCallId) ?? null;
     const toolRoundId = execution.toolRoundIdByToolCallId.get(toolCallId) ?? null;
-    writer.updateBlockReplayWithConn(conn, blockId, { llmContent: encodeToolBlockReplay(wire, toolRoundId), toolCallId,
+    const view = execution.budgetedToolBlockIds.has(blockId) ? result.output : undefined;
+    writer.updateBlockReplayWithConn(conn, blockId, { llmContent: encodeToolBlockReplay(wire, toolRoundId, view), toolCallId,
       roundText: execution.roundTextByToolCallId.get(toolCallId) ?? null });
   }
 }

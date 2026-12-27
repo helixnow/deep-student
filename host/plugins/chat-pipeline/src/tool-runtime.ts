@@ -25,8 +25,11 @@ import {
 import type { TodoList } from '../../agent-orchestration/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { AuthorityState } from '../api.ts';
-import type { HighConfidentialityTaintStore, PendingPlan } from './approval-gate.ts';
-import { globalPlanGateManager } from './authority-mode.ts';
+import { isLocalPrivateReadTool, type HighConfidentialityTaintStore, type PendingPlan } from './approval-gate.ts';
+import { canonicalToolName, globalPlanGateManager } from './authority-mode.ts';
+import { needsToolEvidence } from './tool-evidence.ts';
+import { hasScreenshotSource } from './screenshot-output.ts';
+import { isRetrievalSourceTool } from './citations.ts';
 import { bindToolExecutorRegistry } from './tool-executor-binding.ts';
 import { ToolPackExecutor, type ToolPackLogger, type ToolPackRegistry } from './tool-pack-executor.ts';
 import { BUILTIN_INVOKE_TOOL_NAME, INVOKE_TOOL_NAME } from './canonical-tools.ts';
@@ -186,6 +189,15 @@ const NO_EXTERNAL_MCP: ToolRegistry = {
   },
 };
 
+// A raw spill must never turn a filtered receipt into a durable grant, or recursively spill a page read.
+export function canSpillToolOutput(name: string, output: unknown): boolean {
+  // A sanitized preview cannot authorize a second read of the original screenshot directory.
+  if (hasScreenshotSource([[{ type: 'mcp_tool', toolName: name, toolOutput: output }]])) return false;
+  const tool = canonicalToolName(name);
+  if (tool === 'local_shell_execute' || tool === 'shell_execute') return true;
+  return tool !== 'object_read' && !isLocalPrivateReadTool(name) && !needsToolEvidence(name) && !isRetrievalSourceTool(tool);
+}
+
 export function bindChatToolRuntime(ctx: Context, authority: ToolRuntimeAuthorityOwner,
   todo: ToolRuntimeTodoOwner, confidentialityTaint?: HighConfidentialityTaintStore): ChatToolRuntime {
   const tools = ctx.get('agentTools'), mcp = ctx.get('mcp');
@@ -195,7 +207,7 @@ export function bindChatToolRuntime(ctx: Context, authority: ToolRuntimeAuthorit
     { registry: () => registryRef, log: ctx.logger });
   if (missing.length > 0) ctx.logger.debug(`[agent_wiring] executor roster entries without an executable registration (tools withheld): ${JSON.stringify(missing)}`);
   const registry = ctx.chatSession.createExecutorRegistry(executors, {
-    ignoresBroadApprovalBypassForArgs, neverRememberApprovalForArgs,
+    ignoresBroadApprovalBypassForArgs, neverRememberApprovalForArgs, canSpillToolOutput,
   });
   registryRef = registry;
   const schemas = schemaToolRegistry(executors);

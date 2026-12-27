@@ -27,6 +27,8 @@ import { ApprovalManager } from './src/approval-manager.ts';
 import { WorkspaceCoordinator } from './src/workspace/coordinator.ts';
 import { CompletionOutbox } from './src/workspace/completion-outbox.ts';
 import { createTransformSandboxBackend } from './src/tools/transform-sandbox.ts';
+import { collectExpiredOutputSnapshots } from './src/tools/shell-execute/snapshots.ts';
+import { createOutputRestorer, SpillStore } from './src/tools/shell-execute/spill-store.ts';
 import { WorkspaceFsContribution } from './src/tools/workspace-fs-contribution.ts';
 import {
   codeNavigationContribution, fileManagerContribution, lspNavigationContribution, runtimeRootRequestContribution,
@@ -159,7 +161,10 @@ export default definePlugin({
       dataDir: ctx.app.dataDir,
       logger: ctx.logger,
     });
+    void collectExpiredOutputSnapshots(ctx.app.dataDir).catch(() => ctx.logger.warn('Could not clean up expired tool outputs'));
     ctx.provide('runtimeRoots', {
+      restoreToolOutput: createOutputRestorer(ctx.app.dataDir),
+      spillToolOutput: (sessionId, text, signal) => new SpillStore(ctx.app.dataDir, sessionId).save(text, signal),
       rootById: (rootId, context) => {
         if (!context || typeof context.session_id !== 'string' || rustTrim(context.session_id) === '') {
           throw new Error('VALIDATION_ERROR: Runtime root lookup requires a session_id');

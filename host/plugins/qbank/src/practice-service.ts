@@ -112,12 +112,24 @@ function loadAttemptOrThrow(db: SqlExecutor, id: string): PracticeAttempt {
 
 function selectQuestions(host: PracticeServiceHost, tx: SqlExecutor, scopeId: string, ids: string[]): Question[] {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 10000) validation('Practice requires 1–10000 questions');
-  return Array.from(new Set(ids), id => {
-    const question = host.questions.getQuestion(tx, id);
-    if (question === null) notFound(`Question not found: ${id}`);
+  const ordered = [...new Set(ids)];
+  const byId = new Map(host.questions.getQuestionsByIds(tx, ordered).map(question => [question.id, question]));
+  return ordered.map(id => {
+    const question = byId.get(id);
+    if (!question) notFound(`Question not found: ${id}`);
     if (scopeId !== '__mistake_redo__' && question.exam_id !== scopeId) validation('Question scope mismatch');
     return question;
   });
+}
+
+// The same bytes can have a repaired attachment ID or MIME type. Reuse a
+// blank draft only if it can load the same images as a fresh selection.
+function sameImageLinks(question: Question, original: Question): boolean {
+  const same = (images: Question['images'], saved: Question['images']) =>
+    images.length === saved.length && images.every((image, i) =>
+      image.id === saved[i]!.id && image.name === saved[i]!.name && image.mime === saved[i]!.mime);
+  return same(question.images, original.images) &&
+    question.materials.every((material, i) => same(material.images, original.materials[i]!.images));
 }
 
 /** A drill needs live sources for new answers. Keep the frozen question and
@@ -258,7 +270,7 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
           (request.start_question_id == null || draft.current_index === currentIndex) &&
           draft.questions.every((original, index) => {
             const question = selected[index]!;
-            return practiceSource(question, original) !== null &&
+            return practiceSource(question, original) !== null && sameImageLinks(question, original) &&
               question.explanation === original.explanation && question.question_label === original.question_label &&
               question.difficulty === original.difficulty && dbJsonEquals(question.tags, original.tags);
           }));

@@ -11,11 +11,13 @@ export interface HistoryCompactionRecord {
   tailStartMessageId: string;
   rangeEndMessageId: string | null;
 }
+/** Optional authorized JSON available only on a copied, visible tool receipt. */
+export type HistoryReplay = BlockReplayData & { copiedToolOutput?: string };
 export interface PipelineHistoryStore {
   getSessionMessageIdsWithConn(conn: SqlExecutor, sessionId: string): string[];
   getMessagesByIdsWithConn(conn: SqlExecutor, sessionId: string, messageIds: string[]): ChatMessage[];
   getHistoryBlocksWithReplayWithConn(conn: SqlExecutor, messageIds: readonly string[]):
-    [Map<string, PersistenceBlock[]>, Map<string, BlockReplayData>];
+    [Map<string, PersistenceBlock[]>, Map<string, HistoryReplay>];
   getMessageBlocksWithConn(conn: SqlExecutor, messageId: string): PersistenceBlock[];
   getActiveCompactionWithConn(conn: SqlExecutor, sessionId: string): HistoryCompactionRecord | null;
   /** Requested IDs-only compaction-artifact lookup, compaction.rs:1504–1514. */

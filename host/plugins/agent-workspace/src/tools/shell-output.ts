@@ -6,6 +6,7 @@
  */
 import type { JsonValue } from './shared.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
+import { detachRetainedText, TextRetainer } from '../../../../platform/util/output-retention.ts';
 
 export const WINDOWS_SHELL_KIND_MARKER = '__DEEP_STUDENT_SHELL_KIND__=';
 
@@ -27,9 +28,15 @@ function nested(value: Record<string, unknown>, ...keys: string[]): unknown {
 
 /** UTF-8 安全的尾部截取（按字符数）。 */
 export function tailChars(text: string, maxChars: number): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
-  return chars.slice(chars.length - maxChars).join('');
+  let start = text.length;
+  for (let n = 0; n < maxChars && start > 0; n++) {
+    const last = text.charCodeAt(--start);
+    if (last >= 0xdc00 && last <= 0xdfff && start > 0) {
+      const prior = text.charCodeAt(start - 1);
+      if (prior >= 0xd800 && prior <= 0xdbff) start--;
+    }
+  }
+  return detachRetainedText(text.slice(start));
 }
 
 /** `decode_shell_output`：非 Windows 为 UTF-8 lossy。 */
@@ -38,10 +45,10 @@ export function decodeShellOutput(bytes: Buffer): string {
 }
 
 export function truncateOutput(bytes: Buffer, maxBytes: number): [string, boolean, number] {
-  const totalBytes = bytes.length;
-  const truncated = totalBytes > maxBytes;
-  const visible = truncated ? bytes.subarray(0, maxBytes) : bytes;
-  return [decodeShellOutput(visible), truncated, totalBytes];
+  const retained = new TextRetainer(maxBytes, 'head');
+  retained.append(bytes);
+  const { head, omittedBytes, totalBytes } = retained.finish();
+  return [head, omittedBytes > 0, totalBytes];
 }
 
 function hasWord(command: string, word: string): boolean {
@@ -169,7 +176,7 @@ export function normalizePlatformShellStderr(stderr: string): [string, string | 
     remaining = lines
       .filter(line => !line.replace(/\p{White_Space}+$/u, '').startsWith(WINDOWS_SHELL_KIND_MARKER))
       .join('');
-    return [remaining, shellKind];
+    return [detachRetainedText(remaining), detachRetainedText(shellKind)];
   }
   return [stderr, null];
 }

@@ -4,7 +4,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ChatV2Error, type ChatV2Emitter, type SharedContext, type TokenUsage, type ToolResultInfo,
+  ChatV2Error, variantRetryResult, type ChatV2Emitter, type SharedContext, type TokenUsage, type ToolResultInfo,
   type Variant, type VariantMeta,
 } from '../../chat/api.ts';
 import {
@@ -14,6 +14,11 @@ import {
 import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared.ts';
 import { ChatV2StreamingAdapter, type StreamEventSink } from '../src/llm-adapter.ts';
 import { VariantStreamContext, VariantStreamingAdapter } from '../src/variant-adapter.ts';
+import { serializedCharLen, withToolResultBudget } from '../../../kernel/agent-api.ts';
+import { createPipelineHost } from './chat-host.ts';
+import { createCompactionSession, seedMessage } from './compaction-fixture.ts';
+import { resolveExecutionOwnerStore } from '../src/execution-runtime.ts';
+import { updateVariantAfterRetry } from '../src/variant-run-persist.ts';
 import { runVariant } from '../src/variant-run-single.ts';
 import type { VariantDependencies, VariantExecution } from '../src/variant-run-ports.ts';
 import type { PersistenceBlock } from '../src/persistence-port.ts';
@@ -274,6 +279,120 @@ function createVariantHarness(options: {
 }
 
 describe('unified streaming core & turn-kernel parity', () => {
+  it('bounds completed receipts through Stop, selection and a failed final transaction', async () => {
+    const host = await createPipelineHost();
+    try {
+      const { chatSession: owner, chatPipeline } = host.ctx;
+      const db = owner.database.getConnSafe(), sessionId = createCompactionSession(owner, 'sess_1');
+      const store = resolveExecutionOwnerStore(owner);
+      const phases = ['fill', 'saved', 'view', 'message', 'edge', 'above', 'unbounded', 'unbounded-view',
+        'partial', 'partial-message', 'empty'];
+      for (const [index, phase] of phases.entries()) {
+        const unbounded = phase.startsWith('unbounded');
+        const name = unbounded ? 'builtin-git_status' : 'builtin-cite_format';
+        const { exec } = createVariantExecution('var_' + phase, 'msg_' + phase);
+        const messageId = exec.messageId(), variant = exec.variantId(), peer = 'peer_' + phase;
+        seedMessage(owner, sessionId, 'msg_question_' + phase, 'user', 2 * index + 1, { content: 'inspect' });
+        owner.createMessage({ id: messageId, sessionId, role: 'assistant', timestamp: 2 * index + 2,
+          activeVariantId: peer, blockIds: [peer], variants: [
+            { id: peer, modelId: 'other', createdAt: 1, status: 'success', blockIds: [peer] }, exec.toVariant(),
+          ] });
+        owner.createBlockWithConn(db, { id: peer, messageId, type: 'content', status: 'success', content: 'untouched', blockIndex: 0 });
+        const reserved = variantRetryResult.capture(db, sessionId, messageId, [variant]);
+        const count = phase === 'edge' ? 30_000 : phase === 'above' ? 30_001 : null;
+        const full = { body: count === null ? 'x'.repeat(50_000) + phase
+          : '📗'.repeat(count - serializedCharLen({ body: '' })) };
+        if (count !== null) expect(serializedCharLen(full)).toBe(count);
+        const partial = phase.startsWith('partial');
+        const ids = ['running_' + phase, 'queued_' + phase];
+        if (partial) ids.splice(1, 0, 'missing_' + phase);
+        const receipt = (i: number) => ({ blockId: 'blk_' + ids[i], toolCallId: ids[i]!, toolName: name, input: {} });
+        const result = { ...receipt(0), success: true, output: full };
+        const done = unbounded ? result : withToolResultBudget(result, 30_000);
+        const skipped = partial ? { ...receipt(2), success: true, output: { complete: true } }
+          : { ...receipt(1), success: false, error: 'cancelled', output: { code: 'ABORTED_BEFORE_DISPATCH' } };
+        const middle = { ...receipt(1), success: true, output: { body: 'missing'.repeat(5_000) } };
+        const { deps, requests } = createVariantHarness({
+          onStream: async (_index, _request, hooks) => {
+            for (const id of ids) {
+              hooks.onToolCallStart?.(id, name);
+              hooks.onToolCall?.({ role: 'assistant', content: '', tool_call: { id, tool_name: name, args_json: {} } });
+            }
+            hooks.onComplete?.('', null);
+            return answer('');
+          },
+          executeToolCalls: async () => [],
+        });
+        deps.connection = () => db;
+        deps.owner = store;
+        // Let normal fallback saves finish before stopping the next model round.
+        if (phase === 'fill') deps.buildRetrievalPageImageInjection = async () => {
+          exec.cancelController().abort();
+          return null;
+        };
+        deps.toolRounds!.executeToolCalls = async (_calls, _emitter, scope) => {
+          if (phase !== 'fill' && phase !== 'empty') {
+            const context = owner.createExecutionContext({ sessionId, messageId, blockId: done.blockId, services: host.ctx,
+              emitter: exec.emitter(), blockTypeForTool: () => 'mcp_tool',
+              toolRegistry: { async detectToolConflicts() { return []; }, stripMcpNamespace: value => value,
+                async callTool() { throw new Error('unexpected call'); } } });
+            context.chat_v2_db = owner.database;
+            context.check_tool_block = scope.checkToolBlock;
+            context.saveToolBlock(skipped);
+            context.saveToolBlock(done);
+            const checkpoint = db.get<{ llm_content: string | null }>(
+              'SELECT llm_content FROM chat_v2_blocks WHERE id = ?', [done.blockId]);
+            expect(checkpoint?.llm_content).toBe(phase === 'edge' ? null : '');
+          }
+          if (phase !== 'fill') exec.cancelController().abort();
+          return partial ? [withToolResultBudget(middle, 30_000), skipped, done] : [skipped, done];
+        };
+        await runVariant(deps, exec, 'cfg-test', null,
+          { mcpToolSchemas: [{ name, description: 'read', inputSchema: { type: 'object', properties: {} } }] },
+          'Question', sessionId, {} as SharedContext, [], { generation: 0, order: [], schemaDigest: null }, null, false, reserved);
+        expect(requests).toHaveLength(1);
+        expect(exec.status()).toBe('cancelled');
+        if (partial) {
+          expect([...exec.budgetedToolViews!.keys()]).toEqual([done.blockId]);
+          expect(owner.getMessage(messageId)?.variants?.[1]?.blockIds).toEqual([skipped.blockId, done.blockId]);
+        }
+        const rollback = phase.endsWith('view') || phase.endsWith('message');
+        if (rollback) {
+          const target = phase.endsWith('view') ? 'llm_content ON chat_v2_blocks' : 'block_ids_json ON chat_v2_messages';
+          db.exec(`CREATE TEMP TRIGGER reject_commit BEFORE UPDATE OF ${target} BEGIN SELECT RAISE(ABORT, 'cannot finalize'); END`);
+          try { expect(() => updateVariantAfterRetry(deps, messageId, exec, reserved)).toThrow('cannot finalize'); }
+          finally { db.exec('DROP TRIGGER reject_commit'); }
+          db.transaction(tx => variantRetryResult.settle(tx, reserved, null), { behavior: 'immediate' });
+        } else updateVariantAfterRetry(deps, messageId, exec, reserved);
+        if (phase === 'empty') {
+          expect(exec.budgetedToolViews?.size ?? 0).toBe(0);
+          expect(owner.getMessage(messageId)?.variants?.[1]?.blockIds).toEqual([]);
+          expect(owner.getMessage(messageId)?.activeVariantId).toBe(peer);
+          expect(owner.getBlock(done.blockId)).toBeNull();
+          expect(owner.getBlock(skipped.blockId)).toBeNull();
+          continue;
+        }
+        if (partial) {
+          expect(owner.getBlock(middle.blockId)).toBeNull();
+          expect(owner.getMessage(messageId)?.variants?.[1]?.blockIds).toEqual([done.blockId, skipped.blockId]);
+        }
+        expect(owner.getBlock(done.blockId)?.toolOutput).toEqual(full);
+        expect(owner.getBlock(peer)?.content).toBe('untouched');
+        expect(owner.getMessage(messageId)?.activeVariantId).toBe(peer);
+        await host.invoke('chat_v2_switch_variant', { sessionId, messageId, variantId: variant });
+        const loader = chatPipeline.createHistoryLoader(store);
+        const next = chatPipeline.createPipelineContext({ sessionId, content: 'next' });
+        await loader.loadChatHistory(next);
+        for (const history of [next.chatHistory, await loader.loadVariantChatHistory(sessionId, null, false)]) {
+          const tools = history.filter(item => item.tool_result).slice(-2);
+          expect(tools.map(item => (item.metadata as { sourceBlockId: string }).sourceBlockId)).toEqual([done.blockId, skipped.blockId]);
+          expect(tools[0]!.tool_result?.data_json).toEqual(rollback ? { requiresReread: true } : done.output);
+          expect(tools[1]!.tool_result?.data_json).toEqual(skipped.output);
+        }
+      }
+    } finally { await host.dispose(); }
+  }, 90_000);
+
   it('suppresses streamed <think> content across chunk boundaries when enableThinking is false in both adapters', () => {
     const singleChunks: Array<[string, string]> = [];
     const sink: StreamEventSink = {

@@ -1,6 +1,7 @@
 /** Rust tools/executor.rs:172-739; Host runtime dependencies are passed explicitly. */
 import type { Context } from '@deepseek-ai/cordis';
 import type { WindowRef } from '../../../kernel/api.ts';
+import { preBudgetOutput } from '../../../kernel/agent-api.ts';
 import { now } from '../../../platform/time/index.ts';
 import type { ApiConfig, LLMManager } from '../../llm/api.ts';
 import type { ToolRegistry } from '../../mcp/api.ts';
@@ -162,7 +163,7 @@ export class ChatExecutionContext implements ExecutionContext {
     const started = millis - (result.durationMs ?? 0);
     const block = { id: result.blockId, messageId: this.message_id, type: this.blockTypeForTool(result.toolName),
       status: phase ?? (result.success ? 'success' : 'error'), toolName: result.toolName,
-      toolInput: result.input, toolOutput: result.output, error: result.error,
+      toolInput: result.input, toolOutput: preBudgetOutput(result), error: result.error,
       startedAt: started, ...(phase ? {} : { endedAt: millis }), firstChunkAt: started, blockIndex: 0 };
     saveToolBlockRaw(this.chat_v2_db.getConnSafe(), this.session_id, block, this.check_tool_block);
     this.log.debug(`[ExecutionContext] Tool block saved: block_id=${result.blockId}, tool=${this.block_id}`);

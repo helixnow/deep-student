@@ -480,7 +480,10 @@ describe('worker runtime commands (production entry)', () => {
       mode: 'interactive',
       visitedOrigins: ['https://example.edu'],
       blockedNavigations: [],
-      latestScreenshot: null,
+      latestScreenshot: {
+        path: ['capture-root', 'latest.png'].join('\\'), locator: 'runtime://artifacts/latest.png',
+        width: 320, height: 240, capturedAt: '2026-11-27T00:00:00.000Z',
+      },
       downloadsCount: 1,
       userTakeoverCount: 0,
       actionCount: 4,
@@ -513,8 +516,10 @@ describe('worker runtime commands (production entry)', () => {
     expect(inbox).toHaveLength(1);
     const envelope = JSON.parse(inbox[0]!.content) as Record<string, unknown>;
     expect(browserHostFactsByChatSessionCalls).toEqual(['worker_browser']);
+    expect(browserHostFacts.latestScreenshot).toMatchObject({ path: expect.stringContaining('capture-root') });
     expect(envelope.host_facts).toMatchObject({
       verified_by: 'host',
+      latestScreenshot: { path: 'latest.png', locator: 'runtime://artifacts/latest.png' },
       sessionId: 'bs-worker-1',
       visitedOrigins: ['https://example.edu'],
       finalUrl: 'https://example.edu/syllabus',

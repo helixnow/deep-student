@@ -6,7 +6,7 @@ async function* chunks(size: number, count: number, fill = (index: number) => in
 }
 
 describe('local_shell_execute bounded output drain', () => {
-  it('keeps the first max bytes, cuts a chunk at the bound and counts the whole stream', async () => {
+  it('keeps the head and tail across chunk boundaries and counts the whole stream', async () => {
     const capture = boundedPipeOutput();
     const source = (async function* () {
       yield Buffer.from('abc');
@@ -15,7 +15,7 @@ describe('local_shell_execute bounded output drain', () => {
       yield Buffer.from('klm');
     })();
     expect(await finishDrainTask(drainBounded(source, capture, 8), 'stdout')).toBeNull();
-    expect(capture.visible.toString('utf8')).toBe('abcdefgh');
+    expect(capture.visible.toString('utf8')).toBe('abcdjklm');
     expect(capture.total_bytes).toBe(13);
   });
 
@@ -34,7 +34,7 @@ describe('local_shell_execute bounded output drain', () => {
     const elapsed = performance.now() - started;
     expect(capture.total_bytes).toBe(1_600 * 64 * 1024);
     expect(capture.visible.length).toBe(maxBytes);
-    expect(capture.visible[maxBytes - 1]).toBe(1_535 % 251);
+    expect(capture.visible[maxBytes - 1]).toBe(1_599 % 251);
     expect(elapsed).toBeLessThan(2_000);
   });
 });

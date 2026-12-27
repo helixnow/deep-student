@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor, SyncTransaction } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { LlmRawPrompt } from '../../llm/api.ts';
 import type { AnswerWriteOptions, QbankService } from '../../qbank/api.ts';
@@ -7,6 +7,7 @@ import type { Question, StudySpaceProfile, VfsReposService } from '../../vfs-rep
 import type { MasteryService } from '../api.ts';
 import * as examSprintRepo from '../repository/exam-sprint.ts';
 import { loadSchedulerConfig } from '../repository/fsrs.ts';
+import { hasRecordedSprintTime, recordSprintTime, settleWithLegacyTime } from '../repository/study-time.ts';
 import { utcNow } from './clock.ts';
 import { appError, errorText } from './errors.ts';
 import {
@@ -65,7 +66,6 @@ import { FsrsReviewService } from './review.ts';
 import { ReviewPlanService, defaultReviewPlanConfig, questionStatusAfterReview } from './review-plan.ts';
 import type { ReviewPlan } from './review-plan-types.ts';
 import { isPlainRecord, nonNegativeInteger, nullableFiniteNumber, nullableTrimmed } from './sprint-input.ts';
-import { studyTimeAdd } from './study-time.ts';
 
 export interface RemoteCallMeta {
   signal?: AbortSignal;
@@ -1947,7 +1947,8 @@ export class DailySprintService {
     _call?: RemoteCallMeta,
   ): SprintSessionSettlement {
     const log = this.logger();
-    const replay = examSprintRepo.readSprintSettlement(this.mistakesDb(), request.planSessionId);
+    const decks = this.mistakesDb();
+    const replay = examSprintRepo.replaySprintSettlement(decks, request.planSessionId);
     if (replay !== null) return replay;
     const config = this.resolveEffectiveConfig(request);
 
@@ -1961,7 +1962,8 @@ export class DailySprintService {
     const fsrsSvc = this.fsrsService();
     const reviewPlanSvc = this.reviewPlanService();
     const mastery = this.tryMastery();
-    const vfsDb = this.tryVfsDb();
+    // An unreadable verdict must remain retryable, not become an empty receipt.
+    const vfsDb = this.ctx.storage.database('vfs');
     const repos = this.tryVfsRepos();
 
     let passedCount = 0;
@@ -2217,29 +2219,23 @@ export class DailySprintService {
       }
     }
 
-    const totalElapsedSeconds = Number.isFinite(request.totalElapsedSeconds)
-      ? Math.max(0, Math.round(request.totalElapsedSeconds))
+    const elapsed = Number.isFinite(request.totalElapsedSeconds)
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(request.totalElapsedSeconds)))
       : 0;
-    let studyTimeRecordedSeconds = 0;
-    // The presence clock already accounts for eligible seconds, even across
-    // midnight. Only legacy callers without a tracker need the elapsed fallback.
-    if (request.studyTimeSource !== 'presence' && confirmedItems.length > 0 && totalElapsedSeconds >= 5) {
-      let remaining = totalElapsedSeconds;
-      while (remaining > 0) {
-        const chunk = Math.min(3600, remaining);
-        try {
-          studyTimeAdd(this.ctx, chunk, null);
-          studyTimeRecordedSeconds += chunk;
-        } catch (error) {
-          log.warn(`[exam-sprint] studyTimeAdd failed: ${errorText(error)}`);
-          break;
-        }
-        remaining -= chunk;
-      }
-    }
+    const settledAtMs = utcNow().ms;
+    const date = localDateKey(new Date(settledAtMs));
+    const tracked = request.studyTimeSource === 'presence';
+    // Serialize the first time marker with a competing empty settlement. The
+    // marker survives a later failure to publish the final deck receipt.
+    const recorded = confirmedItems.length === 0 ? null : decks.transaction(tx => {
+      const prior = examSprintRepo.replaySprintSettlement(tx, request.planSessionId);
+      if (prior !== null) return { prior, time: null };
+      return { prior: null, time: recordSprintTime(vfsDb, request.planSessionId, elapsed, tracked, date, settledAtMs) };
+    }, { behavior: 'immediate' });
+    if (recorded?.prior) return recorded.prior;
+    const time = recorded?.time;
 
     const mergedMindmapSignals = indexMindmapSignals(request.clientMindmapSignalsAfter, (signal) => signal);
-    const settledAtMs = utcNow().ms;
     for (const item of confirmedItems) {
       if (item.kind !== 'mindmap_cloze') continue;
       const mmId = nullableTrimmed(item.mindmapId);
@@ -2316,13 +2312,27 @@ export class DailySprintService {
       firstRatingPassedCount,
       ...(aiHelpItems ? { aiHelpOpenedCount, firstRatingWithoutAiCount } : {}),
       againCount,
-      totalElapsedSeconds,
-      studyTimeRecordedSeconds,
+      totalElapsedSeconds: time?.totalElapsedSeconds ?? elapsed,
+      studyTimeRecordedSeconds: time?.studyTimeRecordedSeconds ?? 0,
       masteryEventsWritten,
       byKind,
       conceptDeltas,
     };
-    this.mistakesDb().transaction((tx) => examSprintRepo.writeSprintSettlement(tx, settlement, utcNow().rfc), { behavior: 'immediate' });
+    // A competing retry may have finished while we were recording the items.
+    const save = (tx: SyncTransaction, credit?: () => number) => {
+      const prior = examSprintRepo.replaySprintSettlement(tx, request.planSessionId);
+      if (prior !== null) return prior;
+      if (!confirmedItems.length && hasRecordedSprintTime(vfsDb, request.planSessionId)) {
+        throw appError('Conflict', 'Cannot replace a recorded sprint with an unconfirmed result');
+      }
+      if (credit) settlement.studyTimeRecordedSeconds = credit();
+      examSprintRepo.writeSprintSettlement(tx, settlement, utcNow().rfc);
+      return null;
+    };
+    const winner = confirmedItems.length > 0 && !time && !tracked && elapsed >= 5
+      ? settleWithLegacyTime(decks, vfsDb, date, elapsed, settledAtMs, save)
+      : decks.transaction(save, { behavior: 'immediate' });
+    if (winner !== null) return winner;
     // Notify open review queues and question banks only after the session commits.
     // A recovered session may contain only receipts, with no new writes here.
     const payload = buildFsrsChangedPayloadAfterWrite(

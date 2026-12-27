@@ -10,6 +10,7 @@ import {
   MEMORY_FLUSH_LEDGER_TABLE, MEMORY_FLUSH_SEGMENT_MAX_CHARS, readMemoryFlushPolicyWithConn,
   type PendingMemoryFlush,
 } from '../repository/memory-flush.ts';
+import { screenshotTextDigest } from '../src/screenshot-output.ts';
 import { composeMemoryFlushRecovery, MissingCapabilityLog } from '../src/execution-runtime.ts';
 import { buildMemoryFlushSegmentId, splitMemoryFlushSegment } from '../src/memory-flush.ts';
 
@@ -371,7 +372,11 @@ it('does not send a legacy fragment that began in the middle of a protected tool
       database: { getConnSafe: () => db },
       getCompactionByIdWithConn: () => ({ rangeStartMessageId: 'm1', rangeEndMessageId: 'm3', tailStartMessageId: 'm3' }),
       getSessionMessageIdsWithConn: () => ['m1', 'm2', 'm3'],
-      getHistoryBlocksWithReplayWithConn: () => [new Map([['m2', [{ type: 'mcp_tool', toolName: 'builtin-resource_read' }]]])],
+      getMessagesByIdsWithConn: () => [{ id: 'm1', blockIds: ['user'] }, { id: 'm2', blockIds: ['read'] }],
+      getHistoryBlocksWithReplayWithConn: () => [new Map([
+        ['m1', [{ id: 'user', type: 'content' }]],
+        ['m2', [{ id: 'read', type: 'mcp_tool', toolName: 'builtin-resource_read' }]],
+      ])],
     },
     get: (key: string) => key === 'memory' ? memory : key === 'vfs' ? {} : undefined,
   } as never, new MissingCapabilityLog(logger));
@@ -379,3 +384,72 @@ it('does not send a legacy fragment that began in the middle of a protected tool
   expect(calls).toBe(0);
   expect(db.get(`SELECT status,segment_text FROM ${MEMORY_FLUSH_LEDGER_TABLE}`)).toEqual({ status: 'skipped', segment_text: '' });
 });
+
+it.each(['screenshot', 'agent', 'missing', 'missing-block', 'variant-gap', 'changed', 'changed-plan',
+  'ordinary-path', 'ordinary-date', 'ordinary-course', 'ordinary'] as const)(
+  'checks old queued fragments and saved plans against their original sources (%s)', async source => {
+    const db = setupMemoryFlushLedger();
+    const pending = pendingMemoryFlush();
+    const safe = 'Keep the study notes on the diagram.';
+    const path = 'lesson notes/diagram.png';
+    const date = '2025/03/15';
+    const course = { date, diagram: 'lessons/division.png', preview: 'lessons\\division.png' };
+    const legacy = source === 'ordinary-course' ? '[tool-call course_schedule output]\n' + JSON.stringify(course)
+      : source === 'ordinary-date' ? date + ' a/b/c'
+      : source === 'changed' || source === 'ordinary-path' ? path : 'another fragment beginning mid-output';
+    const queue = { phase: 'queued', toolEvidenceFiltered: true };
+    const projected = { ...queue, screenshotTextDigest: screenshotTextDigest(safe) };
+    const plan = { toolEvidenceFiltered: true, facts: [], activities: [source === 'changed-plan' ? path : legacy] };
+    [queue, plan, projected, projected].forEach((metadata, i) => {
+      enqueueMemoryFlushWithConn(db, { ...pending, scopeStatus: 'resolved', memoryScope: 'global_only',
+        segmentOrdinal: i, segmentId: 'pending' + i, segmentText: i === 3 ? safe : legacy,
+        extractionJson: JSON.stringify(metadata) }, 100);
+    });
+    const extracted: string[] = [];
+    const applied: unknown[] = [];
+    const memory = {
+      isPrivacyMode: () => false, getAutoExtractFrequency: () => 'balanced', cleanupFlushReceipts: () => 0,
+      extractCompactionSegment: async (text: string) => { extracted.push(text); return { facts: [], activities: [] }; },
+      applyFlushExtraction: async (value: unknown) => { applied.push(value); return { report: {} }; },
+    };
+    const logger = { info() {}, debug() {}, warn() {}, error() {} };
+    const block = source === 'screenshot' ? { type: 'mcp_tool', toolName: 'builtin-browser_screenshot' }
+      : source === 'agent' ? { type: 'subagent_embed', toolName: 'subagent_call',
+        toolOutput: { host_facts: { latestScreenshot: { path: 'capture.png' } } } }
+      : source === 'ordinary-course' ? { type: 'mcp_tool', toolName: 'course_schedule', toolOutput: course }
+      : source === 'ordinary-date' ? { type: 'thinking', content: '2025年3月15日 a÷b÷c' }
+      : { type: 'content', content: source === 'ordinary-path' ? path : 'replacement text' };
+    const recovery = composeMemoryFlushRecovery({
+      logger,
+      chatSession: {
+        database: { getConnSafe: () => db },
+        getCompactionByIdWithConn: () => source === 'missing' ? null
+          : { rangeStartMessageId: 'm1', rangeEndMessageId: 'm2', tailStartMessageId: 'm2' },
+        getSessionMessageIdsWithConn: () => ['m1', 'm2'],
+        getMessagesByIdsWithConn: () => [{
+          id: 'm1', blockIds: source === 'missing-block' ? ['visible', 'unavailable'] : ['visible'],
+          variants: source === 'variant-gap' ? [{ blockIds: ['unavailable'] }] : [],
+        }],
+        getHistoryBlocksWithReplayWithConn: () => [new Map([['m1', [{ ...block, id: 'visible' }]]])],
+      },
+      get: (key: string) => key === 'memory' ? memory : key === 'vfs' ? {} : undefined,
+    } as never, new MissingCapabilityLog(logger));
+    await recovery.flushPendingSegments(pending.sessionId);
+    const ordinary = source.startsWith('ordinary');
+    if (source === 'missing') {
+      expect(extracted).toEqual([]);
+      expect(applied).toEqual([]);
+      return;
+    }
+    if (source === 'changed-plan') {
+      expect(extracted).toEqual([legacy, safe]);
+      expect(applied).toHaveLength(2);
+      expect(JSON.stringify(applied)).not.toContain(path);
+      return;
+    }
+    expect(extracted).toEqual(ordinary ? [legacy, safe] : [safe]);
+    expect(applied).toHaveLength(ordinary ? 3 : 1);
+    const results = db.all<{ status: string }>('SELECT status FROM ' + MEMORY_FLUSH_LEDGER_TABLE + ' ORDER BY segment_ordinal');
+    expect(results.map(row => row.status)).toEqual(ordinary
+      ? ['completed', 'completed', 'skipped', 'completed'] : ['skipped', 'skipped', 'skipped', 'completed']);
+  });

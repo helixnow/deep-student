@@ -28,6 +28,8 @@ import type { PipelineFinalStore, PipelinePostCommitEffects } from './persistenc
 import type { PipelineHistoryStore } from './history-port.ts';
 import { PipelinePersistence } from './incremental-persistence.ts';
 import { PipelineFinalPersistence } from './final-persistence.ts';
+import { isBrowserScreenshotTool, screenshotProjection, screenshotTextDigest } from './screenshot-output.ts';
+import { unverifiedHistory } from './compaction-prompts.ts';
 import { evidenceAuthority, filteredSummary, hasProtectedTool, needsToolEvidence } from './tool-evidence.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import type { MicrocompactAnchor } from './microcompact.ts';
@@ -528,7 +530,6 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
 
       let processed = 0;
       let storedWrites = 0;
-      const legacyUnsafe = new Map<string, boolean>();
       for (let i = 0; i < MEMORY_FLUSH_DRAIN_BATCH_SIZE; i += 1) {
         const workerId = `flush_worker_${globalThis.crypto.randomUUID()}`;
         const pending = claimNextPendingMemoryFlushWithConn(chatDbHandle, sessionId, workerId, Date.now());
@@ -602,22 +603,40 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
             ? JSON.parse(pending.extractionJson) as FlushExtraction & { phase?: string } : null;
           // A pre-upgrade segment can start mid-output. Inspect its covered
           // source messages before either rerunning inference or applying an old plan.
-          if (!filteredSummary(saved)) {
-            const chat = ctx.chatSession;
-            let unsafe = legacyUnsafe.get(pending.compactionId);
-            if (unsafe === undefined && typeof chat.getCompactionByIdWithConn === 'function') {
-              const record = chat.getCompactionByIdWithConn(chatDbHandle, pending.compactionId);
-              if (record) {
-                const ids = chat.getSessionMessageIdsWithConn(chatDbHandle, pending.sessionId);
-                const start = record.rangeStartMessageId ? ids.indexOf(record.rangeStartMessageId) : 0;
-                const end = record.rangeEndMessageId ? ids.indexOf(record.rangeEndMessageId) : ids.length;
-                const covered = ids.slice(start, end + (record.rangeEndMessageId === record.tailStartMessageId ? 0 : 1));
-                unsafe = start < 0 || end < 0 || hasProtectedTool(chat.getHistoryBlocksWithReplayWithConn(chatDbHandle, covered)[0].values());
-                legacyUnsafe.set(pending.compactionId, unsafe);
-              }
+          const projection = screenshotProjection(saved, pending.segmentText);
+          const filtered = filteredSummary(saved);
+          if (projection === 'changed') {
+            skipClaimed('changed memory source');
+            continue;
+          }
+          const chat = ctx.chatSession;
+          const record = chat.getCompactionByIdWithConn?.(chatDbHandle, pending.compactionId);
+          if (record === null || (record?.sessionId != null && record.sessionId !== pending.sessionId)) {
+            skipClaimed('missing memory source');
+            continue;
+          }
+          if (!filtered || projection === 'legacy') {
+            // Check every segment and saved plan. Another claim may have
+            // yielded to deletion, or had different fragments of a path.
+            let unsafe = false;
+            if (record) {
+              const ids = chat.getSessionMessageIdsWithConn(chatDbHandle, pending.sessionId);
+              const start = record.rangeStartMessageId ? ids.indexOf(record.rangeStartMessageId) : 0;
+              const end = record.rangeEndMessageId ? ids.indexOf(record.rangeEndMessageId) : ids.length;
+              const summaries = new Set(chat.getCompactionSummaryMessageIdsWithConn?.(chatDbHandle, pending.sessionId));
+              const covered = ids.slice(start, end + (record.rangeEndMessageId === record.tailStartMessageId ? 0 : 1))
+                .filter(id => !summaries.has(id));
+              const [blocks] = chat.getHistoryBlocksWithReplayWithConn(chatDbHandle, covered);
+              const messages = chat.getMessagesByIdsWithConn?.(chatDbHandle, pending.sessionId, covered);
+              const legacy = projection === 'legacy'
+                ? pending.segmentText + '\n' + JSON.stringify([saved?.facts, saved?.activities]) : null;
+              unsafe = start < 0 || end < start || !covered.length || !messages || messages.length < covered.length
+                || (!filtered && hasProtectedTool(blocks.values()))
+                || unverifiedHistory(record, messages, blocks, legacy);
             }
             if (unsafe || [...pending.segmentText.matchAll(/^\[tool-call ([^\s\]]+) (?:input|output|error)\]/gmu)]
-              .some(match => needsToolEvidence(match[1]!))) {
+              .some(match => (!filtered && needsToolEvidence(match[1]!))
+                || (projection === 'legacy' && isBrowserScreenshotTool(match[1]!)))) {
               skipClaimed('unverifiable legacy tool output');
               continue;
             }
@@ -654,7 +673,8 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
             // For pre-stamp rows retain a conservative zero watermark even
             // if a later provider attempt succeeds after the note changed.
             const queuedPolicy = saved?.policy ?? policy;
-            if (queuedPolicy !== undefined && !saved?.policy) save({ phase: 'queued', policy: queuedPolicy, toolEvidenceFiltered: true });
+            const evidence = { toolEvidenceFiltered: true, screenshotTextDigest: screenshotTextDigest(pending.segmentText) };
+            if (queuedPolicy !== undefined && !saved?.policy) save({ phase: 'queued', policy: queuedPolicy, ...evidence });
             extraction = await memory.extractCompactionSegment(pending.segmentText, null, flushScope, queuedPolicy);
             if (!authorized()) { skipClaimed('memory policy changed'); continue; }
             // Exclude permanently ineligible candidates before writing the
@@ -667,7 +687,7 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
                 fences: fences.filter(stamp => stamp !== null),
               };
             }
-            save({ ...extraction, policy, toolEvidenceFiltered: true });
+            save({ ...extraction, policy, ...evidence });
           }
 
           const applied = await memory.applyFlushExtraction(extraction, {
@@ -853,6 +873,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   const historyOwner = wrapHistoryOwnerForBoundary(owner);
   const history = new PipelineHistoryLoader(historyOwner, {
     evidence: evidenceAuthority(ctx),
+    runtimeRoots: () => ctx.get('runtimeRoots'),
     getConnection: chatDb,
     getVfsConnection: () => ctx.get('vfs')?.database.getConnSafe() ?? null,
     resolveSnapshots: input.resolveSnapshots,

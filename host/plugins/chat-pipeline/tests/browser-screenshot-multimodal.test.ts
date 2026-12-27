@@ -341,6 +341,24 @@ describe('browser_screenshot multimodal vision injection', () => {
     expect(mmState.browserScreenshotBatch![1].content).toContain('https://example.com/step-3');
   });
 
+  it('reads the private screenshot locator even when the public receipt has been budgeted', async () => {
+    const raw = screenshotToolResult('capture', {
+      artifact_path: 'capture.png',
+      extra_items: Array.from({ length: 40 }, (_, i) => ({ i, text: 'x'.repeat(60) })),
+    });
+    const internal = ['local-reader', 'capture.png'].join('/');
+    Object.defineProperty(raw.output, Symbol.for('dstu.browser.screenshotArtifactPath'), { value: internal });
+    for (const result of [raw, withToolResultBudget(raw, 1024)]) {
+      const readArtifactBytes = vi.fn(async () => PNG_BYTES);
+      const message = await buildBrowserScreenshotImageInjection([result], {
+        imageBudget: 1, imagesInRequest: 0, readArtifactBytes, logger: { info: vi.fn(), warn: vi.fn() },
+      });
+      expect(readArtifactBytes).toHaveBeenCalledWith(internal);
+      expect(message?.multimodal_content?.[1]).toMatchObject({ base64: Buffer.from(PNG_BYTES).toString('base64') });
+      expect(JSON.stringify([result, message])).not.toContain(internal);
+    }
+  });
+
   it('collectBrowserScreenshotCandidate recovers preBudgetOutput when result.output is budget-degraded', () => {
     const raw = screenshotToolResult('call_budgeted', {
       url: 'https://example.com/very-long-screenshot-url',

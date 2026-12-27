@@ -7,10 +7,7 @@ import { webcrypto } from 'node:crypto';
 import { mkdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative as relativePath, sep } from 'node:path';
-import {
-  PRE_BUDGET_OUTPUT,
-  type AgentToolCall, type AgentToolResultInfo, type ExecutionContext,
-} from '../../../kernel/agent-api.ts';
+import type { AgentToolCall, AgentToolResultInfo, ExecutionContext } from '../../../kernel/agent-api.ts';
 import { strip_tool_namespace } from '../../../platform/errors/api.ts';
 import type { BrowserSessionState } from '../../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { JsonValue } from './command-result.ts';
@@ -496,13 +493,9 @@ export class BrowserToolExecutor {
     let result: AgentToolResultInfo;
     try {
       const output = await runCore();
-      const internalPreBudget = (output as Record<symbol, unknown>)[PRE_BUDGET_OUTPUT];
       const durationMs = Math.trunc(performance.now() - started);
       safeHook('tool_call end emit failed', () => { hooks.emitToolCallEnd?.({ result: output, durationMs }); });
-      result = {
-        ...base, output, success: true, durationMs,
-        ...(internalPreBudget !== undefined ? { [PRE_BUDGET_OUTPUT]: internalPreBudget } : {}),
-      } as AgentToolResultInfo;
+      result = { ...base, output, success: true, durationMs };
     } catch (error) {
       const formatted = typeof error === 'string' ? error : mapAnyError(error);
       const service = this.ports.service();

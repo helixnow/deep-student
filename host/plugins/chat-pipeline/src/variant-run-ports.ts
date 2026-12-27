@@ -24,6 +24,7 @@ type Log = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
 
 /** L04 VariantExecutionContext surface (variant_context.rs) consumed by the variant pipeline. */
 export interface VariantExecution {
+  budgetedToolViews?: Map<string, { toolCallId: string; output: unknown }>;
   variantId(): string; modelId(): string; messageId(): string; cancelToken(): AbortSignal; isCancelled(): boolean;
   /** The variant's own cancellation token owner (Rust registers ctx.cancel_token() itself). */
   cancelController(): AbortController;

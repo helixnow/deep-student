@@ -12,6 +12,8 @@ import type {
   AttachmentMeta, CanonicalContentPart, ChatMessage, MessageBlock,
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
+import type { CompactionRecord } from '../../chat/api.ts';
+import { hasScreenshotSource, legacyScreenshotPaths, screenshotErrorForModel, screenshotOutputForModel } from './screenshot-output.ts';
 
 export interface CompactionPromptProfile {
   system: string;
@@ -369,6 +371,66 @@ function attachmentLine(attachment: AttachmentMeta): string {
   return `[attachment type=${attachment.type} name=${attachment.name} mime=${attachment.mimeType} size=${attachment.size}B]`;
 }
 
+function messageForCompaction(message: ChatMessage, blocks: readonly MessageBlock[]): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    // Summaries and memory queues outlive both grants and revisions. Do not
+    // promote an old response, write argument or error into unversioned prose.
+    if (protectedBlock(block)) {
+      parts.push(RECHECK_TOOL);
+      continue;
+    }
+    if (block.type === 'content' || block.type === 'thinking') {
+      if (block.content !== undefined && block.content !== null && rustTrim(block.content) !== '') {
+        parts.push(block.content);
+      }
+    } else {
+      const name = block.toolName ?? block.type;
+      if (block.toolInput !== undefined && block.toolInput !== null) {
+        parts.push(`[tool-call ${name} input]\n${serialize(block.toolInput)}`);
+      }
+      if (block.toolOutput !== undefined && block.toolOutput !== null) {
+        parts.push(`[tool-call ${name} output]\n${serialize(screenshotOutputForModel(name, block.toolOutput))}`);
+      }
+      if (block.error !== undefined && block.error !== null) {
+        parts.push(`[tool-call ${name} error] ${screenshotErrorForModel(name, block.error)}`);
+      }
+    }
+  }
+  for (const attachment of message.attachments ?? []) parts.push(attachmentLine(attachment));
+  for (const part of message._meta?.canonicalContent ?? []) canonicalPartText(part, parts);
+
+  return parts.join('\n\n');
+}
+
+type CoveredRange = Partial<Pick<CompactionRecord, 'rangeStartMessageId' | 'rangeEndMessageId' | 'compactedMessageCount'>>;
+
+/** A deleted variant can disappear from every index. Older summaries retain
+ * the range and its count, but no snapshot of the individual messages. */
+export function unverifiedHistory(range: CoveredRange, messages: readonly ChatMessage[],
+  blocks: ReadonlyMap<string, readonly MessageBlock[]>, legacyText: string | null): boolean {
+  const start = range.rangeStartMessageId == null ? 0 : messages.findIndex(m => m.id === range.rangeStartMessageId);
+  if (start < 0 || (range.compactedMessageCount != null && messages.length - start !== range.compactedMessageCount)) return true;
+  const covered = messages.map(message => blocks.get(message.id) ?? []);
+  if (messages.some((message, i) => {
+    const visible = new Set(covered[i]!.map(block => block.id));
+    return message.blockIds.some(id => !visible.has(id))
+      || message.variants?.some(variant => variant.blockIds.some(id => !visible.has(id)));
+  })) return true;
+  if (legacyText === null) return false;
+  if (hasScreenshotSource(covered)) return true;
+
+  // Equal-sized replacements leave no gap. Only accept a local path
+  // from the same authorized projection used to produce the summary.
+  const paths = legacyScreenshotPaths(legacyText);
+  for (const [i, message] of messages.entries()) {
+    if (!paths.size) break;
+    const source = messageForCompaction(message, covered[i]!).replace(/\\+/gu, '\\');
+    for (const path of paths) if (source.includes(path)) paths.delete(path);
+  }
+  return paths.size > 0;
+}
+
 /**
  * Renders content/thinking/tool payloads so the summarizer sees the real tool
  * chain. Each message is capped by tokens, never by raw characters alone.
@@ -380,35 +442,7 @@ export function renderMessagesForPrompt(messages: readonly ChatMessage[],
   for (let index = start; index < Math.min(end, messages.length); index++) {
     const message = messages[index]!;
     const role = message.role === 'user' ? 'USER' : 'ASSISTANT';
-    const parts: string[] = [];
-    for (const block of blocksByMsg.get(message.id) ?? []) {
-      // Summaries and memory queues outlive both grants and revisions. Do not
-      // promote an old response, write argument or error into unversioned prose.
-      if (protectedBlock(block)) {
-        parts.push(RECHECK_TOOL);
-        continue;
-      }
-      if (block.type === 'content' || block.type === 'thinking') {
-        if (block.content !== undefined && block.content !== null && rustTrim(block.content) !== '') {
-          parts.push(block.content);
-        }
-      } else {
-        const name = block.toolName ?? block.type;
-        if (block.toolInput !== undefined && block.toolInput !== null) {
-          parts.push(`[tool-call ${name} input]\n${serialize(block.toolInput)}`);
-        }
-        if (block.toolOutput !== undefined && block.toolOutput !== null) {
-          parts.push(`[tool-call ${name} output]\n${serialize(block.toolOutput)}`);
-        }
-        if (block.error !== undefined && block.error !== null) {
-          parts.push(`[tool-call ${name} error] ${block.error}`);
-        }
-      }
-    }
-    for (const attachment of message.attachments ?? []) parts.push(attachmentLine(attachment));
-    for (const part of message._meta?.canonicalContent ?? []) canonicalPartText(part, parts);
-
-    const combined = parts.join('\n\n');
+    const combined = messageForCompaction(message, blocksByMsg.get(message.id) ?? []);
     // A rejected message excludes this whole turn, including subsequent
     // assistant echoes. Check before the token cap can remove a refusal.
     if (allowRawMessage && !allowRawMessage(combined)) return '';

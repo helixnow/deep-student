@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import review from '../index.ts';
-import { addSeconds, range, totalSeconds } from '../repository/study-time.ts';
+import { addSeconds, range, recordSprintTime, settleWithLegacyTime, totalSeconds } from '../repository/study-time.ts';
 import { parseDate, validateAdd } from '../src/study-time.ts';
 import { storageFixture } from './storage.ts';
 
@@ -48,3 +48,65 @@ it('study time commands load in Host, preserve AppError and inclusive range cont
     await expect(host.invoke('study_time_range', { from: '2000-01-01', to: '2026-10-04' })).rejects.toEqual({ error_type: 'Validation', message: 'range must not exceed 3700 days', details: null });
   } finally { await host.dispose(); }
 });
+
+it('credits only the available seconds and replays the first reading after a day change', () => {
+  const { db } = setup();
+  db.exec(readFileSync('resources/app/migrations/vfs/V20261226__sprint_operations.sql', 'utf8'));
+  const date = '2026-10-04';
+  addSeconds(db, date, 86397, 1);
+  const first = recordSprintTime(db, 'first', 3720, false, date, 2);
+  expect(first).toEqual({ totalElapsedSeconds: 3720, studyTimeRecordedSeconds: 3 });
+  expect(recordSprintTime(db, 'second', 12, false, date, 3)?.studyTimeRecordedSeconds).toBe(0);
+  expect(recordSprintTime(db, 'first', 3721, false, '2026-10-05', 4)).toEqual(first);
+  expect(recordSprintTime(db, 'second', 12, false, '2026-10-05', 5)?.studyTimeRecordedSeconds).toBe(0);
+  expect(db.all('SELECT * FROM study_time_daily')).toEqual([{ date, seconds: 86400, updated_at: 2 }]);
+});
+
+it('rejects an unreadable time marker without replacing it or adding seconds', () => {
+  const { db } = setup();
+  db.exec(readFileSync('resources/app/migrations/vfs/V20261226__sprint_operations.sql', 'utf8'));
+  db.exec("INSERT INTO sprint_operations VALUES ('partial', 'time', '{}')");
+  expect(() => recordSprintTime(db, 'partial', 12, false, '2026-10-04', 1)).toThrow('Invalid sprint time receipt');
+  expect(db.pluck("SELECT result_json FROM sprint_operations WHERE kind = 'time'")).toBe('{}');
+  expect(db.all('SELECT * FROM study_time_daily')).toEqual([]);
+});
+
+it('keeps legacy credits below the daily cap and rejects unsupported connections before writing', () => {
+  const { storage, db } = setup();
+  const decks = storage.database('mistakes');
+  const date = '2026-12-27';
+  const credit = (seconds: number) => settleWithLegacyTime(decks, db, date, seconds, 2, (_, add) => add());
+  addSeconds(db, date, 86397, 1);
+  expect(credit(4)).toBe(0);
+  expect(credit(5)).toBe(3);
+  expect(credit(3720)).toBe(0);
+  expect(db.all('SELECT * FROM study_time_daily')).toEqual([{ date, seconds: 86400, updated_at: 2 }]);
+  db.exec('PRAGMA query_only = ON');
+  expect(() => credit(5)).toThrow('Cannot settle legacy sprint time');
+  db.exec('PRAGMA query_only = OFF');
+  expect(() => db.transaction(() => credit(5))).toThrow('Cannot settle legacy sprint time');
+  db.exec('PRAGMA locking_mode = EXCLUSIVE');
+  expect(() => credit(5)).toThrow('Cannot settle legacy sprint time');
+});
+
+for (const owner of ['vfs', 'mistakes'] as const) {
+  it.each(['deferred', 'immediate'] as const)(
+    `rejects a %s async writer on ${owner} before attaching the legacy counter`, async behavior => {
+      const { storage, db: vfs } = setup();
+      const decks = storage.database('mistakes');
+      const run = vi.spyOn(decks, 'run');
+      const settle = () => settleWithLegacyTime(decks, vfs, '2026-12-27', 12, 2, (_, add) => add());
+      const writer = await storage.database(owner).begin({ behavior });
+      try {
+        expect(settle).toThrow(expect.objectContaining({ code: 'BUSY' }));
+        expect(run).not.toHaveBeenCalled();
+      } finally {
+        await writer.rollback();
+      }
+      expect(vfs.all('SELECT * FROM study_time_daily')).toEqual([]);
+      expect(decks.all('PRAGMA database_list')).not.toContainEqual(expect.objectContaining({ name: 'sprint_vfs' }));
+      expect(settle()).toBe(12);
+      expect(vfs.pluck('SELECT SUM(seconds) FROM study_time_daily')).toBe(12);
+    },
+  );
+}
