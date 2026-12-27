@@ -1,12 +1,15 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+
+const translate = vi.hoisted(() => vi.fn((key: string, params?: Record<string, unknown>) =>
+  params && Object.keys(params).length > 0 ? `${key}:${JSON.stringify(params)}` : key,
+));
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
   useTranslation: () => ({
-    t: (key: string, params?: Record<string, unknown>) =>
-      params && Object.keys(params).length > 0 ? `${key}:${JSON.stringify(params)}` : key,
+    t: translate,
     i18n: { language: 'zh-CN' },
   }),
 }));
@@ -73,7 +76,36 @@ describe('PomodoroPanel tactile & keyboard UX polish', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     resetPomodoroStore();
+  });
+
+  it('keeps open settings off the one-second clock while reflecting live form changes', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const timer = usePomodoroStore.getState;
+    timer().start();
+    render(<PomodoroPanel />);
+    translate.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'pomodoro.settings.title' }));
+    const form = screen.getByRole('region', { name: 'pomodoro.settings.title' });
+    expect(screen.getByTestId('pomodoro-settings-next-round-hint')).toBeInTheDocument();
+    // The duration label belongs to the form alone, unlike the ticking panel.
+    expect(translate).toHaveBeenCalledWith('pomodoro.settings.workDuration');
+    translate.mockClear();
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 1000);
+      act(() => timer().tick());
+    }
+    expect(screen.getByRole('timer')).toHaveAccessibleName('24:57');
+    expect(translate).not.toHaveBeenCalledWith('pomodoro.settings.workDuration');
+
+    act(() => timer().updateSettings({ noiseVolume: 0.45 }));
+    expect(within(form).getByText('45%')).toBeInTheDocument();
+    act(() => timer().setNoiseEnabled(true));
+    expect(form.querySelector('.pomodoro-noise-eq')).toBeInTheDocument();
+    act(() => timer().stop(false));
+    expect(screen.queryByTestId('pomodoro-settings-next-round-hint')).toBeNull();
+    expect(within(form).getByText('45%')).toBeInTheDocument();
   });
 
   it('supports Space start/pause/resume and B skip-break when panel container holds focus', () => {
