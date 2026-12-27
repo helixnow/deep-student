@@ -1,5 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { useSystemStatusStore } from '@/stores/systemStatusStore';
+import { EVENT_BRIDGE_GAP_TIMEOUT_MS } from '../../../core/constants';
+import { disposeSessionEventBridgeState, registerBridgeStoreResolver } from '../../../core/middleware/eventBridge';
 import { createChatStore } from '../../../core/store/createChatStore';
 import { RetiredDraftError } from '../../../core/types/queue';
 import type { ContextRef } from '../../../context/types';
@@ -16,10 +20,10 @@ const large: ContextRef = { resourceId: 'large', typeId: 'note', hash: 'v1' };
 const small: ContextRef = { resourceId: 'small', typeId: 'note', hash: 'v2' };
 const invokeMock = vi.mocked(invoke);
 
-function client(pendingContextRefs: ContextRef[]) {
-  const store = createChatStore('sess_send');
+function client(pendingContextRefs: ContextRef[], sessionId = 'sess_send') {
+  const store = createChatStore(sessionId);
   store.setState({ pendingContextRefs, inputValue: 'read this' });
-  const adapter = new ChatV2TauriAdapter('sess_send', store.getState(), store);
+  const adapter = new ChatV2TauriAdapter(sessionId, store.getState(), store);
   const host = adapter as unknown as TauriAdapterHost;
   vi.spyOn(host, 'ensureModelMetadataReady').mockResolvedValue();
   vi.spyOn(host, 'buildSendOptions').mockResolvedValue({ modelId: 'one', contextLimit: 2048 });
@@ -31,6 +35,7 @@ function client(pendingContextRefs: ContextRef[]) {
 
 describe('chat send preparation', () => {
   beforeEach(() => {
+    vi.mocked(showGlobalNotification).mockClear();
     invokeMock.mockReset().mockImplementation(async (command, args) => {
       if (command === 'chat_v2_has_active_stream') return false;
       if (command === 'chat_v2_send_message') return (args as { request: SendMessageRequest }).request.assistantMessageId;
@@ -220,6 +225,186 @@ describe('chat send preparation', () => {
     expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['reject', 'resolve'])('isolates a same-ID continuation from a stopped send that later settles (%s)', async result => {
+    const { store, host } = client([], `sess_late_${result}`);
+    const state = store.getState();
+    let settle!: () => void;
+    const pending = new Promise<string>((resolve, reject) => {
+      settle = () => result === 'reject' ? reject(new Error('Late failure')) : resolve('replacement');
+    });
+    invokeMock.mockResolvedValueOnce(false).mockReturnValueOnce(pending);
+    const send = state.sendMessage('original', []);
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('chat_v2_send_message', expect.anything()));
+    const id = store.getState().currentStreamingMessageId!;
+    state.createBlockWithId(id, 'content', 'partial');
+    state.updateBlock('partial', { content: 'Partial answer', status: 'running' });
+    state.enqueueMessage('next', [], []);
+    state.enqueueMessage('later', [], []);
+    state.setAbortCallback(async () => {});
+    await state.stopAndPauseQueue();
+    expect(store.getState().lastStreamOutcome).toBe('cancelled');
+    let finish!: () => void;
+    state.setContinueMessageCallback(() => {
+      host.beginStreamExpectation(id);
+      return new Promise<void>(resolve => { finish = resolve; });
+    });
+    const continuation = state.continueMessage(id);
+    const expectation = host.streamExpectation;
+    expect(store.getState().sessionStatus).toBe('streaming');
+    settle();
+    if (result === 'reject') await expect(send).rejects.toThrow('Late failure');
+    else await send;
+    expect(store.getState()).toMatchObject({
+      sessionStatus: 'streaming', currentStreamingMessageId: id, unsentDrafts: [],
+      queuedMessages: [{ content: 'next' }, { content: 'later' }],
+    });
+    expect(store.getState().messageMap.get(id)?._meta?.terminalError).toBeUndefined();
+    expect(host.streamExpectation).toBe(expectation);
+    expect(showGlobalNotification).not.toHaveBeenCalled();
+    finish();
+    await continuation;
+    for (const queued of store.getState().queuedMessages) state.removeQueued(queued.id);
+    store.getState().disposeRuntimeTimers?.();
+  });
+
+  function retryClient(sessionId: string) {
+    const { store, host } = client([], sessionId);
+    const s = store.getState();
+    const detach = registerBridgeStoreResolver(sessionId, store.getState);
+    s.restoreFromBackend({
+      session: { id: sessionId, mode: 'chat', persistStatus: 'active', createdAt: '', updatedAt: '' },
+      messages: [{
+        id: 'answer', role: 'assistant', sessionId, timestamp: 2, activeVariantId: 'a', blockIds: ['prior'],
+        variants: [
+          { id: 'a', modelId: 'one', createdAt: 1, status: 'success', blockIds: [] },
+          { id: 'b', modelId: 'two', createdAt: 2, status: 'cancelled', blockIds: ['prior'] },
+          { id: 'c', modelId: 'three', createdAt: 3, status: 'cancelled', blockIds: [] },
+        ],
+      }],
+      blocks: [{ id: 'prior', messageId: 'answer', type: 'content', status: 'success', content: 'previous reply' }],
+    });
+    s.setAbortCallback(async () => {});
+    s.setRetryVariantCallback((...args) => host.executeRetryVariant(...args));
+    s.setRetryAllVariantsCallback((...args) => host.executeRetryAllVariants(...args));
+    const terminal = {
+      type: 'variant_end', phase: 'end', variantId: 'b', status: 'cancelled',
+      sessionId, sequenceId: 0, streamGeneration: 1,
+    } as const;
+    const dispose = () => {
+      detach();
+      disposeSessionEventBridgeState(sessionId);
+      s.disposeRuntimeTimers?.();
+      vi.useRealTimers();
+    };
+    return { store, s, host, terminal, dispose };
+  }
+
+  it('accepts both terminals in one batch even when their generation matches the first start', async () => {
+    vi.useFakeTimers();
+    const { store, s, host, terminal, dispose } = retryClient('retry-siblings');
+    try {
+      invokeMock.mockImplementation(async cmd => {
+        if (cmd === 'chat_v2_retry_variants') {
+          host.handleBlockEvent({
+            type: 'variant_start', phase: 'start', messageId: 'answer', variantId: 'b', modelId: 'two',
+            sessionId: terminal.sessionId, streamGeneration: 1, sequenceId: 0,
+          });
+          host.handleBlockEvent({ ...terminal, variantId: 'c', sequenceId: 1 });
+          host.handleBlockEvent({ ...terminal, status: 'success', sequenceId: 2 });
+        }
+        return null;
+      });
+      await s.retryAllVariants('answer');
+      expect(store.getState().getVariants('answer').map(v => v.status)).toEqual(['success', 'success', 'cancelled']);
+      expect(store.getState().sessionStatus).toBe('idle');
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(['single', 'batch', 'retired', 'replayed', 'replayed-after-dispatch'])(
+    'isolates a buffered cancellation from the next variant retry (%s)', async mode => {
+      vi.useFakeTimers();
+      const { store, s, host, terminal, dispose } = retryClient('retry-buffer-' + mode);
+      try {
+        let acknowledge!: () => void;
+        invokeMock.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
+        const first = s.retryVariant('answer', 'b');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(invokeMock).toHaveBeenCalledWith('chat_v2_retry_variant', expect.anything());
+        await s.stopAndPauseQueue();
+        // Cancellation during model lookup can publish only an end, before the retry receipt.
+        host.handleBlockEvent(terminal);
+        acknowledge();
+        await first;
+        let ready!: () => void;
+        vi.mocked(host.ensureModelMetadataReady).mockReturnValueOnce(new Promise<void>(resolve => { ready = resolve; }));
+        let reject!: (error: unknown) => void;
+        invokeMock.mockClear().mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+        const second = mode === 'batch' ? s.retryAllVariants('answer') : s.retryVariant('answer', 'b');
+        if (mode === 'replayed') host.handleBlockEvent(terminal);
+        await vi.advanceTimersByTimeAsync(EVENT_BRIDGE_GAP_TIMEOUT_MS + 1);
+        if (mode === 'retired') host.setupGeneration++;
+        ready();
+        await vi.advanceTimersByTimeAsync(0);
+        if (mode === 'replayed-after-dispatch') {
+          host.handleBlockEvent(terminal);
+          await vi.advanceTimersByTimeAsync(EVENT_BRIDGE_GAP_TIMEOUT_MS + 1);
+          await s.stopAndPauseQueue();
+          reject(new Error('stopped before reservation'));
+        } else if (mode !== 'retired') reject?.({ code: 'CANCELLED' });
+        await second;
+        expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(mode === 'retired' ? [] :
+          [mode === 'batch' ? 'chat_v2_retry_variants' : 'chat_v2_retry_variant']);
+        expect(store.getState().blocks.get('prior')?.content).toBe('previous reply');
+        expect(store.getState().messageOperationLock).toBeNull();
+        expect(showGlobalNotification).not.toHaveBeenCalled();
+      } finally {
+        dispose();
+      }
+    },
+  );
+
+  it.each(['write', 'conflict', 'late', 'early', 'cancelled', 'unreserved', 'sibling', 'foreign-start', 'previous', 'metadata'])(
+    'reports a failed reservation write only for the stopped retry that reached the host (%s)', async mode => {
+      vi.useFakeTimers();
+      const { store, s, host, terminal, dispose } = retryClient('retry-terminal-' + mode);
+      try {
+        let reject!: (error: unknown) => void;
+        const pending = new Promise<void>((_, fail) => { reject = fail; });
+        if (mode === 'metadata') vi.mocked(host.ensureModelMetadataReady).mockReturnValueOnce(pending);
+        else invokeMock.mockReturnValueOnce(pending);
+        if (mode === 'previous') host.lastStreamGenerationByMessageId.set('answer', 2);
+        const retry = s.retryVariant('answer', 'b');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'chat_v2_retry_variant'))
+          .toHaveLength(mode === 'metadata' ? 0 : 1);
+        if (mode === 'early') host.handleBlockEvent(terminal);
+        if (mode === 'foreign-start') {
+          host.handleBlockEvent({
+            type: 'variant_start', phase: 'start', messageId: 'answer', variantId: 'a', modelId: 'one',
+            sessionId: terminal.sessionId, streamGeneration: 1, sequenceId: 0,
+          });
+        }
+        await s.stopAndPauseQueue();
+        if (mode !== 'unreserved' && mode !== 'early') {
+          host.handleBlockEvent({ ...terminal, variantId: mode === 'sibling' ? 'a' : 'b', sequenceId: 1 });
+        }
+        if (mode === 'late') await vi.advanceTimersByTimeAsync(EVENT_BRIDGE_GAP_TIMEOUT_MS + 1);
+        const failure = mode === 'cancelled' ? { code: 'CANCELLED' }
+          : mode === 'conflict' ? JSON.stringify({ code: 'VALIDATION_ERROR', message: 'reply changed' })
+          : JSON.stringify({ code: 'DATABASE_ERROR', message: 'write failed' });
+        reject(failure);
+        if (['write', 'conflict', 'late', 'early'].includes(mode)) await expect(retry).rejects.toBe(failure);
+        else await expect(retry).resolves.toBeUndefined();
+        expect(store.getState().messageOperationLock).toBeNull();
+        expect(store.getState().blocks.get('prior')?.content).toBe('previous reply');
+      } finally {
+        dispose();
+      }
+    },
+  );
+
   it.each(['Session has an active stream', 'Host rejected the request'])(
     'settles only its own failed placeholder on admission error: %s', async message => {
       const { store, host } = client([small]);
@@ -227,6 +412,7 @@ describe('chat send preparation', () => {
       store.getState().setAbortCallback(abort);
       invokeMock.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error(message));
       await expect(store.getState().sendMessage('read this', [])).rejects.toThrow(message);
+      expect(showGlobalNotification).toHaveBeenCalledOnce();
       expect(abort).not.toHaveBeenCalled();
       expect(host.streamExpectation).toBeNull();
       expect(store.getState()).toMatchObject({
@@ -238,6 +424,109 @@ describe('chat send preparation', () => {
       expect(answer._meta?.stoppedByUser).not.toBe(true);
     },
   );
+
+  it.each(['composer', 'queue'].flatMap(route =>
+    ['maintenance', 'permission'].flatMap(guard => [true, false].map(restored => ({ route, guard, restored }))),
+  ))('pauses a $route preparation on $guard before commit (already restored: $restored)', async ({ route, guard, restored }) => {
+    const { store, host } = client([small], `sess_${route}_${guard}_${restored}`);
+    const s = store.getState();
+    const files = [{
+      id: 'one', name: 'one.txt', resourceId: small.resourceId, status: 'ready' as const,
+      type: 'document' as const, size: 12, mimeType: 'text/plain',
+    }];
+    store.setState({ attachments: files });
+    if (route === 'queue') {
+      s.setInputValue('');
+      s.enqueueMessage('read this', files, [small]);
+      s.enqueueMessage('later', [], []);
+    }
+    const queue = store.getState().queuedMessages;
+    const restore = () => {
+      if (guard === 'maintenance') useSystemStatusStore.getState().exitMaintenanceMode();
+      else store.setState({ permissionPresetSyncing: false });
+    };
+    vi.mocked(host.ensureModelMetadataReady).mockImplementationOnce(async () => {
+      if (guard === 'maintenance') useSystemStatusStore.getState().enterMaintenanceMode('test');
+      else store.setState({ permissionPresetSyncing: true });
+      if (restored) restore();
+    });
+    try {
+      if (route === 'queue') await s.maybeDequeue();
+      else await expect(s.sendMessage('read this', files)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(invokeMock).not.toHaveBeenCalledWith('chat_v2_send_message', expect.anything());
+      expect(store.getState()).toMatchObject({
+        messageOrder: [], sessionStatus: 'idle', preparingQueuedMessage: null, dequeuing: false,
+        queuedMessages: queue, unsentDrafts: [],
+      });
+      expect(showGlobalNotification).not.toHaveBeenCalled();
+      if (!restored) restore();
+      if (route === 'queue') {
+        await s.maybeDequeue();
+        expect(s.getResumableQueueHead()).toBe(queue[0]);
+        await s.maybeDequeue(queue[0]);
+      } else {
+        expect(store.getState()).toMatchObject({ inputValue: 'read this', attachments: files, pendingContextRefs: [small] });
+        await s.sendMessage('read this', files);
+      }
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'chat_v2_send_message')).toHaveLength(1);
+      expect(store.getState().getOrderedMessages()[0]._meta?.contextSnapshot?.userRefs).toEqual([small]);
+    } finally {
+      restore();
+      s.disposeRuntimeTimers?.();
+    }
+  });
+
+  it.each(['sending', 'streaming', 'microtask'].flatMap(phase =>
+    ['maintenance', 'permission'].map(guard => ({ phase, guard })),
+  ))('does not send the next item after $guard interrupts dispatch during $phase', async ({ phase, guard }) => {
+    vi.useFakeTimers();
+    const { store } = client([], `sess_interrupt_${phase}_${guard}`);
+    const s = store.getState();
+    s.setInputValue('');
+    s.enqueueMessage('first', [], []);
+    s.enqueueMessage('second', [], [small]);
+    s.enqueueMessage('third', [], []);
+    const [, second, third] = store.getState().queuedMessages;
+    const block = () => {
+      if (guard === 'maintenance') useSystemStatusStore.getState().enterMaintenanceMode('test');
+      else store.setState({ permissionPresetSyncing: true });
+    };
+    const restore = () => {
+      if (guard === 'maintenance') useSystemStatusStore.getState().exitMaintenanceMode();
+      else store.setState({ permissionPresetSyncing: false });
+    };
+    const off = store.subscribe(current => {
+      if (current.sessionStatus !== (phase === 'sending' ? 'sending' : 'streaming')) return;
+      off();
+      if (phase === 'microtask') void Promise.resolve().then(block);
+      else {
+        block();
+        restore();
+      }
+    });
+    try {
+      await s.maybeDequeue();
+      if (phase === 'microtask') restore();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(invokeMock).not.toHaveBeenCalledWith('chat_v2_send_message', expect.anything());
+      expect(store.getState()).toMatchObject({
+        sessionStatus: 'idle', lastStreamOutcome: 'cancelled', preparingQueuedMessage: null,
+        queuedMessages: [second, third], unsentDrafts: [], dequeuing: false,
+      });
+      expect(store.getState().messageOrder).toHaveLength(2);
+      await s.maybeDequeue();
+      expect(s.getResumableQueueHead()).toBe(second);
+      await s.maybeDequeue(second);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'chat_v2_send_message')).toHaveLength(1);
+      expect(store.getState().getOrderedMessages()[2]._meta?.contextSnapshot?.userRefs).toEqual([small]);
+      expect(store.getState().queuedMessages).toEqual([third]);
+    } finally {
+      off();
+      restore();
+      s.disposeRuntimeTimers?.();
+      vi.useRealTimers();
+    }
+  });
 
   it('does not submit when the session became read-only before local commit', async () => {
     const { store } = client([small]);

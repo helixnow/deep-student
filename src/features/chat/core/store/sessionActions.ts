@@ -178,6 +178,9 @@ export function createSessionActions(
     },
 
     setInputValue: (value: string): void => {
+      // Cold starts and reloads may both publish an empty placeholder.
+      // Only a transition from text to empty can start a new clear.
+      if (!value && !getState().inputValue) return;
       set({ inputValue: value, inputValueDirty: true });
       scheduleAutoSaveIfReady();
     },

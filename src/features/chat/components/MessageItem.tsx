@@ -1079,11 +1079,14 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       });
       return;
     }
+    const stopGeneration = store.getState().getQueueStopGeneration?.();
     try {
       await store.getState().continueMessage(messageId, variantId ?? activeVariant?.id);
     } catch (error: unknown) {
-      console.error('[MessageItem] Continue failed:', error);
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.continueFailed'));
+      if (store.getState().getQueueStopGeneration?.() === stopGeneration) {
+        console.error('[MessageItem] Continue failed:', error);
+        showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.continueFailed'));
+      }
       // A card's tool-limit button retires only after a successful continuation.
       if (variantId) throw error;
     }

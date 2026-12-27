@@ -1,7 +1,7 @@
 /** W01 seven-command handoff. No channel-plugin commands or invented reload command. */
 import type {
   PluginManagerInventory, PluginManagerConfigView, PluginManagerInstallResult,
-} from '../../../host/kernel/core';
+} from '../../../host/kernel/plugin-manager-types';
 import type { ConfigSchemaProjection } from '../../../host/kernel/config-schema';
 import { succeeded } from './result';
 import type {

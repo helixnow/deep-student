@@ -31,6 +31,7 @@ export async function convertOfficeSource(format: OfficeFormat, source: OfficeSt
 }
 
 type Command = Extract<OfficeAction, { op: 'command' }>['command'];
+type SlidePaint = { part: number; active: () => boolean };
 type Listener = (state: OfficeState) => void;
 
 /** Each open view owns its document. Multiple panes can display the same resource independently. */
@@ -38,6 +39,7 @@ export class OfficeClient {
   private readonly listeners = new Set<Listener>();
   private pending: Promise<void> = Promise.resolve();
   private closing?: Promise<void>;
+  private partChange?: Promise<OfficeState>;
   private writes = 0;
   private savedRevision: number;
   private readonly id: string;
@@ -115,7 +117,11 @@ export class OfficeClient {
   }
 
   setPart(part: number) {
-    return this.interact({ op: 'part', part }, false);
+    const change = this.interact({ op: 'part', part }, false).finally(() => {
+      if (this.partChange === change) this.partChange = undefined;
+    });
+    this.partChange = change;
+    return change;
   }
 
   replaceSelection(version: number, original: string, replacement: string): Promise<boolean> {
@@ -129,15 +135,43 @@ export class OfficeClient {
     }).finally(() => { this.writes--; });
   }
 
-  viewport(viewport: OfficeRect & {pixelSize: number; twipSize: number}) {
-    return this.enqueue(() => this.update({ op: 'viewport', viewport }));
+  private ownsSlide(slide: SlidePaint) {
+    return !this.closing && slide.active() && this.value.info.part === slide.part;
   }
 
-  render(rect: OfficeRect & {part?: number}, pixelWidth: number, pixelHeight: number) {
-    return this.enqueue(() => {
+  // Wait outside the serial queue. Navigation can be behind a paint, or
+  // arrive after its reply while the browser is decoding the image.
+  async isSlideCurrent(slide: SlidePaint) {
+    while (this.partChange) await this.partChange.catch(() => undefined);
+    return this.ownsSlide(slide);
+  }
+
+  // Only the document viewport follows the selected slide. A menu preview
+  // may intentionally render another part on this same serial queue.
+  private async paintSlide<T>(slide: SlidePaint, send: () => Promise<T>): Promise<T | null> {
+    for (;;) {
+      const attempt = await this.enqueue(async () => {
+        if (this.partChange) return { retry: true };
+        return { value: this.ownsSlide(slide) ? await send() : null };
+      }).catch((error: unknown) => ({ error }));
+
+      if (!await this.isSlideCurrent(slide)) return null;
+      if ('error' in attempt) throw attempt.error;
+      if (!('retry' in attempt)) return attempt.value;
+    }
+  }
+
+  viewport(viewport: OfficeRect & {pixelSize: number; twipSize: number}, slide?: SlidePaint) {
+    const send = () => this.update({ op: 'viewport', viewport });
+    return slide ? this.paintSlide(slide, send) : this.enqueue(send);
+  }
+
+  render(rect: OfficeRect & {part?: number}, pixelWidth: number, pixelHeight: number, slide?: SlidePaint) {
+    const send = () => {
       if (this.closing) throw new DOMException('Office view closed', 'AbortError');
       return this.call<OfficeFrame>({ op: 'render', rect, pixelWidth, pixelHeight });
-    });
+    };
+    return slide ? this.paintSlide(slide, send) : this.enqueue(send);
   }
 
   snapshot() { return this.enqueue(() => this.call<OfficeSnapshot>({ op: 'snapshot' })); }

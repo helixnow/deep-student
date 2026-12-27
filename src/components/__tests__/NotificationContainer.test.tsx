@@ -2,6 +2,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationContainer } from '../NotificationContainer';
+import { useReserveNotificationTop } from '@/hooks/useNotificationPlacement';
 import { showGlobalNotification } from '../UnifiedNotification';
 import { queueSavedFlashcard } from '../anki/utils/queueSavedFlashcard';
 import { subscribeFlashcardsDueRefresh } from '@/events/flashcards';
@@ -37,6 +38,31 @@ describe('NotificationContainer delivery and dismissal', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('follows visible controls across cached panels and releases the top after unmount', async () => {
+    function Panel({ active = true }: { active?: boolean }) {
+      const ref = React.useRef<HTMLDivElement>(null);
+      useReserveNotificationTop(ref, active);
+      return <div ref={ref} />;
+    }
+    const container = render(<NotificationContainer />);
+    const stack = container.getByRole('region');
+    expect(stack).not.toHaveAttribute('data-top-reserved');
+    const first = render(<div aria-hidden="true"><Panel /></div>);
+    expect(stack).not.toHaveAttribute('data-top-reserved');
+    await act(async () => { first.container.firstElementChild!.removeAttribute('aria-hidden'); });
+    expect(stack).toHaveAttribute('data-top-reserved');
+    const second = render(<Panel />);
+    await act(async () => { first.container.setAttribute('inert', ''); });
+    expect(stack).toHaveAttribute('data-top-reserved');
+    second.rerender(<Panel active={false} />);
+    expect(stack).not.toHaveAttribute('data-top-reserved');
+    await act(async () => { first.container.removeAttribute('inert'); });
+    expect(stack).toHaveAttribute('data-top-reserved');
+    first.unmount();
+    expect(stack).not.toHaveAttribute('data-top-reserved');
+    second.unmount();
   });
 
   it('preserves both retry targets for two saved cards with identical warnings', async () => {

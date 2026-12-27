@@ -10,17 +10,15 @@ import { useStore } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import type { StoreApi } from 'zustand';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { recordComposerEdit } from '@/shared/chat/composerEdits';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { ChatStore } from '../../core/types/store';
 import { globalSessionDraftLru } from './composerDraftAndPaste';
 import { QueuedMessageBubble } from './QueuedMessageBubble';
 import { QueueErrorBar } from './QueueErrorBar';
 import type { QueuedMessage } from '../../core/types/queue';
-import {
-  selectActiveExternalThreadForSession,
-  steerTurn,
-  useAgentMeshStore,
-} from '@/features/agent-mesh';
+import { steerTurn, useAgentMeshStore } from '@/features/agent-mesh';
+import { selectComposerThread } from './resolveComposerRoute';
 
 // Stable empty-array reference. We need this so that older mock stores in
 // existing tests (which don't declare `queuedMessages`) don't get a fresh
@@ -67,8 +65,7 @@ interface Props {
  */
 export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSteer }) => {
   const stackRef = React.useRef<HTMLDivElement>(null);
-  // 仅订阅 queuedMessages：inputValue / attachments / sessionStatus 只在点击时才需要，
-  // 通过 store.getState() 即时读取，避免每次按键都重渲染整个队列堆叠
+  // Re-evaluate thread ownership on turn transitions, without subscribing to draft keystrokes.
   const {
     sessionId,
     queuedMessages,
@@ -86,6 +83,7 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
     store,
     useShallow((s) => ({
       sessionId: s.sessionId,
+      sessionStatus: s.sessionStatus,
       queuedMessages: s.queuedMessages ?? EMPTY_QUEUE,
       unsentDrafts: s.unsentDrafts ?? EMPTY_QUEUE,
       queueDraftSaveFailed: s.queueDraftSaveFailed,
@@ -101,9 +99,29 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
   );
 
   const activeExternalThread = useAgentMeshStore((meshState) =>
-    selectActiveExternalThreadForSession(meshState, sessionId),
+    selectComposerThread(store, meshState),
   );
   const effectiveAllowSteer = allowSteer || Boolean(activeExternalThread);
+
+  // Recalling a row can slide another row's Steer or Delete under the pointer.
+  // Keep the second press from taking focus or activating the replacement.
+  const press = React.useRef<{
+    sessionId: string; x: number; y: number; time: number; recalled: boolean;
+  } | null>(null);
+  const guardRepeat = (event: React.MouseEvent) => {
+    const last = press.current;
+    if (event.detail > 0 && last?.recalled && last.sessionId === sessionId &&
+        event.timeStamp - last.time < 275 && Math.hypot(event.clientX - last.x, event.clientY - last.y) < 16) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.type === 'click') {
+      press.current = event.detail > 0
+        ? { sessionId, x: event.clientX, y: event.clientY, time: event.timeStamp, recalled: false }
+        : null;
+    }
+  };
 
   // Two actions can run before React has removed the old controls. A retry
   // replaces the item with a new reservation, even though the ID is the same.
@@ -113,7 +131,7 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
   }, [store]);
 
   const handleClick = useCallback((item: QueuedMessage) => {
-    if (!isCurrent(item)) return;
+    if (item.status === 'steering' || !isCurrent(item)) return;
     const state = store.getState();
     const field = composerFor(stackRef.current);
     const pills = state.sessionId ? globalSessionDraftLru.getDraft(state.sessionId)?.pastedPills : undefined;
@@ -124,21 +142,26 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
       return;
     }
     recallToDraft(item.id);
+    // Recall synchronously moves the item and its attachments into this draft.
+    // A rejected or stale click must not invalidate a write or move focus.
+    const draft = store.getState();
+    if (isCurrent(item) || draft.sessionId !== state.sessionId ||
+        draft.inputValue !== item.content || draft.attachments !== item.attachments) return;
+    if (press.current) press.current.recalled = true;
+    recordComposerEdit(state.sessionId);
     if (field) field.focus({ preventScroll: true });
-    else focusAdjacent(stackRef.current, store.getState());
+    else focusAdjacent(stackRef.current, draft);
   }, [store, recallToDraft, isCurrent]);
 
   const handleSteer = useCallback(async (queuedItem: QueuedMessage) => {
     if (!isCurrent(queuedItem) || queuedItem.status === 'steering') return;
     const { id } = queuedItem;
     const currentSessionId = store.getState().sessionId;
-    const currentExternalThread = selectActiveExternalThreadForSession(
-      useAgentMeshStore.getState(),
-      currentSessionId,
-    );
+    const currentExternalThread = selectComposerThread(store);
     // Never reinterpret a click rendered for another thread as a local abort
     // (or as permission to send the correction to a replacement thread).
-    if (currentSessionId !== sessionId || currentExternalThread?.threadId !== activeExternalThread?.threadId) return;
+    if (currentSessionId !== sessionId || currentExternalThread?.threadId !== activeExternalThread?.threadId ||
+        currentExternalThread?.assistantMessageId !== activeExternalThread?.assistantMessageId) return;
     if (queuedItem.status === 'failed' && (!queuedItem.failedSteerThreadId ||
         queuedItem.failedSteerThreadId !== currentExternalThread?.threadId)) return;
     if (currentExternalThread) {
@@ -200,7 +223,7 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
       // Already idle: no transition will fire, so trigger dequeue explicitly.
       void maybeDequeue?.();
     }
-  }, [sessionId, activeExternalThread?.threadId, isCurrent, markSteered, promoteQueued, removeQueued, abortStream, store, maybeDequeue]);
+  }, [sessionId, activeExternalThread?.threadId, activeExternalThread?.assistantMessageId, isCurrent, markSteered, promoteQueued, removeQueued, abortStream, store, maybeDequeue]);
 
   const handleRemove = (item: QueuedMessage) => {
     if (!isCurrent(item) || item.status === 'steering') return;
@@ -216,7 +239,18 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
   const failed = queuedMessages.find((q) => q.status === 'failed');
 
   return (
-    <div ref={stackRef} className="chat-queued-messages mb-2 flex flex-col gap-1.5" data-testid="queued-message-stack">
+    <div
+      ref={stackRef}
+      onMouseDownCapture={guardRepeat}
+      onClickCapture={guardRepeat}
+      className={cn(
+        'chat-queued-messages mb-2 flex flex-col gap-1.5 @container/queue [--m-press-scale:1]',
+        // Leave room for the filename and size before wrapping actions in narrow panes.
+        '[&>[data-queue-id]]:justify-end [&>[data-queue-id]>button:first-of-type]:basis-52',
+        '@max-md/queue:[&>[data-queue-id]:has(>button:nth-of-type(3))>button:first-of-type]:basis-full',
+      )}
+      data-testid="queued-message-stack"
+    >
       {queueDraftSaveFailed && (
         <p role="alert" className="text-xs text-danger">{i18n.t('chatV2:queue.bubble.saveFailed')}</p>
       )}

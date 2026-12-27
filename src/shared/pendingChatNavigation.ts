@@ -14,9 +14,10 @@
  *   ModernSidebar 高亮同步、WorkbenchEventBridge 等既有监听者不受影响；
  * - 用户手动切会话（或页面直接消费了一次导航事件）时调用 invalidate 作废挂起意图。
  *
- * 本模块保持零依赖（legacyNavigationMap 亦引用，需维持其轻量约定）。
+ * legacyNavigationMap 也引用本模块，依赖仅限共享状态，勿引入页面或工作台运行时。
  */
 
+import { reserveComposerWrite, watchComposerEdits } from '@/shared/chat/composerEdits';
 import {
   invalidatePendingChatGroupAction,
   markChatGroupActionReady,
@@ -122,14 +123,56 @@ export function confirmChatPrefillRender(sessionId: string | undefined, value: s
 }
 
 let pending: PendingChatNavigation | null = null;
-let pendingPrefill: PendingChatPrefill | null = null;
 let readyCount = 0;
 
-function dispatchPrefill(prefill: PendingChatPrefill): void {
+// The page captures events that already belong to a navigation. The workbench
+// must not also write them to the session still visible during verification.
+type ComposerWrite = ReturnType<typeof reserveComposerWrite> & {
+  wasEdited?: (sessionId: string) => boolean;
+};
+const navigationPrefills = new WeakMap<Event, ComposerWrite | undefined>();
+
+export function claimNavigationPrefill(event: Event): void {
+  if (!navigationPrefills.has(event)) navigationPrefills.set(event, undefined);
+}
+
+export function getNavigationPrefillWrite(event?: Event): ComposerWrite | undefined {
+  return event && navigationPrefills.get(event);
+}
+
+// A cold replacement can outlive both a manual edit and a workbench write.
+// Keep its original order through replay, separately from any later excerpts.
+let pendingExcerpts: { prefill: PendingChatPrefill; write: ComposerWrite } | undefined;
+let replacement: {
+  prefill: PendingChatPrefill;
+  write: ComposerWrite;
+  edits: ReturnType<typeof watchComposerEdits>;
+} | undefined;
+
+function rememberPrefill(prefill: PendingChatPrefill): void {
+  if (prefill.appendToDraft) {
+    pendingExcerpts = { prefill, write: replacement?.write ?? reserveComposerWrite() };
+    return;
+  }
+  pendingExcerpts = undefined;
+  replacement?.edits.dispose();
+  const write = reserveComposerWrite();
+  replacement = { prefill, write, edits: watchComposerEdits(write) };
+}
+
+export function deferPrefillToChatPage(event: Event, prefill: PendingChatPrefill): boolean {
+  if (navigationPrefills.has(event) || typeof prefill.content !== 'string' || !prefill.content) return true;
+  if (pending?.kind !== 'session') return false;
+  // Before mount the navigation handshake owns the replay, including raw events.
+  rememberPrefill(prefill);
+  return true;
+}
+
+function dispatchPrefill(prefill: PendingChatPrefill, write?: ComposerWrite): void {
   if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent('CHAT_V2_SET_INPUT', {
-    detail: { ...prefill },
-  }));
+  const event = new CustomEvent('CHAT_V2_SET_INPUT', { detail: { ...prefill } });
+  if (write) navigationPrefills.set(event, write);
+  window.dispatchEvent(event);
 }
 
 function dispatchNavigation(nav: PendingChatNavigation): void {
@@ -155,14 +198,19 @@ export function isChatPageReady(): boolean {
  */
 export function requestChatSessionNavigation(sessionId: string, target?: ChatSearchTarget): void {
   cancelNewSessionPrefill();
+  dispatchNavigation(retainChatSessionNavigation(sessionId, target));
+}
+
+/** Raw shell events may arrive during cold startup without going through the request helper. */
+export function retainChatSessionNavigation(sessionId: string, target?: ChatSearchTarget): PendingChatNavigation {
   const nav: PendingChatNavigation = { kind: 'session', sessionId, ...(target && { target }) };
   if (!isChatPageReady()) {
     // A later search in the same chat can keep its material. A different chat
     // must not inherit an earlier, still unclaimed draft.
-    if (pending?.kind !== 'session' || pending.sessionId !== sessionId) pendingPrefill = null;
+    if (pending?.kind !== 'session' || pending.sessionId !== sessionId) invalidatePendingChatPrefill();
     pending = nav;
   }
-  dispatchNavigation(nav);
+  return nav;
 }
 
 /**
@@ -178,7 +226,7 @@ export function requestChatNewSession(prefill?: NewSessionPrefill): void {
   }
   cancelNewSessionPrefill();
   if (prefill) beginNewSessionPrefill(prefill);
-  pendingPrefill = null;
+  invalidatePendingChatPrefill();
   if (!isChatPageReady()) {
     pending = { kind: 'new-session' };
   }
@@ -195,30 +243,33 @@ export function requestChatPrefill(
   autoSend?: boolean,
   options?: { appendToDraft: boolean },
 ): void {
-  if (!content) return;
+  if (typeof content !== 'string' || !content) return;
   cancelNewSessionPrefill();
   const prefill = {
-    content: options?.appendToDraft && pendingPrefill?.appendToDraft
-      ? `${pendingPrefill.content}\n\n${content}`
+    content: options?.appendToDraft && pendingExcerpts
+      ? `${pendingExcerpts.prefill.content}\n\n${content}`
       : content,
     autoSend,
     ...options,
   };
   if (!isChatPageReady()) {
-    pendingPrefill = prefill;
+    rememberPrefill(prefill);
   }
-  dispatchPrefill(prefill);
+  // An untargeted initial event may still need the shell to open Chat.
+  dispatchPrefill(prefill, pending?.kind === 'session' && replacement?.prefill === prefill ? replacement.write : undefined);
 }
 
 /** 页面已直接消费预填事件或主动取消：作废挂起的预填意图。 */
 export function invalidatePendingChatPrefill(): void {
-  pendingPrefill = null;
+  replacement?.edits.dispose();
+  replacement = undefined;
+  pendingExcerpts = undefined;
 }
 
 /** 用户手动切会话 / 页面已直接消费导航事件：作废挂起的导航意图。 */
 export function invalidatePendingChatNavigation(): void {
   pending = null;
-  pendingPrefill = null;
+  invalidatePendingChatPrefill();
   cancelNewSessionPrefill();
 }
 
@@ -229,11 +280,22 @@ export function invalidatePendingChatNavigation(): void {
 export function markChatPageReady(): () => void {
   readyCount += 1;
   const nav = pending;
-  const prefill = pendingPrefill;
+  const excerpts = pendingExcerpts;
+  const deferred = replacement;
   pending = null;
-  pendingPrefill = null;
+  pendingExcerpts = undefined;
+  replacement = undefined;
   if (nav) dispatchNavigation(nav);
-  if (prefill) dispatchPrefill(prefill);
+  if (deferred) {
+    deferred.edits.dispose();
+    if (nav?.kind !== 'session') {
+      // An implicit target is only known once the page resolves its store.
+      dispatchPrefill(deferred.prefill, { ...deferred.write, wasEdited: deferred.edits.has });
+    } else if (!deferred.edits.has(nav.sessionId)) {
+      dispatchPrefill(deferred.prefill, deferred.write);
+    }
+  }
+  if (excerpts) dispatchPrefill(excerpts.prefill, excerpts.write);
   const releaseGroupAction = markChatGroupActionReady();
 
   let released = false;
@@ -253,7 +315,7 @@ export function peekPendingChatNavigation(): PendingChatNavigation | null {
 
 /** 测试辅助：查看当前挂起预填意图。 */
 export function peekPendingChatPrefill(): PendingChatPrefill | null {
-  return pendingPrefill;
+  return pendingExcerpts?.prefill ?? replacement?.prefill ?? null;
 }
 
 /** 测试辅助：重置模块状态。 */
@@ -261,7 +323,7 @@ export function resetChatNavigationHandshakeForTest(): void {
   cancelNewSessionPrefill();
   claimed = false;
   pending = null;
-  pendingPrefill = null;
+  invalidatePendingChatPrefill();
   resetPendingChatGroupActionForTest();
   readyCount = 0;
 }

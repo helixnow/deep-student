@@ -22,10 +22,17 @@ interface Props {
 export function PdfSearchResults({ hits, current, queryLength, onChoose }: Props) {
   const { t } = useTranslation('pdf');
   const list = useRef<HTMLDivElement>(null);
+  // Include the button's touch minimum in every offset, including unmounted rows.
+  const [rowHeight] = React.useState(() => {
+    const touchSize = typeof document === 'undefined'
+      ? ''
+      : getComputedStyle(document.documentElement).getPropertyValue('--touch-target-size');
+    return Math.max(46, Number.parseFloat(touchSize) || 0);
+  });
   const rows = useVirtualizer({
     count: hits.length,
     getScrollElement: () => list.current,
-    estimateSize: () => 46,
+    estimateSize: () => rowHeight,
     overscan: 2,
   });
   useLayoutEffect(() => {
@@ -33,7 +40,7 @@ export function PdfSearchResults({ hits, current, queryLength, onChoose }: Props
   }, [current, rows]);
 
   return (
-    <div className="ds-search-hits" ref={list} role="group" aria-label={t('pdf:toolbar.search_matches')}>
+    <div className="ds-search-hits mb-2" ref={list} role="group" aria-label={t('pdf:toolbar.search_matches')}>
       <div style={{ position: 'relative', height: rows.getTotalSize() }}>
         {rows.getVirtualItems().map(({ index, start, size }) => {
           const { pageIndex, text, offset } = hits[index];
@@ -44,7 +51,7 @@ export function PdfSearchResults({ hits, current, queryLength, onChoose }: Props
               size="sm"
               type="button"
               key={index}
-              className="ds-search-hit justify-start"
+              className="ds-search-hit justify-start [--m-press-scale:1]"
               style={{ height: size, top: start }}
               onClick={() => onChoose(index)}
               aria-current={index === current ? 'true' : undefined}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { AudioPlayer } from '../AudioPlayer';
 import { VideoPlayer } from '../VideoPlayer';
 import { useMediaPlayback } from '../useMediaPlayback';
@@ -29,13 +29,15 @@ describe('Media mobile closure (playsInline, narrow controls, MediaSession, back
     globalThis.ResizeObserver = originalResizeObserver;
   });
 
-  it('sets playsInline on <video> and hides ±10s skip buttons on 390px narrow screen so fullscreen never overflows', () => {
+  it('keeps inline video controls narrow until measured and adapts when the player resizes', async () => {
+    let reportWidth!: (width: number) => void;
     globalThis.ResizeObserver = class {
       constructor(private readonly cb: ResizeObserverCallback) {}
       observe(target: Element) {
-        this.cb(
-          [{ target, contentRect: { width: 390, height: 220 } } as unknown as ResizeObserverEntry],
-          this as unknown as ResizeObserver,
+        if (!target.classList.contains('media-video-player')) return;
+        reportWidth = (width) => this.cb(
+          [{ target, contentRect: { width, height: 220 } } as ResizeObserverEntry],
+          this,
         );
       }
       unobserve() {}
@@ -50,9 +52,42 @@ describe('Media mobile closure (playsInline, narrow controls, MediaSession, back
     expect(video).not.toBeNull();
     expect(video?.playsInline).toBe(true);
 
+    // The first size notification can arrive after the controls become visible.
+    expect(screen.getByRole('button', { name: '播放' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '播放速度' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全屏' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '后退 10 秒' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '前进 10 秒' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '静音' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '循环播放' })).toBeNull();
+
+    act(() => reportWidth(430));
+    expect(screen.getByRole('button', { name: '后退 10 秒' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '前进 10 秒' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '静音' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '循环播放' })).toBeNull();
+
+    const style = document.documentElement.style;
+    const initialScale = style.getPropertyValue('--font-size-scale');
+    try {
+      await act(async () => { style.setProperty('--font-size-scale', '1.3'); });
+      expect(screen.queryByRole('button', { name: '后退 10 秒' })).toBeNull();
+    } finally {
+      await act(async () => { style.setProperty('--font-size-scale', initialScale); });
+    }
+    expect(screen.getByRole('button', { name: '后退 10 秒' })).toBeInTheDocument();
+
+    act(() => reportWidth(844));
+    expect(screen.getByRole('button', { name: '循环播放' })).toBeInTheDocument();
+
     // At 390px, ±10s buttons are hidden to keep play / time / rate / fullscreen inside viewport
-    expect(screen.queryByRole('button', { name: '快退 10 秒' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '快进 10 秒' })).toBeNull();
+    act(() => {
+      reportWidth(390);
+      // The next paint can happen as soon as the resize callback returns.
+      expect(screen.queryByRole('button', { name: '循环播放' })).toBeNull();
+    });
+    expect(screen.queryByRole('button', { name: '后退 10 秒' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '前进 10 秒' })).toBeNull();
     expect(screen.getByRole('button', { name: '全屏' })).toBeInTheDocument();
   });
 

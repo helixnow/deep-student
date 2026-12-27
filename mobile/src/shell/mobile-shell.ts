@@ -23,7 +23,7 @@ import {
   type MainToHostMessage,
   type ShellRequest,
 } from '../../../host/kernel/protocol.ts';
-import { isWorkerExitReport } from '../worker/exit-report.ts';
+import { isWorkerExitReport } from '../worker-exit.ts';
 import { createMobileClipboardHandler } from './clipboard.ts';
 import { createMobileFsHandlers } from './fs.ts';
 import { createMobileHapticsHandler } from './haptics.ts';

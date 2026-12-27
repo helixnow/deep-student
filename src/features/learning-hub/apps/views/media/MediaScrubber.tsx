@@ -58,6 +58,14 @@ const MARKER_TONE: Record<NonNullable<MediaScrubberMarker['state']>, string> = {
   wrong: 'bg-destructive',
 };
 
+// The video track has a fixed dark backing in both themes. Its markers
+// must also stand out against buffered gray and already-played white.
+const OVERLAY_MARKER_TONE: typeof MARKER_TONE = {
+  pending: 'bg-amber-200',
+  correct: 'bg-emerald-200',
+  wrong: 'bg-red-200',
+};
+
 export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   currentTime,
   duration,
@@ -279,7 +287,10 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
         'group/scrubber relative flex h-4 w-full touch-none select-none items-center outline-none',
         // 触屏命中区扩到 ≥44px（视觉轨道仍是细线，透明区域承担命中）
         '[@media(pointer:coarse)]:min-h-11',
-        'rounded-full focus-visible:ring-2 focus-visible:ring-ring/40',
+        // 视频焦点环沿可见轨道绘制。透明的触控区域更高，描边会压住短横屏字幕。
+        overlay
+          ? 'before:absolute before:inset-x-0 before:h-3 before:rounded-full before:bg-black/90 focus-visible:before:ring-2 focus-visible:before:ring-white focus-visible:before:ring-offset-2 focus-visible:before:ring-offset-black'
+          : 'rounded-full focus-visible:ring-2 focus-visible:ring-ring/40',
         seekable ? 'cursor-pointer' : 'cursor-default opacity-50',
         className,
       )}
@@ -369,14 +380,14 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
           'relative h-1 w-full overflow-hidden rounded-full transition-[height] duration-150 motion-reduce:transition-none',
           'group-hover/scrubber:h-1.5',
           isDragging && 'h-1.5',
-          overlay ? 'bg-white/20' : 'bg-muted',
+          overlay ? 'bg-neutral-900 ring-1 ring-neutral-500' : 'bg-muted',
         )}
       >
         {/* 缓冲层 */}
         <div
           className={cn(
             'absolute inset-y-0 left-0 rounded-full',
-            overlay ? 'bg-white/30' : 'bg-muted-foreground/25',
+            overlay ? 'bg-neutral-500' : 'bg-muted-foreground/25',
           )}
           style={{ width: `${bufferedPct}%` }}
         />
@@ -389,7 +400,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
               key={`${range.from}-${range.to}`}
               aria-hidden="true"
               data-scrubber-range=""
-              className="absolute inset-y-0 bg-destructive/45"
+              className={cn('absolute inset-y-0', overlay ? 'bg-red-200' : 'bg-destructive/45')}
               style={{ left: `${left}%`, width: `${right - left}%` }}
             />
           );
@@ -413,8 +424,12 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
           className={cn(
             'pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2',
             marker.kind === 'checkpoint'
-              ? cn('h-2 w-2 rounded-full ring-1', overlay ? 'ring-black/40' : 'ring-background', MARKER_TONE[marker.state ?? 'pending'])
-              : cn('h-2.5 w-0.5 rounded-full', overlay ? 'bg-white/70' : 'bg-foreground/40'),
+              ? cn(
+                  'h-2 w-2 rounded-full',
+                  overlay ? 'ring-2 ring-black' : 'ring-1 ring-background',
+                  (overlay ? OVERLAY_MARKER_TONE : MARKER_TONE)[marker.state ?? 'pending'],
+                )
+              : cn('h-2.5 w-0.5 rounded-full', overlay ? 'bg-white ring-1 ring-black' : 'bg-foreground/40'),
           )}
           style={{ left: `${Math.max(0, Math.min(100, (marker.at / duration) * 100))}%` }}
         />

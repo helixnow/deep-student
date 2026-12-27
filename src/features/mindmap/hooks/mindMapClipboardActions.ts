@@ -3,7 +3,7 @@ import type { TFunction } from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type { MindMapStoreApi, MindMapStoreState } from '../store';
 import { countNodes, getCachedNodeIndex } from '../store/mindmapStoreHelpers';
-import { looksLikeMarkdownList, markdownListToNodes } from '../utils/pasteMarkdown';
+import { prepareMarkdownPaste } from '../utils/pasteMarkdown';
 import { fingerprintText, readMindMapClipboard, writeMindMapClipboard } from '../utils/clipboardCodec';
 
 type Clipboard = NonNullable<MindMapStoreState['clipboard']>;
@@ -47,9 +47,12 @@ export async function pasteNodesWithSystemClipboard(
   const end = target?.selectionEnd;
   const written = clipboard && await writes.get(clipboard);
   const read = await readMindMapClipboard();
+  const markdown = read.kind === 'markdown' ? read.markdown
+    : options.forceText && read.kind === 'structured' && read.text
+      ? (await prepareMarkdownPaste(read.text))?.markdown : null;
   const state = store.getState();
   // 权限对话框可能延迟返回。整图导入会复用节点 ID，后一次剪切也不能被旧回执覆盖。
-  if (state.mindmapId !== mindmapId || state.document.meta !== original.meta || state.clipboard !== clipboard ||
+  if (state.mindmapId !== mindmapId || state.document !== original || state.clipboard !== clipboard ||
       !getCachedNodeIndex(state.document.root).nodeById.has(targetId)) return false;
   if (target && (document.activeElement !== target || target.value !== value ||
       target.selectionStart !== start || target.selectionEnd !== end)) return false;
@@ -78,18 +81,9 @@ export async function pasteNodesWithSystemClipboard(
 
   const text = read.text;
   if (!text?.trim()) return false;
-  const markdown = read.kind === 'markdown' ? read.markdown : looksLikeMarkdownList(text) ? text : null;
   if (markdown) {
-    try {
-      if (!markdownListToNodes(markdown).length) return false;
-      state.pasteMarkdownChildren(targetId, markdown);
-      return store.getState().document !== state.document;
-    } catch {
-      showGlobalNotification('warning', t('clipboard.pasteParseFailed', {
-        defaultValue: '粘贴内容过大或层级过深，无法解析',
-      }));
-      return false;
-    }
+    state.pasteMarkdownChildren(targetId, markdown);
+    return store.getState().document !== state.document;
   }
 
   const lines = read.kind === 'lines' ? read.lines : text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);

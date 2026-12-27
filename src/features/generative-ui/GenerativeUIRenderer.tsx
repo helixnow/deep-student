@@ -405,7 +405,7 @@ export function GenerativeUIRenderer({
       ) : null}
 
       {displayIntent.meta?.title ? (
-        <div className="space-y-0.5">
+        <div className={compact ? 'generative-ui-heading' : 'space-y-0.5'}>
           <h3 dir="auto" className="text-base font-semibold">{displayIntent.meta.title}</h3>
           {displayIntent.meta.description ? (
             <p dir="auto" className="text-sm text-muted-foreground">{displayIntent.meta.description}</p>

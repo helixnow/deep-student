@@ -416,6 +416,19 @@
   font-size: 1em;
 }
 
+.node-note .outline-display-formula {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* 隐藏的语义层保留完整数学结构，避免长变量序列逐字参与数学排版。 */
+.node-note .outline-display-formula .katex-mathml :is(mrow, mi) {
+  display: inline;
+  font-size: inherit;
+}
+
 .node-input-latex .katex-display {
   margin: 0;
   display: inline;

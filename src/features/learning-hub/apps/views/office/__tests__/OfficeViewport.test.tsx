@@ -41,6 +41,7 @@ function setup(initialInfo = info, editing = true, zoom = 1, base64Content?: str
   const subscribers = new Set<(value: OfficeState) => void>();
   const client = {
     state,
+    isSlideCurrent: async ({ part }: { part: number }) => state.info.part === part,
     selectionAfterInput: vi.fn(async () => ({ selection: state.selection, version: 1 })),
     subscribe(listener: (value: OfficeState) => void) {
       subscribers.add(listener);
@@ -296,12 +297,16 @@ describe('Office reading window', () => {
       return [tile.key, canvas];
     }));
     const render = vi.fn(async (_rect: OfficeRect, width: number, height: number) => ({ width, height, png: 'AA==' }));
-    const client = { viewport: vi.fn(async () => undefined), render } as unknown as OfficeClient;
+    const viewport = vi.fn(async (..._args: Parameters<OfficeClient['viewport']>) => undefined);
+    const client = { viewport, render, isSlideCurrent: async () => true } as unknown as OfficeClient;
     const onError = vi.fn();
     const painter = createOfficePainter(client, onError, undefined, 0);
     painter.update(slideArea, tiles, canvases, 0);
     await waitFor(() => expect(draw).toHaveBeenCalledTimes(tiles.length));
-    expect(render.mock.calls[1]).toEqual([{ x: 3213, y: 0, width: 12852, height: 10801, part: 0 }, 1536, 1291]);
+    const scope = viewport.mock.calls[0][1]!;
+    expect(scope.part).toBe(0);
+    expect(scope.active()).toBe(true);
+    expect(render.mock.calls[1]).toEqual([{ x: 3213, y: 0, width: 12852, height: 10801, part: 0 }, 1536, 1291, scope]);
     expect(draw.mock.calls.slice(1, 5).map(call => call.slice(1))).toEqual([
       [0, 0, 768, 768, 0, 0, 768, 768], [768, 0, 768, 768, 0, 0, 768, 768],
       [0, 768, 768, 523, 0, 0, 768, 523], [768, 768, 768, 523, 0, 0, 768, 523],
@@ -309,6 +314,7 @@ describe('Office reading window', () => {
     expect(render.mock.calls.slice(2).every(([rect]) => !intersects(rect, slideArea))).toBe(true);
     expect(onError).not.toHaveBeenCalled();
     painter.dispose();
+    expect(scope.active()).toBe(false);
   });
 
   function adjacentTiles() {

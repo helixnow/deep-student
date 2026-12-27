@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import {
   ArrowUp,
+  Play,
   Square,
   Lightning,
   CircleNotch,
@@ -468,6 +469,7 @@ export interface ComposerToolbarProps {
   canAbort: boolean;
   onStop: () => void;
   onSend: () => void;
+  onResumeQueue?: () => void;
   disabledSend: boolean;
   sendBlockedReason?: string;
 }
@@ -551,6 +553,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   canAbort,
   onStop,
   onSend,
+  onResumeQueue,
   disabledSend,
   sendBlockedReason,
 }) => {
@@ -560,6 +563,19 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   // 🔧 移动端禁用 tooltip（触摸设备没有 hover 交互，tooltip 会干扰）
   const tooltipDisabled = isMobile;
   const studyUiSendButtonAriaLabel = t('chatV2:inputBar.sendMessage');
+  // Stop and resume occupy the same target. A second tap must not undo
+  // the first one when the button changes between the two pointer events.
+  const lastPress = useRef<{ sessionId?: string; stop: boolean; time: number } | null>(null);
+  const handleQueuePress = (event: React.MouseEvent, stop: boolean, action: () => void) => {
+    if (event.detail > 0) {
+      const previous = lastPress.current;
+      const touch = (event.nativeEvent as PointerEvent).pointerType === 'touch';
+      if (previous && previous.sessionId === sessionId && previous.stop !== stop &&
+          (event.detail > 1 || (touch && event.timeStamp - previous.time < 275))) return;
+      lastPress.current = { sessionId, stop, time: event.timeStamp };
+    }
+    action();
+  };
 
   // ── 推理/模型选择器派生值（T3 Code 胶囊风格） ──
   const isExternalCliEngine = Boolean(runtimeCurrentModelId?.startsWith(CLI_ENGINE_ID_PREFIX));
@@ -976,7 +992,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
               variant="default"
               size="icon"
               iconOnly
-              onClick={onStop}
+              onClick={event => handleQueuePress(event, true, onStop)}
               disabled={!canAbort}
               // 移动端与发送按钮同为 44px 触控目标；桌面保持 32px 视觉
               className={cn(studyUiBlackActionButtonClass, 'native-touch-target !w-8 !h-8 max-md:!w-11 max-md:!h-11 [@media(pointer:coarse)]:!w-[var(--touch-target-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] !rounded-full shadow-sm')}
@@ -993,6 +1009,18 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
               ) : (
                 <CircleNotch size={14} weight="bold" className="animate-spin motion-reduce:animate-none" />
               )}
+            </DsButton>
+          ) : onResumeQueue ? (
+            <DsButton
+              key="resume"
+              size="icon"
+              data-testid="btn-resume-queue"
+              aria-label={t('chatV2:queue.resume')}
+              title={t('chatV2:queue.resume')}
+              onClick={event => handleQueuePress(event, false, onResumeQueue)}
+              className={cn(studyUiSendButtonSizeClass, studyUiBlackActionButtonClass)}
+            >
+              <Play size={16} weight="fill" aria-hidden />
             </DsButton>
           ) : (
             <CommonTooltip

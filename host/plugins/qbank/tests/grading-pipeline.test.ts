@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
@@ -590,20 +590,33 @@ describe('qbank_grading/pipeline.rs', () => {
     }
   });
 
-  it('standalone analyze fills the explanation with one conditional UPDATE like pipeline.rs fill_explanation_if_empty', async () => {
+  it.each([
+    { updatedAt: '2028-01-01T00:00:01.123+00:00', changes: 7 },
+    { updatedAt: '2028-01-01T00:00:01.124+00:00', changes: 8 },
+  ])('standalone analyze fills the explanation once with $changes logged updates', async ({ updatedAt, changes }) => {
     const f = await fixture();
     try {
-      const { question } = seedQuestionWithSubmission(f, null);
+      const analyzedAt = '2028-01-01T00:00:01.124+00:00';
+      const { id } = seedQuestionWithSubmission(f, null).question;
+      // A no-op timestamp update would fire the database's timestamp trigger.
+      f.db.run('UPDATE questions SET updated_at = ?1 WHERE id = ?2 AND updated_at <> ?1', [updatedAt, id]);
+      const question = f.questions.getQuestion(f.db, id)!;
+      expect(question.updated_at).toBe(updatedAt);
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(analyzedAt) });
       const changeLog = () => f.db.pluck<number>(
         "SELECT COUNT(*) FROM __change_log WHERE table_name = 'questions' AND record_id = ?1", [question.id])!;
       const before = changeLog();
-      persistGradingResult(f.db, f.gradingHost, question, 'analyze', null, '**解题思路**：F = ma', null, null, true);
-      // ai cache 1 + (explanation, sync mark, content hash) × (statement + updated_at trigger) = 7
-      expect(changeLog() - before).toBe(7);
+      const result = persistGradingResult(f.db, f.gradingHost, question, 'analyze', null,
+        '**解题思路**：F = ma', null, null, true);
+      // The timestamp trigger also runs on the AI cache update when updated_at is unchanged.
+      expect(changeLog() - before).toBe(changes);
+      expect(result.explanationWritten).toBe(true);
+      expect(f.questions.getQuestion(f.db, id)?.ai_graded_at).toBe(analyzedAt);
       expect(f.db.all<{ field_name: string; new_value: string; operator: string }>(
         'SELECT field_name, new_value, operator FROM question_history WHERE question_id = ?1', [question.id],
       )).toEqual([{ field_name: 'explanation', new_value: '**解题思路**：F = ma', operator: 'ai' }]);
     } finally {
+      vi.useRealTimers();
       await f.dispose();
     }
   });

@@ -20,7 +20,8 @@ import { CLI_ENGINE_ID_PREFIX, RuntimeModelSubmenuBody } from '../RuntimeModelSu
 import { ModelPicker } from '../ModelPicker';
 import { InputBarUI } from '../InputBarUI';
 import { InputBarV2 } from '../InputBarV2';
-import { resolveComposerRoute } from '../resolveComposerRoute';
+import { QueuedMessageStack } from '../QueuedMessageStack';
+import { resolveComposerRoute, selectComposerThread } from '../resolveComposerRoute';
 import { ExternalCliApprovalBar } from '../ExternalCliApprovalBar';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { useMessageHandoff } from '../useMessageHandoff';
@@ -1006,6 +1007,488 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       finish();
       await first;
       store.getState().cancelDequeueBreather();
+    });
+
+    it.each([
+      'stopped', 'refused', 'native', 'success first', 'cancel first',
+      'error first', 'old mirror', 'native handoff', 'steer',
+    ] as const)(
+      'keeps two follow-ups bound to the right external turn (%s)', async scenario => {
+        const store = createChatStore('external-queue-' + scenario);
+        const s = store.getState();
+        const threadId = 'external-turn';
+        const interrupt = vi.fn(async () => {
+          if (scenario === 'success first') applyAgentMeshBackendEvent({ type: 'quiescent_completed', threadId });
+          if (scenario === 'cancel first') applyAgentMeshBackendEvent({ type: 'turn_interrupted', threadId });
+          if (scenario === 'error first') applyAgentMeshBackendEvent({ type: 'turn_error', threadId });
+          if (scenario === 'old mirror') s.completeStream('success');
+          if (scenario === 'native handoff') {
+            useAgentMeshStore.getState().patchThread(threadId, { nativeTimelineAttached: true });
+          }
+          return { ok: scenario !== 'refused' && scenario !== 'cancel first' };
+        });
+        const steer = vi.fn(async () => ({ ok: false }));
+        registerAgentMeshHostBridge({
+          startTurn: async () => ({ threadId, nativeTimelineAttached: scenario === 'native' }),
+          interruptTurn: interrupt, steerTurn: steer,
+        });
+        const sent: string[] = [];
+        s.setSendCallback(async (...args) => {
+          sent.push(args[0]);
+          await s.sendMessageWithIds(...args);
+        });
+        let selected = true;
+        const { result, unmount } = renderHook(() => useInputBarV2(store, {
+          queueEnabled: true,
+          getSelectedSessionCli: () => selected ? INSTALLED_AGENTS[0] : null,
+        }));
+        try {
+          for (const text of ['initial', 'first', 'second']) {
+            await act(async () => {
+              s.setInputValue(text);
+              await result.current.sendMessage();
+            });
+            selected = false;
+          }
+          const initialId = store.getState().currentStreamingMessageId;
+          expect(initialId).toBeTruthy();
+          const waiting = () => store.getState().queuedMessages.map(item => item.content);
+          expect(waiting()).toEqual(['first', 'second']);
+          vi.useFakeTimers();
+          if (scenario === 'steer') {
+            await act(async () => {
+              s.setInputValue('correction');
+              await result.current.steerMessage();
+            });
+            expect(steer).toHaveBeenCalledOnce();
+            expect(interrupt).not.toHaveBeenCalled();
+            expect(store.getState().inputValue).toBe('correction');
+          } else {
+            await act(async () => { await result.current.abortStream(); });
+            expect(interrupt).toHaveBeenCalledOnce();
+          }
+          if (scenario === 'native' || scenario === 'native handoff') {
+            expect(store.getState().currentStreamingMessageId).toBe(initialId);
+            act(() => {
+              applyAgentMeshBackendEvent({ type: 'turn_interrupted', threadId });
+              s.completeStream('cancelled');
+            });
+          }
+          await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+          if (scenario === 'success first' || scenario === 'old mirror') {
+            expect(sent).toEqual(['first']);
+            expect(waiting()).toEqual(['second']);
+            expect(store.getState().sessionStatus).toBe('streaming');
+            expect(store.getState().currentStreamingMessageId).not.toBe(initialId);
+            return;
+          }
+          expect(sent).toEqual([]);
+          if (scenario === 'error first') {
+            expect(waiting()).toEqual([]);
+            expect(store.getState().unsentDrafts.map(item => item.content)).toEqual(['first', 'second']);
+            expect(result.current.resumeQueue).toBeUndefined();
+            return;
+          }
+          expect(waiting()).toEqual(['first', 'second']);
+          if (scenario === 'refused' || scenario === 'steer') {
+            expect(useAgentMeshStore.getState().threads[threadId].status).toBe('running');
+            expect(store.getState().currentStreamingMessageId).toBe(initialId);
+            expect(store.getState().sessionStatus).toBe('streaming');
+            expect(result.current.resumeQueue).toBeUndefined();
+            if (scenario === 'refused') {
+              interrupt.mockResolvedValueOnce({ ok: true });
+              await act(async () => { await result.current.abortStream(); });
+              expect(interrupt).toHaveBeenCalledTimes(2);
+              expect(store.getState().sessionStatus).toBe('idle');
+              expect(waiting()).toEqual(['first', 'second']);
+              expect(sent).toEqual([]);
+            }
+          } else {
+            expect(store.getState().sessionStatus).toBe('idle');
+            expect(store.getState().lastStreamOutcome).toBe('cancelled');
+            resolveChatReadinessMock.mockResolvedValueOnce({ ok: true, code: 'READY', message: '', cta: 'OPEN_SETTINGS_MODELS' });
+            await act(async () => { await result.current.resumeQueue!(() => true); });
+            expect(sent).toEqual(['first']);
+            expect(waiting()).toEqual(['second']);
+          }
+        } finally {
+          vi.useRealTimers();
+          unmount();
+          s.disposeRuntimeTimers?.();
+          registerAgentMeshHostBridge(null);
+        }
+      },
+    );
+
+    it.each([
+      ['cancelled', 'new queue'],
+      ['success', 'new queue'],
+      ['cancelled', 'existing queue'],
+      ['cancelled', 'late mirror'],
+      ['success', 'unversioned retry'],
+      ['cancelled', 'stop retry'],
+      ['cancelled', 'stop after late delta'],
+      ['cancelled', 'steer local queue'],
+      ['cancelled', 'local readiness'],
+      ['cancelled', 'new thread'],
+      ['cancelled', 'reused thread'],
+    ] as const)('ignores a retired external turn after a same-ID retry (%s, %s)', async (outcome, scenario) => {
+      const store = createChatStore('external-retry-' + outcome + scenario);
+      const s = store.getState();
+      const threadId = 'external-retry';
+      let acknowledge!: (result: { ok: boolean }) => void;
+      const receipt = new Promise<{ ok: boolean }>(resolve => { acknowledge = resolve; });
+      const interrupt = vi.fn(() => receipt);
+      const steer = vi.fn(async () => ({ ok: true }));
+      let nextThread = threadId;
+      const abort = vi.fn(async () => {});
+      s.setAbortCallback(abort);
+      registerAgentMeshHostBridge({
+        startTurn: async () => ({ threadId: nextThread, nativeTimelineAttached: false }),
+        interruptTurn: interrupt, steerTurn: steer,
+      });
+      const sent: string[] = [];
+      s.setSendCallback(async (...args) => {
+        sent.push(args[0]);
+        await s.sendMessageWithIds(...args);
+      });
+      s.setRetryCallback(async messageId => ({
+        success: true, messageId, newVariantId: scenario === 'unversioned retry' ? undefined : 'regenerated',
+      }));
+      let selected = true;
+      const { result, unmount } = renderHook(() => useInputBarV2(store, {
+        queueEnabled: true,
+        getSelectedSessionCli: () => selected ? INSTALLED_AGENTS[0] : null,
+      }));
+      const submit = (text: string) => act(async () => {
+        s.setInputValue(text);
+        await result.current.sendMessage();
+      });
+      const waiting = () => store.getState().queuedMessages.map(item => item.content);
+      try {
+        await submit('initial');
+        selected = false;
+        const replyId = store.getState().currentStreamingMessageId!;
+        act(() => applyAgentMeshBackendEvent({ type: 'assistant_delta', threadId, delta: 'original' }));
+        const originalBlock = s.getMessageBlocks(replyId)[0].id;
+        const existing = scenario === 'existing queue';
+        if (existing) {
+          await submit('first');
+          await submit('second');
+        }
+        vi.useFakeTimers();
+        let stopping!: Promise<void>;
+        act(() => { stopping = result.current.abortStream(); });
+        act(() => s.completeStream(outcome));
+        expect(store.getState().sessionStatus).toBe('idle');
+        await act(async () => { await s.retryMessage(replyId); });
+        if (scenario === 'local readiness') {
+          resolveChatReadinessMock.mockResolvedValueOnce({
+            ok: false, code: 'NO_MODEL', message: 'Unavailable', cta: 'OPEN_SETTINGS_MODELS',
+          });
+          await submit('new');
+          expect(waiting()).toEqual([]);
+          expect(store.getState().inputValue).toBe('new');
+        }
+        resolveChatReadinessMock.mockResolvedValue({ ok: true, code: 'READY', message: '', cta: 'OPEN_SETTINGS_MODELS' });
+        if (!existing) await submit('new');
+        const expected = existing ? ['first', 'second'] : ['new'];
+        expect(waiting()).toEqual(expected);
+        expect(store.getState().currentStreamingMessageId).toBe(replyId);
+
+        const reopen = scenario === 'new thread' || scenario === 'reused thread';
+        const delayed = scenario === 'stop after late delta' || reopen;
+        const stopRetry = scenario === 'stop retry' || delayed;
+        if (delayed) {
+          act(() => applyAgentMeshBackendEvent({ type: 'assistant_delta', threadId, delta: 'old' }));
+          await act(async () => { await result.current.abortStream(); });
+        }
+        const steerQueued = async (allowSteer: boolean) => {
+          const stack = render(<QueuedMessageStack store={store} allowSteer={allowSteer} />);
+          try {
+            await act(async () => {
+              fireEvent.click(stack.getByRole('button', { name: /queue.bubble.steer|引导/ }));
+            });
+          } finally {
+            stack.unmount();
+          }
+        };
+        if (scenario === 'steer local queue') await steerQueued(true);
+        await act(async () => {
+          const secondStop = scenario === 'stop retry' ? result.current.abortStream() : undefined;
+          if (scenario === 'late mirror') {
+            applyAgentMeshBackendEvent({ type: 'assistant_delta', threadId, delta: 'late' });
+            applyAgentMeshBackendEvent({ type: 'turn_interrupted', threadId });
+          }
+          acknowledge({ ok: true });
+          await stopping;
+          await secondStop;
+          await vi.advanceTimersByTimeAsync(650);
+        });
+        expect(interrupt).toHaveBeenCalledOnce();
+        expect(steer).not.toHaveBeenCalled();
+        if (scenario === 'steer local queue') {
+          expect(abort).toHaveBeenCalledOnce();
+          expect(sent).toEqual(['new']);
+          expect(waiting()).toEqual([]);
+          expect(store.getState().currentStreamingMessageId).not.toBe(replyId);
+          return;
+        }
+        expect(sent).toEqual([]);
+        expect(waiting()).toEqual(expected);
+        if (stopRetry) {
+          expect(abort).toHaveBeenCalledOnce();
+          expect(store.getState().sessionStatus).toBe('idle');
+          if (delayed) expect(useAgentMeshStore.getState().threads[threadId].status).toBe('running');
+          expect(result.current.isStreaming).toBe(false);
+          expect(result.current.canAbort).toBe(false);
+          expect(result.current.resumeQueue).toBeDefined();
+          if (delayed) {
+            const stack = render(<QueuedMessageStack store={store} allowSteer={false} />);
+            try {
+              expect(stack.queryByRole('button', { name: /queue.bubble.steer|引导/ })).toBeNull();
+              expect(stack.getByRole('button', { name: /queue.bubble.recall|取回/ })).toBeEnabled();
+              expect(stack.getByRole('button', { name: /queue.bubble.delete|删除/ })).toBeEnabled();
+            } finally {
+              stack.unmount();
+            }
+          }
+          await act(async () => { await result.current.resumeQueue!(() => true); });
+          expect(sent).toEqual(['new']);
+          if (reopen) {
+            await act(async () => {
+              s.completeStream('success');
+              await vi.advanceTimersByTimeAsync(350);
+            });
+            selected = true;
+            if (scenario === 'new thread') {
+              nextThread = 'next';
+              act(() => useAgentMeshStore.getState().patchThread(threadId, {
+                pendingApproval: { threadId, requestId: 'expired', toolName: 'read_file', requestedAt: Date.now() },
+              }));
+            }
+            await submit('external again');
+            selected = false;
+            expect(store.getState().currentStreamingMessageId).toBeTruthy();
+            await submit('for new turn');
+            await steerQueued(false);
+            expect(steer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+              threadId: nextThread, text: 'for new turn',
+            }));
+            act(() => applyAgentMeshBackendEvent({ type: 'quiescent_completed', threadId: nextThread }));
+            expect(result.current.isStreaming).toBe(false);
+          }
+          return;
+        }
+        expect(store.getState().sessionStatus).toBe('streaming');
+        expect(store.getState().currentStreamingMessageId).toBe(replyId);
+        if (scenario !== 'unversioned retry') {
+          expect(store.getState().streamingVariantIds.has('regenerated')).toBe(true);
+          expect(store.getState().blocks.get(originalBlock)?.content).toBe('original');
+        }
+        await act(async () => { s.completeStream('success'); });
+        if (existing) {
+          // Both questions predate the confirmed stop. Retrying the same reply
+          // must not count as a new submission, even after a composer remount.
+          expect(store.getState().sessionStatus).toBe('idle');
+          expect(store.getState().lastStreamOutcome).toBe('success');
+          expect(selectComposerThread(store)).toBeNull();
+          const composer = render(<InputBarV2 store={store} availableModels={SAMPLE_MODELS} />);
+          try {
+            await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+            expect(sent).toEqual([]);
+            expect(waiting()).toEqual(['first', 'second']);
+            const resume = composer.getByTestId('btn-resume-queue');
+            expect(resume).toBeEnabled();
+            await act(async () => { fireEvent.click(resume); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+            expect(store.getState().sessionStatus).toBe('streaming');
+            expect(store.getState().currentStreamingMessageId).not.toBe(replyId);
+            expect(interrupt).toHaveBeenCalledOnce();
+            expect(abort).not.toHaveBeenCalled();
+          } finally {
+            composer.unmount();
+          }
+        }
+        expect(sent).toEqual(expected.slice(0, 1));
+        expect(waiting()).toEqual(expected.slice(1));
+      } finally {
+        resolveChatReadinessMock.mockReset();
+        vi.useRealTimers();
+        unmount();
+        s.disposeRuntimeTimers?.();
+        registerAgentMeshHostBridge(null);
+      }
+    });
+
+    it.each([
+      'stopped', 'running', 'idle', 'failed', 'native handoff', 'late receipt',
+      'session snapshot', 'stop mirror', 'stop native', 'distinct thread', 'distinct native',
+      'untagged update', 'untagged session', 'new host turn', 'after queue advances',
+      'distinct native snapshot', 'distinct mirror snapshot', 'empty native snapshot',
+      'prior user only', 'prior user session', 'conflicting user', 'matching user only',
+      'full start', 'nested start', 'nested start user only', 'new host user only',
+    ] as const)('keeps snapshots bound to the reply that produced them (%s)', async scenario => {
+      const store = createChatStore('thread-replay-' + scenario);
+      const s = store.getState();
+      let threadId = 'reused';
+      let native = false;
+      let startResponse: Awaited<ReturnType<NonNullable<AgentMeshHostBridge['startTurn']>>>;
+      let acknowledge!: () => void;
+      const interrupt = vi.fn(async () => ({ ok: true }));
+      if (scenario === 'late receipt') {
+        interrupt.mockImplementationOnce(() => new Promise(resolve => {
+          acknowledge = () => resolve({ ok: true });
+        }));
+      }
+      registerAgentMeshHostBridge({
+        startTurn: async () => startResponse ?? { threadId, nativeTimelineAttached: native },
+        interruptTurn: interrupt,
+      });
+      const abort = vi.fn(async () => {});
+      s.setAbortCallback(abort);
+      const sent: string[] = [];
+      s.setSendCallback(async (...args) => {
+        sent.push(args[0]);
+        await s.sendMessageWithIds(...args);
+      });
+      let selected = true;
+      const { result, unmount } = renderHook(() => useInputBarV2(store, {
+        queueEnabled: true,
+        getSelectedSessionCli: () => selected ? INSTALLED_AGENTS[0] : null,
+      }));
+      const submit = (text: string) => act(async () => {
+        s.setInputValue(text);
+        await result.current.sendMessage();
+      });
+      const delta = (text: string) =>
+        act(() => applyAgentMeshBackendEvent({ type: 'assistant_delta', threadId, delta: text }));
+      const snapshot = () => useAgentMeshStore.getState().threads[threadId];
+      try {
+        await submit('first');
+        delta('prior content');
+        const running = snapshot();
+        let stopping: Promise<void> | undefined;
+        if (scenario === 'idle' || scenario === 'failed') {
+          act(() => applyAgentMeshBackendEvent({
+            type: scenario === 'idle' ? 'quiescent_completed' : 'turn_error', threadId,
+          }));
+        } else if (scenario === 'late receipt') {
+          act(() => { stopping = result.current.abortStream(); });
+          act(() => applyAgentMeshBackendEvent({ type: 'turn_interrupted', threadId }));
+        } else {
+          await act(async () => { await result.current.abortStream(); });
+        }
+        const prior = scenario === 'running' ? running : snapshot();
+        expect(store.getState().sessionStatus).toBe('idle');
+        if (scenario.startsWith('distinct')) threadId = 'other';
+        native = scenario === 'stop native' || scenario === 'distinct native' || scenario.includes('native snapshot');
+        const priorUser = { ...prior };
+        delete priorUser.assistantMessageId;
+        expect(priorUser.userMessageId).toBeTruthy();
+        if (scenario === 'full start') startResponse = prior;
+        if (scenario.startsWith('nested start')) {
+          startResponse = { threadId, thread: scenario === 'nested start' ? prior : priorUser };
+        }
+        await submit('second');
+        selected = false;
+        delta('current content');
+        const current = snapshot();
+        expect(current.assistantMessageId).toBeTruthy();
+        expect(current.assistantMessageId).not.toBe(prior.assistantMessageId);
+        expect(current.userMessageId).not.toBe(prior.userMessageId);
+        expect(store.getState().currentStreamingMessageId).toBe(current.assistantMessageId);
+        await submit('next');
+        const waiting = () => store.getState().queuedMessages.map(item => item.content);
+        expect(waiting()).toEqual(['next']);
+
+        await act(async () => {
+          if (scenario.endsWith('snapshot') || scenario === 'prior user session') {
+            const threads = scenario === 'empty native snapshot' ? [] :
+              [scenario === 'prior user session' ? priorUser : prior];
+            applyAgentMeshBackendEvent({ type: 'session_snapshot', snapshot: { chatSessionId: s.sessionId, threads } });
+          } else if (scenario === 'prior user only' || scenario === 'conflicting user') {
+            const thread = scenario === 'prior user only' ? priorUser :
+              { ...priorUser, assistantMessageId: current.assistantMessageId };
+            applyAgentMeshBackendEvent({ type: 'thread_updated', thread });
+          } else if (scenario === 'native handoff') {
+            useAgentMeshStore.getState().upsertThread({ ...running, nativeTimelineAttached: true });
+          } else {
+            applyAgentMeshBackendEvent({ type: 'thread_updated', thread: prior });
+          }
+          if (stopping) {
+            acknowledge();
+            await stopping;
+          }
+        });
+        const content = () => s.getMessageBlocks(current.assistantMessageId!)[0]?.content;
+        expect(sent).toEqual([]);
+        expect(waiting()).toEqual(['next']);
+        expect(store.getState().currentStreamingMessageId).toBe(current.assistantMessageId);
+        if (!native) expect(content()).toBe('current content');
+
+        if (native || scenario === 'stop mirror' || scenario === 'distinct mirror snapshot') {
+          await act(async () => { await result.current.abortStream(); });
+          expect(interrupt).toHaveBeenCalledTimes(2);
+          expect(abort).not.toHaveBeenCalled();
+          expect(store.getState().sessionStatus).toBe(native ? 'streaming' : 'idle');
+          expect(waiting()).toEqual(['next']);
+          expect(sent).toEqual([]);
+          if (scenario.endsWith('snapshot')) {
+            act(() => {
+              if (native) s.disposeRuntimeTimers?.();
+              applyAgentMeshBackendEvent({ type: 'session_snapshot', snapshot: { chatSessionId: s.sessionId, threads: [] } });
+            });
+            expect(snapshot()).toBeUndefined();
+          }
+          return;
+        }
+        if (scenario !== 'native handoff') {
+          expect(selectComposerThread(store)?.assistantMessageId).toBe(current.assistantMessageId);
+        }
+        const untagged = scenario.startsWith('untagged') || scenario === 'matching user only';
+        if (untagged) {
+          const legacy = { ...current, assistantText: 'legacy content' };
+          delete legacy.assistantMessageId;
+          if (scenario !== 'matching user only') delete legacy.userMessageId;
+          delete legacy.nativeTimelineAttached;
+          act(() => applyAgentMeshBackendEvent(scenario === 'untagged update'
+            ? { type: 'thread_updated', thread: legacy }
+            : { type: 'session_snapshot', snapshot: { chatSessionId: s.sessionId, threads: [legacy] } }));
+          expect(snapshot().assistantMessageId).toBe(current.assistantMessageId);
+          expect(snapshot().userMessageId).toBe(current.userMessageId);
+        } else {
+          act(() => applyAgentMeshBackendEvent({ type: 'thread_updated', thread: current }));
+        }
+        delta(' continued');
+        expect(content()).toBe(untagged ? 'legacy content continued' : 'current content continued');
+        await act(async () => { applyAgentMeshBackendEvent({ type: 'quiescent_completed', threadId }); });
+        expect(sent).toEqual(['next']);
+        expect(waiting()).toEqual([]);
+        if (scenario === 'after queue advances') {
+          act(() => applyAgentMeshBackendEvent({ type: 'thread_updated', thread: running }));
+          await act(async () => { await result.current.abortStream(); });
+          expect(abort).toHaveBeenCalledOnce();
+          expect(interrupt).toHaveBeenCalledOnce();
+          expect(store.getState().sessionStatus).toBe('idle');
+          expect(result.current.isStreaming).toBe(false);
+        }
+        if (scenario === 'new host turn' || scenario === 'new host user only') {
+          const next = { ...current, assistantMessageId: 'next-reply' as string | undefined,
+            userMessageId: 'next-user', nativeTimelineAttached: true };
+          if (scenario === 'new host user only') delete next.assistantMessageId;
+          act(() => applyAgentMeshBackendEvent({ type: 'thread_updated', thread: next }));
+          expect(selectComposerThread(store)?.userMessageId).toBe('next-user');
+          expect(snapshot().assistantMessageId).toBe(next.assistantMessageId);
+          expect(snapshot().nativeTimelineAttached).toBe(true);
+          act(() => applyAgentMeshBackendEvent({ type: 'thread_updated', thread: { ...next, threadId: 'fresh' } }));
+          expect(useAgentMeshStore.getState().threads.fresh.userMessageId).toBe('next-user');
+        }
+      } finally {
+        unmount();
+        s.disposeRuntimeTimers?.();
+        registerAgentMeshHostBridge(null);
+      }
     });
 
     it('calls agentMeshHost.interruptTurn and resets streaming state cleanly on abortStream', async () => {

@@ -80,6 +80,7 @@ export function createOfficePainter(
   let painted = false;
   let busy = false;
   let disposed = false;
+  const scope = slide === undefined ? undefined : { part: slide, active: () => !disposed };
 
   async function paint() {
     if (busy || disposed) return;
@@ -90,7 +91,7 @@ export function createOfficePainter(
           const pending = viewport;
           viewport = undefined;
           try {
-            await client.viewport(pending);
+            if (await client.viewport(pending, scope) === null) return;
           } catch (error) {
             if (lastArea !== pending) continue;
             throw error;
@@ -126,7 +127,10 @@ export function createOfficePainter(
             ...tile.rect, width: tile.rect.width * columns, height: tile.rect.height + (lower?.rect.height ?? 0),
           };
           const rect = slide === undefined ? region : { ...region, part: slide };
-          const frame = await client.render(rect, tile.pixelWidth * columns, pixelHeight);
+          const frame = scope
+            ? await client.render(rect, tile.pixelWidth * columns, pixelHeight, scope)
+            : await client.render(rect, tile.pixelWidth * columns, pixelHeight);
+          if (frame === null) return;
           if (!batch.some(current)) continue;
           if (slide !== undefined && frame.part !== undefined && frame.part !== slide) {
             throw new Error('Unexpected Office slide');
@@ -135,6 +139,7 @@ export function createOfficePainter(
             throw new Error('Unexpected Office batch size');
           }
           const image = await decodePng(frame.png);
+          if (scope && !await client.isSlideCurrent(scope)) return;
           for (const [index, item] of batch.entries()) {
             if (!current(item)) continue;
             const { canvas } = item;
@@ -165,6 +170,7 @@ export function createOfficePainter(
         }
       }
     } catch (error) {
+      if (disposed || (scope && !await client.isSlideCurrent(scope))) return;
       if (!disposed) onError(error);
     } finally {
       busy = false;

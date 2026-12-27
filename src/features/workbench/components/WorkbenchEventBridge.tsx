@@ -35,6 +35,7 @@ import { addTypedEventListener } from '@/events';
 import { APP_EVENTS, addAppEventListener, type ChatV2SetInputDetail, type SettingsNavigateTabDetail } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
+import { deferPrefillToChatPage, retainChatSessionNavigation, type ChatSearchTarget } from '@/shared/pendingChatNavigation';
 import { subscribeWorkbenchHost } from '@/shared/workbenchHost';
 import { appRegistry } from '../core/appRegistry';
 import { hubListen } from '../core/eventHub';
@@ -236,18 +237,19 @@ export const WorkbenchEventBridge: React.FC = () => {
 
   useEffect(() => {
     const onNavigateToSession = (e: Event) => {
-      const detail = (e as CustomEvent<{ sessionId?: string; syncOnly?: boolean }>).detail;
+      const detail = (e as CustomEvent<{ sessionId?: string; syncOnly?: boolean; target?: ChatSearchTarget }>).detail;
       const sessionId = detail?.sessionId;
       // 仅同步当前会话（如外部引用前确保有活动会话）：不打开 / 聚焦对话窗口
       if (!sessionId || detail?.syncOnly) return;
+      retainChatSessionNavigation(sessionId, detail.target);
       workbenchBus.launch({ typeId: CHAT_APP_TYPE_ID, instanceKey: sessionId, reason: 'api' });
     };
 
     const onSetInput = (e: Event) => {
-      const { content, handoff, appendToDraft } = (e as CustomEvent<ChatV2SetInputDetail>).detail ?? {};
+      const { content, handoff, appendToDraft, autoSend } = (e as CustomEvent<ChatV2SetInputDetail>).detail ?? {};
       // The cross-feature launcher has already opened Chat. Its ChatV2Page
       // restores the draft and appends once. A second setInput would replace it.
-      if (!content || handoff || appendToDraft) return;
+      if (!content || handoff || appendToDraft || deferPrefillToChatPage(e, { content, autoSend })) return;
       const sessionId = findRecentChatSessionId();
       if (sessionId) {
         const hasChatWindow = Object.values(useWindowStore.getState().windows)

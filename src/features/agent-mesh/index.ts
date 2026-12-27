@@ -90,6 +90,7 @@ export {
   registerAgentMeshHostBridge,
   registerAgentMeshHostCaller,
   isAgentMeshHostConnected,
+  matchesThreadReply,
   applyAgentMeshBackendEvent,
   normalizeHostDetectedAgent,
   normalizeHostSwarmState,

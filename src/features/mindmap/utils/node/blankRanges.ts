@@ -89,6 +89,26 @@ export function remapRangesAfterTextEdit(
   return result;
 }
 
+/** 按拆分点把区间切分到左右两半（跨界区间被切成两段） */
+export function splitBlankRanges(
+  ranges: BlankRange[],
+  offset: number,
+): { left: BlankRange[]; right: BlankRange[] } {
+  const left: BlankRange[] = [];
+  const right: BlankRange[] = [];
+  for (const range of ranges) {
+    if (range.end <= offset) {
+      left.push({ ...range });
+    } else if (range.start >= offset) {
+      right.push({ start: range.start - offset, end: range.end - offset });
+    } else {
+      if (range.start < offset) left.push({ start: range.start, end: offset });
+      right.push({ start: 0, end: range.end - offset });
+    }
+  }
+  return { left, right };
+}
+
 /** 将文本按挖空区间拆分为段 */
 export function splitTextByRanges(text: string, ranges: BlankRange[]): TextSegment[] {
   if (!ranges || ranges.length === 0) {

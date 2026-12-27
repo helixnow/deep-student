@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { CHAT_EVENTS, dispatchChatEvent } from '@/events/chat';
-import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { watchComposerFocus } from '../utils/watchComposerFocus';
 import { invoke } from '@tauri-apps/api/core';
 import { buildFileAccept } from '@/utils/fileAccept';
 import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
@@ -131,21 +131,12 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       if (frame !== undefined) cancelAnimationFrame(frame);
       if (timer !== undefined) window.clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
-      unregisterListeners();
-    };
-    // WindowShell moves focus to its root on activation. Any other focus change wins,
-    // including the first successful attempt and a control subsequently dismissed.
-    const onFocus = (event: FocusEvent) => {
-      if (event.target !== shell) cancel();
+      stopWatching();
     };
     const request: { sessionId?: string; cancel: () => void } = { cancel };
-    const unregisterListeners = registerEventEntries([
-      { target: 'document', type: 'focusin', listener: onFocus as EventListener, options: true },
-      { target: 'document', type: 'pointerdown', listener: cancel, options: true },
-      { target: 'document', type: 'keydown', listener: cancel, options: true },
-    ]);
     pendingFocus.current = request;
     signal?.addEventListener('abort', cancel, { once: true });
+    const stopWatching = watchComposerFocus(shell, cancel);
 
     return {
       schedule(sessionId: string) {

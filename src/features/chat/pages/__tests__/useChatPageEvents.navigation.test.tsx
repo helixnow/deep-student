@@ -13,7 +13,12 @@ import {
   useChatPageEvents,
   type UseChatPageEventsDeps,
 } from '../useChatPageEvents';
+import { recordComposerEdit } from '@/shared/chat/composerEdits';
 import { addTypedEventListener } from '@/events';
+import { reserveDraft } from '@/features/workbench/apps/chat/agentManifest';
+import { handleChatActivation } from '@/features/workbench/apps/chat/register';
+import { WorkbenchEventBridge } from '@/features/workbench/components/WorkbenchEventBridge';
+import { translateLegacyNavigation } from '@/features/workbench/core/legacyNavigationMap';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { registerChatMessageListScrollHandle } from '../../components/messageListScrollRegistry';
@@ -250,6 +255,413 @@ describe('useChatPageEvents navigation handshake', () => {
       await sessionManager.destroy(id);
       await sessionManager.destroy('sess_origin');
     }
+  });
+
+  it.each([
+    ['validated', 'private', 'fresh'],
+    ['cold replacement', 'private', 'fresh'],
+    ['cold append', 'private', 'initial\n\ntail'],
+    ['replace and append', 'private', 'fresh\n\ntail'],
+    ['edit during restore', 'private', 'mine'],
+    ['replace after commit', 'private', 'mine'],
+    ['repeat', 'private', 'fresh'],
+    ['back before commit', 'fresh', 'initial'],
+    ['manager switched', 'private', 'initial'],
+    ['sync only', 'private', 'older'],
+    ['sync then edit', 'private', 'mine'],
+    ['other window', 'fresh', 'initial'],
+  ])('routes input across the session commit boundary (%s)', async (scenario, expectedOrigin, expectedTarget) => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const from = 'sess_origin';
+    const to = 'sess_destination';
+    const cold = scenario.startsWith('cold');
+    const sync = scenario.startsWith('sync');
+    const origin = sessionManager.getOrCreate(from);
+    origin.setState({ inputValue: 'private', isDataLoaded: true });
+    if (!cold) sessionManager.getOrCreate(to).setState({ inputValue: 'initial', isDataLoaded: false });
+    sessionManager.setCurrentSessionId(from);
+    let committed: string | null = null;
+    let select!: (id: string) => void;
+    function Page() {
+      const [selected, setSelected] = React.useState(from);
+      const selectionEpochRef = React.useRef(0);
+      React.useLayoutEffect(() => { committed = selected; }, [selected]);
+      select = id => {
+        selectionEpochRef.current++;
+        sessionManager.setCurrentSessionId(id);
+        setSelected(id);
+      };
+      return <Harness deps={makeDeps({
+        currentSessionId: selected, selectionEpochRef, isInitialLoading: false,
+        setCurrentSessionId: next => { if (typeof next === 'string') select(next); },
+      })} />;
+    }
+    const navigate = async () => {
+      let finish!: (session: unknown) => void;
+      invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      requestChatSessionNavigation(to);
+      if (!cold) requestChatPrefill('older');
+      if (sync) {
+        sessionManager.setCurrentSessionId(to);
+        window.dispatchEvent(new CustomEvent('navigate-to-session', {
+          detail: { sessionId: to, syncOnly: true },
+        }));
+      }
+      finish({ id: to, mode: 'chat' });
+      await Promise.resolve();
+    };
+    const view = render(<Page />);
+    try {
+      await act(async () => {
+        if (scenario === 'other window') sessionManager.setCurrentSessionId(to);
+        else await navigate();
+        if (scenario === 'repeat') await navigate();
+        expect(sessionManager.getCurrentSessionId()).toBe(to);
+        expect(committed).toBe(from);
+        if (scenario === 'back before commit') select(from);
+        if (cold) expect(sessionManager.has(to)).toBe(false);
+        if (!sync && scenario !== 'cold append' && scenario !== 'replace after commit') requestChatPrefill('fresh');
+        if (scenario === 'replace and append' || scenario === 'cold append') {
+          requestChatPrefill('tail', false, { appendToDraft: true });
+        }
+      });
+      const target = sessionManager.peek(to)!;
+      if (scenario === 'replace after commit') act(() => requestChatPrefill('fresh'));
+      expect(target.getState().inputValue).toBe(cold ? '' : 'initial');
+      act(() => {
+        if (scenario === 'manager switched') {
+          sessionManager.setCurrentSessionId(from);
+          sessionManager.setCurrentSessionId(to);
+        }
+        if (scenario === 'edit during restore' || scenario === 'sync then edit' || scenario === 'replace after commit') {
+          recordComposerEdit(to);
+          target.getState().setInputValue('mine');
+        }
+        target.setState({ isDataLoaded: true, ...(cold ? { inputValue: 'initial' } : {}) });
+      });
+      expect(origin.getState().inputValue).toBe(expectedOrigin);
+      expect(target.getState().inputValue).toBe(expectedTarget);
+      expect(target.getState().messageOrder).toHaveLength(0);
+    } finally {
+      view.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(from);
+      await sessionManager.destroy(to);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ['navigation', 'workbench\n\ntail'],
+    ['restoration', 'workbench\n\ntail'],
+    ['workbench clears', 'tail'],
+    ['other session', 'page\n\ntail'],
+    ['invalid payload', 'page\n\ntail'],
+    ['page requested last', 'page\n\ntail'],
+    ['page delivered first', 'page\n\ntail'],
+    ['workbench requested last', 'workbench'],
+  ])('orders page and workbench replacements by request (%s)', async (scenario, expected) => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_page_order';
+    const other = 'sess_other_order';
+    const store = sessionManager.getOrCreate(id);
+    const sibling = sessionManager.getOrCreate(other);
+    sessionManager.setCurrentSessionId(id);
+    store.setState({ inputValue: '', isDataLoaded: false });
+    let finish!: (session: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const view = render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+    const target = scenario === 'other session' ? other : id;
+    const content = scenario === 'invalid payload' ? 42 : scenario === 'workbench clears' ? '' : 'workbench';
+    const request = { windowId: 'main', instanceKey: target, action: 'setInput', payload: { sessionId: target, content } };
+    let release: (() => void) | undefined;
+    const validate = () => act(async () => { finish({ id, mode: 'chat' }); });
+    const restore = () => act(() => store.setState({ isDataLoaded: true }));
+    try {
+      // The bus reserves a write before waiting for a window to become ready.
+      if (scenario.startsWith('page ')) release = reserveDraft('chat', request);
+      act(() => {
+        requestChatSessionNavigation(id);
+        requestChatPrefill('page');
+      });
+      release ??= reserveDraft('chat', request);
+      if (scenario !== 'navigation') await validate();
+      act(() => {
+        store.getState().setInputValue('restored');
+        requestChatPrefill('tail', false, { appendToDraft: true });
+      });
+      expect(store.getState().inputValue).toBe('restored');
+      const pageFirst = scenario === 'page delivered first' || scenario === 'workbench requested last';
+      if (pageFirst) restore();
+      const result = await handleChatActivation(request);
+      expect(result.handled).toBe(scenario !== 'page delivered first' && scenario !== 'invalid payload');
+      if (result.handled) expect(result.acknowledged).toBe(true);
+      if (scenario === 'navigation') await validate();
+      if (!pageFirst) restore();
+      expect(store.getState().inputValue).toBe(expected);
+      expect(sibling.getState().inputValue).toBe(target === other ? 'workbench' : '');
+      expect(store.getState().messageOrder).toHaveLength(0);
+    } finally {
+      release?.();
+      view.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy(other);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ['bridge first', 'accepted'],
+    ['bridge first', 'rejected'],
+    ['page first', 'accepted'],
+    ['page first', 'rejected'],
+    ['cold', 'accepted'],
+    ['cold', 'rejected'],
+    ['loading', 'accepted'],
+    ['loading', 'rejected'],
+    ['raw cold', 'accepted'],
+    ['raw cold', 'rejected'],
+  ])('keeps a workbench prefill off the previous chat while verifying (%s, %s)', async (order, outcome) => {
+    const origin = 'sess_recalled';
+    const destination = 'sess_pending_check';
+    const a = sessionManager.getOrCreate(origin);
+    const b = sessionManager.getOrCreate(destination);
+    a.setState({ inputValue: 'recalled A', isDataLoaded: true });
+    b.setState({ inputValue: 'previous B', isDataLoaded: true });
+    sessionManager.setCurrentSessionId(origin);
+    const launch = vi.spyOn(workbenchBus, 'launch').mockReturnValue('chat');
+    const activate = vi.spyOn(workbenchBus, 'activate').mockResolvedValue(true);
+    let finish!: (session: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const deps = makeDeps({
+      currentSessionId: origin, isInitialLoading: false,
+      setCurrentSessionId: id => { if (typeof id === 'string') sessionManager.setCurrentSessionId(id); },
+    });
+    const cold = order === 'cold' || order === 'raw cold';
+    const page = <Harness deps={deps} />;
+    const bridge = <WorkbenchEventBridge />;
+    const view = render(<>
+      {order === 'page first' ? page : bridge}
+      {order === 'page first' ? bridge : cold ? null
+        : order === 'loading' ? <Harness deps={{ ...deps, isInitialLoading: true }} /> : page}
+    </>);
+    try {
+      act(() => {
+        if (order === 'raw cold') {
+          window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId: destination } }));
+          window.dispatchEvent(new CustomEvent('CHAT_V2_SET_INPUT', { detail: { content: 'fresh B' } }));
+        } else {
+          requestChatSessionNavigation(destination);
+          requestChatPrefill('fresh B');
+        }
+      });
+      if (cold || order === 'loading') view.rerender(<>{bridge}{page}</>);
+      expect(typeof finish).toBe('function');
+      expect(activate.mock.calls).toHaveLength(0);
+      expect(a.getState().inputValue).toBe('recalled A');
+      expect(b.getState().inputValue).toBe('previous B');
+      await act(async () => { finish(outcome === 'accepted' ? { id: destination } : null); });
+      expect(a.getState().inputValue).toBe('recalled A');
+      expect(b.getState().inputValue).toBe(outcome === 'accepted' ? 'fresh B' : 'previous B');
+      expect(activate.mock.calls).toHaveLength(0);
+    } finally {
+      view.unmount();
+      launch.mockRestore();
+      activate.mockRestore();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(origin);
+      await sessionManager.destroy(destination);
+    }
+  });
+
+  it.each([
+    ['typed', 'typed B'],
+    ['typed with tail', 'typed B\n\ntail'],
+    ['workbench', 'workbench B'],
+    ['workbench with tail', 'workbench B\n\ntail'],
+    ['other', 'old B\n\ntail'],
+    ['late workbench', 'workbench B'],
+    ['restored', 'old B\n\ntail'],
+  ])('preserves the original replacement order before page mount (%s)', async (action, expected) => {
+    const id = 'sess_cold_replacement';
+    const other = 'sess_cold_control';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.getOrCreate(other);
+    sessionManager.setCurrentSessionId(id);
+    store.setState({ inputValue: 'initial', isDataLoaded: true });
+    requestChatSessionNavigation(id);
+    requestChatPrefill('old B');
+    if (action.endsWith('tail') || action === 'other' || action === 'restored') {
+      requestChatPrefill('tail', false, { appendToDraft: true });
+    }
+    const sessionId = action === 'other' ? other : id;
+    const request = {
+      windowId: 'main', instanceKey: sessionId, action: 'setInput', payload: { sessionId, content: 'workbench B' },
+    };
+    const release = reserveDraft('chat', request);
+    let view: ReturnType<typeof render> | undefined;
+    let finish!: (session: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    try {
+      if (action.startsWith('typed')) recordComposerEdit(id);
+      if (action.startsWith('typed') || action === 'restored') store.getState().setInputValue('typed B');
+      if (action.startsWith('workbench') || action === 'other') expect((await handleChatActivation(request)).handled).toBe(true);
+      view = render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+      await act(async () => { finish({ id }); });
+      if (action === 'late workbench') expect((await handleChatActivation(request)).handled).toBe(true);
+      expect(store.getState().inputValue).toBe(expected);
+    } finally {
+      view?.unmount();
+      release?.();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy(other);
+    }
+  });
+
+  it.each([
+    ['typed', 'typed A'],
+    ['typed with tail', 'typed A\n\ntail'],
+    ['workbench', 'workbench A'],
+    ['other session', 'old A'],
+    ['restored', 'old A'],
+    ['invalid payload', 'old A'],
+    ['with tail', 'old A\n\ntail'],
+  ])('checks the receiving session when a cold prefill has no instance key (%s)', async (action, expected) => {
+    const id = 'sess_implicit';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.setCurrentSessionId(id);
+    store.setState({ inputValue: 'before', isDataLoaded: true });
+    let view: ReturnType<typeof render> | undefined;
+    try {
+      translateLegacyNavigation({ typeId: 'chat', instanceKey: '', action: 'setInput', payload: { content: 'old A' } }, 'activate');
+      if (action.endsWith('tail')) requestChatPrefill('tail', false, { appendToDraft: true });
+      if (action.startsWith('typed')) recordComposerEdit(id);
+      if (action.startsWith('typed') || action === 'restored') store.getState().setInputValue('typed A');
+      if (action === 'other session') recordComposerEdit('other');
+      if (action === 'invalid payload') {
+        translateLegacyNavigation({ typeId: 'chat', instanceKey: '', action: 'setInput', payload: { content: 42 } }, 'activate');
+      }
+      if (action === 'workbench') {
+        const result = await handleChatActivation({
+          windowId: 'main', instanceKey: null, action: 'setInput', payload: 'workbench A',
+        });
+        expect(result.acknowledged).toBe(true);
+      }
+      view = render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+      expect(store.getState().inputValue).toBe(expected);
+      expect(store.getState().messageOrder).toHaveLength(0);
+    } finally {
+      view?.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+    }
+  });
+
+  it.each([
+    ['append', 'before\n\ntail'],
+    ['append twice', 'before\n\ntail\n\nsecond'],
+    ['empty', 'workbench'],
+    ['invalid', 'workbench'],
+    ['unchanged', 'workbench'],
+    ['other session', 'before\n\ntail'],
+    ['cold earlier', 'before\n\ntail'],
+    ['cold later', 'workbench'],
+    ['restore earlier', 'before\n\ntail'],
+    ['restore later', 'workbench'],
+  ])('orders a workbench replacement against a pure append (%s)', async (action, expected) => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_append_order';
+    const other = 'sess_append_control';
+    const store = sessionManager.getOrCreate(id);
+    const sibling = sessionManager.getOrCreate(other);
+    sessionManager.setCurrentSessionId(id);
+    const restoring = action.startsWith('restore');
+    store.setState({ inputValue: 'before', isDataLoaded: !restoring });
+    const target = action === 'other session' ? other : id;
+    const request = { windowId: 'main', instanceKey: target, action: 'setInput', payload: { sessionId: target, content: 'workbench' } };
+    const mount = () => render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+    let view: ReturnType<typeof render> | undefined;
+    let release: (() => void) | undefined;
+    try {
+      if (!action.startsWith('cold')) view = mount();
+      if (!action.endsWith('later')) release = reserveDraft('chat', request);
+      act(() => {
+        if (action === 'invalid' || action === 'empty') {
+          window.dispatchEvent(new CustomEvent('CHAT_V2_SET_INPUT', {
+            detail: { appendToDraft: true, content: action === 'empty' ? '' : 42 },
+          }));
+        } else {
+          requestChatPrefill(action === 'unchanged' ? 'before' : 'tail', false, { appendToDraft: true });
+          if (action === 'append twice') requestChatPrefill('second', false, { appendToDraft: true });
+        }
+      });
+      release ??= reserveDraft('chat', request);
+      view ??= mount();
+      if (restoring) act(() => store.setState({ isDataLoaded: true }));
+      const result = await handleChatActivation(request);
+      expect(result.handled).toBe(target === other || expected === 'workbench');
+      expect(store.getState().inputValue).toBe(expected);
+      expect(sibling.getState().inputValue).toBe(target === other ? 'workbench' : '');
+      expect(store.getState().messageOrder).toHaveLength(0);
+    } finally {
+      release?.();
+      view?.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy(other);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  describe.each(['navigation', 'restoration'])('pending replacement during %s', (stage) => {
+    it.each([
+      ['edit', 'mine'],
+      ['clear', ''],
+      ['other session', 'older'],
+      ['new replacement', 'fresh'],
+      ['append after edit', 'mine\n\none\n\ntwo'],
+      ['edit after append', 'mine\n\none'],
+    ])('respects %s before delivery', async (action, expected) => {
+      vi.stubGlobal('__TAURI_INTERNALS__', {});
+      const id = 'sess_pending_replacement';
+      const store = sessionManager.getOrCreate(id);
+      sessionManager.setCurrentSessionId(id);
+      store.setState({ inputValue: '', isDataLoaded: stage === 'navigation' });
+      let finish!: (session: unknown) => void;
+      invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const view = render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+      const validate = () => act(async () => { finish({ id, mode: 'chat' }); });
+      try {
+        act(() => {
+          requestChatSessionNavigation(id);
+          requestChatPrefill('older');
+        });
+        if (stage === 'restoration') await validate();
+        expect(store.getState().inputValue).toBe('');
+        act(() => {
+          if (action === 'edit after append') requestChatPrefill('one', false, { appendToDraft: true });
+          recordComposerEdit(action === 'other session' ? 'sess_other' : id);
+          if (action !== 'other session') store.getState().setInputValue('mine');
+          if (action === 'clear') store.getState().setInputValue('');
+          if (action === 'new replacement') requestChatPrefill('fresh');
+          if (action === 'append after edit') {
+            requestChatPrefill('one', false, { appendToDraft: true });
+            requestChatPrefill('two', false, { appendToDraft: true });
+          }
+        });
+        if (stage === 'navigation') await validate();
+        else act(() => store.setState({ isDataLoaded: true }));
+        expect(store.getState().inputValue).toBe(expected);
+        expect(store.getState().messageOrder).toHaveLength(0);
+      } finally {
+        view.unmount();
+        sessionManager.setCurrentSessionId(null);
+        await sessionManager.destroy(id);
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   it('waits for both destination validation and restored text before delivering ordered excerpts', async () => {

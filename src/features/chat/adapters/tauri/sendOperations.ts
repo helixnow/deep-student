@@ -15,6 +15,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { buildPinnedArtifactContextHint } from '@/components/previews/pinnedArtifactContextBridge';
 import type { AttachmentMeta, ChatParams, ChatStore, DeliverOutcome } from '../../core/types';
 import { RetiredDraftError } from '../../core/types/queue';
+import { PausedPreparationError, watchSendPreparation } from '../../core/store/queueActions';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
 import type { SendMessageRequest, SendOptions } from '../types';
@@ -242,7 +243,8 @@ async function sendTurn(
   const queuedRefs = submitted?.queuedRefs;
   // Reopening can reuse both the store and the adapter. An old submission
   // must still stop if close already returned its preparation to the user.
-  const sendSignal = host.getCurrentState().getSendSignal?.();
+  const preparation = watchSendPreparation(host.storeApi, host.getCurrentState());
+  const { signal: sendSignal, wasStopped } = preparation;
   // A background session is still live. Only a detached or replaced adapter loses its send.
   const ownsSession = () => {
     const currentId = host.getCurrentState().sessionId;
@@ -251,7 +253,9 @@ async function sendTurn(
       && (!currentId || currentId === sessionId) && host.isSessionRuntimeOwner?.() !== false;
   };
   const checkSession = () => {
-    if (!ownsSession() || sendSignal?.aborted) throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+    if (!ownsSession() || !preparation.isCurrent()) {
+      throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+    }
   };
   const checkDispatch = () => {
     const state = host.getCurrentState();
@@ -260,9 +264,13 @@ async function sendTurn(
     const current = state.currentStreamingMessageId;
     const superseded = current !== assistantMessageId
       && (current || (host.storeApi && state.messageMap.has(assistantMessageId)));
-    if (!ownsSession() || sendSignal?.aborted || superseded || state.sessionStatus === 'aborting') {
-      if (current === assistantMessageId) host.store.completeStream('cancelled');
+    if (!ownsSession() || sendSignal?.aborted || superseded || state.sessionStatus === 'aborting' || wasStopped()) {
+      if (current === assistantMessageId && !wasStopped()) host.store.completeStream('cancelled');
       throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
+    }
+    if (!preparation.isCurrent()) {
+      if (current === assistantMessageId) host.store.completeStream('cancelled');
+      throw new PausedPreparationError(i18n.t('chatV2:inputBar.sendGuard.notReady'));
     }
   };
 
@@ -472,6 +480,7 @@ async function sendTurn(
     }
     if (contextPathMap) host.store.updateMessagePathMap(userMessageId, contextPathMap);
     checkDispatch();
+    preparation.handOff();
     resetBridgeState(sessionId);
     host.beginStreamExpectation(assistantMessageId);
 
@@ -484,7 +493,7 @@ async function sendTurn(
         if (accepted === undefined || accepted === previousGeneration || !ownsSession()) throw error;
         return assistantMessageId;
       });
-    if (!ownsSession()) return;
+    if (!ownsSession() || wasStopped()) return;
     if (selection === null) showModelSetupAction();
 
     if (host.getCurrentState().pendingParallelModelIds === sendStateSnapshot.pendingParallelModelIds) {
@@ -509,11 +518,16 @@ async function sendTurn(
       host.store.setCurrentStreamingMessage(returnedAssistantMessageId);
     }
   } catch (error) {
+    const paused = !preparation.isCurrent();
+    preparation.handOff();
     if (!localTurnCommitted && sendSignal?.aborted) {
       if (queuedRefs) throw new RetiredDraftError(i18n.t('chatV2:inputBar.streamStopped'));
       throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
     }
-    if (!ownsSession()) throw error;
+    if (!ownsSession() || (localTurnCommitted && wasStopped())) throw error;
+    if (!localTurnCommitted && paused) {
+      throw new PausedPreparationError(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+    }
     if (error instanceof DOMException && error.name === 'AbortError'
       && host.getCurrentState().currentStreamingMessageId !== assistantMessageId) throw error;
     const errorMsg = getErrorMessage(error);

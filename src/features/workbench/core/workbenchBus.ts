@@ -21,6 +21,7 @@ import type {
   Size,
 } from './types';
 import { appRegistry } from './appRegistry';
+import { beginActivation } from './appContributions';
 import { notifyWorkbenchHostChanged } from '@/shared/workbenchHost';
 import { planBesidePlacement } from './besidePlacement';
 import { tilingPairKey } from './tiling';
@@ -498,45 +499,52 @@ export const workbenchBus = {
         win = Object.values(store.windows).find((w) => w.typeId === req.typeId);
       }
     }
-    if (!win && fallback) {
-      const id = workbenchBus.launch({
-        ...fallback,
-        instanceKey: fallback.instanceKey ?? targetKey,
-      });
-      win = id ? useWindowStore.getState().windows[id] : undefined;
-    }
-    if (!win) {
-      lastActivationResult = {
-        handled: false,
-        code: 'WINDOW_NOT_FOUND',
-        hint: '目标窗口未打开；可先 open_app 或带 fallbackLaunch',
-      };
-      return { delivered: false, result: lastActivationResult };
-    }
-    useWindowStore.getState().focusWindow(win.id);
-    // 冻结窗口要先重新挂载，不能在调度器的下一帧之前把指令发给已卸载的应用。
-    if (def?.onActivation) {
-      if (store.lifecycles[win.id] === 'frozen') recomputeLifecycles();
-      const ready = await waitForActivationTarget(win.id);
-      const failure = enabled
-        ? activationTargetFailure({ windowId: win.id, typeId: win.typeId, instanceKey: win.instanceKey }, ready)
-        : { handled: false, code: 'WORKBENCH_DISABLED', hint: '桌面模式未开启' };
-      if (failure) {
-        lastActivationResult = failure;
-        return { delivered: false, result: failure };
+    const activation = def && beginActivation(def, req);
+    try {
+      if (!win && fallback) {
+        const id = workbenchBus.launch({
+          ...fallback,
+          instanceKey: fallback.instanceKey ?? targetKey,
+        });
+        win = id ? useWindowStore.getState().windows[id] : undefined;
       }
+      if (!win) {
+        lastActivationResult = {
+          handled: false,
+          code: 'WINDOW_NOT_FOUND',
+          hint: '目标窗口未打开；可先 open_app 或带 fallbackLaunch',
+        };
+        return { delivered: false, result: lastActivationResult };
+      }
+      useWindowStore.getState().focusWindow(win.id);
+      // 冻结窗口要先重新挂载，不能在调度器的下一帧之前把指令发给已卸载的应用。
+      if (def?.onActivation) {
+        if (store.lifecycles[win.id] === 'frozen') recomputeLifecycles();
+        const ready = await waitForActivationTarget(win.id);
+        const failure = enabled
+          ? activationTargetFailure({ windowId: win.id, typeId: win.typeId, instanceKey: win.instanceKey }, ready)
+          : { handled: false, code: 'WORKBENCH_DISABLED', hint: '桌面模式未开启' };
+        if (failure) {
+          lastActivationResult = failure;
+          return { delivered: false, result: failure };
+        }
+      }
+      // 补齐登记时尚未确定的目标，保留同一请求对象供应用识别。
+      const request = activation?.request ?? req;
+      const raw = await def?.onActivation?.(Object.assign(activation?.request ?? {}, {
+        windowId: win.id,
+        // Single resource workspaces keep a null window instanceKey. Preserve the
+        // caller's exact resource target so activation can switch/validate it.
+        instanceKey: def?.instanceMode === 'multi' ? win.instanceKey : req.instanceKey ?? win.instanceKey,
+        action: request.action,
+        payload: request.payload,
+      }));
+      const detail = normalizeActivationResult(raw);
+      lastActivationResult = detail;
+      return { delivered: true, result: detail };
+    } finally {
+      activation?.release();
     }
-    const raw = await def?.onActivation?.({
-      windowId: win.id,
-      // Single resource workspaces keep a null window instanceKey. Preserve the
-      // caller's exact resource target so activation can switch/validate it.
-      instanceKey: def?.instanceMode === 'multi' ? win.instanceKey : req.instanceKey ?? win.instanceKey,
-      action: req.action,
-      payload: req.payload,
-    });
-    const detail = normalizeActivationResult(raw);
-    lastActivationResult = detail;
-    return { delivered: true, result: detail };
   },
 
   /** 兼容布尔交付语义；需要无竞态结构化回执的调用方使用 activateDetailed。 */

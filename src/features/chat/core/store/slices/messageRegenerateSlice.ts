@@ -25,6 +25,8 @@ export function createMessageRegenerateSlice(
   set: SetState,
   getState: GetState,
 ) {
+  let abortGeneration = 0;
+
   function removeDeletedMessages(deletedIds: string[]) {
     set((s) => {
       const newMessageMap = new Map(s.messageMap);
@@ -598,6 +600,8 @@ export function createMessageRegenerateSlice(
       const state = getState();
       if (!state.canAbort()) return;
 
+      // A terminal event can allow a same-ID retry before this receipt arrives.
+      const generation = ++abortGeneration;
       const abortCallback = state._abortCallback;
 
       const activeBlockIds = Array.from(state.activeBlockIds);
@@ -607,7 +611,7 @@ export function createMessageRegenerateSlice(
       const continuation = state.continuation;
       const stillAborting = () => {
         const latest = getState();
-        return latest.sessionStatus === 'aborting'
+        return generation === abortGeneration && latest.sessionStatus === 'aborting'
           && latest.currentStreamingMessageId === state.currentStreamingMessageId
           && latest.continuation?.original === continuation?.original;
       };
@@ -621,6 +625,14 @@ export function createMessageRegenerateSlice(
         if (reply) {
           for (const id of reply.blockIds) {
             if (state.blocks.get(id) !== latest.blocks.get(id)) candidates.add(id);
+          }
+          // Parallel starts move out of the reply list before Stop can be refused.
+          for (const variant of reply.variants ?? []) {
+            if (variant.status !== 'streaming' || !latest.streamingVariantIds.has(variant.id)) continue;
+            for (const id of variant.blockIds) {
+              const block = latest.blocks.get(id);
+              if (block?.messageId === reply.id && block !== state.blocks.get(id)) candidates.add(id);
+            }
           }
         }
         for (const id of candidates) {

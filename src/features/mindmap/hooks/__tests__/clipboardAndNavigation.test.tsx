@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import katex from 'katex';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useTranslation } from 'react-i18next';
@@ -74,6 +75,168 @@ afterEach(() => {
 });
 
 describe('clipboard actions across input surfaces', () => {
+  it('checks an ambiguous formula once per paste and keeps the original undo boundary', async () => {
+    const { store, getByText } = setup('canvas');
+    const before = store.getState().document;
+    const renderFormula = vi.spyOn(katex, 'renderToString');
+    try {
+      system.text = [
+        '- 解法', '  $$', '  \\begin{aligned}', '  + [x] c &= d', '  \\end{aligned}', '  $$', '- 验算',
+      ].join('\n');
+      for (let round = 1; round <= 2; round++) {
+        store.setState({ selection: ['b'], focusedNodeId: 'b', selectionAnchorId: 'b' });
+        fireEvent.keyDown(getByText('b'), { key: 'v', ctrlKey: true });
+        await waitFor(() => expect(store.getState().document.root.children[1].children).toHaveLength(2));
+        const [solution] = store.getState().document.root.children[1].children;
+        expect(solution.note).toContain('+ [x] c &= d');
+        expect(solution.children).toHaveLength(0);
+        expect(renderFormula).toHaveBeenCalledTimes(round);
+        act(() => store.getState().undo());
+        expect(store.getState().document.root).toEqual(before.root);
+      }
+    } finally {
+      renderFormula.mockRestore();
+    }
+  });
+
+  it('shares formula validation with the plain first line fallback in the outline editor', async () => {
+    const { store, container } = setup('outline');
+    const target = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+    const before = store.getState().document.root;
+    target.setSelectionRange(target.value.length, target.value.length);
+    const validate = vi.spyOn(katex, 'renderToString');
+    try {
+      const text = ['题头', '$$', '\\begin{aligned}', '- [x] \\frac{1+x}{2}', '\\end{aligned}', '$$'].join('\n');
+      fireEvent.paste(target, { clipboardData: { getData: (kind: string) => kind === 'text/plain' ? text : '' } });
+      await waitFor(() => expect(store.getState().document.root).not.toBe(before));
+      const checks = validate.mock.calls.filter(([, options]) => options?.throwOnError);
+      expect(checks).toHaveLength(1);
+      const pasted = store.getState().document.root;
+      expect(pasted.children[0].text).toBe(before.children[0].text + '题头');
+      expect(pasted.children[1].note).toContain('\\frac{1+x}{2}');
+      act(() => store.getState().undo());
+      expect(store.getState().document.root).toEqual(before);
+      act(() => store.getState().redo());
+      expect(store.getState().document.root).toEqual(pasted);
+    } finally {
+      validate.mockRestore();
+    }
+  });
+
+  it.each(['finish', 'type', 'move', 'replace', 'paste again'])(
+    'yields between distinct formulas and respects newer edits when asked to %s', async action => {
+      const { store, container } = setup('outline');
+      const input = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+      input.setSelectionRange(input.value.length, input.value.length);
+      const before = store.getState().document.root;
+      const body = (letter: string) =>
+        ['$$', '\\begin{aligned}', '- [x] \\frac{' + letter + '}{b}', '\\end{aligned}', '$$'].join('\n');
+      const text = ['题头', body('a'), body('c')].join('\n');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let time = 0;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => (time += 10));
+      try {
+        const paste = (value: string) => fireEvent.paste(input, {
+          clipboardData: { getData: (kind: string) => kind === 'text/plain' ? value : '' },
+        });
+        expect(paste(text)).toBe(false);
+        expect(store.getState().document.root).toBe(before);
+        if (action === 'type') fireEvent.change(input, { target: { value: '继续输入' } });
+        if (action === 'move') input.setSelectionRange(0, 1);
+        if (action === 'replace') act(() => store.getState().setDocument(makeStore().getState().document));
+        if (action === 'paste again') expect(paste('新题\n验算')).toBe(false);
+        const current = store.getState().document.root;
+        await act(async () => { await vi.runAllTimersAsync(); });
+        const pasted = store.getState().document.root;
+        if (action === 'finish') {
+          expect(pasted.children[0].text).toBe('光反应题头');
+          expect(pasted.children[1].note).toBe([body('a'), body('c')].join('\n'));
+          act(() => store.getState().undo());
+          expect(store.getState().document.root).toEqual(before);
+          act(() => store.getState().redo());
+          expect(store.getState().document.root).toEqual(pasted);
+        } else {
+          expect(pasted).toBe(current);
+          if (action === 'type') expect(input.value).toBe('继续输入');
+          if (action === 'paste again') expect(pasted.children[0].text).toBe('光反应新题');
+        }
+      } finally {
+        clock.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(['too many rows', 'too deep', 'no room for the suffix'])(
+    'keeps a selected title and its uncommitted draft when a paste is rejected with %s', kind => {
+      const { store, container } = setup('outline');
+      const input = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+      fireEvent.change(input, { target: { value: '光反应（草稿）' } });
+      input.setSelectionRange(0, 1);
+      const { document, history } = store.getState();
+      const text = kind === 'too deep'
+        ? Array.from({ length: 102 }, (_, i) => '  '.repeat(i) + '- 题').join('\n')
+        : '- 题\n'.repeat(kind === 'too many rows' ? 10001 : 9996);
+      const paste = () => fireEvent.paste(input, {
+        clipboardData: { getData: (mime: string) => mime === 'text/plain' ? text : '' },
+      });
+      expect(paste()).toBe(false);
+      expect(store.getState().document).toBe(document);
+      expect(store.getState().history).toBe(history);
+      expect(input).toHaveFocus();
+      expect(input.value).toBe('光反应（草稿）');
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, 1]);
+      fireEvent.blur(input);
+      expect(store.getState().document.root.children[0].text).toBe('光反应（草稿）');
+    },
+  );
+
+  it('keeps the pasted heading when focus changes during the document update', async () => {
+    const { store, container } = setup('outline');
+    const input = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+    fireEvent.change(input, { target: { value: '新反应' } });
+    input.setSelectionRange(0, 1);
+    const before = store.getState().document.root;
+    const stop = store.subscribe((next, previous) => {
+      if (next.document !== previous.document) input.blur();
+    });
+    fireEvent.paste(input, {
+      clipboardData: { getData: (type: string) => type === 'text/plain' ? '题头\n后续' : '' },
+    });
+    stop();
+    const pasted = store.getState().document.root;
+    expect(pasted.children.map(n => n.text)).toEqual(['题头', '后续', '反应', '影响因素']);
+    expect(store.getState().history.past).toHaveLength(1);
+    act(() => store.getState().undo());
+    expect(store.getState().document.root).toEqual(before);
+    await waitFor(() => expect(container.querySelector('textarea[data-mm-outline-input]')).toHaveValue('光反应'));
+    act(() => store.getState().redo());
+    expect(store.getState().document.root).toEqual(pasted);
+  });
+
+  it('inserts an outline and the trailing title in one undoable edit', () => {
+    const { store, container } = setup('outline');
+    const input = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+    act(() => store.getState().addBlankRange('a', { start: 0, end: 3 }));
+    input.setSelectionRange(1, 1);
+    const { document, history } = store.getState();
+    const text = '- 过程\n  - [x] 验算';
+    fireEvent.paste(input, { clipboardData: { getData: (kind: string) => kind === 'text/plain' ? text : '' } });
+    const pasted = store.getState().document.root;
+    expect(pasted.children).toMatchObject([
+      { text: '光', blankedRanges: [{ start: 0, end: 1 }], children: [{ text: 'ATP' }] },
+      { text: '过程', children: [{ text: '验算', completed: true }] },
+      { text: '反应', blankedRanges: [{ start: 0, end: 2 }] },
+      { text: '影响因素' },
+    ]);
+    expect(store.getState().history.past).toHaveLength(history.past.length + 1);
+    expect(store.getState().selection).toEqual([pasted.children[1].id]);
+    act(() => store.getState().undo());
+    expect(store.getState().document.root).toEqual(document.root);
+    act(() => store.getState().redo());
+    expect(store.getState().document.root).toEqual(pasted);
+  });
+
   it('leaves tab navigation to the surrounding workspace even with a selected node', () => {
     const { store, container } = setup('canvas');
     const tab = container.appendChild(document.createElement('button'));

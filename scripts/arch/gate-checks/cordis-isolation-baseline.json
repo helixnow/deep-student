@@ -1,0 +1,25 @@
+{
+  "description": "Mobile shell imports only. Each entry permits one existing import reaching one declaration module. Delete the entry when that dependency is removed.",
+  "entries": [
+    {
+      "file": "mobile/src/shell/backup-writer.worker.ts",
+      "to": "host/platform/files/opfs.ts",
+      "target": "host/platform/files/api.ts"
+    },
+    {
+      "file": "mobile/src/shell/backup-writer.worker.ts",
+      "to": "host/platform/files/api.ts",
+      "target": "host/platform/files/api.ts"
+    },
+    {
+      "file": "mobile/src/main.ts",
+      "to": "host/platform/http/mobile.ts",
+      "target": "host/kernel/core.ts"
+    },
+    {
+      "file": "mobile/src/main.ts",
+      "to": "host/platform/http/mobile.ts",
+      "target": "host/platform/http/api.ts"
+    }
+  ]
+}

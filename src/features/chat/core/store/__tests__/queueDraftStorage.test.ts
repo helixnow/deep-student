@@ -9,6 +9,36 @@ const file = {
 };
 
 describe('unsent drafts', () => {
+  it.each(['untouched', 'placeholder', 'loaded placeholder', 'typed', 'recalled'])('preserves a cold draft decision on reload (%s)', mode => {
+    const id = 'cold-draft-' + mode;
+    const store = createChatStore(id);
+    const state = store.getState();
+    try {
+      const cleared = mode === 'typed' || mode === 'recalled';
+      if (mode === 'loaded placeholder') store.setState({ isDataLoaded: true });
+      if (mode === 'typed') state.setInputValue('new draft');
+      if (mode === 'recalled') {
+        state.enqueueMessage('return me', [], []);
+        state.recallToDraft(store.getState().queuedMessages[0].id);
+        expect(store.getState().inputValue).toBe('return me');
+      }
+      if (mode !== 'untouched') state.setInputValue('');
+      if (cleared) state.setInputValue('');
+      expect(store.getState().inputValueDirty).toBe(cleared);
+      state.restoreFromBackend({
+        session: { id, mode: 'chat', persistStatus: 'active', createdAt: '2026-01-01', updatedAt: '2026-01-01' },
+        messages: [], blocks: [],
+        state: { inputValue: 'previous draft', updatedAt: '2026-01-01' },
+      } as Parameters<typeof state.restoreFromBackend>[0]);
+      expect(store.getState()).toMatchObject({
+        inputValue: cleared ? '' : 'previous draft', inputValueDirty: cleared,
+      });
+    } finally {
+      store.getState().disposeRuntimeTimers?.();
+    }
+  });
+
+
   it('excludes a failed attachment from a direct submission and restores its retry ref on preflight failure', async () => {
     const id = 'direct-excluded-file';
     const store = createChatStore(id);

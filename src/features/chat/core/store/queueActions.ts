@@ -5,6 +5,9 @@
  * 入队接管附件预览，取回时交还给输入框，送达或移除后释放。
  */
 
+import type { StoreApi } from 'zustand';
+import { useSystemStatusStore } from '@/stores/systemStatusStore';
+import type { ChatStore } from '../types/store';
 import type { GetState, SetState, ChatStoreState } from './types';
 import type { QueuedMessage } from '../types/queue';
 import { QUEUE_HARD_CAP, QUEUE_DEQUEUE_BREATHER_MS, readBlockingInteraction, RetiredDraftError } from '../types/queue';
@@ -61,10 +64,14 @@ export interface QueueActions {
    * 失败时将该项以 status='failed' + error 消息重新插回队首。
    * 若该项 steered=true，发送成功后会更新 user message 的 _meta.steered。
    */
-  maybeDequeue: () => Promise<void>;
+  maybeDequeue: (resumeHead?: QueuedMessage) => Promise<void>;
+  stopAndPauseQueue: (interruptExternal?: () => Promise<boolean>) => Promise<void>;
+  getResumableQueueHead: () => QueuedMessage | undefined;
 
   setSessionClosing: (closing: boolean) => void;
   getSendSignal: () => AbortSignal;
+  getTurnSignal: () => AbortSignal;
+  getQueueStopGeneration: () => number;
 
   /**
    * 🔧 P0 定时器竞态修复（内部清理接口）：
@@ -89,6 +96,56 @@ let _counter = 0;
 function genQueuedId(): string {
   _counter += 1;
   return `q_${Date.now().toString(36)}_${_counter.toString(36)}`;
+}
+
+/** A temporary restriction interrupted preparation. The queue still owns the draft. */
+export class PausedPreparationError extends DOMException {
+  constructor(message: string) {
+    super(message, 'AbortError');
+  }
+}
+
+// A restriction can begin and end within one render. Observe the store directly
+// until the next owner takes over, even if the composer never hides its button.
+export function watchSendPreparation(
+  store: StoreApi<ChatStore> | null,
+  initial: ChatStore,
+  stillValid?: (current: ChatStore) => boolean,
+) {
+  const signal = initial.getSendSignal?.();
+  const generation = initial.getQueueStopGeneration?.();
+  const wasStopped = () => initial.getQueueStopGeneration?.() !== generation;
+  const maintenance = useSystemStatusStore.getState().maintenanceGeneration;
+  let cancelled = false;
+  let watching = true;
+  const unsubscribe = store?.subscribe?.(current => {
+    if (current.sessionId !== initial.sessionId || current.permissionPresetSyncing ||
+        (stillValid && !stillValid(current))) cancel();
+  });
+  signal?.addEventListener('abort', cancel, { once: true });
+  function handOff() {
+    if (!watching) return;
+    watching = false;
+    unsubscribe?.();
+    signal?.removeEventListener('abort', cancel);
+  }
+  function cancel() {
+    cancelled = true;
+    handOff();
+  }
+  function isCurrent() {
+    if (cancelled || signal?.aborted || wasStopped()) return false;
+    if (!watching) return true;
+    const system = useSystemStatusStore.getState();
+    return !system.maintenanceMode && system.maintenanceGeneration === maintenance &&
+      !(store?.getState() ?? initial).permissionPresetSyncing;
+  }
+  return { signal, wasStopped, isCurrent, handOff, cancel };
+}
+
+function pendingRetry(item: QueuedMessage): QueuedMessage {
+  const { error: _err, failedSteerThreadId: _thread, ...rest } = item;
+  return { ...rest, status: 'pending' };
 }
 
 function recalledDraft(item: QueuedMessage, refs: ContextRef[]) {
@@ -116,7 +173,28 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
   let dequeueBreatherTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let sends = new AbortController();
+  let turn: AbortController | undefined;
+  const retireTurn = () => {
+    const previous = turn;
+    turn = undefined;
+    previous?.abort();
+  };
   let pausedAfterError: string | undefined;
+  let stopRequest: { replyId: string | null } | undefined;
+  let deliveryPaused = false;
+  let stopGeneration = 0;
+
+  const getResumableQueueHead = () => {
+    const s = getState();
+    const head = s.queuedMessages[0];
+    if (!head || sends.signal.aborted || !s._sendCallback || !s.canSend() ||
+        s.dequeuing || s.preparingQueuedMessage || s.messageOperationLock || s.compactionInProgress ||
+        s.permissionPresetSyncing || readBlockingInteraction(s) !== null ||
+        s.inputValue || s.attachments.length || s.pendingContextRefs.some(ref => !ref.isSticky)) return;
+    if (s.queuedMessages.some(item => item.failedSteerThreadId ||
+        (item.status !== 'pending' && !(item === head && item.status === 'failed')))) return;
+    return head;
+  };
 
   // A committed turn is retried from history. Preserve the dependent messages
   // for explicit recall, without interrupting a separate external correction.
@@ -135,6 +213,27 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
 
   return {
     getSendSignal: () => sends.signal,
+    getTurnSignal: () => disposed ? sends.signal : (turn ??= new AbortController()).signal,
+    getQueueStopGeneration: () => stopGeneration,
+    getResumableQueueHead,
+
+    stopAndPauseQueue: async (interruptExternal) => {
+      const state = getState();
+      if (!interruptExternal && !state.canAbort()) return;
+      const replyId = state.currentStreamingMessageId;
+      if (replyId && stopRequest?.replyId === replyId) return;
+      // The mirror can settle synchronously. Native timelines, conversely,
+      // can deliver cancellation only after the host acknowledges the stop.
+      const request = { replyId };
+      stopRequest = request;
+      let accepted = false;
+      try {
+        if (interruptExternal) accepted = await interruptExternal();
+        else await state.abortStream();
+      } finally {
+        if (stopRequest === request && !accepted) stopRequest = undefined;
+      }
+    },
     setSessionClosing: closing => {
       if (closing) {
         sends.abort();
@@ -150,6 +249,8 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       if (state.queuedMessages.length >= QUEUE_HARD_CAP) return;
       // A retry can reuse the same assistant message ID.
       if (state.sessionStatus === 'streaming') pausedAfterError = undefined;
+      // A new composer submission resumes delivery, even during regeneration.
+      deliveryPaused = false;
       const contextRefs = submittedRefs(state.attachments, attachments, refs);
       const item: QueuedMessage = {
         id: genQueuedId(),
@@ -194,6 +295,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     },
 
     clearQueue: () => {
+      deliveryPaused = false;
       const queuedMessages = getState().queuedMessages.filter(item => {
         if (item.status === 'steering') return true;
         revokeAttachmentBlobUrls(item.attachments);
@@ -215,12 +317,12 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     },
 
     retryFailed: (id) => {
+      if (getState().queuedMessages.some(q => q.id === id && q.status === 'failed')) deliveryPaused = false;
       set((s) => ({
         queuedMessages: (s as ChatStoreState).queuedMessages.map((q) => {
           if (q.id !== id || q.status !== 'failed') return q;
           // Only explicit ordinary retries re-enter automatic delivery.
-          const { error: _err, failedSteerThreadId: _thread, ...rest } = q;
-          return { ...rest, status: 'pending' as const };
+          return pendingRetry(q);
         }),
       }));
     },
@@ -267,6 +369,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     },
 
     markSteered: (id) => {
+      if (getState().queuedMessages.some(q => q.id === id && q.status === 'pending')) deliveryPaused = false;
       set((s) => ({
         queuedMessages: (s as ChatStoreState).queuedMessages.map((q) =>
           q.id === id && !q.steered ? { ...q, steered: true } : q,
@@ -274,13 +377,22 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       }));
     },
 
-    maybeDequeue: async () => {
+    maybeDequeue: async (resumeHead) => {
       // Read state at entry; sendMessage is wired onto the store by createChatStore.
       const s0 = getState();
 
-      // 🔧 P0：store 已进入销毁清理阶段时不再出队（防止销毁窗口内丢消息）
-      if (sends.signal.aborted) return;
       if (s0.sessionStatus !== 'idle') return;
+      // Only the stopped turn decides whether to pause. Later history retries
+      // and background turns also reach idle, sometimes with the same reply ID.
+      if (stopRequest && s0.lastStreamOutcome === 'cancelled') {
+        deliveryPaused = true;
+        // A draft check started before Stop must stay retired even after a new
+        // submission releases the pause, or when there was no queue to pause.
+        stopGeneration += 1;
+      }
+      stopRequest = undefined;
+      retireTurn();
+      if (sends.signal.aborted) return;
       // The IPC can succeed before the stream fails. The idle subscription
       // observes that failure even if the delivery timer has not expired yet.
       // Handle it once so a later explicit submission isn't paused as well.
@@ -290,18 +402,25 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
         keepForRecall();
         return;
       }
+      if (resumeHead && resumeHead !== getResumableQueueHead()) return;
+      if (deliveryPaused && !resumeHead && s0.queuedMessages.length) return;
+      deliveryPaused = false;
       if (s0.queuedMessages.length === 0) return;
       if (s0.dequeuing || s0.preparingQueuedMessage) return;
       if (readBlockingInteraction(s0) !== null) return;
-      if (s0.queuedMessages.some((q) => q.status === 'failed' || q.status === 'steering')) return;
-      if (s0.queuedMessages[0].status !== 'pending') return;
+      if (!resumeHead && (s0.queuedMessages[0].status !== 'pending' ||
+          s0.queuedMessages.some(q => q.status === 'failed' || q.status === 'steering'))) return;
 
       // A read-only store silently ignores sendMessage. A loaded session whose
       // adapter has detached would commit a local-only turn and lose its draft.
       if (typeof s0.sendMessage !== 'function' || s0.canSend?.() === false) return;
       if (s0.isDataLoaded && !s0._sendCallback) return;
 
-      const [head, ...rest] = s0.queuedMessages;
+      // Reserve a failed retry in the same update, without exposing an
+      // intermediate pending item to another subscriber.
+      const [first, ...rest] = s0.queuedMessages;
+      const head = first.status === 'failed' ? pendingRetry(first) : first;
+      const deliveryGeneration = stopGeneration;
       set({ queuedMessages: rest, preparingQueuedMessage: head, dequeuing: true });
       // A store subscriber may synchronously close the session.
       if (getState().preparingQueuedMessage !== head) return;
@@ -317,7 +436,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
         return message?.role === 'user' && (message.attachments === head.attachments ||
           message.blockIds.some(blockId => after.blocks.get(blockId)?.content === head.content));
       });
-      let failedBeforeCommit = false;
+      let skipBreather = false;
       try {
         await s0.sendMessage(head.content, head.attachments, [...stickyRefs, ...queuedRefs]);
         revokeAttachmentBlobUrls(head.attachments);
@@ -331,7 +450,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       } catch (err) {
         if (err instanceof RetiredDraftError) {
           // Close transferred this item to the draft list, including its preview.
-          failedBeforeCommit = true;
+          skipBreather = true;
           return;
         }
         if (disposed) {
@@ -339,18 +458,33 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
           return;
         }
         const current = getState();
+        if (err instanceof PausedPreparationError && stopGeneration === deliveryGeneration) {
+          // Before local commit the reservation still owns the draft. After it,
+          // history owns the cancelled message. Neither case should send the tail.
+          deliveryPaused = true;
+          skipBreather = true;
+          if (current.preparingQueuedMessage === head) {
+            set({ dequeuing: false, preparingQueuedMessage: null, queuedMessages: [head, ...current.queuedMessages] });
+          } else {
+            revokeAttachmentBlobUrls(head.attachments);
+            set({ dequeuing: false });
+          }
+          return;
+        }
         if (current.preparingQueuedMessage !== head) {
           // The local turn committed. Its idle transition handles terminal
           // errors. A late failure must not roll back a newer preparation.
           revokeAttachmentBlobUrls(head.attachments);
+          // A retry or continuation can reuse both message IDs after Stop.
+          if (stopGeneration !== deliveryGeneration) return;
           const id = current.sessionStatus !== 'idle' && submittedUserId(current);
           if (id && current.messageOrder.at(-2) === id) keepForRecall();
           return;
         }
-        const errorMsg = err instanceof Error ? err.message : String(err);
         // Only a retry, skip or new submission should resume a failed queue.
         // A timer here could send the next item while the user edits this one.
-        failedBeforeCommit = true;
+        skipBreather = true;
+        const errorMsg = err instanceof Error ? err.message : String(err);
         set((cur) => ({
           dequeuing: false,
           preparingQueuedMessage: null,
@@ -362,7 +496,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       } finally {
         // The visual gap starts only after preparation settles. An earlier idle
         // transition may have been ignored while this item owned the queue.
-        if (!disposed && !failedBeforeCommit) {
+        if (!disposed && !skipBreather) {
           dequeueBreatherTimer = setTimeout(() => {
             dequeueBreatherTimer = null;
             if (disposed) return;
@@ -377,6 +511,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       if (disposed) return;
       disposed = true;
       sends.abort();
+      retireTurn();
       const { queuedMessages, unsentDrafts, preparingQueuedMessage } = getState();
       queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
       unsentDrafts?.forEach(item => revokeAttachmentBlobUrls(item.attachments));

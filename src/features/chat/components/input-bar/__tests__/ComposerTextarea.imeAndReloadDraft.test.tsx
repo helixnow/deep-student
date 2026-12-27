@@ -3,6 +3,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { createStore } from 'zustand/vanilla';
+import { watchComposerEdits } from '@/shared/chat/composerEdits';
 import { ComposerTextarea, type ComposerTextareaProps } from '../ComposerTextarea';
 import { InputBarUI, globalSessionDraftLru } from '../InputBarUI';
 import { InputBarV2 } from '../InputBarV2';
@@ -119,6 +120,23 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
     vi.useRealTimers();
   });
 
+  it('distinguishes typing and IME input from a restored draft', () => {
+    const edits = watchComposerEdits();
+    try {
+      const { textarea, props, rerender } = renderComposerTextarea({ sessionId: 'first' });
+      rerender(<div><ComposerTextarea {...props} inputValue="restored" /></div>);
+      expect(edits.has('first')).toBe(false);
+      fireEvent.change(textarea, { target: { value: '' } });
+      expect(edits.has('first')).toBe(true);
+      rerender(<div><ComposerTextarea {...props} sessionId="second" /></div>);
+      expect(edits.has('second')).toBe(false);
+      fireEvent.compositionStart(textarea);
+      expect(edits.has('second')).toBe(true);
+    } finally {
+      edits.dispose();
+    }
+  });
+
   it.each([true, false])('keeps a native candidate through a focus render before input (mobile %s)', (isMobile) => {
     const { textarea, props, rerender, onInputChange } = renderComposerTextarea({ isMobile, inputValue: '' });
     textarea.focus();
@@ -133,6 +151,20 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
     expect(textarea.value).toBe('新草稿');
     rerender(<div><ComposerTextarea {...props} inputValue="" /></div>);
     expect(textarea.value).toBe('');
+  });
+
+  it.each([null, '', 'ni'])('reports reverting an IME commit without a final input (interim %s)', (interim) => {
+    const { textarea, props, rerender, onInputChange } = renderComposerTextarea({ inputValue: '' });
+    fireEvent.compositionStart(textarea);
+    if (interim !== null) fireEvent.input(textarea, { target: { value: interim }, isComposing: true });
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '你好');
+    textarea.setSelectionRange(1, 2, 'backward');
+    fireEvent.compositionEnd(textarea, { data: '你好' });
+    expect(onInputChange).toHaveBeenLastCalledWith('你好');
+    rerender(<div><ComposerTextarea {...props} inputValue="你好" /></div>);
+    expect([textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection]).toEqual([1, 2, 'backward']);
+    fireEvent.input(textarea, { target: { value: interim ?? '' } });
+    expect(onInputChange).toHaveBeenLastCalledWith(interim ?? '');
   });
 
   it('coalesces mobile viewport and window resize events and stops listening on unmount', () => {
@@ -299,6 +331,49 @@ describe('Reload draft clearing & Turn 1 image ContextRef readiness (G20)', () =
   afterEach(() => {
     globalSessionDraftLru.clear();
     clearComposerDraft(SESSION_ID);
+  });
+
+  it.each(['sent', 'changed', 'restarted', 'unsent'])('handles compositionend after draft handoff (%s)', async (mode) => {
+    const sendMessage = vi.fn(async () => {});
+    const store = createStore<any>((set) => ({
+      sessionId: SESSION_ID,
+      inputValue: '',
+      attachments: [],
+      pendingContextRefs: [],
+      panelStates: createDefaultPanelStates(),
+      sessionStatus: 'idle',
+      queuedMessages: [],
+      permissionPresetSyncing: false,
+      canSend: () => true,
+      canAbort: () => false,
+      setInputValue: (inputValue: string) => set({ inputValue }),
+      setPendingParallelModelIds: vi.fn(),
+      sendMessage,
+    }));
+    const { result } = renderHook(() => useInputBarV2(store));
+    const onInputChange = vi.fn(result.current.setInputValue);
+    const { textarea, props, rerender } = renderComposerTextarea({
+      sessionId: SESSION_ID, inputValue: '', compositionRef: result.current.compositionRef, onInputChange,
+    });
+    fireEvent.compositionStart(textarea);
+    fireEvent.input(textarea, { target: { value: '你好' }, isComposing: true });
+    rerender(<div><ComposerTextarea {...props} inputValue={result.current.inputValue} /></div>);
+    if (mode !== 'unsent') {
+      await act(async () => { await result.current.sendMessage(); });
+      expect(sendMessage).toHaveBeenCalledWith('你好', []);
+      rerender(<div><ComposerTextarea {...props} inputValue={result.current.inputValue} /></div>);
+    }
+    if (mode === 'restarted') fireEvent.compositionStart(textarea);
+    const final = mode === 'changed' ? '你好世界' : '你好';
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, final);
+    onInputChange.mockClear();
+    fireEvent.compositionEnd(textarea, { data: final });
+    const expected = mode === 'sent' ? '' : final;
+    expect([textarea.value, store.getState().inputValue]).toEqual([expected, expected]);
+    expect(onInputChange).toHaveBeenCalledTimes(mode === 'sent' ? 0 : 1);
+    fireEvent.input(textarea, { target: { value: '下一条' } });
+    expect(store.getState().inputValue).toBe('下一条');
+    expect(sendMessage).toHaveBeenCalledTimes(mode === 'unsent' ? 0 : 1);
   });
 
   it('atomically clears both sessionStorage and globalSessionDraftLru on useInputBarV2.sendMessage', async () => {

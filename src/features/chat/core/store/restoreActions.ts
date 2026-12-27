@@ -1210,8 +1210,8 @@ export function createRestoreActions(
           // 均保留当前 composer，避免后端快照里的旧/空草稿把预填内容冲掉。
           const hasUnsavedLiveInput =
             liveState.sessionId === session.id
-            && liveState.inputValueDirty === true
-            && liveState.inputValue.length > 0;
+            // An explicit clear must also suppress older tab and in-memory drafts.
+            && liveState.inputValueDirty === true;
           const latestSentUserText = getLatestSentUserMessageText(
             finalMessageOrder,
             finalMessageMap,

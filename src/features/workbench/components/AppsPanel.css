@@ -329,7 +329,7 @@
   box-shadow: none;
 }
 
-.wb-apps-item-icon:has(> svg[data-workbench-app-icon]) > svg {
+.wb-apps-item-icon > svg[data-workbench-app-icon] {
   width: 100%;
   height: 100%;
   filter: drop-shadow(0 2px 4px hsl(var(--shadow-base, 220 12% 17%) / 0.22));
@@ -617,7 +617,7 @@
 }
 
 /* The modal owns commands while open. Leave the text selection in the editor. */
-[data-wb-desktop]:has([data-wb-apps-open='true']) .notes-crepe-shell .milkdown-toolbar {
+[data-wb-desktop][data-wb-launcher-active] .notes-crepe-shell .milkdown-toolbar {
   visibility: hidden;
   pointer-events: none;
 }

@@ -623,6 +623,9 @@ async function projectAgentWindow(
   { win, manifest, virtual }: ResolvedAgentWindow,
   options: AgentRuntimeOptions,
   desktop?: AgentAppContext['desktop'],
+  observation?: AgentObservation,
+  batch?: AgentAppContext['batch'],
+  committed?: AgentObservationPatch,
 ): Promise<AgentObservation> {
   const state = useWindowStore.getState();
   // 虚拟目标（desktop）始终可交互，视为 focused，避免 requiresFocus 类校验误伤
@@ -630,9 +633,11 @@ async function projectAgentWindow(
     || (state.focusStack.at(-1) === win.id && !win.minimized);
   const capabilities = manifest ? cloneCapabilities(manifest) : [];
   const declaredActions = new Set(capabilities.map((capability) => capability.name));
-  let patch: AgentObservationPatch = {};
+  let patch: AgentObservationPatch = committed ?? {};
   const appContext: AgentAppContext = {
+    batch,
     desktop,
+    observation,
     windowId: win.id,
     typeId: win.typeId,
     instanceKey: win.instanceKey,
@@ -640,7 +645,7 @@ async function projectAgentWindow(
     sessionId: options.sessionId,
     signal: options.signal,
   };
-  if (manifest?.observe) {
+  if (!committed && manifest?.observe) {
     try {
       // Keep a synchronous projection and its legacy fields in the same turn.
       const projection = manifest.observe(appContext) ?? {};
@@ -709,6 +714,34 @@ async function projectAgentWindow(
     revision,
     observedAt: Date.now(),
   };
+}
+
+// A returned domain receipt belongs to the handler that made the edit.
+// A replacement app cannot verify that edit or receive the next batch step.
+async function observeCommittedAction(
+  resolved: ResolvedAgentWindow,
+  options: AgentRuntimeOptions,
+  before: AgentObservation,
+  result: AgentActionResult & { committed: () => AgentObservationPatch },
+) {
+  try {
+    const target = resolveAgentWindow({ windowId: resolved.win.id });
+    if (target.def !== resolved.def || target.manifest !== resolved.manifest) {
+      runtimeError('APP_NOT_REGISTERED', '原应用已卸载', '重新打开原应用后观察', true);
+    }
+    const observation = await projectAgentWindow(target, options, undefined, before);
+    if (appRegistry.get(resolved.win.typeId) !== resolved.def ||
+        (observation.busy && !observation.availableActions.length) ||
+        evaluateAgentConditions(observation, result.postconditions, before.revision).length) {
+      runtimeError('OBSERVE_FAILED', '原文档已变化', '重新打开目标文档后观察', true);
+    }
+    return { observation };
+  } catch (error) {
+    if (!isAgentRuntimeError(error) ||
+        !['WINDOW_NOT_FOUND', 'OBSERVE_FAILED', 'APP_NOT_REGISTERED'].includes(error.code)) throw error;
+    const observation = await projectAgentWindow(resolved, options, undefined, before, undefined, result.committed());
+    return { observation, error };
+  }
 }
 
 function isType(value: unknown, type: string): boolean {
@@ -830,6 +863,9 @@ function normalizeActionResult(raw: AgentManifestHandlerResult): AgentActionResu
       : {}),
     ...('postconditions' in raw && Array.isArray(raw.postconditions)
       ? { postconditions: jsonClone(raw.postconditions, []) }
+      : {}),
+    ...('committed' in raw && typeof raw.committed === 'function'
+      ? { committed: raw.committed }
       : {}),
     ...('undo' in raw && raw.undo && typeof raw.undo === 'object'
       ? { undo: raw.undo }
@@ -1206,7 +1242,8 @@ function verifyExecutedAction(
     });
   }
   return {
-    verified: result.handled && failedConditions.length === 0,
+    verified: result.handled && failedConditions.length === 0
+      && !(result.acknowledged === false && (result.code === 'DELIVERY_FAILED' || result.code === 'CANCELLED')),
     verificationSource,
     failedConditions,
   };
@@ -1335,6 +1372,25 @@ export async function actOnAgentWindow(
     }
   }
 
+  // Give concurrent submissions distinct action identities, even when a caller
+  // reuses the same object. Release observation resources on every exit path.
+  const batch = { ...request, actions: request.actions.map(action => ({ ...action })) };
+  const cleanups: Array<() => void> = [];
+  try {
+    return await executeAgentBatch(batch, options, resolved, manifest, capabilities, cleanups);
+  } finally {
+    for (const cleanup of cleanups) cleanup();
+  }
+}
+
+async function executeAgentBatch(
+  request: AgentActRequest,
+  options: AgentRuntimeOptions,
+  resolved: ResolvedAgentWindow,
+  manifest: AppAgentManifest,
+  capabilities: Map<string, AgentCapability>,
+  cleanups: Array<() => void>,
+): Promise<AgentActReceipt> {
   // Space ownership belongs to the desktop request, including Dock actions
   // and persisted descriptors without a process-local layout inverse.
   const reader = desktopReader(resolved);
@@ -1342,7 +1398,10 @@ export async function actOnAgentWindow(
   const layoutSpace = desktop?.spaceId;
   const validDesktop = () => !desktop || reader?.isDesktopCurrent(desktop) === true;
   if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面空间正在切换', '完成切换后重新观察桌面', true);
-  let current = await observeAgentWindow(request, options);
+  let current = await projectAgentWindow(resolveAgentWindow(request), options, undefined, undefined, {
+    actions: request.actions,
+    onFinish: cleanup => { cleanups.push(cleanup); },
+  });
   throwIfAgentOperationAborted(options);
   if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面状态已变化', '重新观察桌面后再操作', true);
   const before = current;
@@ -1426,6 +1485,7 @@ export async function actOnAgentWindow(
           sessionId: options.sessionId,
           signal: options.signal,
           registerUndo,
+          rebasedFromRevision,
           observation: current,
         },
         action,
@@ -1453,7 +1513,20 @@ export async function actOnAgentWindow(
       if (desktop && desktop.windows !== useWindowStore.getState().windows && reader?.isDesktopCurrent(desktop, true)) {
         desktop = { ...desktop, windows: useWindowStore.getState().windows };
       }
-      current = await observeAgentWindow(request, options);
+      // Verify the surface on which the batch started, even when a store
+      // listener selected another document during the first mutation.
+      const origin = cleanups.length ? before : undefined;
+      if (result.changed && result.undo && result.committed) {
+        const read = await observeCommittedAction(resolved, options, origin ?? actionBefore, { ...result, committed: result.committed });
+        current = read.observation;
+        if (read.error) {
+          outcomes.push({ ...failedOutcome(action, index, read.error), handled: true, changed: true });
+          break;
+        }
+      } else {
+        const target = origin ? { windowId: resolved.win.id } : request;
+        current = await projectAgentWindow(resolveAgentWindow(target), options, undefined, origin);
+      }
       const recorded = persistentUndos[receiptIndex];
       if (recorded?.layout) {
         layoutValidated &&= recorded.inverse.every(inverse => {
@@ -1493,7 +1566,7 @@ export async function actOnAgentWindow(
       // A non-cooperative handler can finish after cancellation and still mutate.
       // Record that authoritative outcome, then stop before another action begins.
       if (options.signal?.aborted) break;
-      if ((!result.handled || verification.failedConditions.length > 0) && stopOnFailure) break;
+      if (!verification.verified && stopOnFailure) break;
     } catch (error) {
       const failure = isAgentRuntimeError(error)
         ? error
@@ -1761,9 +1834,9 @@ async function revertAgentUndoLocked(
   if (desktop && (!reader?.isDesktopCurrent(desktop) || desktop.spaceId !== entry.layoutSpace)) return conflict();
   // Complete an already executed step using the original manifest even if a
   // listener retired it. Only a still-current registration may begin a write.
-  const observe = () => desktop
+  const observe = (previous?: AgentObservation) => desktop
     ? projectAgentWindow(resolved, options, desktop)
-    : observeAgentWindow({ windowId: resolved.win.id }, options);
+    : projectAgentWindow(resolveAgentWindow({ windowId: resolved.win.id }), options, undefined, previous);
   let observation = await observe();
   if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
   const revisionMismatch = storedWindowStillMatches
@@ -1866,6 +1939,7 @@ async function revertAgentUndoLocked(
     }
     const before = observation;
     let result: AgentActionResult;
+    let interrupted: AgentRuntimeError | undefined;
     try {
       const capture = desktop && reader?.captureDesktopAction(desktop, capability);
       const pending = executeManifestAction(
@@ -1877,6 +1951,7 @@ async function revertAgentUndoLocked(
           runId: options.runId,
           sessionId: options.sessionId,
           signal: options.signal,
+          reverting: true,
           observation: before,
         },
         action,
@@ -1887,7 +1962,13 @@ async function revertAgentUndoLocked(
       const published = capability.reversible ? capture?.() : undefined;
       result = await pending;
       if (result.handled && result.changed) desktop = published ?? capture?.(result);
-      observation = await observe();
+      if (result.changed && result.committed) {
+        const read = await observeCommittedAction(resolved, options, before, { ...result, committed: result.committed });
+        observation = read.observation;
+        interrupted = read.error;
+      } else {
+        observation = await observe(before);
+      }
     } catch (error) {
       return {
         reverted: false,
@@ -1919,6 +2000,10 @@ async function revertAgentUndoLocked(
     }
     const failure = checkpoint();
     if (failure) return failure;
+    if (interrupted && remaining.length) {
+      return { reverted: false, undoToken, durability, observation, code: interrupted.code,
+        retryable: true, message: '已记录完成的撤销步骤，恢复原应用后可继续撤销' };
+    }
   }
   if (liveLayout) {
     throwIfAgentOperationAborted(options);

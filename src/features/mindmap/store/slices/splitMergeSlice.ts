@@ -4,7 +4,8 @@
 
 import { nanoid } from 'nanoid';
 import i18next from 'i18next';
-import type { MindMapNode, BlankRange } from '../../types';
+import type { MindMapNode } from '../../types';
+import { splitBlankRanges } from '../../utils/node/blankRanges';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { findNodeById, findParentNode, isDescendantOf } from '../../utils/node/find';
 import { flattenVisibleNodes } from '../../utils/node/traverse';
@@ -59,19 +60,9 @@ export const createSplitMergeSlice: MindMapSliceCreator<
         if (!current) return;
         // C：挖空区间随拆分边界切分而非整体清除——先重映射到拆分基文本，
         // 再按 offset 分给左右两半（跨界区间被切成两段）。
-        const draftRanges = resolveDraftBlankRanges(current, text);
-        const leftRanges: BlankRange[] = [];
-        const rightRanges: BlankRange[] = [];
-        for (const range of draftRanges) {
-          if (range.end <= offset) {
-            leftRanges.push({ ...range });
-          } else if (range.start >= offset) {
-            rightRanges.push({ start: range.start - offset, end: range.end - offset });
-          } else {
-            if (range.start < offset) leftRanges.push({ start: range.start, end: offset });
-            rightRanges.push({ start: 0, end: range.end - offset });
-          }
-        }
+        const { left: leftRanges, right: rightRanges } = splitBlankRanges(
+          resolveDraftBlankRanges(current, text), offset,
+        );
         current.text = before;
         if (leftRanges.length > 0) {
           current.blankedRanges = leftRanges;

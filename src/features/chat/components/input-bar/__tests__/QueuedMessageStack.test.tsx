@@ -4,6 +4,7 @@ import { createStore, type StoreApi } from 'zustand';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatStore } from '../../../core/types/store';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { watchComposerEdits } from '@/shared/chat/composerEdits';
 import { steerTurn } from '@/features/agent-mesh';
 import { createChatStore } from '../../../core/store/createChatStore';
 import { QueuedMessageStack } from '../QueuedMessageStack';
@@ -46,6 +47,100 @@ describe('QueuedMessageStack', () => {
     fireEvent.click(screen.getByText('pending message'));
     expect(recallToDraft).toHaveBeenCalledWith('q1');
   });
+
+  it.each(['queued', 'unsent', 'attachment', 'unchanged', 'removed'])(
+    'records only a successful recall and focuses its own composer (%s)',
+    (action) => {
+      const id = 'recall-' + action;
+      const store = createChatStore(id);
+      const file = {
+        id: 'first', name: 'first.pdf', type: 'document' as const,
+        mimeType: 'application/pdf', size: 12, status: 'ready' as const,
+      };
+      const state = store.getState();
+      if (action === 'unsent') state.retainUnsentDraft('first', [], []);
+      else if (action === 'attachment') state.enqueueMessage('', [file], []);
+      else state.enqueueMessage('first', [], []);
+      const recall = vi.fn(action === 'unchanged' ? () => {} : state.recallToDraft);
+      store.setState({ recallToDraft: recall });
+      const view = render(<>
+        <button>Keep focus</button>
+        {[0, 1].map(index => (
+          <div key={index}>
+            <div className="chat-queue-slot"><QueuedMessageStack store={store} allowSteer={false} /></div>
+            <div><div data-slot="composer-text-viewport"><textarea /></div></div>
+          </div>
+        ))}
+      </>);
+      const edits = watchComposerEdits();
+      try {
+        const before = screen.getByText('Keep focus');
+        before.focus();
+        const [first, peer] = screen.getAllByRole('button', { name: /first/ });
+        act(() => {
+          if (action === 'removed') state.removeQueued(store.getState().queuedMessages[0].id);
+          first.click();
+          if (action !== 'unchanged') peer.click();
+        });
+        expect(edits.has('another-session')).toBe(false);
+        expect(recall).toHaveBeenCalledTimes(action === 'removed' ? 0 : 1);
+        if (action === 'unchanged' || action === 'removed') {
+          expect(edits.has(id)).toBe(false);
+          expect(before).toHaveFocus();
+          return;
+        }
+        expect(edits.has(id)).toBe(true);
+        expect(screen.getAllByRole('textbox')[0]).toHaveFocus();
+        expect(store.getState().inputValue).toBe(action === 'attachment' ? '' : 'first');
+        expect(store.getState().attachments).toEqual(action === 'attachment' ? [file] : []);
+        expect(store.getState().queuedMessages).toHaveLength(0);
+        expect(store.getState().unsentDrafts).toHaveLength(0);
+      } finally {
+        edits.dispose();
+        view.unmount();
+        store.getState().disposeRuntimeTimers?.();
+      }
+    },
+  );
+
+  it.each(['keyboard', 'elsewhere', 'later'])(
+    'guards the vacated recall position without blocking a deliberate %s action',
+    (action) => {
+      const store = createChatStore('recall-position-' + action);
+      store.setState({ sessionStatus: 'streaming' });
+      store.getState().enqueueMessage('pending', [], []);
+      store.getState().retainUnsentDraft('retrieve', [], []);
+      const view = render(<>
+        <div className="chat-queue-slot"><QueuedMessageStack store={store} allowSteer /></div>
+        <div><div data-slot="composer-text-viewport"><textarea /></div></div>
+      </>);
+      const press = (button: HTMLElement, time: number, x = 215, detail = 1) => {
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true, detail, clientX: x, clientY: 396 });
+        Object.defineProperty(event, 'timeStamp', { value: time });
+        fireEvent(button, event);
+      };
+      try {
+        const steer = screen.getByRole('button', { name: '引导' });
+        const remove = screen.getByRole('button', { name: '删除', description: 'pending' });
+        const calls = vi.mocked(steerTurn).mock.calls.length;
+        press(screen.getByRole('button', { name: /retrieve/ }), 1000);
+        expect(store.getState().inputValue).toBe('retrieve');
+        press(steer, 1100, 217);
+        press(remove, 1110);
+        expect(steerTurn).toHaveBeenCalledTimes(calls);
+        expect(screen.getByRole('textbox')).toHaveFocus();
+        expect(store.getState().queuedMessages).toMatchObject([{ content: 'pending', status: 'pending' }]);
+
+        if (action === 'keyboard') press(remove, 1120, 215, 0);
+        if (action === 'elsewhere') press(remove, 1120, 270);
+        if (action === 'later') press(remove, 1500);
+        expect(store.getState().queuedMessages).toEqual([]);
+      } finally {
+        view.unmount();
+        store.getState().disposeRuntimeTimers?.();
+      }
+    },
+  );
 
   it('reserves in-flight external guidance across repeated clicks and an idle transition', async () => {
     const store = createChatStore('external-guidance');

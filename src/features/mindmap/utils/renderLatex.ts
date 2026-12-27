@@ -64,6 +64,24 @@ export function containsLatex(text: string, options: RenderLatexOptions = {}): b
   return regex.test(text);
 }
 
+/** 只拆分独立的大公式，保留行内公式、转义和块间原文。 */
+export function splitLongDisplayMath(text: string) {
+  const minLength = 1024;
+  if (text.length < minLength || !text.includes('$$')) return null;
+  const parts: { start: number; text: string; display: boolean }[] = [];
+  let start = 0;
+  LATEX_REGEX.lastIndex = 0;
+  for (const match of text.matchAll(LATEX_REGEX)) {
+    if (!match[1] || match[0].length < minLength) continue;
+    if (start < match.index) parts.push({ start, text: text.slice(start, match.index), display: false });
+    parts.push({ start: match.index, text: match[0], display: true });
+    start = match.index + match[0].length;
+  }
+  if (!parts.length) return null;
+  if (start < text.length) parts.push({ start, text: text.slice(start), display: false });
+  return parts;
+}
+
 /** 对 HTML 特殊字符进行转义 */
 function escapeHtml(str: string): string {
   return str

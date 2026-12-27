@@ -7,6 +7,7 @@ import i18next from 'i18next';
 import type { MindMapAssociation, MindMapNode, MindMapSummaryBrace } from '../../types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { findNodeById, findParentNode } from '../../utils/node/find';
+import { splitBlankRanges } from '../../utils/node/blankRanges';
 import { collectTopLevelNodeIds } from '../../utils/node/traverse';
 import { markdownListToNodes } from '../../utils/pasteMarkdown';
 import {
@@ -20,6 +21,7 @@ import {
   removeNodesById,
   afterRemoveNodes,
   deepCloneNode,
+  resolveDraftBlankRanges,
 } from '../mindmapStoreHelpers';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
 import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
@@ -212,16 +214,13 @@ export const createClipboardSlice: MindMapSliceCreator<
       });
     },
 
-    pasteMarkdownChildren: (
-      targetId: string,
-      markdown: string,
-      options?: { currentText?: string; position?: 'child' | 'sibling-after' },
-    ) => {
+    pasteMarkdownChildren: (targetId, markdown, options) => {
       let forest: MindMapNode[];
       try {
         forest = markdownListToNodes(markdown);
       } catch (error) {
         console.error('[MindMapStore] pasteMarkdownChildren parse failed:', error);
+        showGlobalNotification('warning', i18next.t('clipboard.pasteParseFailed', { ns: 'mindmap' }));
         return;
       }
       if (forest.length === 0) return;
@@ -242,7 +241,8 @@ export const createClipboardSlice: MindMapSliceCreator<
       if (parentDepth < 0) return;
 
       const totalNodes = countNodes(document.root);
-      const pendingCount = forest.reduce((sum, n) => sum + countNodes(n), 0);
+      const trailing = options?.trailingText;
+      const pendingCount = forest.reduce((sum, n) => sum + countNodes(n), trailing ? 1 : 0);
 
       if (totalNodes + pendingCount > MAX_MINDMAP_NODES) {
         showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
@@ -269,14 +269,23 @@ export const createClipboardSlice: MindMapSliceCreator<
         const targetNode = findNodeById(state.document.root, targetId);
         if (!targetNode) return;
 
-        if (options && Object.prototype.hasOwnProperty.call(options, 'currentText')) {
-          const nextText = options.currentText ?? '';
-          if (nextText !== targetNode.text) {
-            targetNode.text = nextText;
-            // Text offsets are no longer valid after an actual title edit.
-            delete targetNode.blankedRanges;
-            delete state.revealedBlanks[targetId];
-          }
+        // 先完成所有校验，拆分和插入共用一份撤销快照。
+        const title = options?.currentText ?? targetNode.text;
+        let suffix: MindMapNode | undefined;
+        if (trailing) {
+          const { left, right } = splitBlankRanges(
+            resolveDraftBlankRanges(targetNode, title + trailing), title.length,
+          );
+          suffix = { id: `node_${nanoid(10)}`, text: trailing, children: [] };
+          if (right.length) suffix.blankedRanges = right;
+          if (left.length) targetNode.blankedRanges = left;
+          else delete targetNode.blankedRanges;
+        } else if (title !== targetNode.text) {
+          delete targetNode.blankedRanges;
+        }
+        if (trailing || title !== targetNode.text) {
+          targetNode.text = title;
+          delete state.revealedBlanks[targetId];
         }
 
         if (effectivePosition === 'sibling-after') {
@@ -288,12 +297,14 @@ export const createClipboardSlice: MindMapSliceCreator<
           const insertAt =
             targetIndex >= 0 ? targetIndex + 1 : liveParent.children.length;
           liveParent.children.splice(insertAt, 0, ...forest);
+          if (suffix) liveParent.children.splice(insertAt + forest.length, 0, suffix);
         } else {
           // 与 addNode 一致：折叠父下粘贴时自动展开
           if (targetNode.collapsed === true) {
             targetNode.collapsed = false;
             rt.autoFoldedNodeIds.delete(targetNode.id);
           }
+          if (suffix) targetNode.children.unshift(suffix);
           targetNode.children.push(...forest);
         }
         selectPastedRoots(state, forest);

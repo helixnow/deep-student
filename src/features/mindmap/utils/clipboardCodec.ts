@@ -18,7 +18,7 @@
 import { nanoid } from 'nanoid';
 import type { BlankRange, MindMapNode, MindMapNodeRef, NodeStyle } from '../types';
 import { copyTextToClipboard, readTextFromClipboard } from '@/utils/clipboardUtils';
-import { formatMarkdownListItem, htmlOutlineToMarkdown, looksLikeMarkdownList } from './pasteMarkdown';
+import { formatMarkdownListItem, htmlOutlineToMarkdown, prepareMarkdownPaste, type MarkdownOutline } from './pasteMarkdown';
 import {
   createImageSanitizeBudget,
   sanitizeNodeImages,
@@ -70,7 +70,7 @@ export interface MindMapClipboardPayload {
 /** 读取系统剪贴板后的归一化结果 */
 export type MindMapClipboardRead =
   | { kind: 'structured'; payload: MindMapClipboardPayload; text: string | null }
-  | { kind: 'markdown'; markdown: string; text: string }
+  | { kind: 'markdown'; markdown: string | MarkdownOutline; text: string }
   | { kind: 'lines'; lines: string[]; text: string }
   | { kind: 'empty'; text: null };
 
@@ -448,9 +448,8 @@ export async function readMindMapClipboard(): Promise<MindMapClipboardRead> {
     if (markdown) return { kind: 'markdown', markdown, text };
   }
 
-  if (looksLikeMarkdownList(text)) {
-    return { kind: 'markdown', markdown: text, text };
-  }
+  const prepared = await prepareMarkdownPaste(text);
+  if (prepared) return { kind: 'markdown', markdown: prepared.markdown, text };
 
   const lines = text
     .split(/\r?\n/)

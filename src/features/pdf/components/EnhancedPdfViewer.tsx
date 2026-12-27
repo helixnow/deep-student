@@ -300,6 +300,25 @@ function measurePdfRow(
   return virtualizer.measurementsCache[index]?.size || virtualizer.options.estimateSize(index);
 }
 
+// Use the same controls and history bounds for navigation, zoom and reflow.
+// Progress and the expanded results temporarily overlay the document.
+function measureSearchControls(input: HTMLInputElement | null) {
+  const controls = input?.closest('.ds-search-controls');
+  const bar = controls?.parentElement;
+  if (!controls || !bar) return;
+  const bounds = bar.getBoundingClientRect();
+  const row = controls.getBoundingClientRect();
+  const bottom = bar.querySelector('.ds-search-history')?.getBoundingClientRect().bottom ?? row.bottom;
+  const inset = row.top - bounds.top;
+  return new DOMRect(bounds.left, bounds.top, bounds.width, bottom + inset - bounds.top);
+}
+
+function clearSearchInset(reader?: HTMLElement | null) {
+  if (!reader) return;
+  reader.style.marginTop = '';
+  reader.style.height = '';
+}
+
 /** 无页面尺寸信息时的兜底宽高比（A4 纵向） */
 const FALLBACK_PAGE_RATIO = 1.414;
 
@@ -2068,6 +2087,14 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     searchInputRef.current?.focus({ preventScroll: true });
   }, [handleCloseSearch, showMatches]);
 
+  // Recalculate clearance on zoom only if the match was visible before reflow.
+  // A manual scroll away from the match keeps its own reading center.
+  useLayoutEffect(() => {
+    if (pendingRestoreRef.current?.evidence) {
+      clearSearchInset(pageContainerRef.current?.closest<HTMLElement>('.ds-pdf__content'));
+    }
+  }, [scale]);
+
   // 页内搜索高亮：各页通过 WeakMap 缓存的 getPageSearchTextRenderer 稳定输出带 data-match-page/ordinal 的 <mark>，
   // 此处仅命令式切换 .ds-search-mark--current 并把当前命中居中到视口，点击 Next/Prev 零 TextLayer 重建。
   const searchHighlightActive = showSearch && searchRangesByPage.size > 0;
@@ -2088,8 +2115,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       // 虚拟列表先按页首对齐。文字层就绪后，页内命中才是滚动目标。
       // 留住页码锁，避免横屏短视口被后续测高拉回页首。
       markQuoteLocated(currentSearchMatch.pageIndex);
-      const top = Math.max(vpRect.top, searchInputRef.current?.closest('.ds-pdf__search-bar')
-        ?.getBoundingClientRect().bottom ?? vpRect.top);
+      const top = Math.max(vpRect.top, measureSearchControls(searchInputRef.current)?.bottom ?? vpRect.top);
       const readingMargin = Math.max(8, (vpRect.bottom - top) * 0.2);
       const vertical = elRect.top < top + readingMargin || elRect.bottom > vpRect.bottom - readingMargin;
       const horizontal = elRect.left < vpRect.left || elRect.right > vpRect.right;
@@ -2109,16 +2135,35 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
     };
 
+    const reader = currentSearchMatch.pageIndex === 1
+      ? viewport.closest<HTMLElement>('.ds-pdf__content')
+      : null;
     const syncMark = () => {
       const activeEl = applyActiveSearchMarkInViewport(viewport, currentSearchMatch);
-      if (!activeEl || !pendingCenterRef.current) return;
-      const vpRect = viewport.getBoundingClientRect();
-      const elRect = activeEl.getBoundingClientRect();
-      if (!vpRect.width || !vpRect.height || !elRect.width || !elRect.height) return;
-      pendingCenterRef.current = false;
-      if (!searchPosition.exact) centerMark(elRect, vpRect);
-      cancelCueRef.current = animateReadingMark(viewport, startRectRef.current, activeEl);
-      startRectRef.current = undefined;
+      if (!activeEl) return;
+      const navigating = pendingCenterRef.current;
+      if (navigating) {
+        const vpRect = viewport.getBoundingClientRect();
+        const elRect = activeEl.getBoundingClientRect();
+        if (!vpRect.width || !vpRect.height || !elRect.width || !elRect.height) return;
+        pendingCenterRef.current = false;
+        if (!searchPosition.exact) centerMark(elRect, vpRect);
+        cancelCueRef.current = animateReadingMark(viewport, startRectRef.current, activeEl);
+        startRectRef.current = undefined;
+      }
+      // Keep the controls in place when the first page cannot scroll any further up.
+      if (reader && !reader.style.marginTop && (navigating || viewport.scrollTop <= 1)) {
+        const bar = measureSearchControls(searchInputRef.current);
+        if (!bar) return;
+        const hit = activeEl.getBoundingClientRect();
+        // History restores the reading center separately. Measure the hit at the
+        // start of the document to avoid folding a transient scroll offset into the inset.
+        const top = hit.top + (searchPosition.exact ? viewport.scrollTop : 0);
+        if (top < bar.bottom && top + hit.height > bar.top && hit.left < bar.right && hit.right > bar.left) {
+          reader.style.marginTop = `${Math.ceil(bar.bottom - top) + 8}px`;
+          reader.style.height = 'auto';
+        }
+      }
     };
 
     syncPendingMarkRef.current = syncMark;
@@ -2132,9 +2177,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     observer?.observe(viewport, { childList: true, subtree: true });
     return () => {
       observer?.disconnect();
+      clearSearchInset(reader);
       syncPendingMarkRef.current = null;
     };
-  }, [showSearch, currentSearchMatch, searchPosition, updateHistory, markQuoteLocated]);
+  }, [showSearch, currentSearchMatch, searchPosition, updateHistory, markQuoteLocated, containerWidth]);
 
   // 打开侧栏抽屉时清除正文残余划词选区与浮层，避免气泡悬在抽屉上方
   useEffect(() => {
@@ -3634,7 +3680,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     interruptReadingJump();
     if (!position.center) return;
     const viewport = pageContainerRef.current;
-    const bar = searchInputRef.current?.closest('.ds-pdf__search-bar')?.getBoundingClientRect();
+    const bar = measureSearchControls(searchInputRef.current);
     pendingRestoreRef.current = {
       page: currentPageRef.current,
       evidence: viewport && position.match ? captureVisibleEvidence(viewport, currentPageRef.current, bar) : undefined,
@@ -4525,7 +4571,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       const viewport = pageContainerRef.current;
       if (!viewport || !anchor || anchor.source !== fileSourceKey || anchor.index >= pageRowCount) return;
       const item = pageVirtualizer.measurementsCache[anchor.index];
-      if (item) pageVirtualizer.scrollToOffset(item.start + item.size * anchor.fraction - viewport.clientHeight / 2);
+      if (!item) return;
+      pageVirtualizer.scrollToOffset(item.start + item.size * anchor.fraction - viewport.clientHeight / 2);
+      // The new text layer can finish before the restored offset moves its marks into view.
+      if (!pendingCenterRef.current) syncPendingMarkRef.current?.();
     });
     return () => {
       cancelAnimationFrame(frame);
@@ -4612,7 +4661,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         syncVisiblePage(viewport);
         return;
       }
-      const bar = target.evidence && searchInputRef.current?.closest('.ds-pdf__search-bar')?.getBoundingClientRect();
+      const bar = target.evidence && measureSearchControls(searchInputRef.current);
       const result = alignReadingCenter(viewport, target.page, center, target.evidence, bar, target.pointer);
       if (result === 'unmounted') {
         if (!target.pointer && !requestedPage) {
