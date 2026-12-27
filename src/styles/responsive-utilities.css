@@ -184,9 +184,8 @@
   [data-mobile-unified-drawer] .desktop-shell-thread-row {
     font-size: calc(var(--md-row-size) * var(--font-size-scale, 1)) !important;
     border-radius: 12px !important;
-    /* 豁免 app.css 的 min-height:32px !important 桌面密度（该处同为
-       !important，但本选择器特异性 (0,2,0) 更高） */
-    min-height: var(--md-row-height) !important;
+    /* Preserve the drawer floor and the larger Android touch target. */
+    --shell-nav-row-height: max(var(--md-row-height), var(--touch-target-size));
   }
 
   [data-mobile-unified-drawer] .desktop-shell-nav-row svg,

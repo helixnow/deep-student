@@ -30,7 +30,8 @@ describe('modern sidebar typography contract', () => {
     expect(appCssSource).toMatch(/\.desktop-shell-nav-section-label\s*\{[^}]*font-weight:\s*400;/);
     expect(appCssSource).toMatch(/\.desktop-shell-sidebar-section-label\s*\{[^}]*font-size:\s*13px;/);
     expect(appCssSource).toMatch(/\.desktop-shell-sidebar-section-label\s*\{[^}]*line-height:\s*18px;/);
-    expect(themeColorsSource).toMatch(/--shell-navigation-section-label:\s*color-mix\(in oklch,\s*var\(--shell-navigation-row-foreground\)\s*72%,\s*transparent\);/);
+    expect(themeColorsSource).toMatch(/:where\(:root\)\s*\{[^}]*--shell-navigation-section-label:\s*var\(--shell-navigation-row-foreground\);/);
+    expect(themeColorsSource).toMatch(/:root\.dark\s*\{[^}]*--shell-navigation-section-label:\s*color-mix\(in oklch,\s*var\(--shell-navigation-row-foreground\)\s*72%,\s*transparent\);/);
     expect(appCssSource).toMatch(/\.desktop-shell-nav-section-label\s*\{[^}]*color:\s*var\(--shell-navigation-section-label\);/);
     expect(appCssSource).not.toMatch(/\.desktop-shell-nav-section-label\s*\{[^}]*color:\s*var\(--shell-navigation-muted\);/);
     expect(appCssSource).not.toMatch(/\.desktop-shell-nav-section-label\s*\{[^}]*padding-inline:/);
