@@ -45,7 +45,7 @@ export {
   validateXlsxEdits, validateXlsxReplacements,
 } from './xlsx-bounds.ts';
 
-import { isPlainTextCodeExtension } from './document-extensions.ts';
+import { documentTextFormat, isPlainTextCodeExtension, pathExtension } from './document-extensions.ts';
 export { isPlainTextCodeExtension, PLAIN_TEXT_CODE_EXTENSIONS } from './document-extensions.ts';
 
 /** `BoundedCursor`（:164）：拒绝写/seek 超过上限的 XLSX 输出。 */
@@ -96,22 +96,6 @@ export function decodeTextBytes(bytes: Uint8Array): string {
     if (text !== null) return text;
   }
   return replaceLossyUtf8(bytes);
-}
-
-/** Rust `Path::extension()` on a file name (leading dot alone is not an extension). */
-function pathExtension(fileName: string): string | null {
-  const base = fileName.slice(fileName.lastIndexOf('/') + 1);
-  const dot = base.lastIndexOf('.');
-  if (dot <= 0) return null;
-  return base.slice(dot + 1);
-}
-
-function extensionFor(fileName: string): string {
-  const ext = pathExtension(fileName);
-  if (ext !== null) return ext.toLowerCase();
-  const fallback = rustTrim(fileName).replace(/^\.+/, '').toLowerCase();
-  if (isPlainTextCodeExtension(fallback)) return fallback;
-  throw new ParsingError('UnsupportedFormat', '无法确定文件扩展名');
 }
 
 export interface DocumentParserOptions {
@@ -409,7 +393,7 @@ export class DocumentParser {
    */
   async extractTextFromBytes(fileName: string, bytes: Uint8Array): Promise<string> {
     guards.checkFileSize(bytes.length);
-    const extension = extensionFor(fileName);
+    const extension = documentTextFormat(fileName);
     switch (extension) {
       case 'docx':
         // `extract_docx_from_bytes`（:976）
@@ -418,13 +402,9 @@ export class DocumentParser {
         return this.officeExtract('document.docx', bytes, docxUnavailable);
       case 'pdf':
         return this.extractPdfFromBytes(bytes);
-      case 'txt':
-      case 'md':
-      case 'mdx':
-      case 'markdown':
+      case 'text':
         return this.extractTxtFromBytes(bytes);
       case 'html':
-      case 'htm':
         return this.officeExtract(fileName, bytes, htmlUnavailable);
       case 'rtf':
         return this.officeExtract(fileName, bytes, rtfUnavailable);
@@ -450,8 +430,7 @@ export class DocumentParser {
         return this.extractEpubFromBytes(bytes);
       case 'doc': return extractLegacyWordText(bytes);
       case 'ppt': return extractLegacyPowerPointText(bytes);
-      case 'srt':
-      case 'vtt': return subtitleDocumentText(fileName, bytes);
+      case 'subtitle': return subtitleDocumentText(fileName, bytes);
       case 'url': return extractInternetShortcutText(fileName, bytes);
       case 'csv':
         return this.extractCsvFromBytes(bytes);
@@ -463,9 +442,10 @@ export class DocumentParser {
         // `extract_xml_from_bytes`（:4098）
         guards.checkFileSize(bytes.length);
         return extractXmlText(bytes, this.#warn);
-      default:
-        if (isPlainTextCodeExtension(extension)) return this.extractTxtFromBytes(bytes);
-        throw new ParsingError('UnsupportedFormat', `不支持的文件格式: .${extension}`);
+      case null: {
+        const ext = pathExtension(fileName);
+        throw new ParsingError('UnsupportedFormat', ext === null ? '无法确定文件扩展名' : `不支持的文件格式: .${ext.toLowerCase()}`);
+      }
     }
   }
 

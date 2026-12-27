@@ -17,10 +17,11 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { renderedPageWidths, triggerSourceErrorRef, failPageOnce, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
+const { renderedPageWidths, triggerSourceErrorRef, failPageOnce, protectedDocument, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
   renderedPageWidths: [] as number[],
   triggerSourceErrorRef: { current: null as Error | null },
   failPageOnce: { current: null as 'onLoadError' | 'onRenderError' | null },
+  protectedDocument: { reason: 0, answer: vi.fn(), destroy: vi.fn() },
   scrollToOffset: vi.fn(),
   registerRowMeasure: vi.fn(),
 }));
@@ -41,6 +42,8 @@ vi.mock('react-pdf', () => ({
     children,
     onLoadSuccess,
     onSourceError,
+    onPassword,
+    loading,
   }: {
     children?: React.ReactNode;
     onLoadSuccess?: (doc: {
@@ -53,10 +56,19 @@ vi.mock('react-pdf', () => ({
       destroy: () => void;
     }) => void;
     onSourceError?: (err: Error) => void;
+    onPassword?: (answer: (value: string | null) => void, reason: number) => void;
+    loading?: React.ReactNode;
   }) => {
+    const request = useRef(onPassword);
+    request.current = onPassword;
     const firedRef = useRef(false);
     useEffect(() => {
-      if (firedRef.current) return;
+      if (!protectedDocument.reason) return;
+      request.current?.(protectedDocument.answer, protectedDocument.reason);
+      return () => { protectedDocument.destroy(); };
+    }, []);
+    useEffect(() => {
+      if (protectedDocument.reason || firedRef.current) return;
       firedRef.current = true;
       if (triggerSourceErrorRef.current) {
         onSourceError?.(triggerSourceErrorRef.current);
@@ -72,7 +84,7 @@ vi.mock('react-pdf', () => ({
         destroy: () => {},
       });
     }, [onLoadSuccess, onSourceError]);
-    return <div data-testid="mock-pdf-document">{children}</div>;
+    return <div data-testid="mock-pdf-document">{protectedDocument.reason ? loading : children}</div>;
   },
   Page: (props: React.ComponentProps<typeof import('react-pdf').Page>) => {
     const { width, pageNumber, renderTextLayer } = props;
@@ -203,6 +215,7 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     renderedPageWidths.length = 0;
     triggerSourceErrorRef.current = null;
     failPageOnce.current = null;
+    protectedDocument.reason = 0;
     vi.useFakeTimers();
   });
 
@@ -649,6 +662,26 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     // PDF.js retains a rejected page promise for the lifetime of the document.
     expect(getByTestId('mock-pdf-document') === doc).toBe(event === 'onRenderError');
     expect(getByTestId('mock-pdf-page-1')).toBeInTheDocument();
+  });
+
+  it.each([1, 2])('cancels password prompt %i without resubmitting and retries only on demand', reason => {
+    restoreResizeObserver = installMockResizeObserver().restore;
+    protectedDocument.reason = reason;
+    const view = render(<EnhancedPdfViewer url="protected.pdf" />);
+    const input = view.getByPlaceholderText('pdf:password.placeholder');
+    fireEvent.change(input, { target: { value: 'draft' } });
+    fireEvent.click(view.getByText('pdf:password.cancel'));
+    expect(protectedDocument.answer).not.toHaveBeenCalled();
+    expect(protectedDocument.destroy).toHaveBeenCalledTimes(1);
+    expect(view.queryByTestId('mock-pdf-document')).toBeNull();
+    expect(view.getByText('pdf:errors.password_protected')).toBeVisible();
+    expect(view.queryByText('pdf:errors.password_protected_hint')).toBeNull();
+    fireEvent.click(view.getByText('common:retry'));
+    const fresh = view.getByPlaceholderText('pdf:password.placeholder');
+    expect(fresh).toHaveValue('');
+    fireEvent.change(fresh, { target: { value: 'manual' } });
+    fireEvent.keyDown(fresh, { key: 'Enter' });
+    expect(protectedDocument.answer).toHaveBeenCalledExactlyOnceWith('manual');
   });
 
   it('surfaces corrupt/source PDF errors via Document onSourceError (#216/#220)', () => {

@@ -552,7 +552,7 @@ export function createIndexingServices(
   const repos = optionalService<VfsReposService>(ctx, 'vfsRepo');
   const blobsDir = path.join(storage.locations.activeDir, 'vfs_blobs');
   const ocrProvider = createPdfOcrProvider(ctx);
-  const readBytes = (file: string): Promise<Uint8Array> => fileService(ctx).readBytes(file);
+  const readBytes: FilesService['readBytes'] = (file, options) => fileService(ctx).readBytes(file, options);
   const ocrRecovery = new VfsOcrRecovery({
     db,
     blobsDir,

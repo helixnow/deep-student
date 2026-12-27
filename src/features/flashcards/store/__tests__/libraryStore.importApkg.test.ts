@@ -240,7 +240,7 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     isWebUiShellMock.mockReturnValue(true);
     invokeMock.mockResolvedValue({ importedCards: 5 });
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ path: '/tmp/webui-staged/deck.apkg' }), {
+      new Response(JSON.stringify({ stagedUploadId: 'b'.repeat(32) }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }),
@@ -256,7 +256,7 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     );
     expect(writeFileMock).not.toHaveBeenCalled();
     expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
-      path: '/tmp/webui-staged/deck.apkg',
+      path: `dstu-staged:${'b'.repeat(32)}`,
     });
     fetchSpy.mockRestore();
   });

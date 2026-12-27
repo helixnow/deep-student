@@ -6,6 +6,7 @@ import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
+import { maxImageBytes } from '../../../platform/native/image/header.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
 import { adjustImageQualityBytes, adjustImageQualityBase64 } from '../../../platform/storage/file-manager.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
@@ -1164,5 +1165,65 @@ describe('Rust pdf_processing_service.rs media transcription hook', () => {
     )).rejects.toThrow(
       'media transcriber not registered (L18 mediaTranscriber 待 ds-mig/L18-media-docs 合入 main)',
     );
+  });
+});
+
+describe('original image admission', () => {
+  const callbacks = { progress: () => undefined, status: () => undefined };
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+  it.each(['pixel count', 'MIME', 'file size', 'OCR only', 'cached compression'])(
+    'rejects invalid originals before decoding, OCR or indexing (%s)', async reason => {
+      const { db } = freshDb();
+      const bytes = Buffer.from(png);
+      if (reason !== 'MIME' && reason !== 'file size') {
+        bytes.writeUInt32BE(8_001, 16);
+        bytes.writeUInt32BE(8_000, 20);
+      }
+      const hash = storeBlob(db, bytes);
+      insertFile(db, hash, reason === 'MIME' ? 'image/jpeg' : 'image/png', 'scan.png');
+      if (reason === 'file size') fs.truncateSync(tempHashes.get(hash)!, maxImageBytes + 1);
+      if (reason === 'cached compression') db.run('UPDATE files SET compressed_blob_hash=blob_hash');
+      const context = deps(db);
+      const dimensions = vi.fn(nativeImage.dimensions);
+      const resizeAndEncodeJpeg = vi.fn(nativeImage.resizeAndEncodeJpeg);
+      const recognizeFile = vi.fn(async () => 'unexpected');
+      const runtime = new NativePdfStageRuntime({
+        ...context.deps,
+        nativeImage: () => ({ ...nativeImage, dimensions, resizeAndEncodeJpeg }),
+        ocr: () => ({ ...context.deps.ocr()!, recognizeFile }),
+      });
+      const stage = reason === 'OCR only' ? 'ocr_processing' : 'image_compression';
+      const error = reason === 'MIME' ? /signature/ : reason === 'file size' ? /larger than/ : /pixel budget/;
+      await expect(runtime.run('file_pdf', stage, new AbortController().signal, callbacks)).rejects.toThrow(error);
+      expect(context.deps.slots!.availablePermits()).toBe(1);
+      expect(dimensions).not.toHaveBeenCalled();
+      expect(resizeAndEncodeJpeg).not.toHaveBeenCalled();
+      expect(recognizeFile).not.toHaveBeenCalled();
+      expect(context.indexed).toEqual([]);
+    },
+  );
+
+  it('keeps a valid image without a stored MIME type usable after an ordinary compression failure', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(db, png), 'image/png', 'scan.png');
+    db.run("UPDATE files SET mime_type=NULL WHERE id='file_pdf'");
+    const context = deps(db);
+    const compress = vi.fn(async () => { throw new Error('encoder unavailable'); });
+    const recognizeFile = vi.fn(async (file: string) => {
+      expect(path.extname(file)).toBe('.png');
+      expect(fs.readFileSync(file)).toEqual(png);
+      return 'readable';
+    });
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps,
+      imageQuality: () => ({ ...context.deps.imageQuality()!, adjustImageQualityBytes: compress }),
+      ocr: () => ({ ...context.deps.ocr()!, recognizeFile }),
+    });
+    const result = await runtime.run('file_pdf', 'image_compression', new AbortController().signal, callbacks);
+    expect(compress).toHaveBeenCalledOnce();
+    expect(recognizeFile).toHaveBeenCalledOnce();
+    expect(result.readyModes).toContain('ocr');
+    expect(context.indexed).toEqual(['res_pdf']);
   });
 });

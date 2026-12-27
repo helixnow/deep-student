@@ -46,7 +46,9 @@ class Socket extends EventTarget {
 const post = vi.fn();
 let hit: Element | null;
 const emitted = vi.fn();
-const stage = (path: string) => ({ ok: true, json: async () => ({ path }) });
+const stagedId = (hex: string) => hex.repeat(32);
+const stagedPath = (hex: string, name: string) => `dstu-staged:${stagedId(hex)}/${name}`;
+const stage = (hex = '0') => ({ ok: true, json: async () => ({ stagedUploadId: hex ? stagedId(hex) : '' }) });
 function delayedReceipt() {
   let resolve!: (response: ReturnType<typeof stage>) => void;
   const promise = new Promise<ReturnType<typeof stage>>(done => { resolve = done; });
@@ -79,7 +81,7 @@ beforeEach(() => {
   document.documentElement.lang = 'en-US';
   document.elementFromPoint = () => hit;
   hit = null;
-  post.mockReset().mockImplementation(async (_url, init) => stage('/stage/' + init.body.name));
+  post.mockReset().mockImplementation(async () => stage('0'));
   bridge.invoke.mockReset().mockResolvedValue(3);
   bridge.notify.mockClear();
   emitted.mockClear();
@@ -223,7 +225,7 @@ it('ends the hover on cancellation and while the server is still staging', async
   drag(target, 'dragover', []);
   drag(target, 'drop', [file('slow.txt')]);
   expect(target.getAttribute('data-dragging')).toBe('false');
-  await act(async () => { staged.resolve(stage('/stage/slow.txt')); });
+  await act(async () => { staged.resolve(stage('0')); });
 });
 
 it('cancels pending HTTP requests and ignores late responses, even for a partially ready batch', async () => {
@@ -231,14 +233,14 @@ it('cancels pending HTTP requests and ignores late responses, even for a partial
   render(finder({}, paths));
   const target = zone();
   const staged = delayedReceipt();
-  post.mockResolvedValueOnce(stage('/stage/a.txt')).mockReturnValueOnce(staged.promise);
+  post.mockResolvedValueOnce(stage('a')).mockReturnValueOnce(staged.promise);
   drag(target, 'drop', [file('a.txt'), file('b.txt')]);
   await act(async () => {});
   const cancel = action('Cancel');
   expect(cancel).toBeDefined();
   fireEvent.click(cancel);
   expect(post.mock.calls[1]![1].signal.aborted).toBe(true);
-  await act(async () => { staged.resolve(stage('/stage/b.txt')); });
+  await act(async () => { staged.resolve(stage('b')); });
   expect(paths).not.toHaveBeenCalled();
   expect(emitted).not.toHaveBeenCalled();
   expect(transfer().querySelector('[role=status]')?.textContent).toMatch(/cancel/i);
@@ -263,16 +265,16 @@ it('retries only invalid or failed staging receipts, keeping zero-byte files and
   const paths = vi.fn();
   render(finder({}, paths));
   const target = zone();
-  post.mockResolvedValueOnce(stage('/one/same.txt')).mockResolvedValueOnce(stage(''))
-    .mockResolvedValueOnce(fail).mockResolvedValueOnce(stage('/two/same.txt')).mockResolvedValueOnce(stage('/ok/empty.txt'));
+  post.mockResolvedValueOnce(stage('1')).mockResolvedValueOnce(stage(''))
+    .mockResolvedValueOnce(fail).mockResolvedValueOnce(stage('2')).mockResolvedValueOnce(stage('3'));
   drag(target, 'drop', [file('same.txt'), file('same.txt'), new File([], 'empty.txt')]);
   await act(async () => {});
-  expect(emitted.mock.calls.map(([p]) => p.paths)).toEqual([['/one/same.txt']]);
+  expect(emitted.mock.calls.map(([p]) => p.paths)).toEqual([[stagedPath('1', 'same.txt')]]);
   const retry = action('Retry failed');
   fireEvent.click(retry);
   fireEvent.click(retry);
   await act(async () => {});
-  expect(paths.mock.calls.map(([p]) => p)).toEqual([['/one/same.txt'], ['/two/same.txt', '/ok/empty.txt']]);
+  expect(paths.mock.calls.map(([p]) => p)).toEqual([[stagedPath('1', 'same.txt')], [stagedPath('2', 'same.txt'), stagedPath('3', 'empty.txt')]]);
   expect(post).toHaveBeenCalledTimes(5);
 });
 
@@ -282,7 +284,7 @@ it('does not let its own progress panel steal the drop position', async () => {
   const target = zone();
   document.elementFromPoint = () => document.querySelector('.ds-webui-pill-stack:not([hidden]) .ds-webui-transfer') ?? target;
   drag(target, 'drop', [file('visible.txt')]);
-  await waitFor(() => expect(paths).toHaveBeenCalledWith(['/stage/visible.txt']), { timeout: 300 });
+  await waitFor(() => expect(paths).toHaveBeenCalledWith([stagedPath('0', 'visible.txt')]), { timeout: 300 });
   expect(emitted).toHaveBeenCalledWith(expect.objectContaining({ position: { x: 40, y: 60 } }));
 });
 
@@ -334,7 +336,7 @@ it('does not stage a misleading directory name in a file-only view and still han
   drag(target, 'drop', [new File([], 'album.png'), loose], [item(directory('album.png')), item(null, loose)]);
   await act(async () => {});
   expect(post).toHaveBeenCalledTimes(1);
-  expect(paths).toHaveBeenCalledWith(['/stage/ok.png']);
+  expect(paths).toHaveBeenCalledWith([stagedPath('0', 'ok.png')]);
   expect(transfer().querySelector('[role=status]')?.textContent).toMatch(/folders/);
   expect(transfer().querySelector('li:last-child')?.textContent).toContain('album.png');
 });
@@ -366,7 +368,7 @@ it('does not broadcast a slow drop after a different window moves over the origi
   post.mockReturnValueOnce(deferred.promise);
   drag(front!, 'drop', [file('only-a.txt')]);
   hit = behind!;
-  await act(async () => { deferred.resolve(stage('/stage/only-a.txt')); });
+  await act(async () => { deferred.resolve(stage('0')); });
   expect(emitted).not.toHaveBeenCalled();
   expect(a).not.toHaveBeenCalled();
   expect(b).not.toHaveBeenCalled();
@@ -384,7 +386,7 @@ it('limits concurrent uploads and stops queued work on pagehide', async () => {
   expect(started).toBeGreaterThan(0);
   expect(started).toBeLessThan(26);
   fireEvent(window, new Event('pagehide'));
-  await act(async () => { deferred.resolve(stage('/stage/late.png')); });
+  await act(async () => { deferred.resolve(stage('0')); });
   expect(post).toHaveBeenCalledTimes(started);
   expect(post.mock.calls.every(([, init]) => init.signal.aborted)).toBe(true);
   expect(paths).not.toHaveBeenCalled();
@@ -394,11 +396,11 @@ it('does not upload one File twice, while accepting distinct instances with iden
   const paths = vi.fn();
   render(finder({}, paths));
   const first = file('same.txt'), second = file('same.txt');
-  post.mockResolvedValueOnce(stage('/a/same.txt')).mockResolvedValueOnce(stage('/b/same.txt'));
+  post.mockResolvedValueOnce(stage('a')).mockResolvedValueOnce(stage('b'));
   drag(zone(), 'drop', [first, first, second]);
   await act(async () => {});
   expect(post).toHaveBeenCalledTimes(2);
-  expect(paths).toHaveBeenCalledWith(['/a/same.txt', '/b/same.txt']);
+  expect(paths).toHaveBeenCalledWith([stagedPath('a', 'same.txt'), stagedPath('b', 'same.txt')]);
 });
 
 it('shows a specific non-retryable size rejection and retries only transient staging failures', async () => {
@@ -412,7 +414,7 @@ it('shows a specific non-retryable size rejection and retries only transient sta
   fireEvent.click(action('Retry failed'));
   await act(async () => {});
   expect(post.mock.calls.map(([, init]) => init.body.name)).toEqual(['huge.txt', 'offline.txt', 'offline.txt']);
-  expect(paths).toHaveBeenCalledWith(['/stage/offline.txt']);
+  expect(paths).toHaveBeenCalledWith([stagedPath('0', 'offline.txt')]);
   expect(action('Retry failed')).toBeUndefined();
   expect(action('Dismiss')).toBeDefined();
 });
@@ -442,7 +444,7 @@ it.each([
     expect(getComputedStyle(list.querySelector('span')!).overflowWrap).toBe('anywhere');
     expect(getComputedStyle(list).overflowY).toBe('auto');
     expect(status.textContent).toContain(en ? 'Preparing' : '正在准备文件');
-    await act(async () => { pending.resolve(stage('/stage/' + name)); });
+    await act(async () => { pending.resolve(stage('0')); });
     expect(list.getAttribute('aria-busy')).toBe('false');
     expect(status.textContent).toContain(en ? 'Sent 1 of 2' : '已交接 1 / 2');
     expect(status.textContent).toContain(en ? '1 failed' : '1 份上传失败');
@@ -473,7 +475,7 @@ it('preserves failed items while the first partial handoff is still being import
   const paths = vi.fn().mockReturnValueOnce(done.promise);
   render(finder({}, paths));
   const target = zone();
-  post.mockResolvedValueOnce(stage('/stage/ready.txt')).mockResolvedValueOnce(fail);
+  post.mockResolvedValueOnce(stage('1')).mockResolvedValueOnce(fail);
   drag(target, 'drop', [file('ready.txt'), file('retry.txt')]);
   await act(async () => {});
   expect(target.getAttribute('data-processing')).toBe('true');
@@ -481,10 +483,10 @@ it('preserves failed items while the first partial handoff is still being import
   await act(async () => {});
   expect(post).toHaveBeenCalledTimes(2);
   expect(transfer().querySelector('[role=status]')?.textContent).toMatch(/import/i);
-  await act(async () => { done.resolve(stage('done')); });
+  await act(async () => { done.resolve(stage('0')); });
   fireEvent.click(action('Retry failed'));
   await act(async () => {});
-  expect(paths.mock.calls.map(([p]) => p)).toEqual([['/stage/ready.txt'], ['/stage/retry.txt']]);
+  expect(paths.mock.calls.map(([p]) => p)).toEqual([[stagedPath('1', 'ready.txt')], [stagedPath('0', 'retry.txt')]]);
 });
 
 it('does not route a folder placeholder if the browser exposes its entry only once', async () => {
@@ -534,7 +536,7 @@ it('restores keyboard focus after retry completes and does not count a permanent
   fireEvent.click(retry);
   expect(transfer().querySelector('[role=status]')?.textContent).toContain('0 of 1');
   expect(document.activeElement).toBe(action('Cancel'));
-  await act(async () => { pending.resolve(stage('/stage/network.txt')); });
+  await act(async () => { pending.resolve(stage('0')); });
   expect(document.activeElement).toBe(action('Dismiss'));
   fireEvent.click(action('Dismiss'));
   expect(document.activeElement).toBe(prior);
@@ -558,7 +560,7 @@ it('delivers every independent mixed and staged drop to an attachment-only compo
   const loose = file('real.png');
   const mixed = () => drag(target, 'drop', [new File([], 'photos.png'), loose],
     [item(directory('photos.png')), item(null, loose)]);
-  post.mockResolvedValueOnce(stage('/one/real.png')).mockResolvedValueOnce(stage('/two/real.png'));
+  post.mockResolvedValueOnce(stage('1')).mockResolvedValueOnce(stage('2'));
   bridge.invoke.mockImplementation(async () => new Uint8Array([1, 2, 3]));
 
   mixed();
@@ -567,12 +569,12 @@ it('delivers every independent mixed and staged drop to an attachment-only compo
     await act(async () => {});
   }
   mixed();
-  expect(emitted.mock.calls.map(([payload]) => payload.paths)).toEqual([['/one/real.png'], ['/two/real.png']]);
+  expect(emitted.mock.calls.map(([payload]) => payload.paths)).toEqual([[stagedPath('1', 'real.png')], [stagedPath('2', 'real.png')]]);
   expect(files.mock.calls.map(([batch]) => batch.map(f => f.name))).toEqual(Array(4).fill(['real.png']));
   expect(files.mock.calls[0]![0][0]).toBe(loose);
   expect(files.mock.calls[3]![0][0]).toBe(loose);
   expect(bridge.invoke.mock.calls).toEqual([
-    ['read_file_bytes', { path: '/one/real.png' }], ['read_file_bytes', { path: '/two/real.png' }],
+    ['read_file_bytes', { path: stagedPath('1', 'real.png') }], ['read_file_bytes', { path: stagedPath('2', 'real.png') }],
   ]);
 });
 
@@ -588,7 +590,7 @@ it('delivers an earlier staged file that completes after a same-name mixed drop 
   const loose = new File(['xyz'], 'real.png', { lastModified: 10 });
   drag(target, 'drop', [loose], [item(directory('Photos')), item(null, loose)]);
   expect(files.mock.calls[0]![0][0]).toBe(loose);
-  await act(async () => { receipt.resolve(stage('/stage/real.png')); });
+  await act(async () => { receipt.resolve(stage('0')); });
   expect(post).toHaveBeenCalledOnce();
   expect(emitted).toHaveBeenCalledOnce();
   expect(files).toHaveBeenCalledTimes(2);
@@ -605,5 +607,5 @@ it('keeps a subsequent standalone gesture distinct from the loose member of a mi
   expect(files).toHaveBeenCalledOnce();
   drag(target, 'drop', [file('again.txt')]);
   await act(async () => {});
-  expect(paths).toHaveBeenCalledWith(['/stage/again.txt']);
+  expect(paths).toHaveBeenCalledWith([stagedPath('0', 'again.txt')]);
 });

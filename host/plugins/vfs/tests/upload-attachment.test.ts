@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { append, beginIn, STAGED_UPLOAD_MAX_BYTES, stagingDir } from '../../../platform/storage/staged-upload.ts';
@@ -35,7 +35,7 @@ describe.skipIf(!ownerMediaKindPublished)('vfs_upload_attachment (production ent
     const report = await storage.migrations.runAll();
     expect(report.success, report.error ?? '').toBe(true);
     host = await createTestHost({ plugins: [pathsPlugin, notesPlugin, reposPlugin, indexPlugin, plugin], provide: {
-      storage, memoryConfig: { get: (key: string) => config.get(key) ?? null,
+      storage, settings: { get: () => null }, memoryConfig: { get: (key: string) => config.get(key) ?? null,
         set: (key: string, value: string) => { config.set(key, value); } },
     }, app: { dataDir: root } });
   }, 120_000);
@@ -68,6 +68,37 @@ describe.skipIf(!ownerMediaKindPublished)('vfs_upload_attachment (production ent
     expect(result.attachment.mimeType).toBe('image/png');
     expect(result.processingStatus).toBeDefined();
   });
+
+  it.each(['vfs_upload_attachment', 'vfs_upload_file'])(
+    'rejects spoofed and oversized images before persistence or processing through %s', async command => {
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const count = () => db.pluck<number>('SELECT COUNT(*) FROM files');
+      const before = count();
+      const persist = vi.spyOn(host.ctx.vfsRepo.blobs, 'persistBlob');
+      const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline');
+      const header = Buffer.from('89504e470d0a1a0a0000000d4948445200004e2000004e20', 'hex');
+      try {
+        const invoke = (mimeType: string, name: string) => host.invoke(command, {
+          params: { name, mimeType, base64Content: header.toString('base64') },
+        });
+        await expect(invoke('image/jpeg', 'renamed.jpg')).rejects.toThrow(/signature/);
+        await expect(invoke('image/png', 'renamed.mp4')).rejects.toThrow(/Not an audio|Image type conflicts/);
+        await expect(invoke('application/octet-stream', 'scan.PNG')).rejects.toThrow(/pixel budget/);
+        const dir = stagingDir(path.join(root, 'cache'));
+        const stagedUploadId = beginIn(dir, 'scan.png', header.length, STAGED_UPLOAD_MAX_BYTES);
+        append(stagedUploadId, 0, header);
+        await expect(host.invoke(command, { params: {
+          name: 'scan.png', mimeType: 'image/png', base64Content: '', stagedUploadId,
+        } })).rejects.toThrow(/pixel budget/);
+        expect(fs.readdirSync(dir)).toEqual([]);
+        expect(count()).toBe(before);
+        expect(persist).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+      } finally {
+        persist.mockRestore();
+        start.mockRestore();
+      }
+    });
 
   it('takes a staged upload in preference to base64 and removes the staged file', async () => {
     const dir = stagingDir(path.join(root, 'cache'));

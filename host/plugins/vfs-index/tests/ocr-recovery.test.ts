@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupVfsDatabase } from './support/migrated-storage.ts';
+import { maxImageBytes } from '../../../platform/native/image/header.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { VfsResourceRecord } from '../repository/index-units.ts';
@@ -10,6 +11,7 @@ import { bindVfsTableOwners } from '../repository/owners.ts';
 import { realOwner } from './support/real-owner.ts';
 
 const freshDb = setupVfsDatabase('vfs-ocr-recovery-');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 const blobFiles = new Map<string, string>();
 
 afterEach(() => {
@@ -20,7 +22,7 @@ afterEach(() => {
 /** 生产由 `ctx.files.readBytes` 提供；测试直接走 Node 的测试夹具文件。 */
 const readBytes = async (file: string): Promise<Uint8Array> => new Uint8Array(fs.readFileSync(file));
 
-function blob(db: DatabaseHandle, hash: string, text: string): string {
+function blob(db: DatabaseHandle, hash: string, text: string | Uint8Array): string {
   const filePath = path.join(path.dirname(db.path), hash);
   fs.writeFileSync(filePath, text);
   blobFiles.set(hash, filePath);
@@ -94,7 +96,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     const { db } = freshDb();
     insertFile(db, mode === 'image' ? null : preview);
     if (mode === 'image') db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1' WHERE id='file_ocr'");
-    blob(db, 'page_1', 'first');
+    blob(db, 'page_1', mode === 'image' ? png : 'first');
     blob(db, 'page_2', 'second');
     const emit = vi.fn();
     const recognize = vi.fn(async () => {
@@ -467,7 +469,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
       insertFile(db, null);
       db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status=? WHERE id='file_ocr'",
         [state === 'cancelled' ? 'cancelled' : 'completed']);
-      blob(db, 'page_1', 'image bytes');
+      blob(db, 'page_1', png);
       const recognize = vi.fn(async () => 'forbidden');
       const recovery = new VfsOcrRecovery({
         db, readBytes, blobsDir: '/unused', repositories: () => repositories(db),
@@ -489,7 +491,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     insertFile(db, null);
     db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status='completed', processing_progress=? WHERE id='file_ocr'",
       [JSON.stringify({ stage: 'completed', mediaType: 'image', readyModes: ['image'], percent: 100 })]);
-    blob(db, 'page_1', 'image bytes');
+    blob(db, 'page_1', png);
     const emit = vi.fn();
     const recognize = vi.fn(async () => {
       if (state === 'cancelled') db.run("UPDATE files SET processing_status='cancelled' WHERE id='file_ocr'");
@@ -512,9 +514,43 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
     expect(recognize).toHaveBeenCalledOnce();
   });
 
+  it.each(['inline', 'disk'])('bounds historical %s image reads before contacting OCR', async source => {
+    const { db } = freshDb();
+    insertFile(db, null);
+    db.run("UPDATE files SET mime_type='image/png', file_name='scan.png', blob_hash=? WHERE id='file_ocr'",
+      [source === 'disk' ? 'page_1' : null]);
+    const repos = repositories(db);
+    const decode = vi.spyOn(repos.attachments, 'decodeBase64Bounded');
+    if (source === 'inline') {
+      // The repository validates the decoded upper bound before decoding or allocating the bytes.
+      vi.spyOn(repos.attachments, 'getContentSource').mockReturnValue({
+        kind: 'base64', data: 'A'.repeat(Math.ceil((maxImageBytes + 1) / 3) * 4),
+      });
+    } else {
+      blob(db, 'page_1', 'invalid');
+    }
+    const read = vi.fn(readBytes);
+    const recognize = vi.fn(async () => 'unexpected');
+    const recovery = new VfsOcrRecovery({
+      db, readBytes: read, blobsDir: path.dirname(db.path), repositories: () => repos,
+      provider: { available: async () => true, recognize },
+    });
+    await expect(recovery.recover(resource({ resourceType: 'image' }), () => undefined))
+      .rejects.toThrow(source === 'inline' ? /too large/ : /signature/);
+    if (source === 'inline') {
+      expect(read).not.toHaveBeenCalled();
+      expect(decode.mock.calls[0]?.[1]).toBe(maxImageBytes);
+    } else {
+      expect(read).toHaveBeenCalledWith(blobFiles.get('page_1'), { maxBytes: maxImageBytes });
+      expect(decode).not.toHaveBeenCalled();
+    }
+    expect(recognize).not.toHaveBeenCalled();
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_ocr'")).toBeNull();
+  });
+
   it('recovers the original inline chat image when the upload had no OCR provider', async () => {
     const { db } = freshDb();
-    const image = Buffer.from('inline image');
+    const image = png;
     db.run(
       `INSERT INTO resources (id, hash, type, storage_mode, data, created_at, updated_at)
        VALUES ('res_img', 'h', 'image', 'inline', ?1, 1, 42)`, [image.toString('base64')],
@@ -554,7 +590,7 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
        VALUES ('file_img', 'res_img', 'img_1', 'sha', 'scan.png', 12, 'file', 'image/png',
          'active', 1, 42, NULL, NULL, NULL)`,
     );
-    blob(db, 'img_1', 'image bytes');
+    blob(db, 'img_1', png);
     const recovery = new VfsOcrRecovery({
       readBytes,
       db,

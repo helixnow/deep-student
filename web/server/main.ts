@@ -909,7 +909,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
           res.end('Missing scheme or path');
           return;
         }
-        await gateway.handleProtocolHttp(parsed.scheme, parsed.targetPath, req, res, parsed.extraQuery);
+        await gateway.handleProtocolHttp(parsed.scheme, parsed.targetPath, req, res, parsed.extraQuery, origin.origin);
         return;
       }
 

@@ -32,7 +32,7 @@ import { resolveFile, sanitizeId } from './document-processing.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { DocsService } from '../api.ts';
 import { recentDocumentTasks } from './document-tasks.ts';
-import { compressImage } from './compress-image.ts';
+import { CompressionLimiter } from './compress-image.ts';
 import { resolveVfsImageLookup } from '../repository/textbook-files.ts';
 
 const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
@@ -219,18 +219,17 @@ export function registerMobileDocuments(ctx: Context) {
         throw new CommandError(AppError.file_system(error instanceof Error ? error.message : String(error)));
       }
     });
+  const compression = new CompressionLimiter(() => webImage, {
+    read: (path, maxBytes, signal) => files().readBytes(path, { maxBytes, signal }),
+    write: (path, bytes) => files().writeBytes(path, bytes, { createParents: true, exclusive: true }),
+    remove: path => files().rm(path, { force: true }),
+    tempDir: () => posix.join(ctx.paths.appDataDir, 'tmp'),
+  });
+  ctx.effect(() => () => compression.dispose());
   ctx.commands.register<Commands['compress_image']['args'], Commands['compress_image']['result']>('compress_image',
-    async args => {
-      try {
-        if (args.bytesBase64 && args.bytesBase64.length > Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4) {
-          throw new Error('图片超过移动端 50 MB 上限');
-        }
-        return await compressImage(() => webImage, args, {
-          read: path => files().readBytes(path, { maxBytes: MAX_DOCUMENT_BYTES }),
-          write: (path, bytes) => files().writeBytes(path, bytes, { createParents: true, exclusive: true }),
-          tempDir: () => posix.join(ctx.paths.appDataDir, 'tmp'),
-        });
-      } catch (error) { throw new CommandError(error instanceof Error ? error.message : String(error)); }
+    async (args, call) => {
+      try { return await compression.compressImage(args, call.signal); }
+      catch (error) { throw new CommandError(error instanceof Error ? error.message : String(error)); }
     });
   ctx.commands.register<Commands['get_recent_document_tasks']['args'], Commands['get_recent_document_tasks']['result']>(
     'get_recent_document_tasks', ({ limit }) => {

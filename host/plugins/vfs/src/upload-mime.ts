@@ -1,3 +1,4 @@
+import { MEDIA_MIME } from '../../../platform/files/media-types.ts';
 import { extname } from '../../../platform/util/path.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { VfsFile, VfsReposService } from '../../vfs-repos/api.ts';
@@ -13,33 +14,7 @@ export const UPLOAD_MIME: Readonly<Record<string, string>> = {
   heic: 'image/heic',
   heif: 'image/heif',
   pdf: 'application/pdf',
-  mp3: 'audio/mpeg',
-  wav: 'audio/wav',
-  ogg: 'audio/ogg',
-  oga: 'audio/ogg',
-  m4a: 'audio/mp4',
-  m4b: 'audio/mp4',
-  flac: 'audio/flac',
-  aac: 'audio/aac',
-  opus: 'audio/opus',
-  wma: 'audio/x-ms-wma',
-  aiff: 'audio/aiff',
-  aif: 'audio/aiff',
-  caf: 'audio/x-caf',
-  weba: 'audio/webm',
-  mka: 'audio/x-matroska',
-  mp4: 'video/mp4',
-  m4v: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/quicktime',
-  mkv: 'video/x-matroska',
-  avi: 'video/x-msvideo',
-  wmv: 'video/x-ms-wmv',
-  flv: 'video/x-flv',
-  ogv: 'video/ogg',
-  mpg: 'video/mpeg',
-  mpeg: 'video/mpeg',
-  '3gp': 'video/3gpp',
+  ...MEDIA_MIME,
 };
 
 /** Recover missing browser metadata before validating size, type and content. */

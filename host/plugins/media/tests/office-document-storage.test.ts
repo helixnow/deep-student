@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import JSZip from 'jszip';
@@ -20,7 +20,12 @@ type Preview = { pdfstreamUrl: string; pageCount: number };
 async function setup(context: TestContext, limits: Record<string, string> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'office-source-'));
   const files = createNodeFiles({ roots: [{ name: 'appData', path: root }] });
+  const streamRoots = [root];
   const host = await createTestHost({
+    shell(op) {
+      if (op === 'app.pdfStreamAllowedDirs') return [...streamRoots];
+      throw new Error(`Unexpected shell request: ${op}`);
+    },
     plugins: [vfs, media], app: { dataDir: root },
     provide: {
       settings: { get: (key: string) => limits[key] ?? null },
@@ -44,7 +49,7 @@ async function setup(context: TestContext, limits: Record<string, string> = {}) 
     await host.dispose();
     await rm(root, { recursive: true, force: true });
   });
-  return { host, root, blobs: host.ctx.vfsDatabase.blobsDir(), files };
+  return { host, root, blobs: host.ctx.vfsDatabase.blobsDir(), files, streamRoots };
 }
 
 async function largeDocument(path: string, format: 'docx' | 'pptx' | 'xlsx', mediaMiB: number) {
@@ -71,7 +76,7 @@ it.for([['docx', 60], ['docx', 114], ['pptx', 114], ['xlsx', 114]] as const)(
   'streams a %s source of %i MiB from disk into a range-readable PDF',
   { timeout: 120_000 },
   async ([format, mediaMiB], context) => {
-    const { host, root, blobs, files } = await setup(context);
+    const { host, root, blobs, files, streamRoots } = await setup(context);
     const path = format === 'pptx' ? join(blobs, 'slides.bin') : join(root, 'document.' + format);
     const size = await largeDocument(path, format, mediaMiB);
     expect(size).toBeGreaterThan(mediaMiB * MiB);
@@ -98,7 +103,16 @@ it.for([['docx', 60], ['docx', 114], ['pptx', 114], ['xlsx', 114]] as const)(
     }
     const pdfPath = decodeURIComponent(new URL(preview.pdfstreamUrl).pathname.slice(1));
     expect(await readdir(dirname(pdfPath))).toEqual(['preview.pdf']);
-    const range = await host.protocol('pdfstream', preview.pdfstreamUrl, { headers: { Range: 'bytes=0-4' } });
+    const readRange = () => host.protocol('pdfstream', preview.pdfstreamUrl, { headers: { Range: 'bytes=0-4' } });
+    // The preview is in the shell's temporary directory, outside app data.
+    const temp = await realpath(tmpdir());
+    expect(dirname(dirname(await realpath(pdfPath)))).toBe(temp);
+    const denied = await readRange();
+    expect(denied.status).toBe(403);
+    expect(denied.body.byteLength).toBe(0);
+    streamRoots.push(temp);
+    const range = await readRange();
+    expect(host.shellRequests.filter(request => request.op === 'app.pdfStreamAllowedDirs')).toHaveLength(2);
     expect(range.status).toBe(206);
     expect(Buffer.from(range.body).toString()).toBe('%PDF-');
     expect(range.headers['Content-Range']).toBe('bytes 0-4/' + (await stat(pdfPath)).size);

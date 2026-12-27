@@ -7,7 +7,6 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   createReadStream,
-  createWriteStream,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -25,7 +24,7 @@ import { pipeline } from 'node:stream/promises';
 
 import { getAppVersion } from '../../electron/build-info.ts';
 import { optString, raw, reqInteger, reqString, reqStringArray, type InvokeInput } from '../../electron/shell/args.ts';
-import { assetResponse } from '../../electron/shell/asset-protocol.ts';
+import { assetResponse, sniffMime } from '../../electron/shell/asset-protocol.ts';
 import { checkRendererMessage, MAX_LOCAL_INVOKE_PAYLOAD, type MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 import { deriveScopes, type DerivedScopes } from '../../electron/shell/capabilities.ts';
 import { invalidArgs, missingKey, ShellCommandError } from '../../electron/shell/errors.ts';
@@ -45,6 +44,7 @@ import { ShellRuntime, unsupported, type BuiltinPlugin } from '../../electron/sh
 const TAURI_VERSION = '2.11.5';
 import { FsScope, fsScopeFromPatterns } from '../../electron/shell/scope.ts';
 import { resolveShellOp } from '../../electron/shell/shell-ops.ts';
+import { streamDirectories } from '../../electron/shell/stream-directories.ts';
 import { loadTauriConfig, type EffectiveTauriConfig, type ShellPlatform } from '../../electron/shell/tauri-config.ts';
 
 import { CapabilityAcl } from '../../host/kernel/acl.ts';
@@ -61,6 +61,19 @@ import {
   type ShellRequest,
 } from '../../host/kernel/protocol.ts';
 
+import {
+  abort as abortUpload,
+  maxBytesForName,
+  openStagedUpload,
+  stageFromReader,
+  stagedReferenceId,
+  stagingDir,
+  startStagedUploadSweep,
+  STAGED_UPLOAD_MAX_BYTES,
+  StagedUploadTooLarge,
+  type StagedFile,
+} from '../../host/platform/storage/staged-upload.ts';
+
 import { decodeRendererMessage, encodeMainMessage } from '../shared/wire.ts';
 import {
   BROWSER_SURFACE_DISCONNECTED_EVENT,
@@ -70,7 +83,61 @@ import {
 import { prepareWebFileName } from './file-names.ts';
 import type { WebSocketConnection } from './ws.ts';
 
-const DEFAULT_MAX_STAGE_UPLOAD_BYTES = 200 * 1024 * 1024;
+const STAGED_PREFIX = 'dstu-staged:';
+// Only source fields of these legacy commands accept a browser receipt. Native staged
+// consumers (VFS, textbooks, notes) take ownership directly in the storage service.
+const STAGED_INPUTS = new Map([
+  ['get_file_size', 'path'], ['read_file_bytes', 'path'], ['read_file_text', 'path'],
+  ['hash_file', 'path'], ['copy_file', 'sourcePath'], ['staged_upload_from_path', 'path'],
+  ['import_apkg_to_library', 'path'], ['plugin:manager|install', 'path'],
+  ['data_governance_import_zip', 'zipPath'], ['skill_import_zip', 'zipPath'],
+]);
+
+// Only a media container can use the larger budget. The browser controls both
+// the filename and Content-Type, and may omit the type or send octet-stream.
+function hasMediaHeader(head: Buffer): boolean {
+  if (head.length < 12) return false;
+  const box = head.toString('latin1', 4, 8);
+  if (box === 'ftyp') {
+    // AVIF and HEIF are also ISO base media files.
+    return /^(?:isom|iso\d|mp4.|M4..|qt  |3g..|avc.|dash|F4..|MSNV)$/i.test(head.toString('latin1', 8, 12));
+  }
+  if (/^(?:audio|video)\//.test(sniffMime(head, ''))) return true;
+  const tag = head.toString('latin1', 0, 4);
+  const format = head.toString('latin1', 8, 12);
+  return ((tag === 'RIFF' || tag === 'RF64') && (format === 'WAVE' || format === 'AVI '))
+    || (tag === 'FORM' && (format === 'AIFF' || format === 'AIFC'))
+    || tag === 'caff' || tag === 'FLV\x01'
+    || head.readUInt32BE(0) === 0x3026b275 // ASF (WMA/WMV)
+    || head.readUInt32BE(0) === 0x000001ba || head.readUInt32BE(0) === 0x000001b3 // MPEG
+    || (head[0] === 0xff && (head[1]! & 0xe0) === 0xe0 && head[1] !== 0xff) // MPEG audio / ADTS
+    || /^(?:moov|mdat|wide|free|skip)$/.test(box)
+    || (head[0] === 0x47 && head[188] === 0x47 && head[376] === 0x47)
+    || (head[4] === 0x47 && head[196] === 0x47 && head[388] === 0x47);
+}
+
+async function probeMedia(reader: AsyncIterableIterator<Uint8Array>) {
+  // Include three sync bytes for both 188-byte and 192-byte transport streams.
+  const probe = Buffer.alloc(389);
+  let remainder: Uint8Array | undefined;
+  let filled = 0;
+  while (filled < probe.length) {
+    const { done, value } = await reader.next();
+    if (done) break;
+    const part = value.subarray(0, probe.length - filled);
+    probe.set(part, filled);
+    filled += part.length;
+    if (part.length < value.length) remainder = value.subarray(part.length);
+  }
+  const head = probe.subarray(0, filled);
+  async function* replay() {
+    yield head;
+    if (remainder) yield remainder;
+    yield* reader;
+  }
+  return { isMedia: hasMediaHeader(head), stream: replay() };
+}
+
 const EXPORT_TTL_MS = 30 * 60 * 1000;
 const HOST_INSTANCE_LOCK_FILE = '.host-instance.lock';
 
@@ -214,7 +281,7 @@ export interface WebGatewayOptions {
   localOrigin: string;
   debug?: boolean;
   safeMode?: boolean;
-  /** 单次暂存上传上限（字节），默认 200 MiB。 */
+  /** 可选的额外上传上限，不能放宽普通文件或媒体各自的限制。 */
   maxStageUploadBytes?: number;
   log?: (message: string) => void;
 }
@@ -408,7 +475,12 @@ interface HttpProtocolSink extends ProtocolSink {
 
 class InProcessHostBridge {
   private readonly listeners: Array<(message: unknown) => void> = [];
-  private readonly pendingInvokes = new Map<string, PendingInvoke>();
+  private readonly pendingInvokes = new Map<string, PendingInvoke & {
+    abandon?: () => void;
+    earlyBackupResults?: Map<string, string>;
+  }>();
+  private readonly stagingRoot: string;
+  private readonly backupUploads = new Map<string, { id: string; file: StagedFile }>();
   private readonly pendingProtocols = new Map<string, HttpProtocolSink>();
   private queue: MainToHostMessage[] = [];
   private isReady = false;
@@ -420,12 +492,14 @@ class InProcessHostBridge {
   private readonly log: (message: string) => void;
 
   constructor(deps: {
+    stagingRoot: string;
     onEvent: (event: BackendEvent) => void;
     onShellRequest: (request: ShellRequest) => Promise<unknown>;
     onInvokeSucceeded?: (cmd: string, args: unknown) => void;
     onFatal?: (reason: string) => void;
     log: (message: string) => void;
   }) {
+    this.stagingRoot = deps.stagingRoot;
     this.onEvent = deps.onEvent;
     this.onShellRequest = deps.onShellRequest;
     this.onInvokeSucceeded = deps.onInvokeSucceeded;
@@ -438,6 +512,8 @@ class InProcessHostBridge {
       pending.resolve({ ok: false, error: reason });
     }
     this.pendingInvokes.clear();
+    for (const { file } of this.backupUploads.values()) file.dispose();
+    this.backupUploads.clear();
     for (const [id, sink] of this.pendingProtocols) {
       this.deliverToHost({ kind: 'protocol-cancel', id });
       sink.fail(reason);
@@ -494,18 +570,56 @@ class InProcessHostBridge {
     pending: PendingInvoke,
   ): void {
     const id = `web-inv-${this.nextSeq++}`;
-    const wrappedPending: PendingInvoke = this.onInvokeSucceeded
-      ? {
-          webview: pending.webview,
-          resolve: (result) => {
-            if (result.ok) {
-              this.onInvokeSucceeded?.(req.cmd, req.args);
-            }
-            pending.resolve(result);
-          },
+    const field = STAGED_INPUTS.get(req.cmd);
+    const args = req.args as Record<string, unknown> | null;
+    const source = field && args?.[field];
+    let upload: { id: string; file: StagedFile } | undefined;
+    if (field && typeof source === 'string' && source.startsWith(STAGED_PREFIX)) {
+      try {
+        const uploadId = stagedReferenceId(source.slice(STAGED_PREFIX.length));
+        const consume = req.cmd === 'import_apkg_to_library' || req.cmd === 'plugin:manager|install';
+        const file = openStagedUpload(this.stagingRoot, uploadId, consume ? 'take' : 'borrow');
+        if (req.cmd === 'staged_upload_from_path') {
+          // Drops have already streamed into this registry. Hand off the same receipt.
+          file.dispose();
+          pending.resolve({ ok: true, value: { uploadId, size: file.size() } });
+          return;
         }
-      : pending;
-    this.pendingInvokes.set(id, wrappedPending);
+        upload = { id: uploadId, file };
+        // Shell file commands percent-decode local paths before opening them.
+        const shellRead = field === 'sourcePath' || (field === 'path' && !consume);
+        req.args = { ...args, [field]: shellRead ? file.path().replaceAll('%', '%25') : file.path() };
+        req.argsJson = JSON.stringify(req.args);
+      } catch {
+        pending.resolve({ ok: false, error: 'Invalid or expired staged upload' });
+        return;
+      }
+    }
+    // A quick ZIP validation failure can be signalled before the queue reply arrives.
+    const earlyBackupResults = upload && req.cmd === 'data_governance_import_zip' ? new Map<string, string>() : undefined;
+    this.pendingInvokes.set(id, {
+      webview: pending.webview,
+      ...(earlyBackupResults && { earlyBackupResults }),
+      abandon: () => upload?.file.dispose(),
+      resolve: (result) => {
+        if (result.ok) {
+          this.onInvokeSucceeded?.(req.cmd, req.args);
+          if (upload && earlyBackupResults) {
+            // The command only enqueues the job. Keep its input through the terminal event.
+            const jobId = (result.value as { job_id?: unknown })?.job_id;
+            if (typeof jobId === 'string') {
+              const status = earlyBackupResults.get(jobId);
+              if (!status) {
+                this.backupUploads.set(jobId, upload);
+                upload = undefined;
+              } else if (status === 'completed') abortUpload(upload.id);
+            }
+          }
+        }
+        upload?.file.dispose();
+        pending.resolve(result);
+      },
+    });
     this.sendMessage({
       kind: 'invoke',
       id,
@@ -546,6 +660,7 @@ class InProcessHostBridge {
     for (const [id, pending] of this.pendingInvokes) {
       if (pending.webview === label) {
         this.pendingInvokes.delete(id);
+        pending.abandon?.();
         this.sendMessage({ kind: 'abandon', id, reason });
       }
     }
@@ -578,6 +693,19 @@ class InProcessHostBridge {
         return;
       }
       case 'event': {
+        if (message.event === 'backup-job-progress') {
+          const { job_id, status } = (message.payload ?? {}) as { job_id?: string; status?: string };
+          if (job_id && (status === 'completed' || status === 'failed' || status === 'cancelled')) {
+            const upload = this.backupUploads.get(job_id);
+            if (upload) {
+              this.backupUploads.delete(job_id);
+              if (status === 'completed') abortUpload(upload.id);
+              upload.file.dispose(); // Password retries can reuse a failed import until idle expiry.
+            } else {
+              for (const pending of this.pendingInvokes.values()) pending.earlyBackupResults?.set(job_id, status);
+            }
+          }
+        }
         this.onEvent(message);
         return;
       }
@@ -626,6 +754,7 @@ export interface WebHostGateway {
     req: IncomingMessage,
     res: ServerResponse,
     extraQuery?: string,
+    verifiedOrigin?: string,
   ): Promise<void>;
   handleStageUpload(fileName: string, req: IncomingMessage, res: ServerResponse): Promise<void>;
   handlePrepareSave(bodyJson: string, res: ServerResponse): Promise<void>;
@@ -640,7 +769,6 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
   const platform: ShellPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
   const debug = options.debug ?? true;
   let runtimeSafeMode = options.safeMode ?? false;
-  const maxStageUploadBytes = options.maxStageUploadBytes ?? DEFAULT_MAX_STAGE_UPLOAD_BYTES;
   const log = options.log ?? ((msg: string) => process.stdout.write(`[dstu-web] ${msg}\n`));
 
   const config = loadTauriConfig(tauriDir, platform);
@@ -687,13 +815,13 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
   const fsGlobal = fsScopeFromPatterns(paths, platform, derived.fsAllow, derived.fsDeny, userDataDir);
   const fsRuntime = new FsScope({ platform });
 
-  const stagingRoot = join(appDataDir, 'web-staging');
+  const stagingRoot = join(stagingDir(paths.resolveDirectory(BaseDirectory.AppCache)), 'web');
+  fsGlobal.forbidDirectory(stagingRoot, true);
+  const privateUploads = new FsScope({ platform });
+  privateUploads.forbidDirectory(stagingRoot, true);
   const exportsRoot = join(appDataDir, 'web-exports');
-  mkdirSync(stagingRoot, { recursive: true });
   mkdirSync(exportsRoot, { recursive: true });
-  fsRuntime.allowDirectory(stagingRoot, true);
   fsRuntime.allowDirectory(exportsRoot, true);
-  assetScope.allowDirectory(stagingRoot, true);
   assetScope.allowDirectory(exportsRoot, true);
 
   const runtime = new ShellRuntime({
@@ -713,7 +841,29 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
   runtime.registerPlugin('path', createPurePathPlugin());
   runtime.registerPlugin('app', createPureAppPlugin());
   runtime.registerPlugin('resources', createPureResourcesPlugin());
-  runtime.registerPlugin('fs', fsPlugin({ global: fsGlobal, runtime: fsRuntime }));
+  // Picker consumers such as wallpaper import use plugin-fs directly. Resolve only
+  // the source of a read or copy, leaving destination and command ACL checks intact.
+  const files = fsPlugin({ global: fsGlobal, runtime: fsRuntime });
+  for (const command of ['read_file', 'read_text_file', 'copy_file', 'stat', 'exists']) {
+    const original = files[command]!;
+    const key = command === 'copy_file' ? 'fromPath' : 'path';
+    files[command] = async (input, ctx) => {
+      const source = raw(input, key);
+      if (typeof source !== 'string' || !source.startsWith(STAGED_PREFIX)) return original(input, ctx);
+      const file = openStagedUpload(stagingRoot, stagedReferenceId(source.slice(STAGED_PREFIX.length)));
+      try {
+        const scope = new class extends FsScope {
+          override isAllowed(value: string) { return value === file.path() || fsGlobal.isAllowed(value); }
+          override isForbidden(value: string) { return value !== file.path() && fsGlobal.isForbidden(value); }
+        }({ platform });
+        const handler = fsPlugin({ global: scope, runtime: fsRuntime })[command]!;
+        return await handler({ ...input, json: { ...input.json as object, [key]: file.path() } }, ctx);
+      } finally {
+        file.dispose();
+      }
+    };
+  }
+  runtime.registerPlugin('fs', files);
   runtime.registerPlugin('http', httpPlugin({ allow: derived.httpAllow, deny: derived.httpDeny }));
   runtime.registerPlugin('notification', createNoopNotificationPlugin());
   runtime.registerPlugin('updater', createNoopUpdaterPlugin());
@@ -739,9 +889,21 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
   let tabSeq = 1;
   let startupReadyMarked = false;
 
+  // Host errors and backup audits may include a source path, sometimes in nested JSON.
+  const privatePaths = new Set<string>();
+  let prefix = stagingRoot + sep;
+  for (let depth = 0; depth < 3; depth++) {
+    privatePaths.add(prefix);
+    prefix = JSON.stringify(prefix).slice(1, -1);
+  }
   const sendToTab = (tab: ConnectedTab, message: MainToRenderer) => {
     if (!tab.ws.open) return;
-    tab.ws.send(encodeMainMessage(message));
+    let wire = encodeMainMessage(message);
+    if (typeof wire === 'string' && wire.includes('staged_uploads')) {
+      for (const root of privatePaths) wire = wire.replaceAll(root, '[staged]/');
+      wire = wire.replace(/\[staged\]\/[a-f0-9]{32}\.part/g, '[staged]');
+    }
+    tab.ws.send(wire);
   };
 
   const dispatchFromRuntimeToTabs = (message: MainToRenderer, sourceTab?: ConnectedTab) => {
@@ -940,30 +1102,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       return request.op === 'window.setVibrancy' ? false : null;
     }
     if (request.op === 'app.pdfStreamAllowedDirs') {
-      const dirs = new Set<string>();
-      const add = (dir: string | null) => {
-        if (dir !== null && dir !== '') dirs.add(dir);
-      };
-      add(appDataDir);
-      add(stagingRoot);
-      add(exportsRoot);
-      add(withId(osDirs.dataLocal));
-      add(withId(osDirs.cache));
-      for (const directory of [
-        BaseDirectory.Document,
-        BaseDirectory.Download,
-        BaseDirectory.Temp,
-        BaseDirectory.Resource,
-        BaseDirectory.Desktop,
-        BaseDirectory.Picture,
-      ]) {
-        try {
-          add(paths.resolveDirectory(directory));
-        } catch (error) {
-          if (!(error instanceof UnknownPathError)) throw error;
-        }
-      }
-      return [...dirs];
+      return streamDirectories(paths, [appDataDir, exportsRoot, withId(osDirs.dataLocal), withId(osDirs.cache)]);
     }
     if (request.op.startsWith('browser.')) {
       return browserBridge.handleShellRequest(request.op, args);
@@ -1036,6 +1175,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
 
   const startHostSession = () => {
     const bridge = new InProcessHostBridge({
+      stagingRoot,
       onEvent: (event) => {
         syncPluginUiFromEvent(event);
         if (event.event === 'acr:bridge-request') {
@@ -1281,6 +1421,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
     log(`[web-host] ready (appDataDir=${appDataDir}, startupGate=${startupReadyMarked})`);
   });
 
+  const stopUploadSweep = startStagedUploadSweep(stagingRoot);
   const preparedExports = new Map<string, PreparedExport>();
 
   const gcPreparedExports = async () => {
@@ -1415,8 +1556,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
           // resource/pending-invoke domain and reply route (callback ids are tab-local).
           runtime.handleWebviewInvoke(virtualMainWindow as never, tab.id, msg, `${options.localOrigin}/`, 'main');
         } else if (msg.type === 'drag-drop') {
-          // WebUI files must be uploaded and allowlisted exclusively via POST /api/files/stage;
-          // client WebSocket drag-drop frames must never grant filesystem or asset scope access.
+          // A drop frame must never grant filesystem or asset access.
           log(`[ws:${tab.id}] ignored client drag-drop frame`);
         }
       });
@@ -1440,6 +1580,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       req: IncomingMessage,
       res: ServerResponse,
       extraQuery = '',
+      verifiedOrigin = options.localOrigin,
     ): Promise<void> {
       const method = req.method ?? 'GET';
       if (method !== 'GET' && method !== 'HEAD') {
@@ -1492,25 +1633,52 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       const encodedTarget = encodeURIComponent(rawPath);
       const protocolUrl = `${scheme}://localhost/${encodedTarget}${extraQuery ? `?${extraQuery}` : ''}`;
 
-      if (scheme === 'asset') {
-        const result = await assetResponse(
-          { url: protocolUrl, method, headers },
-          assetScope,
-          options.localOrigin,
-          platform,
-        );
-        res.writeHead(result.status, result.headers);
-        if (method === 'HEAD' || result.body === null) {
-          if (result.body instanceof ReadableStream) await result.body.cancel();
-          res.end();
-          return;
+      // Only the HTTP entry point can supply a different, validated public origin.
+      const responseOrigin = headers.origin === verifiedOrigin ? verifiedOrigin : options.localOrigin;
+      const staged = rawPath.startsWith(STAGED_PREFIX);
+      const fileProtocol = scheme === 'asset' || scheme === 'pdfstream' || scheme === 'filestream';
+      if (fileProtocol && !staged && privateUploads.isForbidden(rawPath)) {
+        res.writeHead(403, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (scheme === 'asset' || (staged && fileProtocol)) {
+        let file: StagedFile | undefined;
+        let scope = assetScope;
+        let url = protocolUrl;
+        if (staged) {
+          try {
+            file = openStagedUpload(stagingRoot, stagedReferenceId(rawPath.slice(STAGED_PREFIX.length)));
+          } catch {
+            res.writeHead(403, { 'Cache-Control': 'no-store' });
+            res.end();
+            return;
+          }
+          // The receipt authorizes this request alone. Never widen either shared scope.
+          scope = new FsScope({ platform });
+          scope.allowFile(file.path());
+          url = `asset://localhost/${encodeURIComponent(file.path())}`;
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+          res.setHeader('X-Content-Type-Options', 'nosniff');
         }
-        if (result.body instanceof Uint8Array) {
-          res.end(Buffer.from(result.body));
-          return;
+        try {
+          const result = await assetResponse({ url, method, headers }, scope, responseOrigin, platform);
+          res.writeHead(result.status, result.headers);
+          if (method === 'HEAD' || result.body === null || (file && result.status >= 400)) {
+            if (result.body instanceof ReadableStream) await result.body.cancel();
+            res.end();
+            return;
+          }
+          if (result.body instanceof Uint8Array) {
+            res.end(Buffer.from(result.body));
+            return;
+          }
+          const nodeStream = Readable.fromWeb(result.body as import('node:stream/web').ReadableStream);
+          await pipeline(nodeStream, res).catch(() => undefined);
+        } finally {
+          file?.dispose();
         }
-        const nodeStream = Readable.fromWeb(result.body as import('node:stream/web').ReadableStream);
-        await pipeline(nodeStream, res).catch(() => undefined);
         return;
       }
 
@@ -1568,6 +1736,9 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
                 });
               },
               head(response) {
+                if (scheme === 'filestream' || scheme === 'pdfstream') {
+                  response.headers['Access-Control-Allow-Origin'] = responseOrigin;
+                }
                 res.writeHead(response.status, response.headers);
                 write(response.body, response.final);
               },
@@ -1601,83 +1772,48 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
 
     async handleStageUpload(fileName: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
       const { fileName: safeName } = prepareWebFileName(fileName);
-      const slotDir = join(stagingRoot, randomUUID());
-      await mkdir(slotDir, { recursive: true });
-      const destPath = join(slotDir, safeName);
-
-      let written = 0;
-      const out = createWriteStream(destPath, { flags: 'wx' });
-      // 写流错误（磁盘满、权限、fd 回收）必须以 'error' 事件消费，否则会作为未捕获异常打穿进程。
-      let streamError: Error | null = null;
-      const takeStreamError = (): Error | null => streamError;
-      out.on('error', (error: unknown) => {
-        streamError ??= error instanceof Error ? error : new Error(String(error));
-      });
-
-      /**
-       * 超限（413）、客户端中途断开、磁盘错误时删掉半截文件与空槽目录。
-       * 先等写流 'close' 再删，避免删除与内核仍在排队的写入竞争出残留文件。
-       */
-      const discardPartial = async () => {
-        const closed = out.closed
-          ? Promise.resolve()
-          : new Promise<void>((resolveClose) => {
-              out.once('close', () => resolveClose());
-            });
-        out.destroy();
-        await closed;
-        await rm(slotDir, { recursive: true, force: true }).catch(() => undefined);
-      };
-
+      const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+      const type = req.headers?.['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+      const mediaType = !type || type === 'application/octet-stream' || type === 'application/ogg' || /^(audio|video)\//.test(type);
+      const nameLimit = mediaType ? maxBytesForName(safeName) : STAGED_UPLOAD_MAX_BYTES;
+      let limit = Math.min(nameLimit, options.maxStageUploadBytes ?? nameLimit);
+      let uploadId: string | undefined;
       try {
-        for await (const chunk of req) {
-          const pendingError = takeStreamError();
-          if (pendingError) throw pendingError;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-          written += buf.byteLength;
-          if (written > maxStageUploadBytes) {
-            await discardPartial();
-            res.writeHead(413, {
-              'Content-Type': 'application/json; charset=utf-8',
-              Connection: 'close',
-            });
-            res.end(JSON.stringify({ error: `File exceeds ${maxStageUploadBytes} bytes limit` }));
-            return;
-          }
-          if (!out.write(buf)) {
-            await new Promise<void>((resolveDrain) => {
-              const done = () => {
-                out.off('drain', done);
-                out.off('error', done);
-                resolveDrain();
-              };
-              out.once('drain', done);
-              out.once('error', done);
-            });
+        const declared = Number(req.headers?.['content-length']);
+        if (declared > limit) throw new StagedUploadTooLarge();
+        // Do not destroy the request socket on an early iterator return: send the 413 first.
+        const reader = req.iterator({ destroyOnReturn: false });
+        let stream: AsyncIterable<Uint8Array> = reader;
+        if (limit > STAGED_UPLOAD_MAX_BYTES) {
+          const probe = await probeMedia(reader);
+          stream = probe.stream;
+          if (!probe.isMedia) limit = STAGED_UPLOAD_MAX_BYTES;
+          if (declared > limit) {
+            await reader.return?.();
+            throw new StagedUploadTooLarge();
           }
         }
-        const pendingError = takeStreamError();
-        if (pendingError) throw pendingError;
-        await new Promise<void>((resolveClose, rejectClose) => {
-          out.end(() => {
-            out.off('error', rejectClose);
-            resolveClose();
-          });
-          out.once('error', rejectClose);
+        const result = await stageFromReader(stagingRoot, safeName, stream, limit, { preserveName: true });
+        uploadId = result.uploadId;
+        if (shuttingDown || req.aborted || res.destroyed) {
+          abortUpload(uploadId);
+          return;
+        }
+        res.once('close', () => {
+          if (!res.writableFinished) abortUpload(result.uploadId);
         });
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ stagedUploadId: uploadId }));
       } catch (error) {
-        await discardPartial();
-        if (!res.headersSent && !res.writableEnded) {
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
-        }
-        return;
+        if (uploadId) abortUpload(uploadId);
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
+        const tooLarge = error instanceof StagedUploadTooLarge;
+        const code = errorCode(error) ?? errorCode(error instanceof Error ? error.cause : undefined);
+        const message = tooLarge ? `File exceeds ${limit} bytes limit`
+          : code === 'ENOSPC' || code === 'EDQUOT' ? 'No space left on device' : 'File upload failed';
+        res.writeHead(tooLarge ? 413 : 500, { ...headers, Connection: 'close' });
+        res.end(JSON.stringify({ error: message }));
       }
-
-      fsRuntime.allowFile(destPath);
-      assetScope.allowFile(destPath);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ path: destPath, name: safeName, size: written }));
     },
 
     async handlePrepareSave(bodyJson: string, res: ServerResponse): Promise<void> {
@@ -1771,6 +1907,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         await browserBridge.dispose();
         await activeSession.shutdown();
       } finally {
+        stopUploadSweep();
         releaseHostInstanceLock(instanceLockPath, instanceLockRecord, log);
       }
     },

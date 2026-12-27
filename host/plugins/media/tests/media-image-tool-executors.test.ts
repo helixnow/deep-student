@@ -442,13 +442,32 @@ describe('ImageGenerationExecutor', () => {
     expect(JSON.parse(server.requests[1]!.body)).toMatchObject({ size: '1024x1024', quality: 'auto' });
   });
 
+  it('rejects oversized generated images before the native dimension lookup', async () => {
+    const header = Buffer.from(png).subarray(0, 24);
+    header.writeUInt32BE(20_000, 16);
+    header.writeUInt32BE(20_000, 20);
+    respond = () => ({ status: 200, body: JSON.stringify({ data: [{ b64_json: header.toString('base64') }] }) });
+    let measured = false;
+    const executor = new ImageGenerationExecutor(deps({ dimensions: async () => { measured = true; return null; } }));
+    const result = await executor.execute(call('image_generate', { prompt: 'p' }), imageContext(llm([config()])).context);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/20000x20000.*pixel budget/);
+    expect(measured).toBe(false);
+  });
+
   it('downloads URL results from loopback hosts and blocks private addresses', async () => {
+    let body = await nativeImage.encode(await nativeImage.decodeRgba(png), { format: 'jpeg' });
     respond = url => (url === '/img'
-      ? { status: 200, type: 'image/jpeg; charset=binary', body: png }
+      ? { status: 200, type: 'image/jpeg; charset=binary', body }
       : { status: 200, body: JSON.stringify({ data: [{ url: `${server.url}/img` }] }) });
     const ok = await new ImageGenerationExecutor(deps()).execute(call('image_generate', { prompt: 'p' }), imageContext(llm([config()])).context);
     expect(ok.success, ok.error ?? '').toBe(true);
     expect(ok.output).toMatchObject({ mimeType: 'image/jpeg', fileName: 'ai-generated-image-20261107-030405.jpg' });
+
+    body = png;
+    const mismatch = await new ImageGenerationExecutor(deps()).execute(call('image_generate', { prompt: 'p' }), imageContext(llm([config()])).context);
+    expect(mismatch.success).toBe(false);
+    expect(mismatch.error).toContain('Image signature does not match MIME type');
 
     respond = () => ({ status: 200, body: JSON.stringify({ data: [{ url: 'http://metadata.internal/x.png' }] }) });
     const blocked = await new ImageGenerationExecutor(deps()).execute(call('image_generate', { prompt: 'p' }), imageContext(llm([config()])).context);

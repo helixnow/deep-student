@@ -1,30 +1,29 @@
-import { mkdtempSync, type WriteStream } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync, mkdtempSync, promises as fs } from 'node:fs';
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 import { ShellRuntime } from '../../electron/shell/runtime.ts';
+import { FsScope } from '../../electron/shell/scope.ts';
+import {
+  STAGED_UPLOAD_MAX_BYTES,
+  STAGED_UPLOAD_MEDIA_MAX_BYTES,
+  takeStagedUpload,
+} from '../../host/platform/storage/staged-upload.ts';
 import type { WebSocketConnection } from '../server/ws.ts';
 import { decodeMainMessage, encodeRendererMessage } from '../shared/wire.ts';
 
-const observed = vi.hoisted(() => ({ streams: [] as WriteStream[], hostMessages: [] as Array<{ kind: string; id?: string }> }));
-vi.mock('node:fs', async (importOriginal) => {
-  const fs = await importOriginal<typeof import('node:fs')>();
-  return {
-    ...fs,
-    createWriteStream: (...args: Parameters<typeof fs.createWriteStream>) => {
-      const stream = fs.createWriteStream(...args);
-      observed.streams.push(stream);
-      return stream;
-    },
-  };
-});
+const observed = vi.hoisted(() => ({
+  hostMessages: [] as Array<{ kind: string; id?: string; args?: unknown; argsJson?: string }>,
+  send: (_message: unknown) => {},
+}));
 // Keep the real gateway, ShellRuntime and file IO, without booting databases or background jobs.
 vi.mock('../../host/kernel/connection.ts', () => ({
   serveHost: (transport: { onMessage: (fn: (msg: { kind: string }) => void) => void; send: (msg: unknown) => void }) => {
+    observed.send = transport.send;
     transport.onMessage((msg) => {
       observed.hostMessages.push(msg);
       if (msg.kind === 'handshake') transport.send({ kind: 'ready' });
@@ -88,16 +87,25 @@ describe('gateway temporary IO lifecycle', () => {
     vi.restoreAllMocks();
     if (root) await rm(root, { recursive: true, force: true });
     root = undefined;
-    observed.streams.length = 0;
     observed.hostMessages.length = 0;
     process.env = { ...env };
   });
 
-  async function start() {
+  async function start(maxStageUploadBytes?: number) {
     root = mkdtempSync(join(tmpdir(), 'b03-gateway-'));
-    gateway = createWebHostGateway({ repoRoot: process.cwd(), appDataDir: root, localOrigin: 'http://localhost', log: () => undefined });
+    gateway = createWebHostGateway({ repoRoot: process.cwd(), appDataDir: join(root, 'data'), localOrigin: 'http://localhost', maxStageUploadBytes, log: () => undefined });
     await gateway.ready;
     return gateway;
+  }
+
+  async function stage(gw: WebHostGateway, name: string, chunks = [Buffer.from('notes')]) {
+    const res = new ResponseSink();
+    const req = Readable.from(chunks) as unknown as IncomingMessage;
+    await gw.handleStageUpload(name, req, res.response());
+    expect(res.statusCode).toBe(200);
+    const result = JSON.parse(res.body) as { stagedUploadId: string };
+    expect(result).toEqual({ stagedUploadId: expect.stringMatching(/^[a-f0-9]{32}$/) });
+    return result.stagedUploadId;
   }
 
   it.each([
@@ -115,14 +123,13 @@ describe('gateway temporary IO lifecycle', () => {
     expect(target.fileName).toBe(expected);
     expect(basename(target.path)).toBe(expected);
 
-    const staged = new ResponseSink();
-    const request = Readable.from(['notes']) as unknown as IncomingMessage;
-    await gw.handleStageUpload(name, request, staged.response());
-    expect(staged.statusCode).toBe(200);
-    const upload = JSON.parse(staged.body) as { path: string; name: string };
-    expect(upload.name).toBe(expected);
-    expect(basename(upload.path)).toBe(expected);
-    expect(await readFile(upload.path, 'utf8')).toBe('notes');
+    const upload = takeStagedUpload(await stage(gw, name));
+    try {
+      expect(upload.name()).toBe(expected);
+      expect(basename(upload.path())).toBe(expected);
+      expect(await readFile(upload.path(), 'utf8')).toBe('notes');
+    } finally { upload.dispose(); }
+    expect(existsSync(dirname(upload.path()))).toBe(false);
   });
 
   it('keeps a portable ASCII download fallback when a translated title leaves a device name', async () => {
@@ -141,18 +148,241 @@ describe('gateway temporary IO lifecycle', () => {
     expect(download.body).toBe('course');
   });
 
-  it('does not retain one error listener per backpressured upload chunk', async () => {
+  it('streams a multi-chunk upload without expanding file or asset permissions', async () => {
     const gw = await start();
+    const allowFile = vi.spyOn(FsScope.prototype, 'allowFile');
+    const allowDirectory = vi.spyOn(FsScope.prototype, 'allowDirectory');
     const chunk = Buffer.alloc(256 * 1024, 7);
-    const req = Readable.from(Array.from({ length: 24 }, () => chunk)) as unknown as IncomingMessage;
+    const id = await stage(gw, 'test.bin', Array.from({ length: 24 }, () => chunk));
+    const file = takeStagedUpload(id);
+    try {
+      expect(file.path()).not.toContain(id);
+      expect(file.size()).toBe(24 * chunk.length);
+      expect((await readFile(file.path())).equals(Buffer.alloc(file.size(), 7))).toBe(true);
+      expect(allowFile).not.toHaveBeenCalled();
+      expect(allowDirectory).not.toHaveBeenCalled();
+    } finally { file.dispose(); }
+  });
+
+  function uploadRequest(chunks: Iterable<Uint8Array>, type?: string, length?: number): IncomingMessage {
+    const source = Readable.from(chunks) as unknown as IncomingMessage;
+    source.headers = {};
+    if (type) source.headers['content-type'] = type;
+    if (length !== undefined) source.headers['content-length'] = String(length);
+    return source;
+  }
+
+  it('replays a media header split across chunks exactly once', async () => {
+    const gw = await start();
+    const bytes = Buffer.alloc(4096, 17);
+    bytes.write('\x00\x00\x00\x20ftypisom', 'latin1');
+    const req = uploadRequest([bytes.subarray(0, 6), bytes.subarray(6, 9), bytes.subarray(9)], 'video/mp4');
     const res = new ResponseSink();
-    await gw.handleStageUpload('test.bin', req, res.response());
+    await gw.handleStageUpload('holiday.MP4', req, res.response());
     expect(res.statusCode).toBe(200);
-    const result = JSON.parse(res.body) as { path: string; size: number };
-    expect(result.size).toBe(24 * chunk.length);
-    expect((await readFile(result.path)).byteLength).toBe(result.size);
-    // One persistent stream-error consumer is sufficient; drain/error waiters must remove each other.
-    expect(observed.streams[0]!.listenerCount('error')).toBeLessThanOrEqual(1);
+    const file = takeStagedUpload(JSON.parse(res.body).stagedUploadId);
+    try { expect(await readFile(file.path())).toEqual(bytes); }
+    finally { file.dispose(); }
+  });
+
+  it.each([
+    ['lecture.mp4', 'video/mp4; codecs=avc1', '\x00\x00\x00\x20ftypisom'],
+    ['audio.wav', 'application/octet-stream', 'RIFF\x00\x00\x00\x00WAVE'],
+    ['audio.mka', 'audio/x-matroska', '\x1a\x45\xdf\xa3'],
+    ['lecture.OGV', 'video/ogg', 'OggS'],
+    ['video.mpg', 'video/mpeg', '\x00\x00\x01\xba'],
+    ['video.mpeg', undefined, '\x00\x00\x01\xb3'],
+  ])('streams %s beyond 200 MiB without buffering the complete body', async (name, type, signature) => {
+    const gw = await start();
+    // Count writes instead of reserving a multi-GiB test file. Detect a read-ahead
+    // regression at the third chunk, before it could allocate the entire payload.
+    const chunk = Buffer.alloc(4 * 1024 * 1024);
+    chunk.write(signature, 'latin1');
+    let written = 0;
+    const sink = {
+      async writeFile(bytes: Uint8Array) { written += bytes.length; },
+      async sync() {},
+      async close() {},
+    };
+    vi.spyOn(fs, 'open').mockResolvedValue(sink as unknown as Awaited<ReturnType<typeof fs.open>>);
+    function* body(size: number) {
+      for (let offset = 0; offset < size; offset += chunk.length) {
+        if (offset - written > chunk.length * 2) throw new Error('Upload read ahead of disk writes');
+        yield chunk.subarray(0, Math.min(chunk.length, size - offset));
+      }
+    }
+    const total = name.endsWith('.mp4') ? STAGED_UPLOAD_MEDIA_MAX_BYTES : 224 * 1024 * 1024;
+    const response = new ResponseSink();
+    await gw.handleStageUpload(name, uploadRequest(body(total), type), response.response());
+    expect(response.statusCode).toBe(200);
+    expect(written).toBe(total);
+    const receipt = JSON.parse(response.body);
+    expect(receipt).toEqual({ stagedUploadId: expect.stringMatching(/^[a-f0-9]{32}$/) });
+    const file = takeStagedUpload(receipt.stagedUploadId);
+    const dir = dirname(dirname(file.path()));
+    try { expect(file.size()).toBe(total); }
+    finally { file.dispose(); }
+    if (total === STAGED_UPLOAD_MEDIA_MAX_BYTES) {
+      written = 0;
+      const overflow = new ResponseSink();
+      await gw.handleStageUpload(name, uploadRequest(body(total + 1), type), overflow.response());
+      expect(overflow.statusCode).toBe(413);
+      expect(written).toBe(total);
+      expect(await readdir(dir)).toEqual([]);
+    }
+  });
+
+  it.each([
+    ['paper.pdf', 'video/mp4', '\x00\x00\x00\x20ftypisom'],
+    ['image.png', 'application/octet-stream', '\x00\x00\x00\x20ftypisom'],
+    ['image.mp4', 'image/jpeg', '\x00\x00\x00\x20ftypisom'],
+    ['scan.mp4', 'video/mp4', '\x89PNG\r\n\x1a\n'],
+    ['cover.mp4', 'application/octet-stream', '\x00\x00\x00\x20ftypavif'],
+    ['report.mpg', 'video/mpeg', '%PDF-1.7'],
+    ['archive.ogv', 'video/ogg', 'PK\x03\x04'],
+  ])('keeps the document limit for %s with %s metadata', async (name, type, signature) => {
+    const gw = await start();
+    const prefix = Buffer.alloc(512);
+    prefix.write(signature, 'latin1');
+    const res = new ResponseSink();
+    const open = vi.spyOn(fs, 'open');
+    await gw.handleStageUpload(name, uploadRequest([prefix], type, STAGED_UPLOAD_MAX_BYTES + 1), res.response());
+    expect(res.statusCode).toBe(413);
+    expect(res.body).toContain(String(STAGED_UPLOAD_MAX_BYTES));
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('keeps a configured upload cap even on chunked video requests', async () => {
+    const gw = await start(16);
+    const req = uploadRequest([Buffer.from('\x00\x00\x00\x20ftypisom', 'latin1'), Buffer.alloc(5)], 'video/mp4');
+    const res = new ResponseSink();
+    await gw.handleStageUpload('clip.mp4', req, res.response());
+    expect(res.statusCode).toBe(413);
+    expect(res.body).toContain('16 bytes');
+  });
+
+  it('sweeps idle receipts without further requests and releases the timer and pending files on shutdown', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setInterval', 'clearInterval'] });
+    const timers = vi.getTimerCount();
+    const gw = await start();
+    const first = await stage(gw, 'old.zip');
+    const held = takeStagedUpload(await stage(gw, 'held.zip'));
+    const dir = dirname(dirname(held.path()));
+    const orphan = join(dir, 'f'.repeat(32) + '.part');
+    await fs.mkdir(orphan);
+    await writeFile(join(orphan, 'interrupted.zip'), 'partial');
+    await fs.utimes(orphan, new Date(0), new Date(0));
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(existsSync(orphan)).toBe(false);
+    const fresh = await stage(gw, 'fresh.zip');
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect((await readdir(dir)).length).toBe(2);
+    expect(existsSync(held.path())).toBe(true);
+    expect(() => takeStagedUpload(first)).toThrow(/expired/);
+    held.dispose();
+    await gw.shutdown();
+    gateway = undefined;
+    expect(vi.getTimerCount()).toBe(timers);
+    expect(() => takeStagedUpload(fresh)).toThrow(/expired/);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it.each([
+    ['plugin:manager|install', 'study.dspack'], ['import_apkg_to_library', '复习.apkg'],
+  ])('resolves one private file through %s and releases it when the command settles', async (cmd, name) => {
+    const gw = await start();
+    const id = await stage(gw, name);
+    const tab = new TabSocket();
+    gw.attachWebSocket(tab);
+    tab.invoke(cmd, { path: `dstu-staged:${id}` });
+    const invoke = observed.hostMessages.at(-1)!;
+    const { path } = invoke.args as { path: string };
+    expect(JSON.parse(invoke.argsJson!)).toEqual({ path });
+    expect(basename(path)).toBe(name);
+    expect(await readFile(path, 'utf8')).toBe('notes');
+    expect(() => takeStagedUpload(id)).toThrow(/expired/);
+    observed.send({ kind: 'result', id: invoke.id, ok: false, error: `Cannot open ${path}` });
+    const result = await tab.result();
+    expect(result.ok).toBe(false);
+    expect(String(result.value)).not.toContain(root);
+    expect(String(result.value)).not.toContain(basename(dirname(path)));
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('releases a consumed upload when its tab disconnects before a result', async () => {
+    const gw = await start();
+    const id = await stage(gw, 'deck.apkg');
+    const tab = new TabSocket();
+    gw.attachWebSocket(tab);
+    tab.invoke('import_apkg_to_library', { path: `dstu-staged:${id}` });
+    const { path } = observed.hostMessages.at(-1)!.args as { path: string };
+    expect(existsSync(path)).toBe(true);
+    tab.close();
+    expect(existsSync(path)).toBe(false);
+    expect(() => takeStagedUpload(id)).toThrow(/expired/);
+  });
+
+  it('releases a ZIP even if a terminal event precedes the queued reply', async () => {
+    const gw = await start();
+    const id = await stage(gw, 'backup.zip');
+    const tab = new TabSocket();
+    gw.attachWebSocket(tab);
+    tab.invoke('data_governance_import_zip', { zipPath: `dstu-staged:${id}` });
+    const invoke = observed.hostMessages.at(-1)!;
+    const { zipPath } = invoke.args as { zipPath: string };
+    const job_id = 'early';
+    observed.send({ kind: 'event', event: 'backup-job-progress', target: { kind: 'Any' }, payload: { job_id, status: 'completed' } });
+    observed.send({ kind: 'result', id: invoke.id, ok: true, value: { job_id, status: 'queued' } });
+    expect((await tab.result()).ok).toBe(true);
+    expect(existsSync(zipPath)).toBe(false);
+  });
+
+  it('holds the backup ZIP through asynchronous processing and permits a password retry', async () => {
+    const gw = await start();
+    const id = await stage(gw, 'backup.zip');
+    const tab = new TabSocket();
+    gw.attachWebSocket(tab);
+    for (const [callback, status] of [[1, 'failed'], [3, 'completed']] as const) {
+      tab.invoke('data_governance_import_zip', { zipPath: `dstu-staged:${id}/backup.zip` }, callback);
+      const invoke = observed.hostMessages.at(-1)!;
+      const { zipPath } = invoke.args as { zipPath: string };
+      const job_id = `job-${callback}`;
+      observed.send({ kind: 'result', id: invoke.id, ok: true, value: { job_id, status: 'queued' } });
+      expect((await tab.result(callback)).ok).toBe(true);
+      expect(await readFile(zipPath, 'utf8')).toBe('notes');
+      observed.send({ kind: 'event', event: 'backup-job-progress', target: { kind: 'Any' }, payload: { job_id, status } });
+      expect(existsSync(zipPath)).toBe(status === 'failed');
+    }
+    expect(() => takeStagedUpload(id)).toThrow(/expired/);
+  });
+
+  it('reports a full disk without exposing the private slot or retaining an empty directory', async () => {
+    const gw = await start();
+    const file = takeStagedUpload(await stage(gw, 'complete.txt'));
+    const dir = dirname(dirname(file.path()));
+    file.dispose();
+    vi.spyOn(fs, 'open').mockRejectedValueOnce(Object.assign(new Error(dir), { code: 'ENOSPC' }));
+    const response = new ResponseSink();
+    await gw.handleStageUpload('retry.zip', Readable.from([Buffer.from('test')]) as unknown as IncomingMessage, response.response());
+    expect(response.statusCode).toBe(500);
+    expect(JSON.parse(response.body)).toEqual({ error: 'No space left on device' });
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('keeps reader failures private and removes partial uploads', async () => {
+    const gw = await start();
+    const file = takeStagedUpload(await stage(gw, 'complete.txt'));
+    const dir = dirname(dirname(file.path()));
+    file.dispose();
+    const request = Readable.from((async function* () {
+      yield Buffer.from('partial');
+      throw new Error(`Cannot write ${dir}`);
+    })()) as unknown as IncomingMessage;
+    const response = new ResponseSink();
+    await gw.handleStageUpload('interrupted.txt', request, response.response());
+    expect(response.statusCode).toBe(500);
+    expect(response.body).not.toContain(dir);
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it('removes expired export files while preserving unexpired exports', async () => {

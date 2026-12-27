@@ -2,6 +2,7 @@
  * `dstu-docs/src/document_parser.rs` upload gates: document size, PDF / Office encryption markers and
  * ZIP-bomb detection (M-1, M-11), shared by every extraction entry point.
  */
+import { isZipLikeExtension } from './document-extensions.ts';
 import { ParsingError } from './document-errors.ts';
 import { zipDirectory, zipEntryData, zipEntryNames } from './zip.ts';
 
@@ -13,19 +14,6 @@ export const MAX_DECOMPRESSED_SIZE = 500 * 1024 * 1024;
 export const MAX_COMPRESSION_RATIO = 100;
 
 const OFFICE_CFB_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-
-const ZIP_LIKE_EXTENSIONS: readonly string[] = [
-  'zip', 'docx', 'xlsx', 'pptx', 'xlsb',
-  'odt', 'odp', 'odg', 'ods', 'epub',
-  'jar', 'war', 'ear', 'apk',
-  'cbz', 'kmz', 'xpi', 'crx', 'aar', 'appx', 'msix', 'nupkg',
-];
-
-/** ★ 嵌套 ZIP 检测：扩展名是否属于 ZIP 容器格式。 */
-export function isZipLikeExtension(entryName: string): boolean {
-  const lower = entryName.toLowerCase();
-  return ZIP_LIKE_EXTENSIONS.some(extension => lower.endsWith(`.${extension}`));
-}
 
 /** ★ 嵌套 ZIP 检测：`PK\x03\x04` 或空 ZIP 的 `PK\x05\x06` 魔数。 */
 export function isZipMagicBytes(data: Uint8Array): boolean {
@@ -41,6 +29,7 @@ export function checkFileSize(size: number): void {
   }
 }
 
+export { isZipLikeExtension };
 export { checkPdfEncryption } from './pdf-encryption.ts';
 
 /** ★ M-1：检测 Office 文档加密：CFB 魔数、EncryptedPackage、缺失 [Content_Types].xml。 */

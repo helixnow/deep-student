@@ -494,7 +494,7 @@ describe('PluginManagerPanel', () => {
     (globalThis as { __DS_WEBUI__?: boolean }).__DS_WEBUI__ = true;
     const fetchMock = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ path: '/tmp/staged/pack.dspack' }),
+      json: async () => ({ stagedUploadId: 'a'.repeat(32) }),
     })) as unknown as typeof fetch;
     vi.stubGlobal('fetch', fetchMock);
     try {
@@ -504,7 +504,7 @@ describe('PluginManagerPanel', () => {
       const file = new File(['zip-bytes'], 'pack.dspack', { type: 'application/octet-stream' });
       await user.upload(fileInput, file);
 
-      await waitFor(() => expect(adapter.calls.installPackagePath).toEqual(['/tmp/staged/pack.dspack']));
+      await waitFor(() => expect(adapter.calls.installPackagePath).toEqual([`dstu-staged:${'a'.repeat(32)}`]));
       expect(adapter.calls.importPackage).toBe(0);
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/files/stage?name=pack.dspack',

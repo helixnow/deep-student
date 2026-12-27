@@ -122,11 +122,11 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
 
   it('test_extension_permitted_relaxed_inside_blob_dirs', () => {
     const blobDirs = ['/data/blobs'];
-    expect(extensionPermitted('/data/blobs/abcdef0123456789', blobDirs)).toBe(true);
-    expect(extensionPermitted('/data/blobs/file.weird', blobDirs)).toBe(true);
-    expect(extensionPermitted('/data/other/noext', blobDirs)).toBe(false);
-    expect(extensionPermitted('/data/other/file.exe', blobDirs)).toBe(false);
-    expect(extensionPermitted('/data/other/video.mp4', blobDirs)).toBe(true);
+    expect(extensionPermitted('/data/blobs/abcdef0123456789', blobDirs, false)).toBe(true);
+    expect(extensionPermitted('/data/blobs/file.weird', blobDirs, false)).toBe(true);
+    expect(extensionPermitted('/data/other/noext', blobDirs, false)).toBe(false);
+    expect(extensionPermitted('/data/other/file.exe', blobDirs, false)).toBe(false);
+    expect(extensionPermitted('/data/other/video.mp4', blobDirs, false)).toBe(true);
   });
 
   it('test_get_mime_type', () => {
@@ -135,6 +135,7 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     expect(fileStreamMimeType('a.opus')).toBe('audio/ogg');
     expect(fileStreamMimeType('a.caf')).toBe('audio/x-caf');
     expect(fileStreamMimeType('a.mp4')).toBe('video/mp4');
+    expect(fileStreamMimeType('a.m4v')).toBe('video/x-m4v');
     expect(fileStreamMimeType('a.mov')).toBe('video/quicktime');
     expect(fileStreamMimeType('a.mkv')).toBe('video/x-matroska');
     expect(fileStreamMimeType('a.png')).toBe('image/png');
@@ -181,10 +182,10 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
 
   it('test_has_hidden_segment_within', () => {
     const allowed = ['/home/u/.local/share/app'];
-    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/media/a.mp4', allowed)).toBe(false);
-    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/.secret/a.mp4', allowed)).toBe(true);
-    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/media/.hidden.mp4', allowed)).toBe(true);
-    expect(hasHiddenSegmentWithin('/etc/passwd', allowed)).toBe(true);
+    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/media/a.mp4', allowed, false)).toBe(false);
+    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/.secret/a.mp4', allowed, false)).toBe(true);
+    expect(hasHiddenSegmentWithin('/home/u/.local/share/app/media/.hidden.mp4', allowed, false)).toBe(true);
+    expect(hasHiddenSegmentWithin('/etc/passwd', allowed, false)).toBe(true);
   });
 
   it('test_protocol_rejects_disallowed_paths', () => {
@@ -284,6 +285,43 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     const invalid = handleFileStream(request(`filestream://localhost/${uriFor(blobPath)}?mime=text%2Fhtml`), allowed, blobDirs);
     expect(invalid.status).toBe(200);
     expect(header(invalid, 'Content-Type')).toBe('application/octet-stream');
+  });
+
+  it.each([
+    ['M4b', 'audio/mp4'], ['mka', 'audio/x-matroska'], ['wma', 'audio/x-ms-wma'],
+    ['wmv', 'video/x-ms-wmv'], ['flv', 'video/x-flv'], ['MTS', 'video/mp2t'], ['m2ts', 'video/mp2t'],
+  ])('streams large .%s files from authorized folders and blob storage without MIME hints', async (ext, mime) => {
+    const root = canonical(tempDir());
+    const size = 220 * 1024 ** 2 + 7;
+    const file = sparseFile(root, 'lecture.' + ext, size);
+    const url = 'filestream://localhost/' + uriFor(file);
+    expect(filestreamCheckAccess(file, [root], [])).toBe(true);
+    expect(handleFileStream(request(url), [], []).status).toBe(403);
+    for (const blobs of [[], [root]]) {
+      const full = handleFileStream(request(url), [root], blobs);
+      expect(full.status).toBe(200);
+      expect(header(full, 'Content-Type')).toBe(mime);
+      expect(header(full, 'Content-Length')).toBe(String(size));
+      const stream = iterator(full);
+      try { expect((await stream.next()).value).toHaveLength(FILE_STREAM_MEDIA_CHUNK_BYTES); }
+      finally { await stream.return!(); }
+      const tail = handleFileStream(request(url, 'GET', { Range: 'bytes=-4' }), [root], blobs);
+      expect(tail.status).toBe(206);
+      expect(header(tail, 'Content-Range')).toBe(`bytes ${size - 4}-${size - 1}/${size}`);
+      expect(await collect(tail)).toHaveLength(4);
+    }
+  });
+
+  it('keeps ambiguous source files, hidden paths and non-media payloads out of large media reads', () => {
+    const root = canonical(tempDir());
+    for (const [name, status] of [
+      ['source.ts', 403], ['.hidden.mts', 403], ['file.constructor', 403], ['manual.pdf', 413], ['unknown.bin', 413],
+    ] as const) {
+      const file = sparseFile(root, name, FILE_STREAM_MAX_RESPONSE_BYTES + 1);
+      const url = 'filestream://localhost/' + uriFor(file);
+      expect(handleFileStream(request(url), [root], []).status, name).toBe(status);
+      if (status === 403) expect(handleFileStream(request(url + '?mime=video%2Fmp2t'), [root], []).status).toBe(403);
+    }
   });
 
   it('streams the exact requested interval, including open and suffix ranges on a 4 GiB video', async () => {
@@ -483,15 +521,15 @@ describe('dstu-vfs/pdf_protocol.rs', { timeout: 120_000 }, () => {
   });
 
   it('test_path_is_within_preserves_unix_semantics', () => {
-    expect(pathIsWithin('/a/b/c.pdf', '/a/b')).toBe(true);
-    expect(pathIsWithin('/a/b', '/a/b')).toBe(true);
-    expect(pathIsWithin('/a/bc/x.pdf', '/a/b')).toBe(false);
-    expect(pathIsWithin('/etc/passwd', '/a')).toBe(false);
-    expect(pathIsWithin('/A/B/c.pdf', '/a/b')).toBe(false);
+    expect(pathIsWithin('/a/b/c.pdf', '/a/b', false)).toBe(true);
+    expect(pathIsWithin('/a/b', '/a/b', false)).toBe(true);
+    expect(pathIsWithin('/a/bc/x.pdf', '/a/b', false)).toBe(false);
+    expect(pathIsWithin('/etc/passwd', '/a', false)).toBe(false);
+    expect(pathIsWithin('/A/B/c.pdf', '/a/b', false)).toBe(false);
     // Path::starts_with is per component: a child named `..x` is inside, `..` climbs out.
-    expect(pathIsWithin('/a/b/..x.pdf', '/a/b')).toBe(true);
-    expect(pathIsWithin('/a/b/..x/c.pdf', '/a/b')).toBe(true);
-    expect(pathIsWithin('/a/c.pdf', '/a/b')).toBe(false);
+    expect(pathIsWithin('/a/b/..x.pdf', '/a/b', false)).toBe(true);
+    expect(pathIsWithin('/a/b/..x/c.pdf', '/a/b', false)).toBe(true);
+    expect(pathIsWithin('/a/c.pdf', '/a/b', false)).toBe(false);
   });
 
   it('test_pdfstream_serves_chinese_path_via_encoded_url', async () => {

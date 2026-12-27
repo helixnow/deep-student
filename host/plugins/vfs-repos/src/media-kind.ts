@@ -2,15 +2,13 @@
  * Port of dstu-core `media_types.rs` (`media_kind` / `is_link_item`), consumed by
  * dstu-vfs `attachment_repo.rs:1444`. Pure: no fs/native imports, safe to publish from api.ts.
  */
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS as videoContainers } from '../../../platform/files/media-types.ts';
+
 export type VfsMediaKind = 'Audio' | 'Video';
 
-export const AUDIO_EXTENSIONS: readonly string[] = [
-  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf',
-  'weba', 'mka',
-];
-export const VIDEO_EXTENSIONS: readonly string[] = [
-  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg', '3gp', 'ts', 'mts', 'm2ts',
-];
+export { AUDIO_EXTENSIONS };
+// Preserve existing transport stream records without granting .ts files media access by suffix.
+export const VIDEO_EXTENSIONS: readonly string[] = [...videoContainers, 'ts'];
 export const BILIBILI_LINK_MIME = 'video/x-bilibili';
 export const BILIBILI_LINK_EXTENSION = 'bilibili';
 

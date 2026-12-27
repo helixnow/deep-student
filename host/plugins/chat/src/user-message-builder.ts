@@ -7,7 +7,6 @@ import type { StoredBlock } from '../repository/blocks.ts';
 import { addUserContextRef, newContextSnapshot } from './context-snapshot.ts';
 import type { ChatLogger } from './logger.ts';
 import { generateMessageId } from './message-values.ts';
-import { toBase64, utf8Encode } from '../../../platform/crypto/encoding.ts';
 
 /** types.rs:2103-2120; backend-only input is absent from the IPC extractor's reachable types. */
 export interface AttachmentInput {
@@ -47,10 +46,9 @@ export function convertAttachmentInputToMeta(input: AttachmentInput): Attachment
   const type = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'audio'
     : mime.startsWith('video/') ? 'video' : mime.startsWith('application/pdf') || mime.startsWith('text/')
       || ['document', 'word', 'excel', 'spreadsheet'].some(part => mime.includes(part)) ? 'document' : 'other';
-  const content = input.textContent != null ? toBase64(utf8Encode(input.textContent)) : input.base64Content;
   return { id: `att_${globalThis.crypto.randomUUID()}`, name: input.name, type, mimeType: mime,
     size: input.base64Content == null ? 0 : Math.floor(utf8ByteLength(input.base64Content) * 3 / 4),
-    ...(content == null ? {} : { previewUrl: `data:${mime};base64,${content}` }), status: 'ready' };
+    status: 'ready' };
 }
 
 export function buildUserMessage(params: UserMessageParams, log: Pick<ChatLogger, 'warn'>): UserMessageResult {

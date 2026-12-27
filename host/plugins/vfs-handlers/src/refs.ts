@@ -6,7 +6,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { contextWithConn, VfsError } from '../../vfs/portable.ts';
 import { distinctOcrPages, mixedPdfPages, storedPdfPageCount, type VfsFile, type VfsReposService } from '../../vfs-repos/api.ts';
 import { extractMindmapText, readPdfText } from '../../vfs-index/api.ts';
-import type { DocsService } from '../../media/api.ts';
+import { documentTextFormat, isZipLikeExtension, type DocsService } from '../../media/api.ts';
 import type { GetResourceRefsInput, ResolvedResource, VfsContextRefData, VfsResourceRef,
   VfsResourceRef__De } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import type { QbankRefReader } from './ref-needs.ts';
@@ -101,29 +101,35 @@ export async function extractFileTextWithConn(
   // General document extraction picks the richer representation. Explicit PDF
   // injection reads native text and OCR separately so each requested part appears once.
   const ocrText = repo.getOcrPagesText(conn, sourceId, deps.log);
-  const result = await extractFileTextDetails(deps, conn, sourceId, fileName, () => base64Content);
+  const result = await extractFileTextDetails(deps, sourceId, fileName, repo.getExtractedText(conn, sourceId), () => base64Content);
   return repo.selectExtractedText(ocrText, result.text, deps.log, sourceId);
 }
 
+type FileReferenceKind = 'archive' | 'unverified-archive' | 'zip-document' | 'pdf' | 'pdf-hint' | null;
+
 async function extractFileTextDetails(
   deps: Pick<RefDeps, 'docs' | 'log' | 'pdfium'>,
-  conn: SqlExecutor,
   sourceId: string,
   fileName: string,
+  parsedText: string | null,
   loadBase64: () => string | null | Promise<string | null>,
-  isPdf = fileName.toLowerCase().endsWith('.pdf'),
+  kind: FileReferenceKind = fileName.toLowerCase().endsWith('.pdf') ? 'pdf' : null,
 ): Promise<{ text: string | null; pageCount?: number }> {
   const TEXT_THRESHOLD = 1000;
-  let parsedText = repo.getExtractedText(conn, sourceId);
   let pageCount: number | undefined;
   if (parsedText === null || utf8ByteLength(parsedText) < TEXT_THRESHOLD) {
     const base64Content = await loadBase64();
     if (base64Content) {
       deps.log.debug('[TextExtract] Trying DocumentParser for source_id=%s, base64_len=%d', sourceId, utf8ByteLength(base64Content));
+      // Older imports may have lost the original name. Check the Base64
+      // prefix for %PDF- only when the bytes were already needed for text.
+      const isPdf = kind === 'pdf' || (kind === 'pdf-hint' && /^JVBERi[0-3]/.test(base64Content));
       const docs = deps.docs;
       if (docs === undefined && !isPdf) throw new Error('docs@1 未发布 extractTextFromBase64');
       let text: string | null = null;
-      try { text = await docs?.extractTextFromBase64(fileName, base64Content) ?? null; }
+      // PDF mode can survive a rename. Never pass its bytes to a text decoder.
+      const parserName = isPdf && !fileName.toLowerCase().endsWith('.pdf') ? 'document.pdf' : fileName;
+      try { text = await docs?.extractTextFromBase64(parserName, base64Content) ?? null; }
       catch { text = null; } // Rust `if let Ok(text)`: parser errors are dropped without warn/error.
       if (isPdf && (text === null || rustTrim(text) === '')) {
         try {
@@ -215,15 +221,48 @@ async function prepareExam(deps: RefDeps, conn: SqlExecutor, id: string): Promis
     : null;
 }
 
+// The manifest embeds unescaped names. Only a matching import format can
+// justify parsing its container as a document after a display rename.
+function fileReferenceKind(conn: SqlExecutor, file: VfsFile, mime: string | undefined): FileReferenceKind {
+  const manifest = /^(?:\[#archive-manifest\](?:\r?\n|$)|\[压缩包清单\])/.test(file.extractedText ?? '');
+  const pdf = file.fileName.toLowerCase().endsWith('.pdf');
+  // An archive can lack a listing when the provider supplied the wrong MIME.
+  // A display rename must never turn its bytes into PDF or plain text.
+  const original = repo.getFileImportExtension(conn, file);
+  if (original === 'zip' && !file.previewJson) return 'archive';
+  // Older imports have no original suffix. Prefer the visible ZIP name
+  // over a MIME hint alone, while keeping existing PDF page evidence.
+  if (!manifest && original === null && !file.previewJson && !file.pageCount
+    && file.fileName.trimEnd().toLowerCase().endsWith('.zip')) return 'archive';
+  if (!manifest && pdf) return 'pdf';
+  // An upload can retain the caller's PDF MIME even after a failed preview.
+  // Keep the requested PDF modes separate from the choice of byte parser.
+  const pdfHint = pdf || mime === 'application/pdf';
+  if (pdfHint && (file.previewJson || (manifest && file.pageCount))) return 'pdf';
+  const format = manifest && isZipLikeExtension(file.fileName) ? documentTextFormat(file.fileName) : null;
+  if (format || pdfHint) {
+    if (pdfHint && original === 'pdf') return 'pdf';
+    if (format && format === original) return 'zip-document';
+    if (format && original === null) return 'unverified-archive';
+    if (!manifest) return 'pdf-hint';
+  }
+  return manifest ? 'archive' : null;
+}
+
 async function prepareFile(
   deps: RefDeps, conn: SqlExecutor, ref: VfsResourceRef, source: VfsResourceRef,
 ): Promise<FinishMedia | null> {
   const { sourceId: id, name: title } = source;
   const file = deps.repos.files.getFile(conn, id);
   if (file === null) return null;
-  const imageModes = ref.type === 'image' || (ref.type === 'file' && source.type === 'image')
+  const mime = file.mimeType?.split(';', 1)[0]?.trim().toLowerCase();
+  const kind = fileReferenceKind(conn, file, mime);
+  const manifest = kind === 'archive' || kind === 'unverified-archive' || kind === 'zip-document';
+  const imageModes = !manifest && (ref.type === 'image' || (ref.type === 'file' && source.type === 'image'))
     ? repo.resolveImageInjectModes(ref.injectModes?.image, true) : null;
-  const pdfModes = !imageModes && (file.mimeType === 'application/pdf' || title.toLowerCase().endsWith('.pdf'))
+  // Honor explicit PDF selections on legacy records with no preview.
+  const pdfModes = !imageModes && (kind === 'pdf'
+    || (kind === 'pdf-hint' && (file.mimeType === 'application/pdf' || ref.injectModes?.pdf != null)))
     ? repo.resolvePdfInjectModes(ref.injectModes?.pdf, true) : null;
   let readScanOcr = false;
   let recoveredPageCount = 0;
@@ -266,7 +305,7 @@ async function prepareFile(
       } else deps.log.info('[PDF_DEBUG] Image type: no OCR text available');
     }
     content = parts.length ? parts.join('\n\n') : !modes.includeImage && modes.includeOcr ? `[图片无 OCR 文本: ${title}]` : null;
-  } else if (ref.type === 'file' || ref.type === 'textbook') {
+  } else if (manifest || ref.type === 'file' || ref.type === 'textbook') {
     if (pdfModes) {
       const modes = pdfModes;
       deps.log.info('[PDF_DEBUG] PDF file: include_text=%s, include_ocr=%s', modes.includeText, modes.includeOcr);
@@ -279,8 +318,8 @@ async function prepareFile(
       const hasScanText = readScanOcr && (count
         ? pages.length >= count && pages.slice(0, count).every(Boolean) : pages.some(Boolean));
       if (modes.includeText && !hasScanText) {
-        const { text, pageCount } = await extractFileTextDetails(deps, conn, id, title,
-          () => readPdfReferenceBase64(deps, conn, id, file, ref.type), true);
+        const { text, pageCount } = await extractFileTextDetails(deps, id, title, repo.getExtractedText(conn, id),
+          () => readPdfReferenceBase64(deps, conn, id, file, ref.type), kind);
         recoveredPageCount = pageCount ?? 0;
         if (text) {
           deps.log.info('[PDF_DEBUG] PDF: adding extracted text, len=%d', utf8ByteLength(text));
@@ -321,12 +360,26 @@ async function prepareFile(
       if (parts.length) content = parts.join('\n\n');
     } else {
       deps.log.info('[PDF_DEBUG] File/Textbook (non-PDF): calling extract_file_text_with_strategy');
-      const raw = repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
-      content = await extractFileTextWithConn(deps, conn, id, title, raw);
+      const ext = rustTrim(title.split('.').at(-1) ?? '').toLowerCase();
+      const zipMime = mime === 'application/zip' || mime === 'application/x-zip-compressed';
+      const archive = manifest ? kind !== 'zip-document' || !deps.docs
+        : ext === 'zip' || (zipMime && documentTextFormat(title) === null);
+      const cached = file.extractedText && rustTrim(file.extractedText) ? file.extractedText : null;
+      let parsed = cached;
+      if (!archive) {
+        // Even a short chapter takes precedence over the container listing.
+        const result = await extractFileTextDetails(deps, id, title, manifest ? null : cached,
+          () => repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log), kind);
+        parsed = result.text ?? cached;
+      }
+      const ocr = file.ocrPagesJson ? repo.joinOcrPagesText(repo.parseOcrPagesJson(file.ocrPagesJson, deps.log)) : null;
+      content = repo.selectExtractedText(ocr, parsed, deps.log, id);
+      if (kind === 'unverified-archive' && content === cached) {
+        warning = `无法确认「${title}」的原始格式，仅提供压缩包清单，文档正文未能送入对话`;
+      }
       if (content) deps.log.info('[PDF_DEBUG] extract_file_text_with_strategy returned %d chars', utf8ByteLength(content));
       if (!content) {
         deps.log.warn('[PDF_DEBUG] No text available for source_id=%s, returning filename hint', ref.sourceId);
-        const ext = rustTrim(title.split('.').at(-1) ?? '').toLowerCase();
         if (['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'wma', 'opus'].includes(ext)) {
           content = `[音频文件: ${title}（resourceId: ${ref.sourceId}）。该音频尚未转写，内容不可直接读取。若需要其中的语音内容，可调用 media_transcribe 工具（传入该 resourceId）转写为带 [mm:ss] 时间戳的文本；Opus/WMA 编码需先转为 MP3/M4A]`;
           warning = `「${title}」是音频文件且尚未转写，模型可通过 media_transcribe 工具转写`;

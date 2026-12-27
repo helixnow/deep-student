@@ -12,6 +12,7 @@
 import { repairReusedUploadMime, resolveUploadMimeType } from './upload-mime.ts';
 import { subtitleDocumentText, type DocsService } from '../../media/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
+import { checkImageHeader } from '../../../platform/native/image/header.ts';
 import { createWebCrypto } from '../../../platform/crypto/web.ts';
 import { toHex } from '../../../platform/crypto/encoding.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
@@ -318,7 +319,12 @@ export function loadOcrStrategyConfig(settings: SettingsReader) {
 }
 
 /** Rust `{:.2}` for f64; `toFixed` rounds exact ties up where Rust rounds to even (e.g. 0.125 MiB). */
-const mb2 = (bytes: number) => (bytes / MIB).toFixed(2);
+function checkUploadSize(size: number, limit: number): void {
+  if (size > limit) {
+    throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
+      reason: `File too large: max ${Math.floor(limit / MIB)}MB, got ${(size / MIB).toFixed(2)}MB` }).message);
+  }
+}
 const extensionOf = (name: string): string | null => {
   // std::path::Path::extension on the final component; leading-dot names have none.
   const base = name.split('/').pop() ?? name;
@@ -411,13 +417,20 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   let sha256: string;
   let size: number;
 
+  const isImage = params.mimeType.startsWith('image/');
   try {
     blobsDir = deps.blobsDir();
     const kind = (deps.mediaKind ?? ownerMediaKind())(params.mimeType, params.name);
     isMedia = kind !== null && kind !== undefined;
+    if ((isImage && isMedia) || (params.fileType === 'image' && !isImage)) {
+      throw new Error('Image type conflicts with the declared file type');
+    }
+    const maxSize = repos.attachments.maxUploadSizeBytes(params.mimeType);
     if (staged === undefined && (localSourcePath === null || localSourcePath === '')) {
-      try { content = decodeStandardBase64(params.base64Content ?? ''); }
-      catch (error) { throw new Error(message(error)); }
+      const encoded = params.base64Content ?? '';
+      const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+      checkUploadSize(Math.floor(encoded.length * 3 / 4) - padding, maxSize);
+      content = decodeStandardBase64(encoded);
     }
 
     if (!repos.attachments.isSupportedUploadType(params.name, params.mimeType)) {
@@ -427,7 +440,6 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         reason: `UNSUPPORTED_FILE_TYPE: 不支持的文件类型 ${extDisplay} (文件: ${params.name}, MIME: ${params.mimeType})` }).message);
     }
 
-    const maxSize = repos.attachments.maxUploadSizeBytes(params.mimeType);
     const mediaSource = staged ?? localSourcePath;
     if (isMedia && mediaSource) {
       const limit = deps.diskBackedMedia
@@ -440,18 +452,11 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       if (staged !== undefined) {
         content = staged.readBounded(maxSize);
       } else if (localSourcePath !== null && localSourcePath !== '') {
-        const bytes = await fs.readFileBounded(localSourcePath, maxSize);
-        if (bytes.length > maxSize) {
-          throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
-            reason: `File too large: max ${Math.floor(maxSize / MIB)}MB, got ${mb2(bytes.length)}MB` }).message);
-        }
-        content = bytes;
+        content = await fs.readFileBounded(localSourcePath, maxSize);
       }
       const bytes = content!;
-      if (bytes.length > maxSize) {
-        throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
-          reason: `File too large: max ${Math.floor(maxSize / MIB)}MB, got ${mb2(bytes.length)}MB` }).message);
-      }
+      checkUploadSize(bytes.length, maxSize);
+      if (isImage) checkImageHeader(bytes, params.mimeType);
       sha256 = toHex(await createWebCrypto().digest('SHA-256', bytes));
       size = bytes.length;
     }
@@ -460,7 +465,6 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   }
 
   const fileType = params.fileType ?? inferFileType(params.mimeType);
-  const isImage = params.mimeType.startsWith('image/');
   const blobExtension = extensionForMime(params.name, params.mimeType);
 
   try {

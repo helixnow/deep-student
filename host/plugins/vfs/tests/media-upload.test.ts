@@ -128,6 +128,12 @@ it('uses the disk limit for staged and authorized local video, keeping the byte 
 
 it.each([
   ['lecture.MKA', 'audio/x-matroska'],
+  ['lecture.M4b', 'audio/mp4'],
+  ['lecture.wma', 'audio/x-ms-wma'],
+  ['lecture.wmv', 'video/x-ms-wmv'],
+  ['lecture.flv', 'video/x-flv'],
+  ['lecture.MTS', 'video/mp2t'],
+  ['lecture.m2ts', 'video/mp2t'],
   ['lecture.ogv', 'video/ogg'],
   ['lecture.mpg', 'video/mpeg'],
   ['lecture.mpeg', 'video/mpeg'],

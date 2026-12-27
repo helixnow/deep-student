@@ -20,6 +20,8 @@ import {
 } from '../repository/folders.ts';
 import { vfsRepositories } from '../repository/services.ts';
 
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
 describe('dstu_export', { timeout: 60_000 }, () => {
   let root: string;
   let storage: ReturnType<typeof createStorageService>;
@@ -78,7 +80,7 @@ describe('dstu_export', { timeout: 60_000 }, () => {
     const essay = await create({ type: 'essay', name: 'e' });
     const exam = await create({ type: 'exam', name: 'q' });
     const image = await create({
-      type: 'image', name: 'i.png', fileBase64: Buffer.from('i').toString('base64'),
+      type: 'image', name: 'i.png', fileBase64: png,
     });
     const file = await create({
       type: 'file', name: 'f.txt', fileBase64: Buffer.from('f').toString('base64'),
@@ -230,7 +232,7 @@ describe('dstu_export', { timeout: 60_000 }, () => {
   });
 
   it('exports images and files from blobs or base64 and rejects missing text', async () => {
-    const imageBytes = Buffer.from('image-bytes');
+    const imageBytes = Buffer.from(png, 'base64');
     const image = await create({
       type: 'image', name: '图 片.png', fileBase64: imageBytes.toString('base64'),
     });

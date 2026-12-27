@@ -853,17 +853,13 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
         const text = await response.text().catch(() => '');
         throw new Error(backupStorageError(text, t) ?? (text || `HTTP ${response.status}`));
       }
-      const data = (await response.json()) as {
-        path?: string;
-        name?: string;
-        size?: number;
-      };
+      const data = (await response.json()) as { stagedUploadId?: unknown };
       if (controller.signal.aborted) return;
-      if (typeof data.path !== 'string' || !data.path.trim() || (data.size != null && data.size !== file.size)) {
+      if (typeof data?.stagedUploadId !== 'string' || !/^[a-f0-9]{32}$/.test(data.stagedUploadId)) {
         throw new Error(t('data:backup_import.error_import_failed'));
       }
-      setImportFilePath(data.path);
-      setImportFileName(data.name || file.name);
+      setImportFilePath(`dstu-staged:${data.stagedUploadId}/${file.name.replace(/[/\\\p{Cc}]/gu, '_')}`);
+      setImportFileName(file.name);
       setImportFileError(null);
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -1006,7 +1002,7 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
                 aria-label={t('data:governance.import_file_path_placeholder')}
                 aria-invalid={Boolean(importFileError)}
                 aria-describedby={importFileError ? errorId : undefined}
-                value={importFilePath}
+                value={importFileName || importFilePath}
                 placeholder={t('data:governance.import_file_path_placeholder')}
                 onChange={(e) => {
                   setImportFileName('');

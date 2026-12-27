@@ -171,7 +171,8 @@ describe('dstu_copy', { timeout: 60_000 }, () => {
       type: 'file', name: 'a.txt', fileBase64: Buffer.from('abc').toString('base64'),
     });
     const image = await create({
-      type: 'image', name: '照片.png', fileBase64: Buffer.from('img').toString('base64'),
+      type: 'image', name: '照片.png',
+      fileBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
     });
 
     const fileCopy = await copy(file.id, folder.id);

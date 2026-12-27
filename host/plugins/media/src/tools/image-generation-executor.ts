@@ -11,6 +11,7 @@ import { STATUS_CODES } from 'node:http';
 import { lookup } from 'node:dns/promises';
 import { nanoid } from 'nanoid';
 import { HttpError, type HttpService } from '../../../../platform/http/api.ts';
+import { checkImageHeader, sniffImageMime } from '../../../../platform/native/image/header.ts';
 import { isBlockedInternalIp } from '../../../../platform/net-policy/index.ts';
 import type { ChatExecutionContext, ToolCall, ToolResultInfo } from '../../../chat/api.ts';
 import type { ApiConfig } from '../../../llm/api.ts';
@@ -96,15 +97,9 @@ function validateModelConfig(config: ApiConfig): void {
 
 /** `infer_image_mime_type` over the formats `image::guess_format` maps. */
 export function inferImageMimeType(bytes: Uint8Array): string | null {
-  const starts = (...prefix: number[]) => prefix.every((byte, index) => bytes[index] === byte);
-  const ascii = (offset: number, text: string) => [...text].every((c, i) => bytes[offset + i] === c.charCodeAt(0));
-  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
-  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
-  if (ascii(0, 'GIF87a') || ascii(0, 'GIF89a')) return 'image/gif';
-  if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp';
-  if (starts(0x49, 0x49, 0x2a, 0x00) || starts(0x4d, 0x4d, 0x00, 0x2a)) return 'image/tiff';
-  if (ascii(0, 'BM')) return 'image/bmp';
-  return null;
+  const magic = bytes.length >= 4 ? new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) : 0;
+  if (magic === 0x4949_2a00 || magic === 0x4d4d_002a) return 'image/tiff';
+  return sniffImageMime(bytes);
 }
 
 function imageFileName(mimeType: string, now: Date): string {
@@ -213,6 +208,7 @@ export class ImageGenerationExecutor {
         throw new Error('生图请求已取消');
       }
       const generated = await this.requestImage(args, model, context.cancellation_token);
+      checkImageHeader(generated.bytes, generated.mimeType);
       const dimensions = await this.deps.dimensions(generated.bytes);
       const output = await this.saveToVfs(context, args, model, generated,
         dimensions?.width ?? requestedWidth, dimensions?.height ?? requestedHeight);

@@ -1,6 +1,7 @@
 /** dstu/handlers.rs `dstu_create` (handlers.rs:727-1437). */
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { incomingShareNoteId } from '../../../../contracts/incoming-share.ts';
+import { checkImageHeader, maxImageBytes, sniffImageMime } from '../../../platform/native/image/header.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
@@ -36,15 +37,14 @@ import {
   storeBlobWithConn,
 } from '../repository/create.ts';
 import { stageMediaBlob } from './media-upload.ts';
-import { resolveUploadMimeType } from './upload-mime.ts';
 import { fs } from './local-runtime.ts';
+import { resolveUploadMimeType } from './upload-mime.ts';
 import { fileImportKey } from './file-import-mode.ts';
 import { ensureVfsItemFolderPlacement } from './upload-file.ts';
 
 const MAX_NAME_LENGTH = 256;
 const MAX_CONTENT_SIZE = 1024 * 1024;
 const MAX_METADATA_SIZE = 64 * 1024;
-const MAX_IMAGE_SIZE = 50 * 1024 * 1024;
 const MAX_FILE_SIZE = 200 * 1024 * 1024;
 
 export interface DstuCreateDeps {
@@ -109,7 +109,7 @@ function uint8ToBase64(data: Uint8Array): string {
 /** Rust base64 STANDARD decode; Buffer is lenient so the payload is re-encoded. */
 export function decodeBase64(input: string): Uint8Array {
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(input)) {
-    const index = [...input].findIndex(char => !/[A-Za-z0-9+/=]/.test(char));
+    const index = input.search(/[^A-Za-z0-9+/=]/);
     const code = input.charCodeAt(index === -1 ? 0 : index);
     throw new Error(`Invalid symbol ${code}, offset ${index === -1 ? 0 : index}.`);
   }
@@ -207,16 +207,14 @@ async function createMedia(
   metadata: Record<string, unknown>,
   folderId: string | undefined,
 ): Promise<DstuNode> {
-  const maxFileSize = resourceType === 'images' ? MAX_IMAGE_SIZE : MAX_FILE_SIZE;
-
-  const defaultMime = resourceType === 'images' ? 'image/jpeg' : 'application/octet-stream';
-  const rawMime = optionalString(metadata.mimeType) ?? defaultMime;
+  const rawMime = optionalString(metadata.mimeType)?.trim() || 'application/octet-stream';
   const resolved = resolveUploadMimeType(options.name, rawMime);
-  const mimeType = resourceType === 'images'
-    ? (rawMime.startsWith('image/') ? rawMime : defaultMime)
-    : /^(audio|video)\//.test(resolved) ? resolved : (rawMime.includes('/') ? rawMime : defaultMime);
-  const extension = extensionForMime(mimeType, options.name);
+  const isImage = resourceType === 'images' || resolved.startsWith('image/')
+    || resolveUploadMimeType(options.name, '').startsWith('image/');
+  const maxFileSize = isImage ? maxImageBytes : MAX_FILE_SIZE;
 
+  let mimeType = /^(audio|video)\//.test(resolved) ? resolved
+    : rawMime.includes('/') ? rawMime : 'application/octet-stream';
   const conn = deps.database.getConnSafe();
   const uploadId = optionalString(options.stagedUploadId);
   const staged = uploadId ? fs.takeStagedUpload(uploadId) : undefined;
@@ -225,7 +223,7 @@ async function createMedia(
   if (staged !== undefined) {
     try {
       dir = deps.database.blobsDir();
-      const limit = deps.diskBackedMedia && resourceType === 'files'
+      const limit = deps.diskBackedMedia && !isImage && resourceType === 'files'
         ? deps.repos.attachments.maxUploadSizeBytes(mimeType, { name: options.name })
         : maxFileSize;
       fileData = limit > maxFileSize
@@ -253,6 +251,15 @@ async function createMedia(
   if (fileData instanceof Uint8Array && fileData.length > maxFileSize) {
     throw new Error(`File size exceeds limit: ${fileData.length} bytes (max: ${maxFileSize} bytes)`);
   }
+
+  if (isImage && fileData instanceof Uint8Array) {
+    // Clipboard images can arrive without either a MIME type or a filename extension.
+    mimeType = /^(application|binary)\/octet-stream$/i.test(resolved)
+      ? sniffImageMime(fileData) ?? resolved
+      : resolved;
+    checkImageHeader(fileData, mimeType);
+  }
+  const extension = extensionForMime(mimeType, options.name);
 
   const commit = (persisted: string | undefined) => conn.transaction(tx => {
     let blob;

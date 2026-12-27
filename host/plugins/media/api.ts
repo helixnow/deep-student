@@ -21,6 +21,7 @@ export type { SourceImageRef, PermilleCropRegion, PageTextItem } from './src/sou
 export { extractBilibiliTargetFromShareText, classifyBilibiliResolveError } from './src/bilibili-links.ts';
 export { selectProgressiveCompatibleVideoTrack } from './src/bilibili-policy.ts';
 export * from './src/bilibili-dmview-subtitle.ts';
+export { documentTextFormat, isZipLikeExtension } from './src/document-extensions.ts';
 export { subtitleDocumentText } from './src/subtitle.ts';
 export * from './src/audio-resilience-and-vad.ts';
 

@@ -10,6 +10,9 @@
  */
 import { AsyncSemaphore } from '../../../platform/concurrency/api.ts';
 import * as path from '../../../platform/util/path.ts';
+import { MEDIA_MIME } from '../../../platform/files/media-types.ts';
+import { extensionPermitted, hasHiddenSegmentWithin } from '../../../platform/files/stream-path.ts';
+export { extensionPermitted, hasHiddenSegmentWithin, isAllowedMediaExtension } from '../../../platform/files/stream-path.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { Context, ProtocolReply, ProtocolRequestInfo } from '../../../kernel/api.ts';
 import type { VfsDatabase } from '../api.ts';
@@ -21,13 +24,6 @@ export const FILE_STREAM_MAX_RESPONSE_BYTES = 200 * 1024 * 1024;
 export const FILE_STREAM_MEDIA_CHUNK_BYTES = 256 * 1024;
 // Each active response holds one handle and produces at most one chunk per pull.
 const readers = new AsyncSemaphore(128);
-
-const ALLOWED_EXTENSIONS: readonly string[] = [
-  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'aac', 'opus', 'weba', 'aiff', 'aif', 'caf',
-  'mp4', 'webm', 'mov', 'm4v', 'ogv', 'mpg', 'mpeg', '3gp', 'mkv', 'avi',
-  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'heic',
-  'pdf', 'bin',
-];
 
 export interface ProtocolRequest {
   url: string;
@@ -53,61 +49,20 @@ export function windowsPathStartsWith(value: string, dir: string): boolean {
 }
 
 /** Rust `path.starts_with` (component boundary) with Windows verbatim-form normalization. */
-export function pathIsWithin(value: string, dir: string): boolean {
-  const relative = path.relative(dir, value);
-  const native = relative === ''
-    || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-  if (native) return true;
-  if (path.sep === '\\') return windowsPathStartsWith(value, dir);
-  return false;
-}
-
-export function hasHiddenSegmentWithin(value: string, allowedDirs: readonly string[]): boolean {
-  let base: string | undefined;
-  for (const dir of allowedDirs) {
-    if (!pathIsWithin(value, dir)) continue;
-    if (base === undefined || dir.length > base.length) base = dir;
-  }
-  if (base === undefined) return true;
-  const relative = path.relative(base, value);
-  return relative.split(path.sep).some(segment => segment.startsWith('.'));
-}
-
-export function isAllowedMediaExtension(ext: string): boolean {
-  return ALLOWED_EXTENSIONS.includes(ext.toLowerCase());
-}
-
-export function extensionPermitted(value: string, blobDirs: readonly string[]): boolean {
-  if (blobDirs.some(dir => pathIsWithin(value, dir))) return true;
-  const ext = path.extname(value);
-  return ext !== '' && isAllowedMediaExtension(ext.slice(1));
+export function pathIsWithin(value: string, dir: string, windows = path.sep === '\\'): boolean {
+  const paths = windows ? path.win32 : path.posix;
+  const relative = paths.relative(dir, value);
+  return relative === ''
+    || (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative))
+    || (windows && windowsPathStartsWith(value, dir));
 }
 
 export function fileStreamMimeType(value: string): string {
   const ext = path.extname(value).toLowerCase();
   switch (ext) {
-    case '.mp3': return 'audio/mpeg';
-    case '.wav': return 'audio/wav';
-    case '.ogg':
-    case '.oga':
+    // Keep the historical playback MIME aliases for these containers.
     case '.opus': return 'audio/ogg';
-    case '.m4a': return 'audio/mp4';
-    case '.flac': return 'audio/flac';
-    case '.aac': return 'audio/aac';
-    case '.weba': return 'audio/webm';
-    case '.aiff':
-    case '.aif': return 'audio/aiff';
-    case '.caf': return 'audio/x-caf';
-    case '.mp4': return 'video/mp4';
-    case '.webm': return 'video/webm';
-    case '.mov': return 'video/quicktime';
     case '.m4v': return 'video/x-m4v';
-    case '.ogv': return 'video/ogg';
-    case '.mpg':
-    case '.mpeg': return 'video/mpeg';
-    case '.3gp': return 'video/3gpp';
-    case '.mkv': return 'video/x-matroska';
-    case '.avi': return 'video/x-msvideo';
     case '.png': return 'image/png';
     case '.jpg':
     case '.jpeg': return 'image/jpeg';
@@ -118,7 +73,10 @@ export function fileStreamMimeType(value: string): string {
     case '.avif': return 'image/avif';
     case '.heic': return 'image/heic';
     case '.pdf': return 'application/pdf';
-    default: return 'application/octet-stream';
+    default: {
+      const name = ext.slice(1);
+      return Object.hasOwn(MEDIA_MIME, name) ? MEDIA_MIME[name]! : 'application/octet-stream';
+    }
   }
 }
 
@@ -218,17 +176,14 @@ function parseUnsigned(value: string): number | undefined {
 }
 
 export function isAllowedOrigin(origin: string): boolean {
-  return origin === DEFAULT_CORS_ORIGIN
-    || origin === 'http://tauri.localhost'
-    || origin === 'https://tauri.localhost'
-    || origin === 'http://localhost'
-    || origin === 'https://localhost'
-    || origin.startsWith('http://localhost:')
-    || origin.startsWith('https://localhost:')
-    || origin === 'http://127.0.0.1'
-    || origin === 'https://127.0.0.1'
-    || origin.startsWith('http://127.0.0.1:')
-    || origin.startsWith('https://127.0.0.1:');
+  if (origin === DEFAULT_CORS_ORIGIN || origin === 'http://tauri.localhost' || origin === 'https://tauri.localhost') return true;
+  try {
+    const url = new URL(origin);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === origin
+      && (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]');
+  } catch {
+    return false;
+  }
 }
 
 export function corsOriginForRequest(origin: string | undefined): string {
@@ -537,28 +492,6 @@ export function filestreamCheckAccess(
   catch { return false; }
 }
 
-/** Rust `resolve_allowed_dirs` (pdf_protocol.rs:259-311). */
-export function resolveAllowedDirs(database: VfsDatabase, appDataDir: string, home = fs.homeDir()): string[] {
-  const candidates = [
-    appDataDir,
-    database.appDataDir(),
-    path.join(home, 'Documents'),
-    path.join(home, 'Downloads'),
-    path.join(home, 'Desktop'),
-    path.join(home, 'Pictures'),
-    fs.tmpDir(),
-    database.blobsDir(),
-  ];
-  const dirs: string[] = [];
-  for (const candidate of candidates) {
-    let resolved: string;
-    try { resolved = fs.realpathSync(candidate); }
-    catch { resolved = candidate; }
-    if (!dirs.includes(resolved)) dirs.push(resolved);
-  }
-  return dirs;
-}
-
 /** Rust `resolve_blob_dirs` (file_stream_protocol.rs:215-225). */
 export function resolveBlobDirs(database: VfsDatabase): string[] {
   try { return [fs.realpathSync(database.blobsDir())]; }
@@ -566,16 +499,12 @@ export function resolveBlobDirs(database: VfsDatabase): string[] {
 }
 
 export function registerProtocols(ctx: Context, database: VfsDatabase): void {
-  const allowedDirs = (): string[] => resolveAllowedDirs(database, ctx.app.dataDir);
-  const blobDirs = (): string[] => resolveBlobDirs(database);
-  ctx.protocols.register('pdfstream', (request: ProtocolRequestInfo) => handlePdfStream(
-    request,
-    allowedDirs(),
-    blobDirs(),
-  ));
-  ctx.protocols.register('filestream', (request: ProtocolRequestInfo) => handleFileStream(
-    request,
-    allowedDirs(),
-    blobDirs(),
-  ));
+  for (const [scheme, handle] of [['pdfstream', handlePdfStream], ['filestream', handleFileStream]] as const) {
+    ctx.protocols.register(scheme, async (request: ProtocolRequestInfo) => {
+      // Request the same roots as the access check before resolving the active data slot or opening a file.
+      const roots = await ctx.shell.request<string[]>('app.pdfStreamAllowedDirs', {});
+      const blobs = resolveBlobDirs(database);
+      return handle(request, [...roots, ...blobs], blobs);
+    });
+  }
 }

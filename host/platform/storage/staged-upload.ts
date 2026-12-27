@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { componentProblem } from '../files/path.ts';
 import { errorText } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
 import { decodeBase64Standard, rustTrim, utf8ByteLength } from '../util/portable.ts';
@@ -27,10 +28,10 @@ export const HEADER_UPLOAD_ID = 'x-upload-id';
 export const HEADER_UPLOAD_OFFSET = 'x-upload-offset';
 
 const AUDIO_EXTENSIONS = new Set([
-  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf', 'weba',
+  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf', 'weba', 'mka',
 ]);
 const VIDEO_EXTENSIONS = new Set([
-  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', '3gp', 'ts', 'mts', 'm2ts',
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg', '3gp', 'ts', 'mts', 'm2ts',
 ]);
 
 function extensionOf(name: string): string | null {
@@ -38,7 +39,7 @@ function extensionOf(name: string): string | null {
   return ext ? ext.slice(1).toLowerCase() : null;
 }
 
-/** dstu-core/src/media_types.rs:40 `media_kind("", name).is_some()`. */
+/** Supported media containers and link files selected for import. */
 export function isMediaName(name: string): boolean {
   const ext = extensionOf(name);
   if (!ext) return false;
@@ -54,8 +55,10 @@ function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
+export class StagedUploadTooLarge extends Error {}
+
 function tooLargeError(actual: number, max: number): Error {
-  return new Error(`File too large: max ${formatMb(max)}, got ${formatMb(actual)}`);
+  return new StagedUploadTooLarge(`File too large: max ${formatMb(max)}, got ${formatMb(actual)}`);
 }
 
 function partPath(dir: string, id: string): string {
@@ -63,7 +66,11 @@ function partPath(dir: string, id: string): string {
 }
 
 interface Entry {
+  /** A chunk file or a private directory for readers that require the original basename. */
+  slot: string;
   path: string;
+  readers: number;
+  consumed: boolean;
   name: string;
   total: number;
   received: number;
@@ -71,6 +78,7 @@ interface Entry {
 }
 
 const registry = new Map<string, Entry>();
+const writing = new Set<string>();
 let startupSwept = false;
 
 /** A complete staged file; `dispose()` mirrors Rust `StagedFile::drop`. */
@@ -78,9 +86,11 @@ export class StagedFile {
   private readonly filePath: string;
   private readonly fileName: string;
   private readonly byteSize: number;
+  private readonly release: () => void;
   private disposed = false;
 
-  constructor(filePath: string, name: string, size: number) {
+  constructor(filePath: string, name: string, size: number, release = () => removeSlot(filePath)) {
+    this.release = release;
     this.filePath = filePath;
     this.fileName = name;
     this.byteSize = size;
@@ -121,45 +131,63 @@ export class StagedFile {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    try { fs.unlinkSync(this.filePath); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        storageLog(LOG_TARGET, 'warn', `Failed to remove staged file ${this.filePath}: ${errorText(error)}`);
-      }
-    }
+    this.release();
   }
 }
 
-/** staged_upload.rs:159. */
-export function sweep(dir: string, removeAllOrphans: boolean): void {
-  const now = performance.now();
-  const expired: Array<[string, string]> = [];
-  for (const [id, entry] of registry) {
-    if (now - entry.lastTouch > STAGED_UPLOAD_IDLE_TTL_MS) expired.push([id, entry.path]);
+function removeSlot(slot: string, directory = false): void {
+  try { fs.rmSync(slot, { recursive: directory, force: true }); }
+  catch (error) { storageLog(LOG_TARGET, 'warn', `Failed to remove staged file ${slot}: ${errorText(error)}`); }
+}
+
+function expired(entry: Entry): boolean {
+  return entry.readers === 0 && performance.now() - entry.lastTouch > STAGED_UPLOAD_IDLE_TTL_MS;
+}
+
+function lookup(id: string): Entry {
+  const entry = registry.get(id);
+  if (entry && !entry.consumed) {
+    if (!expired(entry)) return entry;
+    abort(id);
   }
-  for (const [id, file] of expired) {
-    storageLog(LOG_TARGET, 'info', `Dropping idle staged upload ${id}`);
-    registry.delete(id);
-    try { fs.unlinkSync(file); }
-    catch (error) { storageLog(LOG_TARGET, 'debug', `Failed to remove idle staged file ${file}: ${errorText(error)}`); }
+  throw new Error(`Unknown or expired upload: ${id}`);
+}
+
+/** In-flight writes and borrowed files must survive orphan collection. */
+export function sweep(dir: string, removeAllOrphans: boolean): void {
+  const registered = new Set(writing);
+  for (const [id, entry] of registry) {
+    if (path.dirname(entry.slot) !== dir) continue;
+    if (expired(entry)) abort(id);
+    else registered.add(entry.slot);
   }
 
   let items: fs.Dirent[];
   try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-  const registered = new Set([...registry.values()].map((entry) => entry.path));
   for (const item of items) {
     const file = path.join(dir, item.name);
     if (registered.has(file)) continue;
+    if (!item.isFile() && !(item.isDirectory() && /^[a-f0-9]{32}\.part$/.test(item.name))) continue;
     let stale = removeAllOrphans;
     if (!stale) {
       try { stale = Date.now() - fs.statSync(file).mtimeMs > STAGED_UPLOAD_IDLE_TTL_MS; }
       catch { stale = false; }
     }
-    if (stale && item.isFile()) {
-      try { fs.unlinkSync(file); }
-      catch (error) { storageLog(LOG_TARGET, 'debug', `Failed to remove orphan staged file ${file}: ${errorText(error)}`); }
-    }
+    if (stale) removeSlot(file, item.isDirectory());
   }
+}
+
+/** The gateway owns one directory for the lifetime of its host instance. */
+export function startStagedUploadSweep(dir: string): () => void {
+  sweep(dir, true);
+  const timer = setInterval(() => sweep(dir, false), 60_000);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    for (const [id, entry] of registry) {
+      if (path.dirname(entry.slot) === dir) abort(id);
+    }
+  };
 }
 
 /** staged_upload.rs:213. */
@@ -185,7 +213,10 @@ export function beginIn(dir: string, name: string, totalSize: number, maxBytes: 
   prepareDir(dir);
   const id = randomUUID().replace(/-/g, '');
   const file = createPart(dir, id);
-  registry.set(id, { path: file, name, total: totalSize, received: 0, lastTouch: performance.now() });
+  registry.set(id, {
+    slot: file, path: file, name, total: totalSize, received: 0,
+    readers: 0, consumed: false, lastTouch: performance.now(),
+  });
   return id;
 }
 
@@ -194,8 +225,8 @@ export function append(uploadId: string, offset: number | bigint, chunk: Uint8Ar
   if (chunk.length > STAGED_UPLOAD_MAX_CHUNK_BYTES) {
     throw new Error(`Chunk too large: ${chunk.length} bytes (max ${STAGED_UPLOAD_MAX_CHUNK_BYTES})`);
   }
-  const entry = registry.get(uploadId);
-  if (!entry) throw new Error(`Unknown or expired upload: ${uploadId}`);
+  const entry = lookup(uploadId);
+  if (entry.slot !== entry.path) throw new Error('Cannot append to a completed upload');
   if (BigInt(offset) !== BigInt(entry.received)) {
     throw new Error(`Unexpected chunk offset ${offset} (expected ${entry.received})`);
   }
@@ -220,22 +251,50 @@ export function append(uploadId: string, offset: number | bigint, chunk: Uint8Ar
 export function abort(uploadId: string): void {
   const entry = registry.get(uploadId);
   if (!entry) return;
-  registry.delete(uploadId);
-  try { fs.unlinkSync(entry.path); }
-  catch (error) { storageLog(LOG_TARGET, 'debug', `Failed to remove aborted staged file ${entry.path}: ${errorText(error)}`); }
+  entry.consumed = true;
+  if (entry.readers === 0) {
+    registry.delete(uploadId);
+    removeSlot(entry.slot, entry.slot !== entry.path);
+  }
+}
+
+function acquire(id: string, entry: Entry): StagedFile {
+  entry.readers++;
+  return new StagedFile(entry.path, entry.name, entry.received, () => {
+    entry.readers--;
+    entry.lastTouch = performance.now();
+    if (entry.consumed) abort(id);
+  });
+}
+
+/** The optional leaf is display metadata for path-based pickers, never a filesystem input. */
+export function stagedReferenceId(value: string): string {
+  const match = /^([a-f0-9]{32})(?:\/(?!\.{1,2}$)[^/\\\p{Cc}]+)?$/u.exec(value);
+  if (!match) throw new Error('Invalid staged upload reference');
+  return match[1]!;
+}
+
+/** Only allow previews and path-only commands to open receipts in their own directory. */
+export function openStagedUpload(dir: string, id: string, mode: 'borrow' | 'take' = 'borrow'): StagedFile {
+  const entry = lookup(id);
+  if (path.dirname(entry.slot) !== dir || entry.received !== entry.total) {
+    throw new Error('Unknown or expired upload');
+  }
+  if (mode === 'take') entry.consumed = true;
+  return acquire(id, entry);
 }
 
 /** staged_upload.rs:301. */
 export function takeStagedUpload(uploadId: string): StagedFile {
-  const entry = registry.get(uploadId);
-  if (!entry) throw new Error(`Unknown or expired upload: ${uploadId}`);
-  registry.delete(uploadId);
-  const staged = new StagedFile(entry.path, entry.name, entry.received);
+  const id = uploadId.includes('/') ? stagedReferenceId(uploadId) : uploadId;
+  const entry = lookup(id);
+  if (id !== uploadId && entry.path === entry.slot) throw new Error('Invalid staged upload reference');
   if (entry.received !== entry.total) {
-    staged.dispose();
+    abort(id);
     throw new Error(`Upload incomplete: received ${entry.received} of ${entry.total} bytes`);
   }
-  return staged;
+  entry.consumed = true;
+  return acquire(id, entry);
 }
 
 /** staged_upload.rs:322. */
@@ -244,42 +303,56 @@ export async function stageFromReader(
   name: string,
   reader: AsyncIterable<Uint8Array>,
   maxBytes: number,
+  options: { preserveName?: boolean } = {},
 ): Promise<{ uploadId: string; size: number }> {
   const limit = Math.min(maxBytes, STAGED_UPLOAD_MEDIA_MAX_BYTES);
-  prepareDir(dir);
   const id = randomUUID().replace(/-/g, '');
-  const file = createPart(dir, id);
-  let fd: number | null = null;
+  let slot: string;
+  let file: string;
+  if (options.preserveName) {
+    if (!name || name === '.' || name === '..' || /[/\\]/.test(name) || componentProblem(name, 'win32')) {
+      throw new Error('Invalid staged file name');
+    }
+    // Path-only importers use the basename and extension. Never use the public ID on disk.
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    slot = partPath(dir, randomUUID().replace(/-/g, ''));
+    fs.mkdirSync(slot, { mode: 0o700 });
+    file = path.join(slot, name);
+  } else {
+    prepareDir(dir);
+    slot = file = createPart(dir, id);
+  }
+  writing.add(slot);
+  let written = 0;
   try {
-    fd = fs.openSync(file, 'a');
-    let written = 0;
+    // Keep the chunked desktop writer's short-write handling. HTTP writes must not
+    // block the gateway's event loop while the next request waits for a response.
+    const handle = options.preserveName ? await fs.promises.open(file, 'wx', 0o600) : fs.openSync(file, 'a');
     try {
       for await (const chunk of reader) {
-        const room = limit + 1 - written;
-        if (room <= 0) break;
-        const bytes = chunk.length > room ? chunk.subarray(0, room) : chunk;
-        writeAll(fd, bytes);
-        written += bytes.length;
-        if (written > limit || bytes.length < chunk.length) break;
+        if (!(chunk instanceof Uint8Array)) throw new Error('Expected binary upload data');
+        written += chunk.byteLength;
+        if (written > limit) throw tooLargeError(written, limit);
+        if (typeof handle === 'number') writeAll(handle, chunk);
+        else await handle.writeFile(chunk);
       }
-    } catch (error) {
-      throw new Error(`Failed to copy file into staging area: ${errorText(error)}`);
+      if (typeof handle === 'number') fs.fsyncSync(handle);
+      else await handle.sync();
+    } finally {
+      if (typeof handle === 'number') fs.closeSync(handle);
+      else await handle.close();
     }
-    if (written > limit) throw tooLargeError(written, limit);
-    try { fs.fsyncSync(fd); }
-    catch (error) { throw new Error(`Failed to flush staged upload: ${errorText(error)}`); }
-    fs.closeSync(fd);
-    fd = null;
-    registry.set(id, { path: file, name, total: written, received: written, lastTouch: performance.now() });
+    registry.set(id, {
+      slot, path: file, name, total: written, received: written,
+      readers: 0, consumed: false, lastTouch: performance.now(),
+    });
     return { uploadId: id, size: written };
   } catch (error) {
-    if (fd !== null) {
-      try { fs.closeSync(fd); }
-      catch (closeError) { storageLog(LOG_TARGET, 'debug', `Failed to close staged upload ${file}: ${errorText(closeError)}`); }
-    }
-    try { fs.unlinkSync(file); }
-    catch (unlinkError) { storageLog(LOG_TARGET, 'debug', `Failed to remove incomplete staged upload ${file}: ${errorText(unlinkError)}`); }
-    throw error;
+    removeSlot(slot, slot !== file);
+    if (error instanceof StagedUploadTooLarge) throw error;
+    throw new Error(`Failed to copy file into staging area: ${errorText(error)}`, { cause: error });
+  } finally {
+    writing.delete(slot);
   }
 }
 
