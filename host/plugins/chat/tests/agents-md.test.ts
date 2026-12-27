@@ -12,7 +12,7 @@ import { globalAgentsRoot } from '../src/agents-md.ts';
 import { vfsStub } from './database-fixture.ts';
 
 // Worker-thread process.env is not libuv's native environment. Supply the OS
-// home-directory boundary directly; discovery, IO, cache and fallback stay real.
+// home-directory boundary directly; discovery, IO, cache and composition stay real.
 vi.mock('node:os', async importOriginal => ({
   ...await importOriginal<typeof import('node:os')>(), homedir: vi.fn(),
 }));
@@ -72,14 +72,45 @@ describe('agents_md.rs', () => {
     expect(() => readAgentsMdFile(join(workspace, 'AGENTS.md'), workspace)).toThrowError(new AgentsMdError('NotFound'));
     expect(logs).toEqual([]);
   });
-  it('resolve_prefers_workspace_over_global_when_present', () => {
+  it('keeps the workspace as the primary path but loads global instructions first', () => {
     const path = join(workspace, 'AGENTS.md');
     writeFileSync(path, 'workspace-agents-marker');
     writeFileSync(join(global, 'AGENTS.md'), 'global-marker');
     expect(resolveAgentsMdPath(workspace)).toBe(path);
-    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toContain('workspace-agents-marker');
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('global-marker\n\nworkspace-agents-marker');
   });
-  it('cache is keyed by canonical path and mtime, and empty workspace falls back globally', () => {
+  it('applies the full Unicode budget to each sanitized file and refreshes them independently', () => {
+    const personal = join(global, 'AGENTS.md'), project = join(workspace, 'AGENTS.md');
+    const first = '😀'.repeat(AGENTS_MD_MAX_CHARS), second = '字'.repeat(AGENTS_MD_MAX_CHARS);
+    writeFileSync(personal, '<script>drop()</script>' + first + 'X');
+    writeFileSync(project, '<!-- drop -->' + second + 'Y');
+    utimesSync(personal, 100, 100);
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe(first + '…（已截断）\n\n' + second + '…（已截断）');
+    writeFileSync(personal, 'changed'); utimesSync(personal, 101, 101);
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('changed\n\n' + second + '…（已截断）');
+  });
+  it('does not consult home without a bound workspace or duplicate the same canonical file', () => {
+    writeFileSync(join(global, 'AGENTS.md'), 'global-marker');
+    expect(host.ctx.chatSession.loadAgentsInstructions(null)).toBeNull();
+    expect(host.ctx.chatSession.loadAgentsInstructions('  ')).toBeNull();
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('global-marker');
+    const alias = join(root, 'alias');
+    symlinkSync(global, alias, 'junction');
+    expect(host.ctx.chatSession.loadAgentsInstructions(alias)).toBe('global-marker');
+  });
+  it('keeps workspace instructions when the global file is invalid or escapes its own root', () => {
+    const path = join(global, 'AGENTS.md');
+    writeFileSync(join(workspace, 'AGENTS.md'), 'workspace-marker');
+    writeFileSync(path, Buffer.from([0xff]));
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('workspace-marker');
+    rmSync(path);
+    const outside = join(root, 'AGENTS.md');
+    writeFileSync(outside, 'outside');
+    symlinkSync(outside, path);
+    expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('workspace-marker');
+    expect(logs).toContainEqual({ level: 'warn', message: '[AgentsMd] Rejected out-of-bounds global AGENTS.md path: ' + path });
+  });
+  it('cache is keyed by canonical path and mtime, and empty workspace leaves only global instructions', () => {
     const path = join(workspace, 'AGENTS.md');
     writeFileSync(path, 'cached'); utimesSync(path, 100, 100);
     expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('cached');
@@ -90,7 +121,7 @@ describe('agents_md.rs', () => {
     expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBe('global-marker');
     expect(logs).toContainEqual({ level: 'debug', message: `[AgentsMd] Loaded global AGENTS.md from ${join(global, 'AGENTS.md')}` });
   });
-  it('invalid UTF-8 is an IO error with a debug log before global fallback', () => {
+  it('invalid UTF-8 is an IO error with a debug log and leaves global instructions intact', () => {
     const path = join(workspace, 'AGENTS.md'); writeFileSync(path, Buffer.from([0xff]));
     expect(() => readAgentsMdFile(path, workspace)).toThrowError(new AgentsMdError('Io', 'stream did not contain valid UTF-8'));
     writeFileSync(join(global, 'AGENTS.md'), 'global-marker');
@@ -103,7 +134,7 @@ describe('agents_md.rs', () => {
     expect(resolveAgentsMdPath(workspace)).toBeNull();
     expect(host.ctx.chatSession.loadAgentsInstructions(workspace)).toBeNull();
   });
-  it('canonical symlink escape warns before global fallback', () => {
+  it('canonical symlink escape warns and leaves global instructions intact', () => {
     const outside = join(root, 'AGENTS.md'); writeFileSync(outside, 'outside');
     const path = join(workspace, 'AGENTS.md'); symlinkSync(outside, path);
     writeFileSync(join(global, 'AGENTS.md'), 'global-marker');

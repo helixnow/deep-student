@@ -329,7 +329,9 @@ export class PipelineExecution {
 
   /** prompt.rs:58–94 */
   private async buildSystemPrompt(ctx: PipelineContext): Promise<string> {
-    const parts = await buildPromptPartsFromSources(this.deps.prompt, ctx, ctx.options, { sources: ctx.retrievedSources });
+    const parts = await buildPromptPartsFromSources(this.deps.prompt, ctx, ctx.options, {
+      sources: ctx.retrievedSources, advertisement: this.deps.toolRounds?.advertisement ?? null,
+    });
     ctx.turnVolatileContext = parts.turnVolatile;
     return parts.stableSystem;
   }

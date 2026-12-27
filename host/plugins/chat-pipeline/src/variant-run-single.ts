@@ -133,17 +133,18 @@ async function buildPrompt(
   shared: SharedContext,
 ) {
   const sources = deps.prompt;
+  const advertisement = deps.toolRounds?.advertisement ?? null;
   if (sources === undefined) {
     if (normalizeSendCompanionOptions(options) !== null) {
       deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
     }
     if (options.memoryEnabled !== false) deps.missing('memory profile (variant)', 'user profile is not injected for variants');
     deps.missing('VfsTodoRepo.get_active_todo_summary', 'active todo summary is not injected for variants');
-    return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options)
+    return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options, advertisement)
       .withCanvasNote(null).withUserProfile(null).withActiveTodos(null).withActiveGoal(null)
       .withRendererCapabilities(deps.rendererCapabilities()).buildSplit();
   }
-  return buildPromptPartsFromSources(sources, compile, options, { shared });
+  return buildPromptPartsFromSources(sources, compile, options, { shared, advertisement });
 }
 
 /** multi_variant.rs:2270 */

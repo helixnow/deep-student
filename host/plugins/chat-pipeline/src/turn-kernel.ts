@@ -27,6 +27,7 @@ import {
 } from './retrieval-images.ts';
 import { PromptBuilder, type SystemPromptParts } from './prompt-builder.ts';
 import type { PromptSources } from './execute.ts';
+import type { ToolAdvertisement } from './tool-round.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
 import { isRetryableLlmError } from './parallel-exec.ts';
 import { LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
@@ -93,14 +94,14 @@ export function resolveVisionQualityForRefs(
 /** Shared prompt builder over `PromptSources` for byte-identical `stableSystem` across single & multi-variant. */
 export async function buildPromptPartsFromSources(
   sources: PromptSources, ctx: PipelineContext, options: PipelineContext['options'],
-  extra: { sources?: MessageSources; shared?: SharedContext },
+  extra: { sources?: MessageSources; shared?: SharedContext; advertisement: ToolAdvertisement | null },
 ): Promise<SystemPromptParts> {
   const canvasNote = await sources.canvasNote(ctx);
   const kernelResult = sources.memoryKernel ? await sources.memoryKernel(ctx) : { kernel: null, delta: null, handled: false };
   const userProfile = kernelResult.handled ? null : await sources.userProfile(ctx);
   const learnerProfile = kernelResult.handled ? null : sources.learnerProfile(ctx);
   const pluginExtensions = sources.pluginExtensions ? await sources.pluginExtensions(ctx) : null;
-  const builder = new PromptBuilder(options.systemPromptOverride).withOptions(options);
+  const builder = new PromptBuilder(options.systemPromptOverride).withOptions(options, extra.advertisement);
   if (extra.shared !== undefined) builder.withSharedContext(extra.shared);
   else if (extra.sources !== undefined) builder.withMessageSources(extra.sources);
   return builder

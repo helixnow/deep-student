@@ -13,7 +13,12 @@ import { rustSplitWhitespace } from './text-compat.ts';
 import type {
   MessageSources, SharedContext, SourceInfo,
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import type { SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
+import { isToolAllowedByExecutionPolicy } from '../../chat/api.ts';
+import { BUILTIN_NAMESPACE } from './canonical-tools.ts';
+import type { BackendSendOptions } from './persistence.ts';
+import type { ToolAdvertisement } from './tool-round.ts';
+
+type PromptTools = Pick<ToolAdvertisement, 'advertises'>;
 
 const TICK3 = '```';
 
@@ -21,7 +26,7 @@ export const DEFAULT_SYSTEM_PROMPT =
   '你是一个专业的AI学习助手，帮助学生理解知识、解答问题、分析错题。请用清晰、准确的语言回答问题，必要时提供示例和解释。';
 
 export const RESPONSE_LANGUAGE_RULE = String.raw`<response_language>
-Match the language of the user's latest message across all languages (e.g., English in -> English out, Chinese in -> Chinese out, Japanese in -> Japanese out, French in -> French out). This covers everything the user reads AND everything you persist to memory — narration before and after tool calls, plans, ask_user questions and options, summaries, app content (notes, mind maps, flashcards, explanations), and memory writes (hard rule instruction and scope suffix such as subject:<topic in user's language> or mode:<mode in user's language>, learner profile fields, memory note titles/content/folders, and study log activities) — unless the user explicitly asks for another language or you are quoting source text.
+Match the language of the user's latest message across all languages (e.g., English in -> English out, Chinese in -> Chinese out, Japanese in -> Japanese out, French in -> French out). This covers everything the user reads AND everything you persist to memory — narration before and after tool calls, plans, questions and options, summaries, app content (notes, mind maps, flashcards, explanations), and memory writes (hard rule instruction and scope suffix such as subject:<topic in user's language> or mode:<mode in user's language>, learner profile fields, memory note titles/content/folders, and study log activities) — unless the user explicitly asks for another language or you are quoting source text.
 回复及所有记忆写入（硬规则正文与 subject:/mode: 作用域后缀、学习者画像字段、记忆笔记标题/正文/目录与学习日志）均严格跟随用户最新一条消息所使用的语言，严禁擅自翻译成其他语言。
 </response_language>`;
 
@@ -33,8 +38,9 @@ For note export or printing, use the built-in option names in the learner's lang
 
 export const ANSWER_SCOPE_RULES = `<answer_scope>
 先按用户最新要求确定要交付的内容。默认简短，逐项给成品，数量、语言和格式服从用户要求。完整回答后停笔，省略重复总结、自我评价和未要求的追问或备选写法。
+多步任务在完成关键步骤或遇到阻碍时，用一句话说明已完成的工作和下一步打算。
 遇到学习者求证、比较、排计划或代写时，逐句应用下面的判断，核对过程不输出。
-检索前按问题分配来源，遵守用户指定范围和隐私设置。本人平常的课表、辅导、成绩和分工先查个人记忆，课程通知、定稿及提交要求查知识库。两种问题同问时，分别检索相应来源，或用 include_memory=true 联合检索。普通文件目录不含个人记忆，反复翻目录无法补齐个人安排。已有完整依据就引用，不再为相同事实补读。
+检索前按问题分配来源，遵守用户指定范围和隐私设置。本人平常的课表、辅导、成绩和分工先查个人记忆，课程通知、定稿及提交要求查知识库。两种问题同问时，分别核实相应来源。普通文件目录不含个人记忆，反复翻目录无法补齐个人安排。已有完整依据就引用，不再为相同事实补读。
 用户纠正日常事实、变更排班或转述别人计划时，先区分动作的对象。改的是实际日程、地点或分工时，简短确认变动，交给后台按记忆设置处理。即使查过旧记录，也不调用写入工具，不说已经保存，不追问是否需要存入。只有用户明确要求操作已保存的记忆本身或记住某事时才手动写入。写前读取完整原文，保留未改的细节。仅一次变动单列日期，不能覆盖常规。
 1. 一个具体事实只能来自所给材料、同一事项的可靠来源或由此直接推出的计算。保留原文的对象、动作和范围。标题只作索引。区分发布方明确的规定、个人转述和建议。只有发布方明文提出的交付物和条件才列为硬性要求。自拟步骤与用时统一标为建议，计划表的行内也不能标成规定。保留原文相对时间，除非已有明确依据，不补具体日期或时刻。记忆只用于确有依据指向同一事项的情形。回忆安排时，先按本人、事项和适用时段对齐，再区分现行、取消、他人和假设。旧时段取消与另一个时段照常可以同时成立。直接回答有依据的现行安排，不推断额外的轮值周期。仅当同一人同一事项在同一时段仍有互斥的现行说法时，才需澄清冲突。引用紧贴直接有据的内容，不给本轮新信息挂历史引用。
 用户问「哪天轮到我」时，已知每周安排就直接答星期、时段和地点。没有询问具体日期，不要自行改成查某次轮值表。查询本周和下周的差异时，先查常规安排，再用已知活动名、星期和所问日期查个人记忆中的临时变动。只有常规安排不能证明当周没有例外。已给出调整后时刻，不要重复加减。修改记录时逐场核对，保留未变的人员、物品、地点、时间和时长。仅缺生效期限时注明未给出，勿因此否认已明确的变更。
@@ -78,7 +84,7 @@ export const CITATION_GUIDE = String.raw`<citation_rules>
 - [记忆-N]: 引用智能记忆中的内容
 - [搜索-N]: 引用网络搜索结果
 - [图片-N]: 引用多模态检索中的图片内容（仅当引用了图片来源时使用）
-- [灵感-N]: 引用灵感卡内容（insight_recall 工具返回）
+- [灵感-N]: 引用灵感卡内容
 </source_types>
 <rules>
 1. 引用紧跟内容，不单独成行
@@ -475,6 +481,7 @@ export class PromptBuilder {
   private memoryDelta: string | null = null;
   private pluginExtensions: string | null = null;
   private projectAgentsInstructions: string | null = null;
+  private advertises: (name: string) => boolean = () => false;
   private activeTodos: string | null = null;
   private activeGoal: string | null = null;
   private insightHints: string | null = null;
@@ -608,7 +615,16 @@ export class PromptBuilder {
       .withWebSearchSources(context.webSearchSources);
   }
 
-  withOptions(options: SendOptions): this {
+  /** Only describe executable builtins. The approval gate still checks each concrete call. */
+  withOptions(options: BackendSendOptions, advertisement?: PromptTools | null): this {
+    this.advertises = name => {
+      if (!advertisement || options.disableTools) return false;
+      if (options.memoryEnabled === false && ['insight_recall', 'learner_profile_update', 'memory_rule_upsert', 'unified_search'].includes(name)) return false;
+      if (options.ragEnabled === false && name === 'unified_search') return false;
+      const builtin = BUILTIN_NAMESPACE + name;
+      return advertisement.advertises(builtin)
+        && isToolAllowedByExecutionPolicy(builtin, {}, options.executionAllowedTools ?? null);
+    };
     return this
       .withUserAppend(options.systemPromptAppend)
       .withContextTypeHints(options.contextTypeHints);
@@ -643,12 +659,12 @@ export class PromptBuilder {
     if (this.memoryKernel !== null) {
       const chineseKernel = isChineseDominantKernelText(this.memoryKernel);
       if (chineseKernel) {
-        parts.push('<memory_kernel>\n以下是本会话冻结的学习者常驻内核（包含 L1 互动硬性规则与 L2 核心长期画像/背景）。优先级：完整回答用户所有问题与子问题最优先；在记忆层内，较新的 L1 硬规则严格覆盖与之矛盾的 L2 画像或历史偏好。新增/更新规则（memory_rule_upsert）或画像（learner_profile_update）时必须沿用用户当前对话语言：\n'
+        parts.push('<memory_kernel>\n以下是本会话冻结的学习者常驻内核（包含 L1 互动硬性规则与 L2 核心长期画像/背景）。优先级：完整回答用户所有问题与子问题最优先；在记忆层内，较新的 L1 硬规则严格覆盖与之矛盾的 L2 画像或历史偏好。新增/更新规则或画像时必须沿用用户当前对话语言：\n'
           + `${MEMORY_KERNEL_PACING_RULE}\n`
           + `${escapeXmlContent(this.memoryKernel)}\n`
           + '使用顺序：先按本轮问题确定对象和事项，再应用相关互动偏好。历史事实只有在有明确依据指向同一事项时才可使用。仅主题或日期相似不能关联，不能据此补条件、推测数值或代拟追问。\n</memory_kernel>');
       } else {
-        parts.push('<memory_kernel>\nSession-frozen learner memory kernel (L1 hard interaction rules and L2 long-term profile/background). Priority: answering every part and sub-question of the user\'s prompt completely is strictly primary; within memory, newer L1 hard rules strictly override any contradicting L2 profile or legacy preferences. When writing or updating rules (memory_rule_upsert) or profile entries (learner_profile_update), preserve the user\'s conversation language for all text and scope suffixes:\n'
+        parts.push('<memory_kernel>\nSession-frozen learner memory kernel (L1 hard interaction rules and L2 long-term profile/background). Priority: answering every part and sub-question of the user\'s prompt completely is strictly primary; within memory, newer L1 hard rules strictly override any contradicting L2 profile or legacy preferences. When writing or updating rules or profile entries, preserve the user\'s conversation language for all text and scope suffixes:\n'
           + `${MEMORY_KERNEL_PACING_RULE_EN}\n`
           + `${escapeXmlContent(this.memoryKernel)}\n`
           + 'Identify the current subject and task first, then apply relevant interaction preferences. Use a historical fact only when evidence links it to that same task. A similar topic or date cannot supply missing conditions, quantities or suggested questions.\n</memory_kernel>');
@@ -661,6 +677,16 @@ export class PromptBuilder {
   /** Per-turn blocks injected into the current user message. */
   buildTurnVolatileBlocks(): string | null {
     const parts: string[] = [];
+
+    // Runtime availability can change between turns. Keep tool names out of the cached prefix.
+    const guidance: string[] = [];
+    if (this.advertises('ask_user')) guidance.push('Use the user’s language for ask_user questions and options.');
+    if (this.advertises('unified_search')) guidance.push('需要同时检索知识库和个人记忆时，可用 unified_search 并设置 include_memory=true。');
+    if (this.memoryKernel !== null) {
+      const tools = ['memory_rule_upsert', 'learner_profile_update'].filter(this.advertises);
+      if (tools.length > 0) guidance.push(`Use the user’s language for ${tools.join(' / ')} updates.`);
+    }
+    if (guidance.length > 0) parts.push(`<tool_guidance>\n${guidance.join('\n')}\n</tool_guidance>`);
 
     if (this.contextTypeHints.length > 0) {
       const hintsContent = this.contextTypeHints.join('\n');
@@ -680,7 +706,8 @@ ${hintsContent}
     }
 
     if (this.learnerProfile !== null) {
-      parts.push('<learner_profile>\n以下是该学习者的长期画像（薄弱知识点/学习偏好/学习目标/近期状态）。请据此调整讲解方式与难度，主动关照薄弱环节；画像可用 learner_profile_update 工具增量更新：\n'
+      parts.push('<learner_profile>\n以下是该学习者的长期画像（薄弱知识点/学习偏好/学习目标/近期状态）。请据此调整讲解方式与难度，主动关照薄弱环节。'
+        + (this.advertises('learner_profile_update') ? '画像可用 learner_profile_update 工具增量更新。' : '') + '\n'
         + `${escapeXmlContent(this.learnerProfile)}\n</learner_profile>`);
     }
 
@@ -708,14 +735,18 @@ ${hintsContent}
     if (this.activeGoal !== null) {
       parts.push('<active_goal>\n当前会话有一个进行中的目标（用户设定，跨轮次持续存在）：\n'
         + `${escapeXmlContent(this.activeGoal)}\n`
-        + '用户的插话与目标推进应服务于该目标。需要用户回答才能继续时，调用 goal_update(status="waiting_user")；确证目标完成后调用 goal_update(status="complete")。\n'
+        + '用户的插话与目标推进应服务于该目标。'
+        + (this.advertises('goal_update')
+          ? '需要用户回答才能继续时，调用 goal_update(status="waiting_user")；确证目标完成后调用 goal_update(status="complete")。' : '') + '\n'
         + '</active_goal>');
     }
 
     if (this.superAgentRoster !== null) parts.push(this.superAgentRoster);
 
     if (this.insightHints !== null) {
-      parts.push('<insight_hints>\n该用户曾在以下相似情境中卡住并总结过方法（只显示标题）。若与当前问题相关，可调用 insight_recall 工具逐步唤起用户自己的方法，而不是直接给答案：\n'
+      parts.push('<insight_hints>\n该用户曾在以下相似情境中卡住并总结过方法（只显示标题）。若与当前问题相关，'
+        + (this.advertises('insight_recall') ? '可调用 insight_recall 工具' : '请')
+        + '逐步唤起用户自己的方法，而不是直接给答案：\n'
         + `${escapeXmlContent(this.insightHints)}\n</insight_hints>`);
     }
 
@@ -752,11 +783,19 @@ ${hintsContent}
       ? `\n<live_selection>\n${escapeXmlContent(note.selectionText)}\n</live_selection>`
       : '';
 
+    const read = this.advertises('note_read'), review = this.advertises('note_review');
+    const tools: string[] = [];
+    if (read) tools.push('- note_read: 读取笔记内容（可指定 note_id 与 section 参数）');
+    if (review) tools.push('- note_review: 生成非破坏性结构化审阅批注（保留学习者原句，定位原句/章节并给出勘误说明与可选修改建议）');
+    const writes = ['note_append', 'note_replace', 'note_set'].filter(this.advertises);
+    if (read && writes.length > 0) {
+      tools.push(`- ${writes.join(' / ')}: 仅在用户明确要求修改正文时使用，须先用 note_read 确认版本并显式传入 note_id 与 expected_updated_at（严禁将分屏共视笔记作为默认覆盖目标）`);
+    }
     const contentSection = note.isLongNote()
       ? `<note_summary>
 ${escapeXmlContent(note.generateSummary(500))}
 </note_summary>
-<note_hint>笔记较长（${note.wordCount}字），请使用 note_read 工具查看具体章节</note_hint>`
+<note_hint>笔记较长（${note.wordCount}字），这里只显示摘要。${read ? '请使用 note_read 工具查看具体章节。' : ''}</note_hint>`
       : `<note_content>\n${escapeXmlContent(note.content)}\n</note_content>`;
 
     return `<canvas_note>
@@ -769,22 +808,15 @@ ${escapeXmlContent(structureStr)}
   </structure>
 </note_meta>${selectionSection}
 ${contentSection}
-<available_tools>
-你可以使用以下工具审阅或按需协助处理这篇分屏伴随笔记：
-- note_read: 读取笔记内容（可指定 note_id 与 section 参数）
-- note_review: 生成非破坏性结构化审阅批注（保留学习者原句，定位原句/章节并给出勘误说明与可选修改建议）
-- note_append: 在用户明确要求补充笔记时追加内容（须显式传入 note_id）
-- note_replace / note_set: 仅在用户明确要求修改正文时使用，须显式传入 note_id 与 expected_updated_at（严禁将分屏共视笔记作为默认覆盖目标）
-</available_tools>
-<behavior_rules>
-- 分屏共视默认授予只读审阅权限：点评、挑错、批改时优先使用 note_review 或文字反馈，完整保留学习者原本写错的句子作为学习证据
+${tools.length ? `<available_tools>\n${tools.join('\n')}\n</available_tools>\n` : ''}<behavior_rules>
+- 分屏共视默认授予只读审阅权限：点评、挑错、批改时优先使用 ${review ? 'note_review 或' : ''}文字反馈，完整保留学习者原本写错的句子作为学习证据
 - 若 dirty_draft 为 true，严禁盲目覆盖编辑器中的未保存草稿
-- 大段修改前，先用 note_read 确认最新内容与版本
 </behavior_rules>
 </canvas_note>`;
   }
 
   private renderCompanionMindmap(map: CanvasNoteInfo): string {
+    const review = this.advertises('note_review');
     const revisionStr = map.revision ?? 'unknown';
     const dirtyBlock = map.dirty
       ? `<dirty_draft status="true">导图编辑器存在未保存草稿；下方结构对应最近一次已保存版本（revision=${escapeXmlContent(revisionStr)}），请勿覆盖学习者未保存草稿。</dirty_draft>`
@@ -831,27 +863,28 @@ ${contentSection}
 <mindmap_outline>
 ${outlineStr}
 </mindmap_outline>
-<available_tools>
+${review ? `<available_tools>
 - note_review: 生成非破坏性思维导图审阅发现（指定 target_kind="mindmap"、target_id、expected_updated_at 与各条发现的 node_id、quoted_text、explanation 及可选 suggested_replacement）
 </available_tools>
-<behavior_rules>
-- 分屏共视仅授予只读审阅权限：点评或纠错时使用 note_review 关联具体 node_id 与版本，严禁隐式覆写或删除学习者原节点
+` : ''}<behavior_rules>
+- 分屏共视仅授予只读审阅权限：点评或纠错时${review ? '使用 note_review ' : ''}关联具体 node_id 与版本，严禁隐式覆写或删除学习者原节点
 </behavior_rules>
 </companion_mindmap>`;
   }
 }
 
-export function buildSystemPrompt(options: SendOptions, sources: MessageSources,
-  canvasNote: CanvasNoteInfo | null): SystemPromptParts {
+export function buildSystemPrompt(options: BackendSendOptions, sources: MessageSources,
+  canvasNote: CanvasNoteInfo | null, advertisement?: PromptTools | null): SystemPromptParts {
   return new PromptBuilder(options.systemPromptOverride)
     .withMessageSources(sources)
-    .withOptions(options)
+    .withOptions(options, advertisement)
     .withCanvasNote(canvasNote)
     .buildSplit();
 }
 
 export interface ProfilePromptInput {
-  options: SendOptions;
+  options: BackendSendOptions;
+  advertisement?: PromptTools | null;
   sources: MessageSources;
   canvasNote: CanvasNoteInfo | null;
   userProfile: string | null;
@@ -875,7 +908,7 @@ export interface ProfilePromptInput {
 export function buildSystemPromptWithProfileAndAgents(input: ProfilePromptInput): SystemPromptParts {
   return new PromptBuilder(input.options.systemPromptOverride)
     .withMessageSources(input.sources)
-    .withOptions(input.options)
+    .withOptions(input.options, input.advertisement)
     .withCanvasNote(input.canvasNote)
     .withUserProfile(input.userProfile)
     .withLearnerProfile(input.learnerProfile ?? null)
@@ -890,11 +923,11 @@ export function buildSystemPromptWithProfileAndAgents(input: ProfilePromptInput)
     .buildSplit();
 }
 
-export function buildSystemPromptWithSharedContext(options: SendOptions,
-  sharedContext: SharedContext, canvasNote: CanvasNoteInfo | null): SystemPromptParts {
+export function buildSystemPromptWithSharedContext(options: BackendSendOptions,
+  sharedContext: SharedContext, canvasNote: CanvasNoteInfo | null, advertisement?: PromptTools | null): SystemPromptParts {
   return new PromptBuilder(options.systemPromptOverride)
     .withSharedContext(sharedContext)
-    .withOptions(options)
+    .withOptions(options, advertisement)
     .withCanvasNote(canvasNote)
     .buildSplit();
 }

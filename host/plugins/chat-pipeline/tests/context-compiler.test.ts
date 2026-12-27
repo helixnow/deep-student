@@ -43,6 +43,48 @@ async function turn(modelId: string, canonical: CanonicalContentPart[]): Promise
 }
 
 describe('P1 frozen context compiler: real Host/L02 freeze/L11 blobs; explicit external visual-operation ports', () => {
+  it('keeps the same system bytes across local midnight and freezes the clock only in each user turn', async () => {
+    const pipeline = host.ctx.chatPipeline;
+    const before = new Date(2030, 11, 31, 23, 59, 59);
+    const after = new Date(2031, 0, 1, 0, 0, 1);
+    const compile = async (now: Date, content: string) => {
+      vi.setSystemTime(now);
+      const ctx = pipeline.createPipelineContext({ sessionId: 'compiler-midnight', content,
+        options: { modelId: 'text', systemPromptAppend: 'Use the 2025-03-01 syllabus.' } });
+      const { stableSystem, turnVolatile } = pipeline.buildSystemPrompt({
+        options: ctx.options, sources: {}, canvasNote: null, userProfile: null,
+      });
+      ctx.turnVolatileContext = turnVolatile;
+      // Even a turn compiled after midnight must retain its original local clock.
+      vi.setSystemTime(after);
+      await pipeline.freezeExecutionContext(ctx, () => [{ type: 'text', text: content }]);
+      await pipeline.compileFrozenContext(ctx, ports());
+      const user = ctx.compiledCurrentUserMessage!.content;
+      expect(user).toContain(`<user_query>\n${content}\n</user_query>\n\n<injected_context>\n<runtime_facts>`);
+      const zone = user.match(/时区: ([+-])(\d{2}):(\d{2})/)!;
+      expect((zone[1] === '-' ? -1 : 1) * (Number(zone[2]) * 60 + Number(zone[3])) + now.getTimezoneOffset()).toBe(0);
+      return { stableSystem, user };
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const first = await compile(before, '现在几点？');
+      const next = await compile(after, '现在几点？');
+      const ordinary = await compile(after, '帮我复习');
+      expect(first.user).toContain('当前时间: 2030-12-31 23:59:59');
+      expect(next.user).toContain('当前时间: 2031-01-01 00:00:01');
+      expect(ordinary.user).toContain('当前日期: 2031-01-01');
+      expect(ordinary.user).not.toContain('当前时间:');
+      for (const turn of [next, ordinary]) {
+        expect(Buffer.from(turn.stableSystem).equals(Buffer.from(first.stableSystem))).toBe(true);
+      }
+      expect(first.stableSystem).not.toMatch(/<runtime_facts>|2030-12-31|2031-01-01|时区:/);
+      expect(first.stableSystem).toContain('Use the 2025-03-01 syllabus.');
+      expect(first.stableSystem.match(/多步任务在完成关键步骤或遇到阻碍时/g)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('fails before hydration if the model was not frozen', async () => {
     const execution = host.ctx.chatPipeline.createPipelineContext({ sessionId: 'not-frozen', content: 'hello' });
     const owner = ports(); const resolve = vi.spyOn(owner, 'resolveCanonicalImages');

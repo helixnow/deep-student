@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type ServerResponse } from 'node:http';
 import fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
@@ -18,6 +18,11 @@ import type { ToolFacePrefixSnapshot } from '../api.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { createMessageWithConn, getMessageWithConn, updateMessageWithConn } from '../../chat/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
+
+vi.mock('node:os', async importOriginal => {
+  const os = await importOriginal<typeof import('node:os')>();
+  return { ...os, homedir: vi.fn(os.homedir) };
+});
 
 let host: Awaited<ReturnType<typeof createPipelineHost>>;
 const requests: { model: string; messages: { role: string; content: unknown }[] }[] = [];
@@ -90,7 +95,11 @@ describe('multi_variant.rs execution (service entry)', () => {
   it('loads project instructions only for explicit roots in single and parallel provider requests', async () => {
     const original = process.cwd();
     const workspace = fs.mkdtempSync(path.join(tmpdir(), 'chat-prompt-workspace-'));
+    const home = fs.mkdtempSync(path.join(host.ctx.storage.locations.activeDir, 'home-'));
+    fs.mkdirSync(path.join(home, '.deep-student'));
+    fs.writeFileSync(path.join(home, '.deep-student', 'AGENTS.md'), 'global-boundary-marker & more');
     fs.writeFileSync(path.join(workspace, 'AGENTS.md'), 'project-boundary-marker');
+    vi.mocked(homedir).mockReturnValue(home);
     try {
       process.chdir(workspace);
       for (const explicit of [false, true]) {
@@ -106,10 +115,13 @@ describe('multi_variant.rs execution (service entry)', () => {
             const system = JSON.stringify(messages.filter(message => message.role === 'system'));
             expect(system.match(/<project_agents_instructions>/g) ?? []).toHaveLength(Number(explicit));
             expect(system.match(/project-boundary-marker/g) ?? []).toHaveLength(Number(explicit));
+            expect(system.match(/global-boundary-marker/g) ?? []).toHaveLength(Number(explicit));
+            if (explicit) expect(system).toContain('global-boundary-marker &amp; more\\n\\nproject-boundary-marker');
           }
         }
       }
     } finally {
+      vi.mocked(homedir).mockReset();
       process.chdir(original);
       await host.invoke('chat_v2_reset_workspace_root', {});
       fs.renameSync(workspace, path.join(host.ctx.storage.locations.activeDir, 'test-workspace'));
