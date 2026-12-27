@@ -903,7 +903,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     failedSave: null as { json: string; retry: () => void } | null,
     readFailed: false,
     commentDrafts: new Map<string, string>(),
-    pendingComments: new Map<string, string>(),
+    // An empty string clears a note. Null removes its entire highlight.
+    pendingComments: new Map<string, string | null>(),
     failedComments: new Map<string, string>(),
     readVersion: 0,
     currentHighlights: '[]',
@@ -2339,13 +2340,18 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 删除高亮
   const removeHighlight = useCallback((id: string) => {
     annotationSession.commentDrafts.delete(id);
-    annotationSession.pendingComments.delete(id);
+    if (resourcePath && !onHighlightsChange &&
+      (annotationSession.pendingComments.has(id) || storedHighlights.some(h => h.id === id && h.comment))) {
+      annotationSession.pendingComments.set(id, null);
+    } else {
+      annotationSession.pendingComments.delete(id);
+    }
     annotationSession.failedComments.delete(id);
     setHighlights(prev => prev.filter(h => h.id !== id));
     setActiveHighlightId(prev => (prev === id ? null : prev));
     setActiveHighlightAnchor(null);
     setEditingHighlightNoteId(prev => (prev === id ? null : prev));
-  }, [setHighlights, annotationSession]);
+  }, [setHighlights, annotationSession, storedHighlights, resourcePath, onHighlightsChange]);
 
   // 修改已存在高亮的颜色（点击高亮块弹出的操作层入口）
   const updateHighlightColor = useCallback((id: string, color: string) => {
@@ -3296,6 +3302,24 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     onHighlightsChange?.(storedHighlights);
   }, [onHighlightsChange, storedHighlights]);
 
+  // A page reload can skip React cleanup. Protect submitted notes until the
+  // host acknowledges the write or the reader resolves a conflicting draft.
+  // A failed clear is actionable only while the mark still exists. For a
+  // removed mark, match the latest text offered for recovery in the panel.
+  const hasRecoverableNote = annotationSession.failedComments.size > 0 &&
+    Array.from(annotationSession.failedComments).some(([id, text]) =>
+      (annotationSession.commentDrafts.get(id) ?? text).trim() || storedHighlights.some(h => h.id === id));
+  const protectComment = hasRecoverableNote || (annotationSession.pendingComments.size > 0 &&
+      (annotationSession.queuedSnapshot !== null || currentHighlightsJson !== lastSavedHighlightsRef.current));
+  useEventRegistry(protectComment ? [{
+    target: 'window',
+    type: 'beforeunload',
+    listener: (event) => {
+      event.preventDefault();
+      (event as BeforeUnloadEvent).returnValue = '';
+    },
+  }] : [], [protectComment]);
+
   // Only the latest unsent snapshot belongs to the debounce timer. A change
   // back to the stored value still needs a write if an older save is in flight.
   useEffect(() => {
@@ -3304,7 +3328,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (annotationSession.failedSave?.json === currentHighlightsJson) return;
     annotationSession.failedSave = null;
     const previous = annotationSession.queuedSnapshot?.json ?? lastSavedHighlightsRef.current;
-    if (currentHighlightsJson === previous) return;
+    if (currentHighlightsJson === previous) {
+      // A same-turn removal can cancel a new note before any write starts.
+      if (!annotationSession.queuedSnapshot) annotationSession.pendingComments.clear();
+      return;
+    }
 
     // A pending initial read can still supply the base for local additions.
     if (highlightsLoadedRef.current) ++annotationSession.readVersion;
@@ -3318,7 +3346,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       const isLatest = () => !annotationSession.disposed &&
         annotationSession.currentHighlights === snapshot.json && annotationSession.queuedSnapshot === snapshot;
       const save = annotationSession.saveQueue.then(async () => {
-        let committed = false;
+        let committed: Highlight[] | undefined;
         let conflicts: Set<string> | undefined;
         try {
           const result = await dstu.get(resourcePath);
@@ -3354,7 +3382,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             const write = await dstu.setMetadata(resourcePath, { highlights: next }, expectedRevision);
             if (!write.ok) throw write.error;
           }
-          committed = true;
+          committed = next;
           conflicts = merged.conflicts;
           if (conflicts?.size) showGlobalNotification('warning', t('pdf:annotations.remote_updated'));
           highlightsLoadedRef.current = true;
@@ -3387,18 +3415,17 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             showGlobalNotification('error', t('pdf:annotations.save_failed'));
           }
         } finally {
-          if (isLatest()) {
-            let changed = false;
-            for (const highlight of storedHighlights) {
-              const text = annotationSession.pendingComments.get(highlight.id);
-              if (text === undefined || text !== (highlight.comment ?? '')) continue;
-              const conflicted = conflicts?.has(highlight.id);
-              if (committed || conflicted) annotationSession.pendingComments.delete(highlight.id);
-              if (committed && !conflicted) annotationSession.failedComments.delete(highlight.id);
-              else annotationSession.failedComments.set(highlight.id, text);
-              changed = true;
+          if (isLatest() && annotationSession.pendingComments.size) {
+            // A preceding queued save may have conflicted on a different ID.
+            // Only the merged rows tell us which local comments actually won.
+            const notes = committed && new Map(committed.map(h => [h.id, h.comment ?? '']));
+            for (const [id, text] of annotationSession.pendingComments) {
+              if (committed || conflicts?.has(id)) annotationSession.pendingComments.delete(id);
+              if (text === null) continue;
+              if (notes && (notes.get(id) ?? '') === text) annotationSession.failedComments.delete(id);
+              else annotationSession.failedComments.set(id, text);
             }
-            if (changed) refreshCommentStatus();
+            refreshCommentStatus();
           }
           if (annotationSession.queuedSnapshot === snapshot) annotationSession.queuedSnapshot = null;
         }
@@ -3409,6 +3436,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return annotationSession.saveQueue;
     };
     pendingSaveRef.current = doSave;
+    if (annotationSession.pendingComments.size > 0) {
+      // Coalesce same-turn edits, then submit through the same revision queue.
+      queueMicrotask(doSave);
+      return;
+    }
     highlightsSaveTimerRef.current = window.setTimeout(doSave, 2000);
     return () => {
       if (highlightsSaveTimerRef.current !== null) {
