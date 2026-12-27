@@ -1,9 +1,17 @@
 import type { EditorInput } from '@deepseek-ai/libreoffice-kit/editor';
 import type {
-  OfficeAction, OfficeInput, OfficePresentationControl, OfficeRect, OfficeRequest,
+  OfficeAction, OfficeFormat, OfficeInput, OfficePresentationControl, OfficeRect, OfficeRequest,
 } from '../../../../contracts/office-document.ts';
 import { AppError, CommandError } from '../../../platform/errors/api.ts';
 
+type DiskSource = { path: string } | { fileId: string };
+type DiskRequest = DiskSource & { format: OfficeFormat } & (
+  | { op: 'open'; readOnly?: true }
+  | { op: 'convert'; priority?: 'foreground' | 'background' }
+);
+export type OfficeSourceRequest = DiskRequest | Extract<OfficeRequest, { op: 'open' | 'convert' }>;
+
+// Inline requests, snapshots and frames still have to fit the IPC transport.
 export const MAX_DOCUMENT_BYTES = 48 * 1024 * 1024;
 const MAX_TWIPS = 0x7fff_ffff;
 const COMMANDS = new Set(['Undo', 'Redo', 'SelectAll', 'Bold', 'Italic', 'Underline']);
@@ -107,19 +115,26 @@ function inputBytes(event: OfficeInput): number {
 
 // The IPC contract names the command, but its request is an untrusted JSON object.
 // Check the complete batch before applying the first edit.
-export function validateOfficeRequest(value: unknown): asserts value is OfficeRequest {
+export function validateOfficeRequest(value: unknown): asserts value is OfficeRequest | DiskRequest {
   check(value && typeof value === 'object' && !Array.isArray(value));
-  const request = value as OfficeRequest;
+  const request = value as OfficeRequest | DiskRequest;
   if (request.op === 'capabilities') return fields(value, 'op');
   if (request.op === 'open' || request.op === 'convert') {
-    if (request.op === 'open') {
-      fields(value, 'op', 'format', 'base64', 'readOnly');
-      check(value.readOnly === undefined || typeof value.readOnly === 'boolean');
-    } else {
-      fields(value, 'op', 'format', 'base64');
-    }
     check(['docx', 'xlsx', 'pptx'].includes(request.format));
-    check(typeof request.base64 === 'string' && request.base64.length <= 4 * Math.ceil(MAX_DOCUMENT_BYTES / 3));
+    const source = 'base64' in request ? 'base64' : 'fileId' in request ? 'fileId' : 'path';
+    if (request.op === 'open') {
+      fields(value, 'op', 'format', source, 'readOnly');
+      check(value.readOnly === undefined || typeof value.readOnly === 'boolean');
+      // Saving an edit still requires an inline snapshot.
+      check(source === 'base64' || value.readOnly !== false);
+    } else {
+      fields(value, 'op', 'format', source, ...(source === 'base64' ? [] : ['priority']));
+      check(value.priority === undefined || value.priority === 'foreground' || value.priority === 'background');
+    }
+    const input = value[source];
+    check(typeof input === 'string' && input.length > 0);
+    if (source === 'base64') check(input.length <= 4 * Math.ceil(MAX_DOCUMENT_BYTES / 3));
+    else check(input.length <= (source === 'fileId' ? 256 : 32768) && !input.includes('\0'));
     return;
   }
   check('sessionId' in request && typeof request.sessionId === 'string' && request.sessionId.length <= 128);
