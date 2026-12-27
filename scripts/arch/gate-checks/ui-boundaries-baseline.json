@@ -39,7 +39,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/command-palette/modules/notes.commands.ts",
-   "count": 5
+   "count": 1
   },
   {
    "rule": "bare-custom-event",
@@ -53,43 +53,13 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/components/crepe/features/imageUpload.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/components/crepe/plugins/blockIdentity/links.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/components/crepe/plugins/mention/types.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/components/crepe/plugins/pdfRef/types.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/components/crepe/plugins/searchHighlight.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/components/crepe/plugins/wikilink/types.ts",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/components/EssayGradingWorkbench.tsx",
    "count": 2
   },
   {
    "rule": "bare-custom-event",
    "file": "src/components/ModernSidebar.tsx",
-   "count": 20
+   "count": 11
   },
   {
    "rule": "bare-custom-event",
@@ -203,33 +173,13 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/chat/components/input-bar/InputBarUI.tsx",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/chat/components/input-bar/ModelPicker.tsx",
    "count": 1
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/chat/components/input-bar/usePdfPageRefs.ts",
-   "count": 3
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/chat/components/MessageItem.tsx",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/chat/components/MindmapCitationCard.tsx",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/chat/components/panels/UnifiedSourcePanel.tsx",
-   "count": 6
+   "count": 1
   },
   {
    "rule": "bare-custom-event",
@@ -249,11 +199,6 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/chat/context/chatInputInbox.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/chat/context/selectionRef.ts",
    "count": 1
   },
   {
@@ -323,23 +268,8 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/chat/kbScope/kbScope.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/chat/navigation/pendingChatNavigation.ts",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/chat/pages/chatPdfFocus.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/chat/pages/ChatV2Page.tsx",
-   "count": 8
+   "count": 6
   },
   {
    "rule": "bare-custom-event",
@@ -349,7 +279,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/chat/pages/useChatPageEvents.ts",
-   "count": 8
+   "count": 7
   },
   {
    "rule": "bare-custom-event",
@@ -364,7 +294,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/chat/plugins/blocks/ankiCardsBlock.tsx",
-   "count": 5
+   "count": 2
   },
   {
    "rule": "bare-custom-event",
@@ -428,11 +358,6 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/flashcards/cardSource.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/generative-ui/handlers/learningActionHandlers.ts",
    "count": 3
   },
@@ -448,27 +373,7 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/apps/views/EpubPreview.tsx",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/apps/views/FileContentView.tsx",
-   "count": 3
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/learning-hub/apps/views/media/mediaRefEvents.ts",
-   "count": 3
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/apps/views/NoteContentView.tsx",
-   "count": 4
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/apps/views/TextbookContentView.tsx",
    "count": 3
   },
   {
@@ -483,23 +388,13 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/hooks/useVfsContextInject.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/learning-hub/LearningHubNavigationContext.tsx",
    "count": 1
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/LearningHubPage.tsx",
-   "count": 4
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/learning-hub/mistakeBook/mistakeBookNavigation.ts",
-   "count": 4
+   "count": 2
   },
   {
    "rule": "bare-custom-event",
@@ -514,16 +409,6 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/learning-hub/sidebar/useSidebarChatActions.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/useReferenceToChat.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/learning-hub/views/MemoryView.tsx",
    "count": 1
   },
   {
@@ -568,11 +453,6 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/notes/findQueryBridge.ts",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/notes/headingTargetBridge.ts",
    "count": 1
   },
@@ -584,17 +464,12 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/notes/noteOrigin.ts",
-   "count": 3
+   "count": 1
   },
   {
    "rule": "bare-custom-event",
    "file": "src/features/notes/noteRelations.ts",
    "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/notes/NotesContext.tsx",
-   "count": 7
   },
   {
    "rule": "bare-custom-event",
@@ -604,7 +479,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/notes/NotesCrepeEditor.tsx",
-   "count": 10
+   "count": 2
   },
   {
    "rule": "bare-custom-event",
@@ -698,11 +573,6 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/workbench/agent/drivers/noteDriver.ts",
-   "count": 2
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/workbench/agent/drivers/qbankDriver.ts",
    "count": 2
   },
@@ -739,7 +609,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/features/workbench/apps/notes/NotesWorkspaceApp.tsx",
-   "count": 6
+   "count": 1
   },
   {
    "rule": "bare-custom-event",
@@ -763,17 +633,7 @@
   },
   {
    "rule": "bare-custom-event",
-   "file": "src/features/workbench/components/EmptyDesktop.tsx",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
    "file": "src/features/workbench/components/WallpaperManagerDialog.tsx",
-   "count": 1
-  },
-  {
-   "rule": "bare-custom-event",
-   "file": "src/features/workbench/components/WorkbenchEventBridge.tsx",
    "count": 1
   },
   {
@@ -884,7 +744,7 @@
   {
    "rule": "bare-custom-event",
    "file": "src/quick-assistant/window.ts",
-   "count": 4
+   "count": 3
   },
   {
    "rule": "bare-custom-event",
@@ -985,24 +845,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/browser/controlModeSync.ts",
-   "scope": "src/features/workbench",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/browser/gates.ts",
-   "scope": "src/features/settings",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/browser/hooks/useBrowserSession.ts",
-   "scope": "src/features/settings",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/chat/api/taskWorkspaceApi.ts",
    "scope": "src/features/browser",
    "count": 1
@@ -1069,19 +911,7 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/chat/components/input-bar/InputBarUI.tsx",
-   "scope": "src/features/pdf",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/chat/components/input-bar/libraryAttachmentProcessing.ts",
-   "scope": "src/features/pdf",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/chat/components/input-bar/useInputBarV2.ts",
    "scope": "src/features/pdf",
    "count": 1
   },
@@ -1101,30 +931,12 @@
    "rule": "cross-feature-import",
    "file": "src/features/chat/components/MindmapCitationCard.tsx",
    "scope": "src/features/mindmap",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/chat/components/panels/UnifiedSourcePanel.tsx",
    "scope": "src/features/learning-hub",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/chat/components/panels/UnifiedSourcePanel.tsx",
-   "scope": "src/features/mindmap",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/chat/components/panels/UnifiedSourcePanel.tsx",
-   "scope": "src/features/notes",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/chat/components/QbankCitationBadge.tsx",
-   "scope": "src/features/workbench",
    "count": 1
   },
   {
@@ -1165,12 +977,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/chat/core/store/createChatStore.ts",
-   "scope": "src/features/pdf",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/chat/core/store/sessionActions.ts",
    "scope": "src/features/pdf",
    "count": 1
@@ -1191,13 +997,13 @@
    "rule": "cross-feature-import",
    "file": "src/features/chat/pages/ChatV2Page.tsx",
    "scope": "src/features/learning-hub",
-   "count": 4
+   "count": 3
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/chat/pages/ChatV2Page.tsx",
    "scope": "src/features/notes",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -1299,30 +1105,12 @@
    "rule": "cross-feature-import",
    "file": "src/features/chat/skills/artifactSkeleton.ts",
    "scope": "src/features/generative-ui",
-   "count": 3
+   "count": 2
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/chat/utils/citationRemarkPlugin.ts",
    "scope": "src/features/learning-hub",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/flashcards/cardMathPreview.tsx",
-   "scope": "src/features/mindmap",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/flashcards/cardSource.ts",
-   "scope": "src/features/learning-hub",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/flashcards/cardSource.ts",
-   "scope": "src/features/notes",
    "count": 1
   },
   {
@@ -1333,26 +1121,8 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/flashcards/library/cardMediaSource.ts",
-   "scope": "src/features/learning-hub",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/flashcards/library/exportLibrary.ts",
    "scope": "src/features/chat",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/flashcards/library/LibraryCardRow.tsx",
-   "scope": "src/features/learning-hub",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/flashcards/screens/ReviewSessionScreen.tsx",
-   "scope": "src/features/learning-hub",
    "count": 1
   },
   {
@@ -1371,7 +1141,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/generative-ui/handlers/notesEditActionHandlers.ts",
    "scope": "src/features/notes",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -1411,12 +1181,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/apps/UnifiedAppPanel.tsx",
-   "scope": "src/features/workbench",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/learning-hub/apps/views/EpubPreview.tsx",
    "scope": "src/features/pdf",
    "count": 1
@@ -1426,12 +1190,6 @@
    "file": "src/features/learning-hub/apps/views/EssayContentView.tsx",
    "scope": "src/features/workbench",
    "count": 2
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/apps/views/ExamContentView.tsx",
-   "scope": "src/features/workbench",
-   "count": 5
   },
   {
    "rule": "cross-feature-import",
@@ -1483,12 +1241,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/apps/views/NoteContentView.tsx",
-   "scope": "src/features/workbench",
-   "count": 4
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/learning-hub/apps/views/PreviewContext.tsx",
    "scope": "src/features/notes",
    "count": 1
@@ -1537,12 +1289,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/components/finder/DesktopView.tsx",
-   "scope": "src/features/workbench",
-   "count": 3
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/learning-hub/components/finder/FinderQuickAccess.tsx",
    "scope": "src/features/workbench",
    "count": 1
@@ -1558,12 +1304,6 @@
    "file": "src/features/learning-hub/components/finder/NotesLearningViewTabs.tsx",
    "scope": "src/features/notes",
    "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/components/LearningHubContextMenu.tsx",
-   "scope": "src/features/workbench",
-   "count": 3
   },
   {
    "rule": "cross-feature-import",
@@ -1592,12 +1332,6 @@
   {
    "rule": "cross-feature-import",
    "file": "src/features/learning-hub/LearningHubPage.tsx",
-   "scope": "src/features/chat",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/learning-hub/LearningHubPage.tsx",
    "scope": "src/features/notes",
    "count": 1
   },
@@ -1605,7 +1339,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/learning-hub/LearningHubPage.tsx",
    "scope": "src/features/workbench",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -1617,7 +1351,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/learning-hub/mistakeBook/mistakeBookNavigation.ts",
    "scope": "src/features/workbench",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -1683,7 +1417,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/learning-hub/useReferenceToChat.ts",
    "scope": "src/features/chat",
-   "count": 16
+   "count": 9
   },
   {
    "rule": "cross-feature-import",
@@ -1803,7 +1537,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/media-studio/mediaChat.ts",
    "scope": "src/features/chat",
-   "count": 3
+   "count": 2
   },
   {
    "rule": "cross-feature-import",
@@ -1831,12 +1565,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/mindmap/components/agent/MindmapAgentSuggestionBar.tsx",
-   "scope": "src/features/workbench",
-   "count": 2
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/mindmap/components/mindmap/MindMapResourcePicker.tsx",
    "scope": "src/features/learning-hub",
    "count": 1
@@ -1858,12 +1586,6 @@
    "file": "src/features/mindmap/utils/openNodeRef.ts",
    "scope": "src/features/workbench",
    "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/notes/AIDiffPanel.tsx",
-   "scope": "src/features/generative-ui",
-   "count": 2
   },
   {
    "rule": "cross-feature-import",
@@ -1921,12 +1643,6 @@
   },
   {
    "rule": "cross-feature-import",
-   "file": "src/features/notes/NotesContext.tsx",
-   "scope": "src/features/chat",
-   "count": 6
-  },
-  {
-   "rule": "cross-feature-import",
    "file": "src/features/notes/NotesContextPanel.tsx",
    "scope": "src/features/workbench",
    "count": 1
@@ -1935,12 +1651,6 @@
    "rule": "cross-feature-import",
    "file": "src/features/notes/NotesCrepeEditor.tsx",
    "scope": "src/features/chat",
-   "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/notes/NotesCrepeEditor.tsx",
-   "scope": "src/features/learning-hub",
    "count": 1
   },
   {
@@ -2157,17 +1867,11 @@
    "rule": "cross-feature-import",
    "file": "src/features/todo/components/main/detail/LinkedResourcesSection.tsx",
    "scope": "src/features/learning-hub",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/todo/components/main/TodoItemDetail.tsx",
-   "scope": "src/features/pomodoro",
-   "count": 2
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/todo/components/main/TodoItemRow.tsx",
    "scope": "src/features/pomodoro",
    "count": 1
   },
@@ -2194,12 +1898,6 @@
    "file": "src/features/todo/components/TodoContentView.tsx",
    "scope": "src/features/workbench",
    "count": 1
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/todo/components/TodoMainPanel.tsx",
-   "scope": "src/features/learning-today",
-   "count": 2
   },
   {
    "rule": "cross-feature-import",
@@ -2271,7 +1969,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/agent/drivers/mindmapDriver.ts",
    "scope": "src/features/mindmap",
-   "count": 3
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -2331,13 +2029,13 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/browser/BrowserAppWindow.tsx",
    "scope": "src/features/browser",
-   "count": 6
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/browser/register.tsx",
    "scope": "src/features/browser",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -2355,7 +2053,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/chat/ChatSessionSurface.tsx",
    "scope": "src/features/chat",
-   "count": 2
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -2499,7 +2197,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/notes/NotesBacklinksPanel.tsx",
    "scope": "src/features/notes",
-   "count": 4
+   "count": 3
   },
   {
    "rule": "cross-feature-import",
@@ -2511,19 +2209,19 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/notes/NotesWorkspaceApp.tsx",
    "scope": "src/features/learning-hub",
-   "count": 3
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/workbench/apps/notes/NotesWorkspaceApp.tsx",
-   "scope": "src/features/mindmap",
    "count": 2
   },
   {
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/notes/NotesWorkspaceApp.tsx",
+   "scope": "src/features/mindmap",
+   "count": 1
+  },
+  {
+   "rule": "cross-feature-import",
+   "file": "src/features/workbench/apps/notes/NotesWorkspaceApp.tsx",
    "scope": "src/features/notes",
-   "count": 9
+   "count": 6
   },
   {
    "rule": "cross-feature-import",
@@ -2536,12 +2234,6 @@
    "file": "src/features/workbench/apps/notes/tree/TreeRow.tsx",
    "scope": "src/features/notes",
    "count": 2
-  },
-  {
-   "rule": "cross-feature-import",
-   "file": "src/features/workbench/apps/notes/wikilinkRenameSync.ts",
-   "scope": "src/features/notes",
-   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -2631,7 +2323,7 @@
    "rule": "cross-feature-import",
    "file": "src/features/workbench/apps/system/PomodoroAppWindow.tsx",
    "scope": "src/features/pomodoro",
-   "count": 3
+   "count": 1
   },
   {
    "rule": "cross-feature-import",
@@ -2953,18 +2645,6 @@
   },
   {
    "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/host-unavailable.tsx",
-   "scope": "src/components/system-status",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/host-unavailable.tsx",
-   "scope": "src/stores/systemStatusStore.ts",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
    "file": "src/ui-plugins/official/install.ts",
    "scope": "src/ui-kernel/kernel.ts",
    "count": 1
@@ -3055,18 +2735,6 @@
   },
   {
    "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/settings/navigation.ts",
-   "scope": "src/ui-kernel/contracts",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/settings/navigation.ts",
-   "scope": "src/ui-kernel/slots.ts",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
    "file": "src/ui-plugins/official/settings/search.ts",
    "scope": "src/ui-kernel/contracts",
    "count": 1
@@ -3092,12 +2760,6 @@
   {
    "rule": "plugin-import-boundary",
    "file": "src/ui-plugins/official/settings/sections.tsx",
-   "scope": "src/components/DataImportExport.tsx",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/settings/sections.tsx",
    "scope": "src/features/settings",
    "count": 17
   },
@@ -3116,19 +2778,7 @@
   {
    "rule": "plugin-import-boundary",
    "file": "src/ui-plugins/official/shell/index.ts",
-   "scope": "src/ui-kernel/contracts",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/shell/index.ts",
    "scope": "src/ui-kernel/kernel.ts",
-   "count": 1
-  },
-  {
-   "rule": "plugin-import-boundary",
-   "file": "src/ui-plugins/official/shell/index.ts",
-   "scope": "src/ui-plugins/official",
    "count": 1
   },
   {
@@ -3221,11 +2871,6 @@
   },
   {
    "rule": "ua-sniffing",
-   "file": "src/components/DataImportExport.tsx",
-   "count": 1
-  },
-  {
-   "rule": "ua-sniffing",
    "file": "src/components/ErrorBoundary.tsx",
    "count": 1
   },
@@ -3236,17 +2881,7 @@
   },
   {
    "rule": "ua-sniffing",
-   "file": "src/components/TranslateWorkbench.tsx",
-   "count": 2
-  },
-  {
-   "rule": "ua-sniffing",
    "file": "src/components/translation/SourcePanel.tsx",
-   "count": 1
-  },
-  {
-   "rule": "ua-sniffing",
-   "file": "src/features/learning-hub/utils/exportResource.ts",
    "count": 1
   },
   {
@@ -3267,11 +2902,6 @@
   {
    "rule": "ua-sniffing",
    "file": "src/features/settings/components/constants.ts",
-   "count": 1
-  },
-  {
-   "rule": "ua-sniffing",
-   "file": "src/features/workbench/apps/preview/FilePreviewAppWindow.tsx",
    "count": 1
   },
   {

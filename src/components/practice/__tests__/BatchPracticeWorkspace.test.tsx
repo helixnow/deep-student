@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useTranslation } from 'react-i18next';
 import userEvent from '@testing-library/user-event';
 import type { PracticeDraft, PracticeAttempt, PracticeResult } from '@/api/practiceApi';
 
@@ -805,6 +806,33 @@ it('moves on after a 1.3s save despite a stopwatch tick', async () => {
   fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
   await screen.findByText('Second question', {}, { timeout: 2200 });
   expect(saves).toMatchObject([{ current_index: 1, answers: { q1: 'B' } }]);
+});
+
+it('only formats question links while the answer sheet is open', async () => {
+  const saved = draft();
+  const first = saved.questions[0]!;
+  saved.questions = Array.from({ length: 120 }, (_, i) => ({ ...first, id: `q${i + 1}` }));
+  mocks.invoke.mockImplementation(async command => command === 'qbank_get_practice' ? saved : null);
+  const { result } = renderHook(() => useTranslation('practice'));
+  const translate = vi.spyOn(result.current, 't');
+  const formattedLinks = () => translate.mock.calls.some(([key]) => key === 'answerSheet.jumpTo');
+  try {
+    render(<BatchPracticeWorkspace practiceId={saved.id} onBack={vi.fn()} />);
+    await screen.findByText('First question');
+    fireEvent.click(screen.getByRole('radio', { name: 'Option alpha' }));
+    expect(formattedLinks()).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: '答题卡' }));
+    expect(formattedLinks()).toBe(true);
+    expect(screen.getByRole('button', { name: '跳转到第 120 题' })).toBeVisible();
+    expect(screen.getByText('已答 1 / 120 题')).toBeVisible();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    translate.mockClear();
+    fireEvent.click(screen.getByRole('radio', { name: 'Option beta' }));
+    expect(formattedLinks()).toBe(false);
+  } finally {
+    translate.mockRestore();
+  }
 });
 
 it('traps narrow answer sheet focus and restores it on close or navigation', async () => {
