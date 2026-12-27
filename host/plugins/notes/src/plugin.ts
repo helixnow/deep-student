@@ -277,13 +277,18 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
         conn, lease, call.source.webview, noteLeaseRepository.now(), true, () => work(conn));
     };
 
-    // dstu handler_utils::emit_watch_event: path-specific event plus the
-    // generic `dstu:change` broadcast.
+    // Direct writes only invalidate readers. Keep titles, tags and document data out of broadcasts.
+    const notifyNoteChange = (type: 'created' | 'updated' | 'deleted' | 'restored' | 'purged', id: string): void => {
+      const path = id.startsWith('note_') ? `/${id}` : `/notes/${id}`;
+      ctx.backendEvents.emit('dstu:change', { type, path });
+    };
+
+    // History commands already send the complete node on both channels.
     const emitWatchEvent = (
       event: { type: string; path: string; node: unknown },
       windowLabel: string,
     ): void => {
-      // Rust `window.emit` scopes the event to the invoking window.
+      // Default listeners also receive window-targeted events. A second broadcast would notify them twice.
       const target = { kind: 'Window' as const, label: windowLabel };
       ctx.backendEvents.emitTo(target, `dstu:change:${event.path}`, event);
       ctx.backendEvents.emitTo(target, 'dstu:change', event);
@@ -319,6 +324,7 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
           created: true,
           updatedAt: created.updated_at,
         });
+        notifyNoteChange('created', created.id);
         return created;
       });
 
@@ -339,6 +345,7 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
           created: false,
           updatedAt: updated.updated_at,
         });
+        notifyNoteChange('updated', updated.id);
         return updated;
       });
 
@@ -346,10 +353,17 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
       'notes_set_favorite', ({ id, favorite }) => setFavorite(vfs(), id, favorite));
 
     ctx.commands.register<Commands['notes_delete']['args'], Commands['notes_delete']['result']>(
-      'notes_delete', ({ id }) => deleteNote(vfs(), id));
+      'notes_delete', ({ id }) => {
+        if (deleteNote(vfs(), id)) notifyNoteChange('deleted', id);
+        return true; // An already trashed note is also a successful delete.
+      });
 
     ctx.commands.register<Commands['notes_restore']['args'], Commands['notes_restore']['result']>(
-      'notes_restore', ({ id }) => restoreNote(vfs(), id));
+      'notes_restore', ({ id }) => {
+        const restored = restoreNote(vfs(), id);
+        if (restored) notifyNoteChange('restored', id);
+        return restored;
+      });
 
     ctx.commands.register<Commands['notes_list']['args'], Commands['notes_list']['result']>(
       'notes_list', ({ limit, offset }) => listNotes(vfs(), limit, offset));
@@ -654,12 +668,18 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
 
     // ---------------- Trash ----------------
     ctx.commands.register<Commands['notes_hard_delete']['args'], Commands['notes_hard_delete']['result']>(
-      'notes_hard_delete', ({ subject, id }) => withDeletePropagation(ctx, () =>
-        hardDelete(ctx.storage.locations.activeDir, vfs(), id, subject)));
+      'notes_hard_delete', ({ subject, id }) => {
+        const purged = withDeletePropagation(ctx, () => hardDelete(ctx.storage.locations.activeDir, vfs(), id, subject));
+        if (purged) notifyNoteChange('purged', id);
+        return purged;
+      });
 
     ctx.commands.register<Commands['notes_empty_trash']['args'], Commands['notes_empty_trash']['result']>(
-      'notes_empty_trash', () => withDeletePropagation(ctx, () =>
-        emptyTrash(ctx.storage.locations.activeDir, vfs())));
+      'notes_empty_trash', () => {
+        const count = withDeletePropagation(ctx, () => emptyTrash(ctx.storage.locations.activeDir, vfs()));
+        if (count > 0) ctx.backendEvents.emit('dstu:change', { type: 'purged', path: '/note/_trash' });
+        return count;
+      });
 
     // ---------------- Markdown import ----------------
     ctx.commands.register<Commands['notes_import_markdown']['args'], Commands['notes_import_markdown']['result']>(
