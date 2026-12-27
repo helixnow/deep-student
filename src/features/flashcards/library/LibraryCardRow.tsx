@@ -23,17 +23,19 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
+import { extractAccessibleCardText } from '@/components/anki/utils/cardAccessibleText';
 import { AnkiCardPreviewPanel } from '@/components/anki/AnkiCardPreviewPanel';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
+import type { LibraryRowWindow } from './libraryRowWindow';
 import { useFlashcardsLibraryStore } from '../store/libraryStore';
 import { hasMissingTemplateFields, TemplateFieldInputs } from '../components/TemplateFieldInputs';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cardDisplayHeading, getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
-import { cardMediaSourceTexts, openCardMediaSource } from './cardMediaSource';
+import { cardMediaSourceTexts, openCardMediaSource, stripCardMediaSourceRefs } from './cardMediaSource';
 import {
   openCardSourceTarget,
   resolveCardMediaSource,
@@ -109,6 +111,8 @@ function sourceLabelKey(
 
 export interface LibraryCardRowProps {
   card: AnkiLibraryCard;
+  rowWindow?: LibraryRowWindow;
+  index?: number;
   busy: boolean;
   deleting: boolean;
   selected: boolean;
@@ -140,7 +144,137 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
     : false;
 }
 
-export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
+// A comparison such as x<y 和 z>t also looks like a start tag to the HTML parser.
+// Only paired elements and standalone markup should consume a less-than sign.
+const STANDALONE_MARKUP = /^(?:br|hr|img|input|link|meta|source|wbr|script|style|audio|video)$/i;
+const SUMMARY_TOKEN = /<!--[\s\S]*?-->|<!doctype\b[^>]*>|<\/?([a-z][\w:-]*)(?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?\/?>|</gi;
+
+function summaryText(front: string): string {
+  let hasMarkup = /&(?:#\w+|[a-z]+);/i.test(front);
+  if (!front.includes('<')) return hasMarkup ? extractAccessibleCardText(front) : front;
+  const closing = new Map<string, number>();
+  for (const match of front.matchAll(/<\/([a-z][\w:-]*)\s*>/gi)) {
+    closing.set(match[1].toLowerCase(), match.index);
+  }
+  const html = front.replace(SUMMARY_TOKEN, (token, name: string | undefined, offset: number) => {
+    if (token === '<' || (name && !STANDALONE_MARKUP.test(name) && (closing.get(name.toLowerCase()) ?? -1) < offset)) {
+      return '&lt;' + token.slice(1);
+    }
+    hasMarkup = true;
+    return token;
+  });
+  return hasMarkup ? extractAccessibleCardText(html) : front;
+}
+
+const summaryCache = new WeakMap<AnkiLibraryCard, string>();
+
+function summaryQuestion(card: AnkiLibraryCard): string {
+  const cached = summaryCache.get(card);
+  if (cached !== undefined) return cached;
+  const front = stripCardMediaSourceRefs(getCardFront(card)).replace(/<img\b[^>]*>|\[sound:[^\]]*\]/gi, ' ');
+  const question = summaryText(front)
+    .replace(/\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)/g, '$1$2')
+    .replace(/(?<!\\)\$\$([^$]+)\$\$|(?<!\\)\$(?!\s)([^$]*?[^\s$\\])\$(?!\d)/g, '$1$2')
+    .trim();
+  summaryCache.set(card, question);
+  return question;
+}
+
+function MediaSummary({ card }: { card: AnkiLibraryCard }) {
+  const { t } = useTranslation('flashcards');
+  const { imageCount, audioCount } = summarizeCardMedia(card);
+  const labels = [
+    imageCount && t('library.media.images', { count: imageCount }),
+    audioCount && t('library.media.audio', { count: audioCount }),
+  ].filter(Boolean);
+  return <>{labels.join(' · ') || t('card.untitled')}</>;
+}
+
+// Focus or an intersection can reveal the controls between press and release.
+// Keep the original event targets attached until the browser dispatches click.
+const CardRowSummary = React.memo(({ card, index, active }: {
+  card: AnkiLibraryCard;
+  index: number;
+  active: boolean;
+}) => {
+  return (
+    <div hidden={!active} className="mx-8 min-w-0 text-muted-foreground">
+      <div className={active ? 'wb-fc-row-front' : undefined}>
+        {active && (summaryQuestion(card) || <MediaSummary card={card} />)}
+      </div>
+      <div className={active ? 'wb-fc-row-back' : undefined}>
+        {active && [index + 1, ...getVisibleCardTags(card.tags).slice(0, 3)].join(' · ')}
+      </div>
+    </div>
+  );
+});
+
+// Keep each list item in the tab order and the keyboard/return-position map.
+// Offscreen cards retain their measured height without keeping math or controls mounted.
+export const LibraryCardRow: React.FC<LibraryCardRowProps> = (props) => {
+  const { card, index = 0, rowWindow, expanded, selected, rowRef, onRowKeyDown } = props;
+  const elementRef = useRef<HTMLLIElement | null>(null);
+  const register = useCallback((element: HTMLLIElement | null) => {
+    elementRef.current = element;
+    rowRef(card.id, element);
+  }, [card.id, rowRef]);
+  // 展开内容按需挂载：收起时延迟卸载，让高度过渡先播完。
+  const [renderBody, setRenderBody] = useState(expanded);
+
+  useEffect(() => {
+    if (expanded) {
+      setRenderBody(true);
+      return;
+    }
+    if (!renderBody) return;
+    const timer = window.setTimeout(() => setRenderBody(false), 220);
+    return () => window.clearTimeout(timer);
+  }, [expanded, renderBody]);
+
+  const [focused, setFocused] = useState(false);
+  const pinned = expanded || renderBody || focused || props.confirmingDelete || props.deleting;
+  const [height, setHeight] = useState<number | null>(() =>
+    rowWindow && index >= rowWindow.initialRows ? rowWindow.estimatedHeight : null,
+  );
+
+  useEffect(() => {
+    if (!rowWindow || !elementRef.current) return;
+    if (pinned) {
+      setHeight(null);
+      return;
+    }
+    return rowWindow.observe(elementRef.current, setHeight);
+  }, [pinned, rowWindow]);
+
+  const deferred = Boolean(rowWindow) && !pinned && height !== null;
+  return (
+    <li
+      ref={register}
+      className="wb-fc-row fc-lib-row"
+      data-agent-entity={`flashcards:${card.id}`}
+      data-selected={selected ? 'true' : undefined}
+      data-expanded={expanded ? 'true' : undefined}
+      tabIndex={0}
+      onClick={(event) => {
+        if (props.busy || event.defaultPrevented || isInteractiveTarget(event.target)) return;
+        props.onToggleExpand(card.id);
+      }}
+      onKeyDown={(event) => onRowKeyDown(event, card.id)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setFocused(false);
+      }}
+      style={deferred ? { height: height ?? undefined } : undefined}
+      aria-busy={deferred || undefined}
+    >
+      {rowWindow && <CardRowSummary card={card} index={index} active={deferred} />}
+      {!deferred && <LibraryCardContent {...props} renderBody={renderBody} />}
+    </li>
+  );
+};
+
+const LibraryCardContent: React.FC<LibraryCardRowProps & { renderBody: boolean }> = ({
+  renderBody,
   card,
   busy,
   deleting,
@@ -158,8 +292,6 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   onSaveEdit,
   onUndoReview,
   onResetProgress,
-  onRowKeyDown,
-  rowRef,
 }) => {
   const { t, i18n } = useTranslation('flashcards');
   const translate = t as Translate;
@@ -176,21 +308,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const editFrontRef = useRef<HTMLTextAreaElement | null>(null);
   // 重置进度的行内二次确认（超时自动解除武装）
   const [resetArmed, setResetArmed] = useState(false);
-  // 展开内容按需挂载：收起时延迟卸载，让高度过渡先播完。
-  const [renderBody, setRenderBody] = useState(expanded);
-
   // 模板懒加载：仅展开且卡片带模板时请求（loader 内部有缓存），
   // 用于展开区的模板化卡面预览（AnkiCardPreviewPanel）。
   const { template, loading: templateLoading } = useAnkiTemplateLoader(renderBody ? card.template_id : null);
-
-  useEffect(() => {
-    if (expanded) {
-      setRenderBody(true);
-      return;
-    }
-    const timer = window.setTimeout(() => setRenderBody(false), 220);
-    return () => window.clearTimeout(timer);
-  }, [expanded]);
 
   useEffect(() => {
     if (!expanded) {
@@ -256,8 +376,8 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const legacySessionId = card.sourceType === 'chat_session' && typeof card.sourceId === 'string' && card.sourceId.trim()
     ? card.sourceId.trim() : null;
   const sourceSessionId = sourceRef ? null : (card.sourceSessionId?.trim() || legacySessionId);
-  const sourceTexts = useMemo(() => cardMediaSourceTexts(card), [card]);
-  const sourceTarget = useMemo(() => resolveCardSource(card, sourceTexts), [card, sourceTexts]);
+  const sourceTexts = useMemo(() => renderBody ? cardMediaSourceTexts(card) : null, [card, renderBody]);
+  const sourceTarget = useMemo(() => sourceTexts && resolveCardSource(card, sourceTexts), [card, sourceTexts]);
   const openSource = async (target: NonNullable<typeof sourceTarget>) => {
     try {
       await openCardSourceTarget(target, 'flashcards-library');
@@ -265,8 +385,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
       showGlobalNotification('warning', translate('session.sourceFailed'));
     }
   };
-  const mediaSource = useMemo(() => resolveCardMediaSource(card, sourceTexts), [card, sourceTexts]);
+  const mediaSource = useMemo(() => sourceTexts && resolveCardMediaSource(card, sourceTexts), [card, sourceTexts]);
   const { primaryLocator, underlyingAnchors } = useMemo(() => {
+    if (!sourceTexts) return { primaryLocator: undefined, underlyingAnchors: [] };
     const anchors = resolveCardUnderlyingAnchors(card, sourceTexts, true);
     const primary = sourceTarget?.kind === 'anchor'
       ? anchors.find(anchor => anchor.anchorUri === sourceTarget.anchorUri)
@@ -286,11 +407,12 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
       ? (sourceRef.kind === 'note' ? 'library.source.note' : 'library.source.resource')
       : sourceSessionId ? 'library.source.chat'
         : sourceLabelKey(card.sourceType, sourceOrigin) ?? (mediaSource ? 'library.source.resource' : null);
-  const relativeDue = card.enqueued && !card.suspended
+  const showDue = card.enqueued && (renderBody || (!card.suspended && status !== 'new'));
+  const relativeDue = showDue && !card.suspended
     ? formatRelativeDue(card.dueMs, locale)
     : null;
-  const absoluteDue = formatAbsoluteTime(card.dueMs, locale);
-  const createdAt = formatCreatedAt(card, locale);
+  const absoluteDue = showDue ? formatAbsoluteTime(card.dueMs, locale) : null;
+  const createdAt = renderBody ? formatCreatedAt(card, locale) : null;
   const canUndo = Boolean(card.latestReview?.undoable && card.stateId);
   const ratingKey = typeof card.latestReview?.rating === 'number'
     ? RATING_LABEL_KEY[card.latestReview.rating]
@@ -363,22 +485,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
     }
   };
 
-  const handleMainClick = (event: React.MouseEvent) => {
-    if (isInteractiveTarget(event.target)) return;
-    onToggleExpand(card.id);
-  };
-
   return (
-    <li
-      ref={(element) => rowRef(card.id, element)}
-      className="wb-fc-row fc-lib-row"
-      data-agent-entity={`flashcards:${card.id}`}
-      data-selected={selected ? 'true' : undefined}
-      data-expanded={expanded ? 'true' : undefined}
-      tabIndex={0}
-      onKeyDown={(event) => onRowKeyDown(event, card.id)}
-    >
-      <div className="fc-lib-row-main" onClick={handleMainClick}>
+    <>
+      <div className="fc-lib-row-main">
         <div
           className="fc-lib-row-check"
           onClick={(event) => event.stopPropagation()}
@@ -918,6 +1027,6 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
           ) : null}
         </div>
       </div>
-    </li>
+    </>
   );
 };

@@ -39,7 +39,7 @@ vi.mock('react-i18next', async (importOriginal) => {
 
 import { LibraryScreen } from '../screens/LibraryScreen';
 import { useFlashcardsLibraryStore as library } from '../store/libraryStore';
-import { requestLibraryCardFocus, resetLibraryViewState } from '../library/libraryViewState';
+import { readLibraryViewState, requestLibraryCardFocus, resetLibraryViewState } from '../library/libraryViewState';
 
 function card(id: string, deck = '数学::代数'): AnkiLibraryCard {
   return {
@@ -266,7 +266,79 @@ describe('LibraryScreen management with the real library store and card rows', (
     expect(library.getState().editDrafts.size).toBe(0);
   });
 
-  it('limits a Shift selection to visual order and starts fresh on the next page', async () => {
+  it('preserves the last scroll offset when a detached viewport reports zero', async () => {
+    const { container, unmount } = render(<LibraryScreen />);
+    await screen.findByTestId('schedule-state-a');
+    const viewport = container.querySelector<HTMLElement>(
+      '.wb-fc-list [data-overlayscrollbars-viewport], .wb-fc-list .scroll-area--native',
+    )!;
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => viewport.isConnected ? 436 : 0,
+    });
+    fireEvent.scroll(viewport);
+    expect(readLibraryViewState()?.scrollTop).toBe(436);
+    unmount();
+    expect(viewport.scrollTop).toBe(0);
+    expect(readLibraryViewState()?.scrollTop).toBe(436);
+  });
+
+  it('windows rich rows across queues without dropping keyboard navigation or page selection', async () => {
+    const callbacks = new Map<Element, IntersectionObserverCallback>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(element: Element) { callbacks.set(element, this.callback); }
+      unobserve(element: Element) { callbacks.delete(element); }
+      disconnect() {}
+    });
+    const intersect = (target: Element, isIntersecting: boolean) => {
+      const callback = callbacks.get(target);
+      if (!callback) throw new Error('Expected an observed card');
+      act(() => callback([{
+        target, isIntersecting, boundingClientRect: { height: 137 },
+      } as IntersectionObserverEntry], {} as IntersectionObserver));
+    };
+    try {
+      cards = Array.from({ length: 100 }, (_, index) => card(String(index)));
+      cards[99] = { ...cards[99], enqueued: true, stateId: 'state-99', front: '题目 $x^2$' };
+      library.setState({ pageSize: 100 });
+      const { container, unmount } = render(<LibraryScreen />);
+      await screen.findByTestId('schedule-state-0');
+      const rows = container.querySelectorAll<HTMLLIElement>('.fc-lib-row');
+      expect(rows).toHaveLength(100);
+      const last = rows[99];
+      expect(last.querySelector('.katex')).toBeNull();
+      expect(last).toHaveTextContent('题目');
+      expect(last).not.toHaveTextContent('$x^2$');
+      expect(new Set(Array.from(rows, (item) => callbacks.get(item))).size).toBe(1);
+
+      intersect(last, true);
+      expect(row('99').querySelector('.katex')).not.toBeNull();
+      intersect(last, false);
+      expect(last).toHaveStyle({ height: '137px' });
+      expect(last.querySelector('.katex')).toBeNull();
+
+      select('0');
+      act(() => rows[98].focus());
+      fireEvent.keyDown(rows[98], { key: 'ArrowDown' });
+      expect(last).toHaveFocus();
+      expect(last.querySelector('.katex')).not.toBeNull();
+      fireEvent.keyDown(last, { key: ' ', shiftKey: true });
+      expect(container.querySelectorAll('.fc-lib-row[data-selected]')).toHaveLength(100);
+      fireEvent.keyDown(last, { key: 'Enter' });
+      act(() => rows[0].focus());
+      expect(last).toHaveAttribute('data-expanded', 'true');
+      expect(last.querySelector('.fc-lib-expand-body')).not.toBeNull();
+      unmount();
+      expect(Array.from(rows).some((item) => callbacks.has(item))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps visual Shift order and resets across pages without IntersectionObserver', async ({ onTestFinished }) => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
     cards = Array.from({ length: 21 }, (_, index) => card(String(index)));
     cards[1] = { ...cards[1], enqueued: true, stateId: 'state-1' };
     render(<LibraryScreen />);
