@@ -12,6 +12,7 @@ import type { SlotMap, SlotName } from './slot-map';
 import type { UiKernel, UiPluginOrigin } from './kernel';
 import type { UiPluginErrorReport } from './services/errors';
 import { useScopedTranslator, type UiTranslate } from './services/i18n';
+import type { UiResourceSnapshot } from './services/resources';
 import type { UiPlatformInfo } from './services/platform';
 import type { PluginStore } from './services/store';
 import type { UiRegistryKind } from './registries';
@@ -110,6 +111,14 @@ export function usePlatform(): UiPlatformInfo {
   const kernel = useUiKernel();
   const subscribe = useCallback((fn: () => void) => kernel.platform.subscribe(fn), [kernel]);
   const snapshot = () => kernel.platform.current;
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
+/** 同一 URI 的订阅共享加载，刷新期间或失败后可继续显示上次成功值。 */
+export function useResource<P = unknown>(uri: string): UiResourceSnapshot<P> {
+  const { resources } = useUiKernel();
+  const subscribe = useCallback((notify: () => void) => resources.subscribe(uri, notify), [resources, uri]);
+  const snapshot = () => resources.snapshot<P>(uri);
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 

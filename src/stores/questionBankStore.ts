@@ -119,6 +119,8 @@ export interface Question {
   images: QuestionImage[];
   source_type: SourceType;
   source_ref?: string;
+  source_refs?: import('@/api/questionBankApi').QuestionSourceRef[];
+  answer_source_refs?: import('@/api/questionBankApi').QuestionSourceRef[];
   parent_id?: string;
   created_at: string;
   updated_at: string;

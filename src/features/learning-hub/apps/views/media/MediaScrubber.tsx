@@ -75,6 +75,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   const trackRef = useRef<HTMLDivElement>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const pendingSeekTimeRef = useRef<number>(0);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const dragPointerRef = useRef<number | null>(null);
 
@@ -121,8 +122,9 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
     };
   }, []);
 
-  // 切换视频源时重置悬停预览状态
+  // 失败后同一来源只显示时间，避免每次悬停都重试。
   useEffect(() => {
+    setPreviewFailed(false);
     hoverControllerRef.current?.leaveHover();
   }, [previewSrc]);
 
@@ -260,7 +262,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   const overlay = appearance === 'overlay';
   const showHoverPreview = seekable && hoverSnapshot.isHovering &&
     (isDragging || !window.matchMedia?.('(hover: none)')?.matches);
-  const showThumbnailVideo = Boolean(previewSrc) && hoverSnapshot.isDecodeActive;
+  const showThumbnailVideo = Boolean(previewSrc) && !previewFailed && hoverSnapshot.isDecodeActive;
 
   return (
     <div
@@ -290,7 +292,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
       onPointerLeave={handlePointerLeave}
       onKeyDown={handleKeyDown}
     >
-      {/* 悬停预览浮层：160ms 内仅展示时间胶囊，满 160ms 后挂载 160px 封顶缩略图解码器 */}
+      {/* 时间胶囊立即显示，可用的缩略图源在悬停 160ms 后开始解码。 */}
       {showHoverPreview && (
         <div
           aria-hidden="true"
@@ -323,6 +325,10 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
                   'block h-full w-full object-cover transition-opacity duration-150 motion-reduce:transition-none',
                   hoverSnapshot.isFirstFrameReady ? 'opacity-100' : 'opacity-0',
                 )}
+                onError={(event) => {
+                  event.stopPropagation();
+                  setPreviewFailed(true);
+                }}
                 onLoadedMetadata={(event) => {
                   const video = event.currentTarget;
                   if (video.videoWidth > 0 && video.videoHeight > 0) {

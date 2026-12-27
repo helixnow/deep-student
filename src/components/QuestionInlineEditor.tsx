@@ -36,7 +36,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { LatexText } from '@/components/LatexText';
 import { loadQuestionImageUrls } from '@/components/questionImageLoader';
-import { expectedQuestionMaterials, normalizeQuestionImageRole, type QuestionMaterial } from '@/api/questionBankApi';
+import { expectedQuestionMaterials, normalizeQuestionImageRole, questionImageKey, type QuestionMaterial } from '@/api/questionBankApi';
 import type { Question, QuestionType, Difficulty, QuestionImage, QuestionStructuredData } from '@/api/questionBankApi';
 import {
   type ExtendedQuestionType,
@@ -56,7 +56,10 @@ import {
 } from '@/components/question-types';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { QuestionMaterialView, readLegacyMaterialQuestion } from './QuestionMaterialView';
-import { QuestionSourceViewer, type QuestionSourceRef } from './QuestionSourceViewer';
+import { QuestionSourceViewer } from './QuestionSourceViewer';
+import { getQuestionSourceRefs } from './question-bank/questionSourceRefs';
+
+export { getQuestionSourceRefs };
 
 export interface QuestionInlineEditorProps {
   question: Question | null;
@@ -67,49 +70,6 @@ export interface QuestionInlineEditorProps {
   examId?: string;
   onCreate?: (question: Question) => Promise<void>;
   className?: string;
-}
-
-/** 后端 Question 已有 source_refs；API 类型由题目库模块逐步补齐，这里结构兼容两种命名。 */
-type QuestionWithSourceRefs = Question & {
-  examId?: string | null;
-  sourceRefs?: QuestionSourceRef[] | null;
-  source_refs?: QuestionSourceRef[] | null;
-  answerSourceRefs?: QuestionSourceRef[] | null;
-  answer_source_refs?: QuestionSourceRef[] | null;
-};
-
-function parseSourceRefJson(raw: string | null | undefined): {
-  sourceRefs: QuestionSourceRef[];
-  answerSourceRefs: QuestionSourceRef[];
-} {
-  if (!raw?.trim()) return { sourceRefs: [], answerSourceRefs: [] };
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const sourceRefs = parsed.source_refs ?? parsed.sourceRefs;
-    const answerSourceRefs = parsed.answer_source_refs ?? parsed.answerSourceRefs;
-    return {
-      sourceRefs: Array.isArray(sourceRefs) ? (sourceRefs as QuestionSourceRef[]) : [],
-      answerSourceRefs: Array.isArray(answerSourceRefs)
-        ? (answerSourceRefs as QuestionSourceRef[])
-        : [],
-    };
-  } catch {
-    // `sourceRef` also carries legacy non-provenance JSON; ignore unparseable values.
-    return { sourceRefs: [], answerSourceRefs: [] };
-  }
-}
-
-export function getQuestionSourceRefs(question: Question | null): {
-  sourceRefs: QuestionSourceRef[];
-  answerSourceRefs: QuestionSourceRef[];
-} {
-  const source = question as QuestionWithSourceRefs | null;
-  const serialized = parseSourceRefJson(source?.sourceRef);
-  return {
-    sourceRefs: source?.sourceRefs ?? source?.source_refs ?? serialized.sourceRefs,
-    answerSourceRefs:
-      source?.answerSourceRefs ?? source?.answer_source_refs ?? serialized.answerSourceRefs,
-  };
 }
 
 /** 结构化题型编辑草稿（一并纳入 editData，dirty 判定与重置自然生效） */
@@ -346,7 +306,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       setEditData(initialData);
       setImagePreviewUrls({});
       let cancelled = false;
-      void loadQuestionImageUrls(initialData.images).then(urls => {
+      void loadQuestionImageUrls(initialData.images, undefined, 'version').then(urls => {
         if (!cancelled) setImagePreviewUrls(prev => ({ ...urls, ...prev }));
       });
       setShowDiscardConfirm(false);
@@ -364,7 +324,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
   const questionSource = useMemo(() => getQuestionSourceRefs(question), [question]);
   const sourceRefCount = questionSource.sourceRefs.length + questionSource.answerSourceRefs.length;
   const canShowSource = mode === 'edit' && question != null && sourceRefCount > 0;
-  const sourceExamId = examId ?? (question as QuestionWithSourceRefs | null)?.examId ?? null;
+  const sourceExamId = examId ?? (question as (Question & { examId?: string }) | null)?.examId ?? null;
 
   // 内容改回原状后（不再脏）自动收起放弃确认条
   useEffect(() => {
@@ -437,16 +397,21 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           role: 'question',
         };
 
-        setEditData(prev => ({
-          ...prev,
-          images: prev.images.some(image => image.id === newImage.id)
-            ? prev.images
-            : [...prev.images, newImage],
-        }));
+        setEditData(prev => {
+          const previous = prev.images.find(image => image.id === newImage.id);
+          if (!previous) return { ...prev, images: [...prev.images, newImage] };
+          if (previous.hash || !newImage.hash) return prev;
+          return {
+            ...prev,
+            images: prev.images.map(image => image === previous
+              ? { ...image, hash: newImage.hash, mime: newImage.mime }
+              : image),
+          };
+        });
 
         setImagePreviewUrls(prev => ({
           ...prev,
-          [result.sourceId]: `data:${file.type};base64,${base64}`,
+          [questionImageKey(newImage)]: `data:${file.type};base64,${base64}`,
         }));
       }
     } catch (err: unknown) {
@@ -458,14 +423,14 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
     }
   }, [editData.images.length, isUploadingImage, t]);
 
-  const handleRemoveImage = useCallback((imageId: string) => {
+  const handleRemoveImage = useCallback((image: QuestionImage) => {
     setEditData(prev => ({
       ...prev,
-      images: prev.images.filter(img => img.id !== imageId),
+      images: prev.images.filter(img => img !== image),
     }));
     setImagePreviewUrls(prev => {
       const next = { ...prev };
-      delete next[imageId];
+      delete next[questionImageKey(image)];
       return next;
     });
   }, []);
@@ -1360,47 +1325,51 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
             </DsButton>
           ) : (
             <div className="space-y-1.5">
-              {editData.images.map((img, index) => (
-                <div key={img.id} className="flex min-w-0 items-center gap-2 rounded-md border border-border/40 p-1.5">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded bg-muted/30">
-                    {imagePreviewUrls[img.id] && imagePreviewUrls[img.id] !== 'error' ? (
-                      <img src={imagePreviewUrls[img.id]} alt={img.name} className="h-full w-full object-contain" />
-                    ) : imagePreviewUrls[img.id] === 'error' ? (
-                      <WarningCircle size={16} aria-label={t('exam_sheet:image.load_failed')} />
-                    ) : (
-                      <CircleNotch size={16} className="animate-spin text-muted-foreground" />
-                    )}
+              {editData.images.map((img, index) => {
+                const key = questionImageKey(img);
+                const url = imagePreviewUrls[key];
+                return (
+                  <div key={key} className="flex min-w-0 items-center gap-2 rounded-md border border-border/40 p-1.5">
+                    <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded bg-muted/30">
+                      {url && url !== 'error' ? (
+                        <img src={url} alt={img.name} className="h-full w-full object-contain" />
+                      ) : url === 'error' ? (
+                        <WarningCircle size={16} aria-label={t('exam_sheet:image.load_failed')} />
+                      ) : (
+                        <CircleNotch size={16} className="animate-spin text-muted-foreground" />
+                      )}
+                    </div>
+                    <span className="min-w-0 flex-1 truncate text-xs" title={img.name}>{img.name}</span>
+                    <AppSelect
+                      ariaLabel={t('exam_sheet:image.roleLabel', { name: img.name })}
+                      value={normalizeQuestionImageRole(img.role) ?? 'question'}
+                      onValueChange={value => {
+                        const role = normalizeQuestionImageRole(value);
+                        if (role) setEditData(prev => ({
+                          ...prev,
+                          images: prev.images.map((image, i) => i === index ? { ...image, role } : image),
+                        }));
+                      }}
+                      options={['question', 'source', 'answer', 'material', 'option'].map(role => ({
+                        value: role, label: t(`exam_sheet:image.role.${role}`),
+                      }))}
+                      variant="outline"
+                      size="sm"
+                      rootClassName="shrink-0"
+                    />
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      aria-label={t('exam_sheet:image.removeNamed', { name: img.name })}
+                      onClick={() => handleRemoveImage(img)}
+                      className="shrink-0 text-muted-foreground hover:text-destructive"
+                    >
+                      <Trash size={14} />
+                    </DsButton>
                   </div>
-                  <span className="min-w-0 flex-1 truncate text-xs" title={img.name}>{img.name}</span>
-                  <AppSelect
-                    ariaLabel={t('exam_sheet:image.roleLabel', { name: img.name })}
-                    value={normalizeQuestionImageRole(img.role) ?? 'question'}
-                    onValueChange={value => {
-                      const role = normalizeQuestionImageRole(value);
-                      if (role) setEditData(prev => ({
-                        ...prev,
-                        images: prev.images.map((image, i) => i === index ? { ...image, role } : image),
-                      }));
-                    }}
-                    options={['question', 'source', 'answer', 'material', 'option'].map(role => ({
-                      value: role, label: t(`exam_sheet:image.role.${role}`),
-                    }))}
-                    variant="outline"
-                    size="sm"
-                    rootClassName="shrink-0"
-                  />
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    iconOnly
-                    aria-label={t('exam_sheet:image.removeNamed', { name: img.name })}
-                    onClick={() => handleRemoveImage(img.id)}
-                    className="shrink-0 text-muted-foreground hover:text-destructive"
-                  >
-                    <Trash size={14} />
-                  </DsButton>
-                </div>
-              ))}
+                );
+              })}
               {editData.images.length < MAX_IMAGES && (
                 <DsButton
                   variant="ghost"

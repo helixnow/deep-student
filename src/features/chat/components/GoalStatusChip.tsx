@@ -41,6 +41,7 @@ import {
   DsDialogTitle,
 } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
+import { touchTargetCoarseClassName } from '@/components/ui/TouchTarget';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { Input } from '@/components/ui/shad/Input';
 import { cn } from '@/lib/utils';
@@ -228,6 +229,8 @@ function GoalStatusChipView({
               data-no-drag
               className={cn(
                 'relative flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground',
+                touchTargetCoarseClassName,
+                '[@media(pointer:coarse)]:[&_svg]:pointer-events-none',
                 'transition-colors hover:bg-muted/60 hover:text-foreground',
               )}
               aria-label={triggerLabel}

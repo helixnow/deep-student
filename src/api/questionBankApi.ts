@@ -140,6 +140,11 @@ export interface QuestionImage {
   role?: QuestionImageRole | null;
 }
 
+// 同一局部图片 ID 可以指向不同版本的裁剪图。
+export function questionImageKey(image: { id: string; hash?: string; mime: string }): string {
+  return JSON.stringify([image.id, image.hash, image.mime]);
+}
+
 export type QuestionImageRole = 'question' | 'material' | 'option' | 'source' | 'answer';
 
 /** 大小写不敏感归一化图片语义角色（兼容后端/导入载荷中的 'Answer' / 'Source' 等写法）。 */
@@ -511,6 +516,8 @@ export interface Question {
   structured_data?: QuestionStructuredData | null;
   /** 出处（JSON，如 {"resourceIds":[…]}，AI 出题依据的资料） */
   sourceRef?: string | null;
+  sourceRefs?: QuestionSourceRef[];
+  answerSourceRefs?: QuestionSourceRef[];
   /** 所属题组（issue 491）。普通独立题为 undefined/null。 */
   groupId?: string | null;
   /** 题组内稳定顺序（用于分组连续展示排序） */

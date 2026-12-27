@@ -56,7 +56,8 @@ import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
-import { QuestionImagesSection } from '@/components/question-bank/QuestionImages';
+import { QuestionOriginal } from '@/components/question-bank/QuestionOriginal';
+import { QuestionAnswerImagesBlock, QuestionImagesSection } from '@/components/question-bank/QuestionImages';
 import { loadQuestionImageUrls } from '@/components/questionImageLoader';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -969,7 +970,7 @@ export default function BatchPracticeWorkspace({
       return;
     }
     let cancelled = false;
-    void loadQuestionImageUrls(targetImages).then((urls) => {
+    void loadQuestionImageUrls(targetImages, undefined, 'version').then((urls) => {
       if (!cancelled) setLoadedImages({ scope: imageScope, urls });
     });
     return () => { cancelled = true; };
@@ -1957,6 +1958,16 @@ export default function BatchPracticeWorkspace({
               placeholderClassName="h-24"
               iconSize={18}
             />
+            {(live || liveSource === 'failed') && (
+              <QuestionOriginal
+                key={`source-${imageScope}`}
+                examId={current.exam_id}
+                question={question}
+                liveRefs={live?.source_refs}
+                allowPaper={Boolean(live)}
+                canRevealAnswer={canRevealAnswer}
+              />
+            )}
           {choiceReview && (
             <div className="space-y-2.5">
               {question.options?.map((option) => {
@@ -2174,22 +2185,7 @@ export default function BatchPracticeWorkspace({
                     </div>
                     {(current.images ?? []).some((image) => isAnswerQuestionImage(image)) && (
                       <div className="mt-2.5 space-y-2" data-testid="practice-answer-images">
-                        {(current.images ?? [])
-                          .filter((image) => isAnswerQuestionImage(image))
-                          .map((image) =>
-                            images[image.id] && images[image.id] !== 'error' ? (
-                              <img
-                                key={image.id}
-                                src={images[image.id]}
-                                alt={image.name}
-                                className="max-h-[480px] max-w-full rounded-lg border border-border/40 object-contain"
-                              />
-                            ) : images[image.id] === 'error' ? (
-                              <p key={image.id} className="text-sm text-destructive">
-                                {t('batch.imageMissing')}
-                              </p>
-                            ) : null,
-                          )}
+                        <QuestionAnswerImagesBlock images={current.images ?? []} imageUrls={images} collapsedClassName="max-h-[480px]" />
                       </div>
                     )}
                   </div>

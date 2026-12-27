@@ -1,11 +1,12 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import type { OfficeClient, OfficeFrame, OfficeInfo, OfficeInput, OfficeRect, OfficeState } from '../officeClient';
 import { OfficeViewport } from '../OfficeViewport';
-import { officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea } from '../officeViewportGeometry';
+import { intersects, officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea } from '../officeViewportGeometry';
+import { boundedWindow, reuseWindow, useOfficeWindow } from '../officeViewportWindow';
 import { createOfficePainter } from '../officeViewportPaint';
 import { officeSheetHeight } from '../officeViewportSheet';
 
@@ -221,6 +222,338 @@ describe('Office page geometry and rendering', () => {
     expect(scroller.scrollTop).toBe(900);
     mount.rerender(<OfficeViewport {...props} part={0} jump={{ part: 0 }} />);
     expect(scroller.scrollTop).toBe(0);
+    expect(props.onError).not.toHaveBeenCalled();
+  });
+});
+
+describe('Office reading window', () => {
+  const page = { x: 0, y: 0, width: 12_000, height: 18_000 };
+  const area = { x: 4200, y: 4200, width: 1600, height: 1600, pixelSize: 100, twipSize: 1000 };
+
+  it('keeps full detail at an exact budget, then trims overscan before lowering density', () => {
+    const full = boundedWindow([page], area, 0, 160_000);
+    expect(full.pixels).toBe(160_000);
+    expect(full.overscan).toBe(0.5);
+    expect(reuseWindow(full, { ...area, x: area.x + 399 })).toBe(true);
+    expect(reuseWindow(full, { ...area, x: area.x + 400 })).toBe(false);
+    expect(reuseWindow(full, { ...area, twipSize: 800 })).toBe(false);
+
+    const tight = boundedWindow([page], area, 0, 40_000);
+    expect(tight.twipSize).toBe(area.twipSize);
+    expect(tight.overscan).toBe(0.125);
+    expect(tight.pixels).toBe(40_000);
+    expect(reuseWindow(tight, { ...area, y: area.y + 201 })).toBe(false);
+
+    const limited = boundedWindow([page], area, 0, 39_999);
+    expect(limited.overscan).toBe(0);
+    expect(limited.twipSize).toBeGreaterThan(area.twipSize);
+    expect(limited.pixels).toBeLessThanOrEqual(39_999);
+    const covered = limited.tiles.reduce((sum, { rect }) => sum +
+      Math.max(0, Math.min(rect.x + rect.width, 5800) - Math.max(rect.x, 4200)) *
+      Math.max(0, Math.min(rect.y + rect.height, 5800) - Math.max(rect.y, 4200)), 0);
+    expect(covered).toBe(area.width * area.height);
+  });
+
+  const slidePage = { x: 0, y: 0, width: 19201, height: 10801 };
+  const slideArea = { x: 3276, y: 740, width: 11297, height: 8787, pixelSize: 768, twipSize: 6426 };
+
+  it('shifts a zoomed slide only after settling and retains the alignment while panning', async () => {
+    const pages = [slidePage];
+    const initial = { ...slideArea, x: 0, y: 0, width: 19201, height: 10801, twipSize: 11326 };
+    const { result, rerender } = renderHook(
+      ({ area, zoom, part }) => useOfficeWindow(pages, area, part, zoom, 900, true, true),
+      { initialProps: { area: initial, zoom: 1, part: 0 } },
+    );
+    const detail = () => result.current.tiles.filter(tile => !tile.preview);
+    const initialKeys = detail().map(tile => tile.key);
+    vi.useFakeTimers();
+    try {
+      rerender({ area: slideArea, zoom: 1.76, part: 0 });
+      await act(() => vi.advanceTimersByTimeAsync(119));
+      expect(detail().map(tile => tile.key)).toEqual(initialKeys);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      const shifted = detail();
+      expect(shifted.filter(tile => intersects(tile.rect, slideArea))).toHaveLength(4);
+      expect(shifted[0].rect.x).toBe(3213);
+      expect(shifted.reduce((n, { rect }) => n + rect.width * rect.height, 0)).toBe(slidePage.width * slidePage.height);
+      const left = { ...slideArea, x: 0 };
+      rerender({ area: left, zoom: 1.76, part: 0 });
+      expect(detail().map(tile => tile.key).sort()).toEqual(shifted.map(tile => tile.key).sort());
+      rerender({ area: left, zoom: 1.76, part: 1 });
+      expect(detail()[0].rect).toMatchObject({ x: 0, width: slideArea.twipSize });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('paints the visible slide in one frame before the side columns and crops a short last row', async () => {
+    const grid = boundedWindow([slidePage], slideArea, 0, 5 * 1024 ** 2, true);
+    const preview = { key: 'preview', rect: slidePage, pixelWidth: 220, pixelHeight: 124, preview: true };
+    const tiles = [preview, ...grid.tiles];
+    const canvases = new Map(tiles.map(tile => {
+      const canvas = document.createElement('canvas');
+      canvas.height = tile.pixelHeight;
+      return [tile.key, canvas];
+    }));
+    const render = vi.fn(async (_rect: OfficeRect, width: number, height: number) => ({ width, height, png: 'AA==' }));
+    const client = { viewport: vi.fn(async () => undefined), render } as unknown as OfficeClient;
+    const onError = vi.fn();
+    const painter = createOfficePainter(client, onError, undefined, 0);
+    painter.update(slideArea, tiles, canvases, 0);
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(tiles.length));
+    expect(render.mock.calls[1]).toEqual([{ x: 3213, y: 0, width: 12852, height: 10801, part: 0 }, 1536, 1291]);
+    expect(draw.mock.calls.slice(1, 5).map(call => call.slice(1))).toEqual([
+      [0, 0, 768, 768, 0, 0, 768, 768], [768, 0, 768, 768, 0, 0, 768, 768],
+      [0, 768, 768, 523, 0, 0, 768, 523], [768, 768, 768, 523, 0, 0, 768, 523],
+    ]);
+    expect(render.mock.calls.slice(2).every(([rect]) => !intersects(rect, slideArea))).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  function adjacentTiles() {
+    const preview = { key: 'page', rect: page, pixelWidth: 147, pixelHeight: 220, preview: true };
+    const tiles = [preview, ...[0, 1, 2, 3, 4].map(i => ({
+      key: String(i),
+      rect: { x: 4000 + (i % 2) * 1000, y: 4000 + Math.floor(i / 2) * 1000, width: 1000, height: 1000 },
+      pixelWidth: 100, pixelHeight: 100,
+    }))];
+    const canvases = new Map(tiles.map(tile => {
+      const canvas = document.createElement('canvas');
+      canvas.height = tile.pixelHeight;
+      return [tile.key, canvas];
+    }));
+    const render = vi.fn(async (_rect: OfficeRect, width: number, height: number) => ({ width, height, png: 'AA==' }));
+    const client = { viewport: vi.fn(async () => undefined), render } as unknown as OfficeClient;
+    const onError = vi.fn();
+    const painter = createOfficePainter(client, onError);
+    return { tiles, canvases, render, onError, painter };
+  }
+
+  it('batches only visible equal-size detail behind a painted page and crops each canvas separately', async () => {
+    const { painter, tiles, canvases, render, onError } = adjacentTiles();
+    painter.update(area, tiles, canvases, 0);
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(6));
+    expect(render.mock.calls).toEqual([
+      [page, 147, 220],
+      [{ x: 4000, y: 4000, width: 2000, height: 2000 }, 200, 200],
+      [tiles[5].rect, 100, 100],
+    ]);
+    expect(draw.mock.calls.slice(1, 5).map(call => call.slice(1))).toEqual(
+      [[0, 0], [100, 0], [0, 100], [100, 100]].map(([x, y]) => [x, y, 100, 100, 0, 0, 100, 100]),
+    );
+    expect(canvases.get('page')!.style.clipPath.match(/M /g)).toHaveLength(6);
+    expect(onError).not.toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  it.each(['rejection', 'wrong dimensions'])('retries a failed batch individually after %s', async reason => {
+    const { painter, tiles, canvases, render, onError } = adjacentTiles();
+    render.mockImplementation(async (_rect, width, height) => {
+      if (width === 200) {
+        if (reason === 'rejection') throw new Error('batch unavailable');
+        return { width: 100, height: 100, png: 'AA==' };
+      }
+      return { width, height, png: 'AA==' };
+    });
+    painter.update(area, tiles, canvases, 0);
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(6));
+    expect(render.mock.calls.map(([, width]) => width)).toEqual([147, 200, 100, 100, 100, 100, 100]);
+    expect(onError).not.toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  it('discards retired members of a pending batch without dropping its remaining tiles', async () => {
+    const { painter, tiles, canvases, render, onError } = adjacentTiles();
+    let finish!: (frame: OfficeFrame) => void;
+    render.mockResolvedValueOnce({ width: 147, height: 220, png: 'AA==' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    painter.update(area, tiles, canvases, 0);
+    await waitFor(() => expect(render).toHaveBeenCalledTimes(2));
+    painter.update(area, [tiles[0], tiles[2], tiles[4]], canvases, 0);
+    finish({ width: 200, height: 200, png: 'AA==' });
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(3));
+    expect(render).toHaveBeenCalledTimes(2);
+    expect(canvases.get('0')!.width).toBe(0);
+    expect(canvases.get('1')!.dataset.officePainted).toBe('true');
+    expect(canvases.get('3')!.dataset.officePainted).toBe('true');
+    expect(onError).not.toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  it.each(['render', 'decode'] as const)('defers a failed %s prefetch until its tile is visible', async failure => {
+    const paper = { ...info, width: 12474, height: 1643996, rectangles: '284,284,11906,16838;284,17406,11906,16838' };
+    const viewport = { x: 0, y: 205, width: 900, height: 700, dpr: 1.5 };
+    const layout = officeLayout(paper, 1, viewport);
+    const at = (y: number) => visibleArea(paper, layout, { ...viewport, y });
+    const initial = at(205);
+    expect(initial.y + initial.height).toBe(12776);
+    const { tiles } = boundedWindow(officePages(paper), initial, 0, 32 * 1024 ** 2);
+    const target = tiles.find(tile => tile.rect.y === 17406 && tile.rect.x === 284)!;
+    const canvases = new Map(tiles.map(tile => [tile.key, document.createElement('canvas')]));
+    const onError = vi.fn();
+    const onPainted = vi.fn();
+    vi.stubGlobal('Image', class {
+      onload!: () => void;
+      onerror!: () => void;
+      set src(value: string) { queueMicrotask(() => value.endsWith('bad') ? this.onerror() : this.onload()); }
+    });
+    let attempts = 0;
+    const client = {
+      viewport: vi.fn(async () => undefined),
+      render: vi.fn(async (rect: OfficeRect) => {
+        if (rect === target.rect && ++attempts === 1) {
+          if (failure === 'render') throw new Error('prefetch failed');
+          return { png: 'bad' };
+        }
+        return { png: 'AA==' };
+      }),
+    } as unknown as OfficeClient;
+    const painter = createOfficePainter(client, onError, onPainted);
+    painter.update(initial, tiles, canvases, 0);
+    await waitFor(() => expect(attempts).toBe(1));
+    expect(onPainted).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onError).not.toHaveBeenCalled();
+    expect(draw).toHaveBeenCalledTimes(tiles.length - 1);
+    const canvas = canvases.get(target.key)!;
+    expect(canvas.dataset.officePainted).toBeUndefined();
+    painter.update(at(230), tiles, canvases, 0);
+    await Promise.resolve();
+    expect(attempts).toBe(1);
+    painter.update(at(655), tiles, canvases, 0);
+    await waitFor(() => expect(canvas.dataset.officePainted).toBe('true'));
+    expect(attempts).toBe(2);
+    expect(onError).not.toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  it('retries an in-flight prefetch once after scrolling into view, then reports a visible failure', async () => {
+    let reject!: (error: Error) => void;
+    const failure = new Error('visible tile failed');
+    const render = vi.fn().mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockRejectedValueOnce(failure);
+    const client = { viewport: vi.fn(async () => undefined), render } as unknown as OfficeClient;
+    const onError = vi.fn();
+    const painter = createOfficePainter(client, onError);
+    const tiles = [{ key: 'next', rect: { ...page, y: 9000 }, pixelWidth: 100, pixelHeight: 100 }];
+    const canvases = new Map([['next', document.createElement('canvas')]]);
+    painter.update(area, tiles, canvases, 0);
+    await waitFor(() => expect(render).toHaveBeenCalledOnce());
+    painter.update({ ...area, y: 9000 }, tiles, canvases, 0);
+    reject(new Error('prefetch failed'));
+    await waitFor(() => expect(onError).toHaveBeenCalledExactlyOnceWith(failure));
+    expect(render).toHaveBeenCalledTimes(2);
+    painter.dispose();
+  });
+
+  it('keeps the previous grid through a zoom burst, then reveals only decoded detail over the preview', async () => {
+    const { client, props, mount, stage } = setup(info, false);
+    const detail = () => stage.querySelector<HTMLCanvasElement>('canvas:not([data-office-preview])')!;
+    const preview = stage.querySelector<HTMLCanvasElement>('[data-office-preview]')!;
+    await waitFor(() => expect(detail().dataset.officePainted).toBe('true'));
+    expect(preview.getAttribute('aria-hidden')).toBe('true');
+    expect(preview.style.clipPath.match(/M /g)?.length).toBeGreaterThan(1);
+    const old = detail();
+    const before = old.style.width;
+    let finish!: (frame: OfficeFrame) => void;
+    client.render.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    vi.useFakeTimers();
+    try {
+      mount.rerender(<OfficeViewport {...props} zoom={1.25} />);
+      expect(old.style.width).not.toBe(before);
+      await act(() => vi.advanceTimersByTimeAsync(80));
+      mount.rerender(<OfficeViewport {...props} zoom={1.5} />);
+      await act(() => vi.advanceTimersByTimeAsync(119));
+      expect(detail()).toBe(old);
+      expect(client.viewport.mock.calls.at(-1)?.[0].twipSize).toBe(7680);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(detail()).not.toBe(old);
+      expect(old.width).toBe(0);
+      expect(preview.dataset.officePainted).toBe('true');
+      expect(preview.style.clipPath.match(/M /g)).toHaveLength(1);
+      await act(async () => { finish({ width: 100, height: 100, png: 'AA==' }); });
+      expect(detail().dataset.officePainted).toBe('true');
+      expect(preview.style.clipPath.match(/M /g)?.length).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('discards a delayed slide preview after switching parts and releases every retired canvas', async () => {
+    const slide = { ...info, documentType: 'presentation' as const, rectangles: '',
+      parts: [{ index: 0, name: 'A' }, { index: 1, name: 'B' }] };
+    const { client, props, mount, stage } = setup(slide, false);
+    let finish!: (frame: OfficeFrame) => void;
+    client.render.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await waitFor(() => expect(client.render).toHaveBeenCalledOnce());
+    const retired = Array.from(stage.querySelectorAll('canvas'));
+    const next = { ...slide, part: 1 };
+    client.state.info = next;
+    mount.rerender(<OfficeViewport {...props} info={next} part={1} />);
+    await waitFor(() => expect(stage.querySelectorAll('canvas:not([data-office-painted])')).toHaveLength(0));
+    const current = Array.from(stage.querySelectorAll('canvas'));
+    expect(current.length).toBeGreaterThan(1);
+    expect(client.render.mock.calls[0][0]).toMatchObject({ part: 0 });
+    for (const [rect] of client.render.mock.calls.slice(1)) expect(rect).toMatchObject({ part: 1 });
+    expect(retired.every(canvas => !canvas.isConnected && canvas.width === 0)).toBe(true);
+    draw.mockClear();
+    await act(async () => finish({ width: 220, height: 140, png: 'AA==', part: 0 }));
+    expect(draw).not.toHaveBeenCalled();
+    expect(props.onError).not.toHaveBeenCalled();
+    mount.unmount();
+    expect(current.every(canvas => canvas.width === 0)).toBe(true);
+  });
+
+  it('continues with visible detail after an optional preview fails and drops invalidated previews', async () => {
+    const { client, stage, props, publish } = setup(info, false);
+    client.render.mockRejectedValueOnce(new Error('preview unavailable'));
+    await waitFor(() => expect(stage.querySelector('canvas:not([data-office-preview])[data-office-painted]')).toBeTruthy());
+    const preview = stage.querySelector<HTMLElement>('[data-office-preview]')!;
+    expect(preview.dataset.officePainted).toBeUndefined();
+    expect(props.onError).not.toHaveBeenCalled();
+    publish([{ type: 0, payload: '100,100,100,100' }]);
+    await waitFor(() => expect(preview.dataset.officePainted).toBe('true'));
+    publish([{ type: 0, payload: '100,100,100,100' }]);
+    expect(preview.dataset.officePainted).toBeUndefined();
+  });
+
+  it('clears reused canvases between documents with identical geometry, including a pending decode', async () => {
+    const { client, props, mount, stage, scroller } = setup(info, false);
+    const preview = stage.querySelector<HTMLCanvasElement>('[data-office-preview]')!;
+    await waitFor(() => expect(preview.dataset.officePainted).toBe('true'));
+    const images: Array<{ onload: () => void }> = [];
+    vi.stubGlobal('Image', class {
+      onload!: () => void;
+      set src(_value: string) { images.push(this); }
+    });
+    mount.rerender(<OfficeViewport {...props} refresh={1} />);
+    await waitFor(() => expect(images).toHaveLength(1));
+    const replacement = { ...client, render: vi.fn(client.render.getMockImplementation()!) };
+    mount.rerender(<OfficeViewport {...props} client={replacement as unknown as OfficeClient} />);
+    await waitFor(() => expect(images).toHaveLength(2));
+    expect(stage.querySelector('[data-office-painted]')).toBeNull();
+    expect(scroller.getAttribute('aria-busy')).toBe('true');
+    draw.mockClear();
+    await act(async () => images[0].onload());
+    expect(draw).not.toHaveBeenCalled();
+    await act(async () => images[1].onload());
+    expect(preview.dataset.officePainted).toBe('true');
+    expect(preview.width).toBeGreaterThan(0);
+    expect(scroller.getAttribute('aria-busy')).toBe('false');
+    mount.unmount();
+    await act(async () => images[2].onload());
+    expect(draw).toHaveBeenCalledOnce();
+  });
+
+  it('does not start queued detail or publish a late error after unmount', async () => {
+    const { client, props, mount } = setup(info, false);
+    let reject!: (error: Error) => void;
+    client.render.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    await waitFor(() => expect(client.render).toHaveBeenCalledOnce());
+    mount.unmount();
+    await act(async () => reject(new Error('closed')));
+    expect(client.render).toHaveBeenCalledOnce();
+    expect(draw).not.toHaveBeenCalled();
     expect(props.onError).not.toHaveBeenCalled();
   });
 });

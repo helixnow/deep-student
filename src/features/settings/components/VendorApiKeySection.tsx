@@ -5,13 +5,12 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, FloppyDisk, Spinner, Trash, WarningCircle } from '@phosphor-icons/react';
+import { FloppyDisk, Spinner, Trash } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { cn } from '@/lib/utils';
 import type { VendorConfig } from '@/types';
-import { ApiKeyField } from './ApiKeyField';
-import { normalizePastedApiKey } from '../utils/apiKeyValidation';
+import { type SaveStatus, VendorApiKeyField, VendorApiKeyStatus, useVendorConfigAction } from './VendorApiKeyField';
 
 interface VendorApiKeySectionProps {
   vendor: VendorConfig;
@@ -20,10 +19,13 @@ interface VendorApiKeySectionProps {
   showMessage?: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
 const TEMPORARY_API_KEY_REVEAL_MS = 8000;
 
-export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
+export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = props => (
+  <VendorApiKeyEditor key={props.vendor.id} {...props} />
+);
+
+const VendorApiKeyEditor: React.FC<VendorApiKeySectionProps> = ({
   vendor,
   onSave,
   onClear,
@@ -33,8 +35,7 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
   const { isSmallScreen } = useBreakpoint();
   const [apiKey, setApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [maskedConfigured, setMaskedConfigured] = useState(false);
+  const { activeAction, busy, runConfigAction } = useVendorConfigAction(vendor.id);
   const [hasConfiguredApiKey, setHasConfiguredApiKey] = useState(false);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [pasted, setPasted] = useState(false);
@@ -44,7 +45,6 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
   const lastSavedKeyRef = useRef('');
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastVendorIdRef = useRef(vendor.id);
 
   const clearStatusTimer = () => {
     if (statusTimerRef.current) {
@@ -96,37 +96,15 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
   };
 
   useEffect(() => {
-    const vendorChanged = lastVendorIdRef.current !== vendor.id;
-    lastVendorIdRef.current = vendor.id;
-
     const masked = isMaskedKey(vendor.apiKey);
     const nextApiKey = masked ? '' : vendor.apiKey?.trim() ?? '';
     const nextHasConfiguredApiKey = masked || Boolean(nextApiKey);
-    const currentDraft = apiKey.trim();
-    const shouldPreserveDraft = !vendorChanged && (
-      saveStatus === 'dirty' ||
-      (masked && currentDraft.length > 0 && currentDraft === lastSavedKeyRef.current)
-    );
-
-    setMaskedConfigured(masked);
-    setHasConfiguredApiKey(nextHasConfiguredApiKey || (!vendorChanged && lastSavedKeyRef.current.length > 0));
+    setHasConfiguredApiKey(nextHasConfiguredApiKey);
     setConfirmingClear(false);
+    if (!masked) lastSavedKeyRef.current = nextApiKey;
+    if ((apiKey.trim() && !viewingStoredKey) || (nextHasConfiguredApiKey && saveStatus === 'saved')) return;
 
-    if (shouldPreserveDraft) {
-      return;
-    }
-
-    if (nextApiKey) {
-      lastSavedKeyRef.current = nextApiKey;
-      setApiKey('');
-      setMaskedConfigured(false);
-    } else {
-      setApiKey('');
-      if (vendorChanged || !masked) {
-        lastSavedKeyRef.current = '';
-      }
-    }
-
+    setApiKey('');
     setShowApiKey(false);
     setViewingStoredKey(false);
     setPasted(false);
@@ -142,19 +120,17 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
     };
   }, []);
 
-  const handleSaveApiKey = async () => {
+  const handleSaveApiKey = () => runConfigAction('save', async () => {
     const trimmed = apiKey.trim();
     if (!trimmed || trimmed === lastSavedKeyRef.current) {
       return;
     }
 
     try {
-      setSaving(true);
       clearStatusTimer();
       setSaveStatus('saving');
       await onSave(trimmed);
       lastSavedKeyRef.current = trimmed;
-      setMaskedConfigured(false);
       setHasConfiguredApiKey(true);
       setApiKey('');
       setShowApiKey(false);
@@ -171,10 +147,8 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
       if (showMessage) {
         showMessage('error', t('settings:vendor_panel.api_key_save_failed'));
       }
-    } finally {
-      setSaving(false);
     }
-  };
+  });
 
   const handleApiKeyChange = (value: string) => {
     const trimmed = value.trim();
@@ -193,18 +167,11 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
 
   };
 
-  const handleClearApiKey = async () => {
-    if (!confirmingClear) {
-      setConfirmingClear(true);
-      return;
-    }
-
+  const handleClearApiKey = () => runConfigAction('clear', async () => {
     try {
-      setSaving(true);
       await onClear();
       setApiKey('');
       lastSavedKeyRef.current = '';
-      setMaskedConfigured(false);
       setHasConfiguredApiKey(false);
       setConfirmingClear(false);
       setShowApiKey(false);
@@ -221,10 +188,8 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
       if (showMessage) {
         showMessage('error', t('settings:vendor_panel.api_key_clear_failed'));
       }
-    } finally {
-      setSaving(false);
     }
-  };
+  });
 
   const handleRevealToggle = () => {
     if (showApiKey) {
@@ -244,51 +209,17 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
   };
 
   const canRevealApiKey = apiKey.trim().length > 0 || lastSavedKeyRef.current.length > 0;
-  const canSave = apiKey.trim().length > 0 && apiKey.trim() !== lastSavedKeyRef.current && !saving;
-  const canClearStoredKey = !saving && hasConfiguredApiKey;
-  const statusText =
-    saveStatus === 'saving'
-      ? t('settings:vendor_panel.api_key_saving')
-      : saveStatus === 'saved'
-        ? t('settings:vendor_panel.api_key_saved')
-        : saveStatus === 'error'
-          ? t('settings:vendor_panel.api_key_save_failed')
-          : saveStatus === 'dirty'
-            ? t('settings:vendor_panel.api_key_unsaved')
-            : showApiKey && viewingStoredKey
-              ? t('settings:vendor_panel.hide_api_key')
-              : hasConfiguredApiKey && !apiKey.trim()
-              ? t('settings:vendor_panel.api_key_securely_stored')
-              : t('settings:vendor_panel.api_key_manual_save_hint');
-  const statusToneClassName =
-    saveStatus === 'error'
-      ? 'text-destructive'
-      : saveStatus === 'saved'
-        ? 'text-success'
-        : saveStatus === 'dirty'
-          ? 'text-warning'
-          : 'text-muted-foreground';
+  const canSave = apiKey.trim().length > 0 && apiKey.trim() !== lastSavedKeyRef.current && !busy;
+  const canClearStoredKey = !busy && hasConfiguredApiKey;
 
   return (
     <div className="space-y-3">
-      <ApiKeyField
+      <VendorApiKeyField
         value={apiKey}
-        onChange={e => handleApiKeyChange(e.target.value)}
-        onPaste={e => {
-          const raw = e.clipboardData.getData('text');
-          const pasted = normalizePastedApiKey(raw);
-          setPasted(true);
-          if (pasted !== raw) {
-            e.preventDefault();
-            handleApiKeyChange(pasted);
-          }
-        }}
-        onKeyDown={e => {
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-            e.preventDefault();
-            void handleSaveApiKey();
-          }
-        }}
+        pending={activeAction !== null}
+        onChange={handleApiKeyChange}
+        onPasted={() => setPasted(true)}
+        onSave={handleSaveApiKey}
         placeholder={
           hasConfiguredApiKey && !apiKey.trim()
             ? t('settings:vendor_panel.api_key_configured')
@@ -301,15 +232,12 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
         showLabel={t('settings:vendor_panel.show_api_key')}
         hideLabel={t('settings:vendor_panel.hide_api_key')}
       />
-      <div
-        className={['flex items-center gap-2 text-xs transition-colors', statusToneClassName].join(' ')}
-        aria-live="polite"
-      >
-        {saveStatus === 'saving' && <Spinner className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />}
-        {saveStatus === 'saved' && <Check className="h-3.5 w-3.5" />}
-        {saveStatus === 'error' && <WarningCircle className="h-3.5 w-3.5" />}
-        <span>{saveStatus === 'dirty' && pasted ? t('settings:vendor_panel.api_key_pasted_ready') : statusText}</span>
-      </div>
+      <VendorApiKeyStatus
+        status={saveStatus}
+        pasted={pasted}
+        stored={hasConfiguredApiKey && !apiKey.trim()}
+        revealed={showApiKey && viewingStoredKey}
+      />
       <div className="flex flex-wrap gap-2 pt-1">
         {/* 移动端去纯色大按钮：描边+彩色文字，桌面保持实心；清除的 armed 确认态保持实心红。
             移动端两按钮 flex-1 等宽对称（armed 态文本变长会打破对称，属可接受的强调信号） */}
@@ -329,8 +257,13 @@ export const VendorApiKeySection: React.FC<VendorApiKeySectionProps> = ({
         <DsButton
           variant={isSmallScreen && !confirmingClear ? 'outline' : 'danger'}
           size="sm"
-          className={cn(isSmallScreen && !confirmingClear && 'flex-1 !text-destructive', '[@media(pointer:coarse)]:!min-h-11')}
-          onClick={handleClearApiKey}
+          className={isSmallScreen && !confirmingClear
+            ? 'flex-1 !text-[color:color-mix(in_srgb,hsl(var(--destructive))_50%,hsl(var(--foreground)))]'
+            : 'bg-destructive'}
+          onClick={() => {
+            if (confirmingClear) void handleClearApiKey();
+            else setConfirmingClear(true);
+          }}
           disabled={!canClearStoredKey}
           title={t('settings:vendor_panel.clear_api_key_title')}
         >

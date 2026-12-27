@@ -377,8 +377,12 @@ it('RF-P5-workshop-assembly: proposal card → 开始做 → 安装 → opens on
     expect(loader.loadErrors()).toEqual([]);
     expect(appRegistry.get(typeId)).toBeDefined();
     // And the same from the manager's ⋯ 停用 → the chat card's 启用.
-    // The card settles (switch on and no longer busy) before its menu is used.
-    await waitFor(() => { expect(enableSwitch).toBeChecked(); expect(enableSwitch).toBeEnabled(); }, { timeout: 5000 });
+    // The chat card polls separately. Observe re-enabling there so the next check cannot match the first disable.
+    await waitFor(() => {
+      expect(enableSwitch).toBeChecked();
+      expect(enableSwitch).toBeEnabled();
+      expect(card).toHaveAttribute('data-phase', 'installed');
+    }, { timeout: 5000 });
     fireEvent.click(mine().getByTestId('plugin-card-more'));
     const disableItem = (await screen.findAllByRole('menuitem', { name: '停用' })).at(-1)!;
     await waitFor(() => expect(disableItem).not.toHaveAttribute('aria-disabled', 'true'));

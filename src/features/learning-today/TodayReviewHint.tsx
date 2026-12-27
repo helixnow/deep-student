@@ -277,7 +277,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
           <WeakConceptsStrip
             concepts={weak}
             limit={WEAK_CONCEPTS_ON_HOME}
-            className="mt-0 justify-start [&_button]:min-h-9 [&_button>span:first-child]:max-w-[min(16em,calc(100vw-8.5rem))] sm:[&_button>span:first-child]:max-w-[14em]"
+            className="mt-0 justify-start [@media_not_(pointer:coarse)]:[&_button]:min-h-9 [&_button>span:first-child]:max-w-[min(16em,calc(100vw-8.5rem))] sm:[&_button>span:first-child]:max-w-[14em]"
           />
         </div>
       )}

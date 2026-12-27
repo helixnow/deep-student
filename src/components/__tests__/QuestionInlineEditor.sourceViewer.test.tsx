@@ -419,3 +419,36 @@ describe('QuestionInlineEditor source trigger', () => {
     expect(textarea).toHaveAttribute('aria-invalid', 'true');
   });
 });
+
+it('removes only the selected crop when two versions have a shared local id', async () => {
+  const first = { id: 'img_crop', name: 'a.png', hash: 'a'.repeat(64), mime: 'image/png' };
+  const second = { ...first, name: 'b.png', hash: 'b'.repeat(64) };
+  const onSave = vi.fn();
+  state.invokeMock.mockImplementation(async (command, args) => command === 'vfs_get_attachment_content'
+    ? { found: true, content: args.expectedImageHash === first.hash ? 'YQ==' : 'Yg==' }
+    : undefined);
+  render(<QuestionInlineEditor question={{ ...question, images: [first, second] }} mode="edit"
+    examId="exam_1" onSave={onSave} onCancel={vi.fn()} />);
+  expect(await screen.findByAltText(first.name)).toHaveAttribute('src', 'data:image/png;base64,YQ==');
+  fireEvent.click(screen.getByRole('button', { name: '移除 a.png' }));
+  expect(screen.getByAltText(second.name)).toHaveAttribute('src', 'data:image/png;base64,Yg==');
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ images: [second] })));
+});
+
+it('restores a missing fingerprint on re-upload without duplicating the image or changing its role', async () => {
+  const source = { id: 'att_photo', name: 'scan.png', mime: 'image/png', hash: '', role: 'source' as const };
+  const hash = 'c'.repeat(64);
+  const onSave = vi.fn();
+  state.invokeMock.mockImplementation(async command => {
+    if (command === 'vfs_upload_attachment') return { sourceId: source.id, resourceHash: hash };
+    if (command === 'vfs_get_attachment_content') return { found: false };
+  });
+  const { container } = render(<QuestionInlineEditor question={{ ...question, images: [source] }}
+    mode="edit" examId="exam_1" onSave={onSave} onCancel={vi.fn()} />);
+  const photo = new File(['scan'], source.name, { type: 'image/png' });
+  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [photo] } });
+  await screen.findByAltText(source.name);
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ images: [{ ...source, hash }] })));
+});

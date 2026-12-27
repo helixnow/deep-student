@@ -28,7 +28,8 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { DsButton } from '@/components/ui/DsButton';
 import { Slider } from '@/components/ui/shad/Slider';
 import { formatMediaTime } from '../previewUtils';
-import { useMediaPlayback } from './useMediaPlayback';
+import { LARGE_FILE_THRESHOLD } from '@/utils/base64FileUtils';
+import { useMediaPlayback, type MediaPlaybackError } from './useMediaPlayback';
 import { MediaScrubber, type MediaScrubberMarker, type MediaScrubberRange } from './MediaScrubber';
 import { PlaybackRateMenu } from './PlaybackRateMenu';
 import { QualityMenu, type QualityMenuOption } from './QualityMenu';
@@ -58,6 +59,7 @@ const ULTRA_NARROW_PLAYER_WIDTH = 420;
 
 export interface VideoPlayerProps {
   src: string;
+  sourceSizeBytes?: number;
   fileName: string;
   /** 格式兼容性提示（可能无法播放的容器/编码） */
   compatibilityHint?: string;
@@ -65,7 +67,7 @@ export interface VideoPlayerProps {
   isActive?: boolean;
   /** 是否允许切视图后继续后台播放（后台听课模式） */
   allowBackgroundPlayback?: boolean;
-  onError: (reason?: 'timeout' | 'media') => void;
+  onError: (reason?: MediaPlaybackError) => void;
   /** 外部驱动句柄（转写面板点击跳转、引用跳转、帧截取） */
   handleRef?: React.Ref<MediaPlayerHandle>;
   /** 播放状态变化（~10Hz，用于字幕跟随高亮与断点续播） */
@@ -95,6 +97,7 @@ const overlayButtonClass =
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   src,
+  sourceSizeBytes,
   fileName,
   compatibilityHint,
   isActive = true,
@@ -849,7 +852,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onSeek={seekManually}
           markers={scrubberMarkers}
           highlightRanges={scrubberHighlights}
-          previewSrc={src}
+          // A second decoder can compete for range requests on large or unmeasured sources.
+          previewSrc={sourceSizeBytes && sourceSizeBytes > 0 && sourceSizeBytes <= LARGE_FILE_THRESHOLD ? src : undefined}
           previewCrossOrigin={crossOrigin}
         />
 
