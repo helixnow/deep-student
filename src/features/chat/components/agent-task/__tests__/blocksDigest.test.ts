@@ -8,7 +8,7 @@
  *   extractSteps 等下游 memo 不会因纯正文流式而重跑
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { getBlocksDigest } from '../blocksDigest';
 import type { Block } from '../../../core/types';
@@ -136,6 +136,85 @@ describe('getBlocksDigest', () => {
       contentBlock('b2', 'b'),
     ]));
     expect(digest.size).toBe(2);
+  });
+
+  it('reads each browser output once across appends and text updates, then reads a replacement once', () => {
+    let reads = 0;
+    const observe = (id: string, count: number): Block => ({
+      ...toolBlock({ id, toolName: 'builtin-browser_observe', status: 'success' }),
+      get toolOutput() {
+        reads++;
+        return { observations: JSON.stringify({ network: Array(count).fill({}) }) };
+      },
+    });
+    const history: Block[] = [];
+    for (let i = 0; i < 32; i++) {
+      history.push(observe(String(i), i));
+      getBlocksDigest(toMap(history));
+    }
+    expect(reads).toBe(history.length);
+    const current = getBlocksDigest(toMap(history));
+    for (let frame = 0; frame < 10; frame++) {
+      const next = getBlocksDigest(toMap([...history, contentBlock('body', String(frame))]));
+      expect(next.browserActivity).toBe(current.browserActivity);
+    }
+    expect(reads).toBe(history.length);
+
+    history[12] = observe('12', 42);
+    const changed = getBlocksDigest(toMap(history));
+    expect(changed.browserActivity[12]).toMatchObject({ networkCount: 42 });
+    expect(current.browserActivity[12]).toMatchObject({ networkCount: 12 });
+    expect(changed.browserActivity[11]).toBe(current.browserActivity[11]);
+    expect(reads).toBe(history.length + 1);
+  });
+
+  it('looks up a fixed-tail edit without scanning earlier versions', () => {
+    const blocks = Array.from({ length: 12 }, (_, i) => toolBlock({ id: String(i), toolName: 'todo_update' }));
+    const versions = 64;
+    const lookups = vi.spyOn(WeakRef.prototype, 'deref');
+    try {
+      for (let i = 0; i < versions; i++) {
+        blocks[10] = { ...blocks[10], toolOutput: { version: i } };
+        const digest = getBlocksDigest(toMap(blocks));
+        expect(digest.todoBlocks[10]).toBe(blocks[10]);
+      }
+      // One lookup per block and one for the result, independent of edit history.
+      expect(lookups.mock.calls.length).toBeLessThanOrEqual(versions * (blocks.length + 1));
+    } finally {
+      lookups.mockRestore();
+    }
+  });
+
+  it('keeps live branch references across interleaved snapshots, undo, reorder and removal', () => {
+    const pair = (id: string, status: Block['status'] = 'success') => [
+      toolBlock({ id: 'b' + id, toolName: 'browser_tabs', status }),
+      toolBlock({ id: 't' + id, toolName: 'todo_update', status }),
+    ];
+    const start = pair('1');
+    const end = pair('3');
+    const running = pair('2', 'running');
+    const failed = pair('2', 'error');
+    const read = (...parts: Block[][]) => getBlocksDigest(toMap(parts.flat()));
+    const a = read(start, running, end);
+    const b = read(start, failed, end);
+    expect(a.terminalToolCount).toBe(4);
+    expect(b.terminalToolCount).toBe(6);
+    expect(b.browserActivity[1].status).toBe('error');
+    expect(b.todoBlocks[1]).toBe(failed[1]);
+    expect(a.browserActivity[1].status).toBe('running');
+    expect(a.todoBlocks[1]).toBe(running[1]);
+
+    const reordered = read(end, start, running);
+    expect(reordered.browserActivity.map(item => item.blockId)).toEqual(['b3', 'b1', 'b2']);
+    expect(reordered.todoBlocks.map(item => item.id)).toEqual(['t3', 't1', 't2']);
+    const removed = read(start, end);
+    expect(removed.browserActivity.map(item => item.blockId)).toEqual(['b1', 'b3']);
+    expect(removed.todoBlocks).toEqual([start[1], end[1]]);
+    for (const [middle, previous] of [[running, a], [failed, b]] as const) {
+      const restored = read(start, middle, end);
+      expect(restored.browserActivity).toBe(previous.browserActivity);
+      expect(restored.todoBlocks).toBe(previous.todoBlocks);
+    }
   });
 
   it('browserActivity：识别 screenshot / extract_content / tabs / observe 并保持跨 flush 引用稳定', () => {

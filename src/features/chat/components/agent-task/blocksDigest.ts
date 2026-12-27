@@ -1,21 +1,6 @@
 /**
- * blocksDigest — blocks Map 的工具面摘要（流式长会话性能）
- *
- * 背景：AgentTaskPanel / 产物 registry 同步都只关心「工具块构成」，
- * 但此前各自订阅整个 blocks Map 或在 subscribe 回调里全量扫描。
- * 流式期间每次 flush immer 都产出新 Map（身份变化），这些订阅者
- * 每 120ms 重渲染 / 全量 forEach 一轮，成本随会话总块数线性增长。
- *
- * 方案：把一次 flush 内需要的派生量收敛为单一 digest，按 Map 身份
- * 用 WeakMap 缓存——同一 flush 内所有消费者共享一次扫描：
- * - runtimeActivity / terminalToolCount：O(1) 标量，订阅方按标量比较，
- *   纯正文流式（无新工具块、状态不翻转）时不再触发重渲染。
- * - todoBlocks：todo 工具块数组，按块对象身份序列复用引用（immer 结构
- *   共享保证未变块身份不变），extractSteps 只在 todo 块真正变化时重跑。
- *
- * WeakMap 以 Map / Block 实例为键：旧对象被淘汰后缓存条目随之回收，
- * 无需手动清理。todo 序列缓存不依赖“上一次调用”，因此不同 store
- * 交错计算不会破坏各自引用稳定性。
+ * 面板与产物订阅按 Map 身份共享一次扫描。流式正文更新会生成新 Map，
+ * 未变的工具块仍是原对象，可复用浏览器摘要和仍在展示的工具序列。
  */
 
 import type { Block } from '../../core/types/block';
@@ -113,25 +98,7 @@ const EMPTY_DIGEST: BlocksDigest = {
   browserActivity: EMPTY_BROWSER_ACTIVITY,
 };
 
-interface TodoSequenceNode {
-  children: WeakMap<Block, TodoSequenceNode>;
-  todoBlocks?: Block[];
-}
-
-interface BrowserSequenceNode {
-  children: WeakMap<Block, BrowserSequenceNode>;
-  entries?: BrowserToolDigestEntry[];
-}
-
-/**
- * 按 todo 块对象序列驻留数组引用。
- *
- * 每一级都以 Block 为 WeakMap key；缓存不会像模块级 lastTodoBlocks 那样
- * 强引用某个会话最后一批 todo 块，也不会因 A → B → A 调用顺序而抖动。
- */
-const todoSequenceRoot: TodoSequenceNode = { children: new WeakMap() };
-const browserSequenceRoot: BrowserSequenceNode = { children: new WeakMap() };
-
+const browserSummaries = new WeakMap<Block, BrowserToolDigestEntry>();
 const digestCache = new WeakMap<Map<string, Block>, BlocksDigest>();
 
 function finiteNumber(value: unknown): number | undefined {
@@ -298,48 +265,46 @@ export function summarizeBrowserToolBlock(block: Block): BrowserToolDigestEntry 
   };
 }
 
-function internTodoBlocks(todoBlocks: Block[]): Block[] {
-  if (todoBlocks.length === 0) return EMPTY_TODO_BLOCKS;
-
-  let node = todoSequenceRoot;
-  for (const block of todoBlocks) {
-    let child = node.children.get(block);
-    if (!child) {
-      child = { children: new WeakMap() };
-      node.children.set(block, child);
-    }
-    node = child;
-  }
-
-  if (!node.todoBlocks) node.todoBlocks = todoBlocks;
-  return node.todoBlocks;
+interface SequenceNode<T extends object> {
+  prefix?: SequenceNode<T>;
+  children: WeakMap<T, WeakRef<SequenceNode<T>>>;
+  result?: WeakRef<T[]>;
 }
 
-function internBrowserActivity(
-  browserBlocks: Block[],
-  entries: BrowserToolDigestEntry[],
-): BrowserToolDigestEntry[] {
-  if (browserBlocks.length === 0) return EMPTY_BROWSER_ACTIVITY;
-
-  let node = browserSequenceRoot;
-  for (const block of browserBlocks) {
-    let child = node.children.get(block);
-    if (!child) {
-      child = { children: new WeakMap() };
-      node.children.set(block, child);
+/**
+ * 按对象身份逐项查找，查询成本只取决于本次序列长度。
+ * 展示中的数组通过 paths 保留从末项到根的路径。反向链接均为弱引用，
+ * 以便回收旧前缀数组，以及重排后所有块仍存在的旧路径。
+ */
+function createSequenceCache<T extends object>(empty: T[]) {
+  const root: SequenceNode<T> = { children: new WeakMap() };
+  const paths = new WeakMap<T[], SequenceNode<T>>();
+  return (items: T[]): T[] => {
+    if (items.length === 0) return empty;
+    let node = root;
+    for (const item of items) {
+      let child = node.children.get(item)?.deref();
+      if (!child) {
+        child = { prefix: node, children: new WeakMap() };
+        node.children.set(item, new WeakRef(child));
+      }
+      node = child;
     }
-    node = child;
-  }
-
-  if (!node.entries) node.entries = entries;
-  return node.entries;
+    const previous = node.result?.deref();
+    if (previous) return previous;
+    paths.set(items, node);
+    node.result = new WeakRef(items);
+    return items;
+  };
 }
+
+const internTodoBlocks = createSequenceCache(EMPTY_TODO_BLOCKS);
+const internBrowserActivity = createSequenceCache(EMPTY_BROWSER_ACTIVITY);
 
 function computeDigest(blocks: Map<string, Block>): BlocksDigest {
   let runtimeActivity = false;
   let terminalToolCount = 0;
   const todo: Block[] = [];
-  const browserBlocks: Block[] = [];
   const browserEntries: BrowserToolDigestEntry[] = [];
 
   for (const block of blocks.values()) {
@@ -358,15 +323,19 @@ function computeDigest(blocks: Map<string, Block>): BlocksDigest {
     }
     if (block.status === 'success' || block.status === 'error') terminalToolCount += 1;
     if (isTodoTool(block)) todo.push(block);
-    const browserEntry = summarizeBrowserToolBlock(block);
-    if (browserEntry) {
-      browserBlocks.push(block);
-      browserEntries.push(browserEntry);
+    if (!short.startsWith('browser_')) continue;
+    let entry = browserSummaries.get(block);
+    if (!entry) {
+      const summary = summarizeBrowserToolBlock(block);
+      if (!summary) continue;
+      browserSummaries.set(block, summary);
+      entry = summary;
     }
+    browserEntries.push(entry);
   }
 
   const todoBlocks = internTodoBlocks(todo);
-  const browserActivity = internBrowserActivity(browserBlocks, browserEntries);
+  const browserActivity = internBrowserActivity(browserEntries);
 
   return { size: blocks.size, runtimeActivity, terminalToolCount, todoBlocks, browserActivity };
 }
