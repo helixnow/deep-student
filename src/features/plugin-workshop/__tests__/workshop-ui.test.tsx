@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { fillSettings } from '../../../../host/plugins/plugin-workshop/src/settings';
 import { WorkshopConfirmationCard } from '../WorkshopConfirmationCard';
 import { WorkshopCreations } from '../WorkshopCreations';
 import { useWorkshop } from '../useWorkshop';
@@ -68,6 +69,37 @@ describe('plugin workshop UI (adapter component tests, not Host E2E)', () => {
     fireEvent.change(input, { target: { value: ' https://jw.school.edu.cn/a.ics ' } });
     fireEvent.click(start);
     expect(onAction).toHaveBeenCalledWith('confirm', { calendarUrl: 'https://jw.school.edu.cn/a.ics' });
+  });
+
+  it.each(['ics-url', 'https-url'] as const)('checks %s against the Host address rules before requesting a build', kind => {
+    const onAction = vi.fn();
+    const settings = [{ key: 'address', title: '订阅地址', kind }];
+    render(<WorkshopConfirmationCard item={{ ...fresh, settings }} onAction={onAction} />);
+    const input = screen.getByLabelText('订阅地址');
+    const start = screen.getByTestId('workshop-action-start');
+    const prefix = 'https://calendar.example.org/';
+    const longest = prefix.padEnd(2048, 'a');
+    for (const address of [
+      'https://student@calendar.example.org/feed', 'https://:pass@calendar.example.org/feed',
+      'https://calendar.example.org:8443/feed', 'https://calendar.example.org:bad/feed', longest + 'a',
+    ]) {
+      expect(() => fillSettings(settings, { address })).toThrow(/WORKSHOP_SETTING_INVALID/);
+      fireEvent.change(input, { target: { value: address } });
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(input).toHaveAccessibleDescription(address.length > 2048 ? /2048/ : /https:/);
+      expect(start).toBeDisabled();
+      fireEvent.click(start);
+    }
+    expect(onAction).not.toHaveBeenCalled();
+    for (const address of [longest, ' HTTPS://calendar.example.org:443/feed ']) {
+      const [accepted] = fillSettings(settings, { address });
+      fireEvent.change(input, { target: { value: address } });
+      expect(input).toHaveAttribute('aria-invalid', 'false');
+      expect(input).not.toHaveAttribute('aria-describedby');
+      expect(start).toBeEnabled();
+      fireEvent.click(start);
+      expect(onAction).toHaveBeenLastCalledWith('confirm', { address: accepted.value });
+    }
   });
 
   it('retains drafts on a poll but never carries a secret into a later proposal of the same work', () => {

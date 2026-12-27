@@ -73,9 +73,20 @@ export function workshopRetryable(item: Pick<WorkshopItem, 'phase' | 'error' | '
   return workshopValidationBlocked(item) || item.phase === 'failed' && Boolean(item.settings?.length) && /WORKSHOP_(?:LINK|SETTING_(?:MISSING|INVALID))\b/.test(item.error ?? '');
 }
 
-const settingReady = (setting: Pick<WorkshopSetting, 'kind' | 'saved'>, value: string) =>
-  setting.kind === 'secret' ? value.trim().length > 0 || setting.saved === true
-    : setting.kind === 'text' ? value.trim().length > 0 : /^https:\/\/[^\s/]+\.[^\s]+$/i.test(value.trim());
+const MAX_ADDRESS_LENGTH = 2048;
+
+function settingReady(setting: WorkshopSetting, value: string): boolean {
+  const text = value.trim();
+  if (!text) return setting.kind === 'secret' && setting.saved === true;
+  if (setting.kind === 'text' || setting.kind === 'secret') return true;
+  if (text.length > MAX_ADDRESS_LENGTH) return false;
+  try {
+    const url = new URL(text);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port;
+  } catch {
+    return false;
+  }
+}
 
 /** The values the work needs from the user, asked for inside the card before it is made. */
 function WorkshopSettingsForm({ settings, values, busy, onChange }: {
@@ -90,6 +101,7 @@ function WorkshopSettingsForm({ settings, values, busy, onChange }: {
         const testId = `workshop-setting-${setting.key}`;
         const id = `${formId}-${testId}`;
         const value = values[setting.key] ?? '';
+        const invalid = value.trim() !== '' && !settingReady(setting, value);
         return (
           <div key={setting.key} className="space-y-1">
             <label htmlFor={id} className="text-sm">{setting.title}</label>
@@ -97,9 +109,17 @@ function WorkshopSettingsForm({ settings, values, busy, onChange }: {
               inputMode={setting.kind === 'text' || setting.kind === 'secret' ? undefined : 'url'}
               value={value} disabled={busy} spellCheck={false} autoComplete={setting.kind === 'secret' ? 'new-password' : 'off'}
               placeholder={setting.kind === 'secret' ? (setting.saved ? t('workshop.settings.secretSaved') : '') : setting.kind === 'text' ? '' : 'https://…'}
-              aria-invalid={value.trim() !== '' && !settingReady(setting, value)}
+              aria-invalid={invalid}
+              aria-describedby={invalid ? `${id}-error` : undefined}
               className="h-8 text-sm aria-[invalid=true]:border-destructive"
               onChange={event => onChange(setting.key, event.target.value)} />
+            {invalid && (
+              <p id={`${id}-error`} className="text-xs text-destructive dark:text-foreground" aria-live="polite">
+                {value.trim().length > MAX_ADDRESS_LENGTH
+                  ? t('workshop.settings.addressTooLong', { max: MAX_ADDRESS_LENGTH })
+                  : t('workshop.errors.settingInvalid')}
+              </p>
+            )}
             {setting.kind === 'ics-url' && (
               <details className="text-xs text-muted-foreground" data-testid="workshop-setting-hint">
                 <summary className="cursor-pointer rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">{t('workshop.settings.icsHintTitle')}</summary>
