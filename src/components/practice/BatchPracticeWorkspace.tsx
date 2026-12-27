@@ -296,7 +296,7 @@ export default function BatchPracticeWorkspace({
     questionId: string;
     value: PracticeDraft['questions'][number] | null | 'failed';
   }>();
-  const [overrideOpen, setOverrideOpen] = useState(false);
+  const [overrideTarget, setOverrideTarget] = useState<{ attempt: string; question: string } | null>(null);
   const [overrideScoreInput, setOverrideScoreInput] = useState('100');
   const overrideScore = Number(overrideScoreInput);
   const validScore = overrideScoreInput.trim() !== '' && Number.isInteger(overrideScore)
@@ -939,9 +939,16 @@ export default function BatchPracticeWorkspace({
     if (mounted.current) callbackRef.current?.();
   }, [loadSource]);
   useEffect(() => {
-    setOverrideOpen(false);
-    setRevealed(null);
+    setOverrideTarget((prev) =>
+      prev && (prev.attempt !== attempt?.id || prev.question !== current?.id) ? null : prev,
+    );
+    setRevealed((prev) =>
+      prev && (prev.attempt !== attempt?.id || prev.question !== current?.id) ? null : prev,
+    );
   }, [current?.id, attempt?.id]);
+  const overrideOpen = Boolean(
+    overrideTarget && overrideTarget.attempt === attempt?.id && overrideTarget.question === current?.id,
+  );
   const hideSolution = result?.status === 'unanswered'
     && !(revealed && revealed.attempt === attempt?.id && revealed.question === current?.id);
   const canRevealAnswer = Boolean(attempt && !hideSolution);
@@ -1462,7 +1469,7 @@ export default function BatchPracticeWorkspace({
         },
       }));
       if (action.score !== undefined) {
-        setOverrideOpen(false);
+        setOverrideTarget(null);
         showGlobalNotification('success', t('batch.manualScoreSaved'));
       }
       callbackRef.current?.();
@@ -2351,7 +2358,7 @@ export default function BatchPracticeWorkspace({
                           setOverrideScoreInput(
                             String(result.score ?? (result.is_correct === true ? 100 : 0)),
                           );
-                          setOverrideOpen(true);
+                          setOverrideTarget({ attempt: attempt.id, question: question.id });
                         }}
                       >
                         <PencilSimple size={15} />
@@ -2432,7 +2439,7 @@ export default function BatchPracticeWorkspace({
                           variant="ghost"
                           size="sm"
                           disabled={busy}
-                          onClick={() => setOverrideOpen(false)}
+                          onClick={() => setOverrideTarget(null)}
                         >
                           {t('common:cancel')}
                         </DsButton>
