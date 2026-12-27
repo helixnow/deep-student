@@ -1,6 +1,6 @@
 /**
- * `src/cmd/textbooks.rs:786-818` `vfs_get_file_blob_path`: resolve a `files`
- * row to its on-disk VFS blob path for `pdfstream://` previews.
+ * Resolve a live file, upload resource or synchronized alias to the same
+ * confined blob path for media playback and PDF previews.
  *
  * The Rust command returns `AppError::configuration` when no VFS database is
  * configured and `AppError::database` for every query failure; missing rows,
