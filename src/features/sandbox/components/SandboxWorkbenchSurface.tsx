@@ -102,7 +102,7 @@ export function SandboxWorkbenchSurface({
   hideTitle = false,
   hideInspectorToggle = false,
 }: SandboxWorkbenchSurfaceProps) {
-  const { t, i18n } = useTranslation('workbench');
+  const { t, i18n } = useTranslation(['workbench', 'common']);
   const { isSmallScreen } = useBreakpoint();
   const inChat = embedded && !hideToolbar;
   const activeSession = useSandboxWorkbenchStore((state) =>
@@ -465,7 +465,7 @@ export function SandboxWorkbenchSurface({
           setRuntimeError({
             message: typeof payload.message === 'string' && payload.message.trim()
               ? payload.message
-              : (isEnglish ? 'Unknown script runtime error' : '未知脚本运行错误'),
+              : '',
             lineno: adjustedLineno,
             colno: typeof payload.colno === 'number' && Number.isFinite(payload.colno)
               ? payload.colno
@@ -474,7 +474,7 @@ export function SandboxWorkbenchSurface({
         },
       },
     ],
-    [isEnglish],
+    [],
   );
 
   useEffect(() => {
@@ -590,11 +590,7 @@ export function SandboxWorkbenchSurface({
                   )
                 }
               >
-                {t('sandbox.createStarterCanvas', {
-                  defaultValue: isEnglish
-                    ? 'New HTML Canvas'
-                    : '新建 HTML 画布',
-                })}
+                {t('sandbox.createStarterCanvas')}
               </DsButton>
               {restorableDraft && (
                 <DsButton
@@ -606,9 +602,7 @@ export function SandboxWorkbenchSurface({
                     restorePersistedDraft(ownerKey);
                   }}
                 >
-                  {t('sandbox.restoreLastDraft', {
-                    defaultValue: isEnglish ? 'Restore last draft' : '恢复上次草稿',
-                  })}
+                  {t('sandbox.restoreLastDraft')}
                 </DsButton>
               )}
             </div>
@@ -755,9 +749,7 @@ export function SandboxWorkbenchSurface({
             className="border-t border-border/50 pt-3 text-xs leading-5 text-muted-foreground"
           >
             {useInteractiveHtmlCanvas
-              ? isEnglish
-                ? 'Script execution enabled (allow-scripts · no same-origin permission).'
-                : '脚本执行已启用（allow-scripts · 无同源权限）。'
+              ? t('sandbox.scriptsEnabledNotice')
               : t('sandbox.iframeNotice')}
           </div>
         </div>
@@ -817,14 +809,10 @@ export function SandboxWorkbenchSurface({
             )}
           >
             {runtimeError
-              ? isEnglish
-                ? 'Script error'
-                : '脚本错误'
-              : !runtimeReady
-                ? `${isEnglish ? 'Loading' : '加载中'} · v${activeVersion}`
-                : isEnglish
-                  ? `Running · v${activeVersion}`
-                  : `已运行 · v${activeVersion}`}
+              ? t('sandbox.scriptError')
+              : runtimeReady
+                ? t('sandbox.runningVersion', { version: activeVersion })
+                : t('sandbox.loadingVersion', { version: activeVersion })}
           </span>
         )}
         {hasSyncedWidgetState && (
@@ -887,7 +875,7 @@ export function SandboxWorkbenchSurface({
             data-testid="sandbox-reset-button"
             className="!h-auto gap-1 rounded-full border border-border/35 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-45 [@media(pointer:coarse)]:px-3.5"
           >
-            <span>{isEnglish ? 'Reset' : '重置'}</span>
+            <span>{t('common:actions.reset')}</span>
           </DsButton>
         )}
         {useInteractiveHtmlCanvas && !pinnedRecord && preResetSnapshot && !resetConfirmOpen && (
@@ -903,7 +891,7 @@ export function SandboxWorkbenchSurface({
             data-testid="sandbox-undo-reset-button"
             className="!h-auto gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/20 [@media(pointer:coarse)]:px-3.5"
           >
-            <span>{isEnglish ? 'Reset to v1 · Undo' : '已重置为 v1 · 撤销重置'}</span>
+            <span>{t('sandbox.undoReset')}</span>
           </DsButton>
         )}
         <DsButton
@@ -1024,26 +1012,10 @@ export function SandboxWorkbenchSurface({
                     ? 'border-primary/40 bg-primary/10 text-foreground'
                     : 'border-border/35 bg-transparent text-muted-foreground hover:text-foreground',
                 )}
-                aria-label={
-                  preset === 'desktop'
-                    ? t('sandbox.desktop')
-                    : preset === 'tablet'
-                      ? t('sandbox.tablet')
-                      : t('sandbox.mobile')
-                }
-                title={
-                  preset === 'desktop'
-                    ? t('sandbox.desktop')
-                    : preset === 'tablet'
-                      ? t('sandbox.tablet')
-                      : t('sandbox.mobile')
-                }
+                aria-label={t(`sandbox.${preset}`)}
+                title={t(`sandbox.${preset}`)}
               >
-                {preset === 'desktop'
-                  ? t('sandbox.desktopShort', '桌')
-                  : preset === 'tablet'
-                    ? t('sandbox.tabletShort', '平')
-                    : t('sandbox.mobileShort', '手')}
+                {t(`sandbox.${preset}Short`)}
               </DsButton>
             ))}
             {hideToolbar && !hideInspectorToggle && (
@@ -1065,6 +1037,13 @@ export function SandboxWorkbenchSurface({
       </div>
     </header>
   );
+
+  const runtimeLocation = runtimeError && runtimeError.lineno > 0
+    ? runtimeError.colno > 0
+      ? t('sandbox.runtimeLineColumn', { line: runtimeError.lineno, column: runtimeError.colno })
+      : t('sandbox.runtimeLine', { line: runtimeError.lineno })
+    : '';
+
   const previewShell = (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {!inChat && artifactBar}
@@ -1073,13 +1052,11 @@ export function SandboxWorkbenchSurface({
         <div
           data-testid="sandbox-reset-confirm-bar"
           role="alertdialog"
-          aria-label={isEnglish ? 'Confirm reset' : '确认重置'}
+          aria-label={t('sandbox.confirmReset')}
           className="relative z-20 flex flex-wrap items-center justify-between gap-2 border-b border-warning/35 bg-warning/10 px-4 py-2 text-xs text-foreground"
         >
           <span>
-            {isEnglish
-              ? 'Reset to initial v1? Existing versions will be collapsed and can be undone.'
-              : '确定重置回初始版本 v1 吗？当前历史版本将被收起，可随时撤销。'}
+            {t('sandbox.resetPrompt')}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <DsButton
@@ -1109,7 +1086,7 @@ export function SandboxWorkbenchSurface({
               data-testid="sandbox-reset-confirm-button"
               className="!h-auto rounded-md border border-warning/50 bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-warning/15"
             >
-              {isEnglish ? 'Confirm Reset' : '确认重置'}
+              {t('sandbox.confirmReset')}
             </DsButton>
             <DsButton
               variant="ghost"
@@ -1118,7 +1095,7 @@ export function SandboxWorkbenchSurface({
               data-testid="sandbox-reset-cancel-button"
               className="!h-auto rounded-md border border-border/35 px-2.5 py-1 text-xs font-normal text-muted-foreground transition-colors hover:bg-muted"
             >
-              {isEnglish ? 'Cancel' : '取消'}
+              {t('common:cancel')}
             </DsButton>
           </div>
         </div>
@@ -1142,18 +1119,13 @@ export function SandboxWorkbenchSurface({
             className="min-w-0 truncate font-mono"
           >
             {runtimeError
-              ? `${isEnglish ? 'Runtime error' : '脚本运行错误'}${
-                  runtimeError.lineno > 0
-                    ? isEnglish
-                      ? ` (line ${runtimeError.lineno}${runtimeError.colno > 0 ? `:${runtimeError.colno}` : ''})`
-                      : `（第 ${runtimeError.lineno} 行${runtimeError.colno > 0 ? `:${runtimeError.colno}` : ''}）`
-                    : ''
-                }: ${runtimeError.message}`
-              : !runtimeReady
-                ? (isEnglish ? 'Loading preview…' : '正在加载预览…')
-                : isEnglish
-                  ? `Sandbox runtime · v${activeVersion} · Ready`
-                  : `运行控制台 · v${activeVersion} · 运行正常`}
+              ? t('sandbox.runtimeError', {
+                  location: runtimeLocation,
+                  message: runtimeError.message || t('sandbox.unknownScriptError'),
+                })
+              : runtimeReady
+                ? t('sandbox.runtimeReady', { version: activeVersion })
+                : t('sandbox.loadingPreview')}
           </span>
           {runtimeError && (
             <DsButton
@@ -1163,7 +1135,7 @@ export function SandboxWorkbenchSurface({
               data-testid="sandbox-runtime-clear-error"
               className="!h-auto shrink-0 rounded px-1.5 py-0.5 text-xs font-medium hover:bg-destructive/15"
             >
-              {isEnglish ? 'Clear' : '清除'}
+              {t('common:clear')}
             </DsButton>
           )}
         </div>

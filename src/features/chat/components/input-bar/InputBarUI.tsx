@@ -217,8 +217,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   suppressDraftRestore = false,
   latestPersistedUserText = null,
 }) => {
-  const { t, i18n } = useTranslation(['analysis', 'common', 'chatV2', 'settings', 'skills']);
-  const isZh = (i18n?.resolvedLanguage ?? i18n?.language ?? 'zh-CN').toLowerCase().startsWith('zh');
+  const { t } = useTranslation(['analysis', 'common', 'chatV2', 'settings', 'skills']);
   const mobileLayout = useMobileLayoutSafe();
   const isMobile = mobileLayout?.isMobile ?? false;
   const globalKeyboardInset = useKeyboardInset();
@@ -501,7 +500,6 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const slashAndSend = useComposerSlashAndSend({
     t,
-    isZh,
     sessionId,
     inputValue,
     onInputChange,
@@ -989,7 +987,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   // A second full-height banner can collapse the queue to zero on a short
   // landscape screen. Keep the configuration action in the existing row.
   const inlineQueueSetup = Boolean(queueLength && showFloatingPreemptBar);
-  const setupLabel = isZh ? '配置 AI 模型' : 'Configure AI Model';
+  const setupLabel = t('chatV2:inputBar.configureModel');
   const setupAction = missingApiKey && (
     <DsButton
       ref={configureApiKeyBtnRef}
@@ -1182,9 +1180,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                   aria-hidden="true"
                 />
                 <span className="min-w-0 leading-snug">
-                  {isZh
-                    ? '连接 AI 模型后即可开始对话'
-                    : 'Connect an AI provider to start chatting.'}
+                  {t('chatV2:inputBar.connectModelHint')}
                 </span>
               </div>
               {setupAction}

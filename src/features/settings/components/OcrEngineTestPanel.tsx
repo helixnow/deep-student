@@ -358,7 +358,9 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
           >
             <Upload size={32} className="text-muted-foreground mb-2" />
             <span className="text-sm text-muted-foreground">{t('settings:ocr.upload_hint')}</span>
-            <span className="text-xs text-muted-foreground">JPG · PNG · WebP · GIF · BMP · HEIC · ≤ {MAX_IMAGE_MB} MB</span>
+            <span className="text-xs text-muted-foreground">
+              {t('settings:ocr.upload_formats', { limit: MAX_IMAGE_MB })}
+            </span>
           </DsButton>
         </UnifiedDragDropZone>
       )}

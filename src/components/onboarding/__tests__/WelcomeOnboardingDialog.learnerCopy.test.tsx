@@ -1,7 +1,7 @@
+import { onboardingI18n as i18n } from './onboardingI18n';
 import React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useTranslation } from 'react-i18next';
 import { WelcomeOnboardingDialog } from '../WelcomeOnboardingDialog';
 import { QuickByokProvisionerCard } from '../byok/QuickByokProvisionerCard';
 
@@ -18,8 +18,6 @@ describe('U01 zero-hint learner-friendly onboarding copy (zh-CN & en-US)', () =>
 
   afterEach(() => {
     cleanup();
-    const { i18n } = useTranslation();
-    (i18n as { language: string }).language = 'zh-CN';
   });
 
   it('renders clear 3-step learning journey in zh-CN with zero leaky engineering jargon or emojis', () => {
@@ -41,9 +39,8 @@ describe('U01 zero-hint learner-friendly onboarding copy (zh-CN & en-US)', () =>
     expect(text).not.toMatch(/\p{Extended_Pictographic}/u);
   });
 
-  it('renders clear 3-step learning journey in en-US with zero leaky engineering jargon or emojis', () => {
-    const { i18n } = useTranslation();
-    (i18n as { language: string }).language = 'en-US';
+  it('renders clear 3-step learning journey in en-US with zero leaky engineering jargon or emojis', async () => {
+    await i18n.changeLanguage('en-US');
 
     render(
       <WelcomeOnboardingDialog
@@ -56,6 +53,9 @@ describe('U01 zero-hint learner-friendly onboarding copy (zh-CN & en-US)', () =>
     const dialog = screen.getByRole('dialog');
     const text = dialog.textContent ?? '';
 
+    expect(screen.getByRole('heading', { name: 'Connect an AI service (optional)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Connect & Set Up' })).toBeDisabled();
+    expect(screen.getByTestId('byok-key-input')).toHaveAccessibleName('API Key');
     expect(screen.getByTestId('welcome-feature-card-hub').textContent).toContain('Import your study materials');
     expect(screen.getByTestId('welcome-feature-card-chat').textContent).toContain('Ask AI & take notes');
     expect(screen.getByTestId('welcome-feature-card-anki').textContent).toContain('Make flashcards & review');

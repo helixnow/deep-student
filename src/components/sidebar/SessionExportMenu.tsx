@@ -1,4 +1,5 @@
 import React from 'react';
+import { useTranslation } from 'react-i18next';
 import { BracketsCurly, Export, FileText } from '@phosphor-icons/react';
 import { AppMenuItem, AppMenuSub, AppMenuSubContent, AppMenuSubTrigger } from '@/components/ui/app-menu/AppMenu';
 
@@ -16,6 +17,7 @@ interface SessionExportMenuProps {
 }
 
 export function SessionExportMenu({ sessionId, title, label, onExport }: SessionExportMenuProps) {
+  const { t } = useTranslation('common');
   return (
     <AppMenuSub openOnClick>
       <AppMenuSubTrigger icon={<Export size={16} />}>{label}</AppMenuSubTrigger>
@@ -24,13 +26,13 @@ export function SessionExportMenu({ sessionId, title, label, onExport }: Session
           icon={<FileText size={16} />}
           onClick={() => { void onExport({ sessionId, title, format: 'markdown' }); }}
         >
-          Markdown
+          {t('common:fileFormats.markdown')}
         </AppMenuItem>
         <AppMenuItem
           icon={<BracketsCurly size={16} />}
           onClick={() => { void onExport({ sessionId, title, format: 'json' }); }}
         >
-          JSON
+          {t('common:fileFormats.json')}
         </AppMenuItem>
       </AppMenuSubContent>
     </AppMenuSub>

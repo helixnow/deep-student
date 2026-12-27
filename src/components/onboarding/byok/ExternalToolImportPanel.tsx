@@ -122,33 +122,12 @@ function protocolShortLabel(
   }
 }
 
-function syncStatusMeta(
-  status: ExternalVendorCandidateDto['syncStatus'],
-  t: (key: string) => string,
-): { textClass: string; label: string } {
-  switch (status) {
-    case 'new':
-      return {
-        textClass: 'text-success',
-        label: t('settings:external_import.status.new'),
-      };
-    case 'match_builtin':
-      return {
-        textClass: 'text-info',
-        label: t('settings:external_import.status.match_builtin'),
-      };
-    case 'update':
-      return {
-        textClass: 'text-warning',
-        label: t('settings:external_import.status.update'),
-      };
-    case 'synced':
-      return {
-        textClass: 'text-muted-foreground',
-        label: t('settings:external_import.status.synced'),
-      };
-  }
-}
+const SYNC_STATUS_CLASS = {
+  new: 'text-success',
+  match_builtin: 'text-info',
+  update: 'text-warning',
+  synced: 'text-muted-foreground',
+} satisfies Record<ExternalVendorCandidateDto['syncStatus'], string>;
 
 export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = ({
   initialTextInput = '',
@@ -158,8 +137,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   onImportingChange,
   className,
 }) => {
-  const { t, i18n } = useTranslation(['settings', 'common']);
-  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
+  const { t } = useTranslation(['settings', 'common', 'onboarding']);
 
   const [activeTab, setActiveTab] = useState<ImportModeTab>(() =>
     initialTextInput.trim() ? 'paste' : 'scan',
@@ -765,11 +743,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
       {scanError && (
         <Alert variant="destructive" className="px-3 py-2">
           <AlertDescription className="text-xs">
-            {scanError === 'import'
-              ? (isZh ? '未能完成导入。请检查已选配置后重试。' : 'Import did not finish. Check your selection and try again.')
-              : scanError === 'source'
-                ? (isZh ? '读取失败。请重新选择文件或手动粘贴。' : 'Could not read the source. Select a file again or paste the configuration.')
-                : (isZh ? '未能读取配置。请重试或换一种导入方式。' : 'Could not load the configuration. Retry or choose another import method.')}
+            {t(`onboarding:importErrors.${scanError}`)}
           </AlertDescription>
         </Alert>
       )}
@@ -829,7 +803,6 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                     m.label.toLowerCase().includes(searchKeyword),
                 )
               : cand.models;
-            const statusMeta = syncStatusMeta(cand.syncStatus, t);
             const sourceLabels = cand.sources.map((src) => sourceDisplayName(src, t)).join(' / ');
 
             return (
@@ -861,10 +834,10 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                       <span
                         className={cn(
                           'inline-flex shrink-0 items-center text-xs',
-                          statusMeta.textClass,
+                          SYNC_STATUS_CLASS[cand.syncStatus],
                         )}
                       >
-                        {statusMeta.label}
+                        {t(`settings:external_import.status.${cand.syncStatus}`)}
                       </span>
                       <span className="hidden sm:inline text-xs text-muted-foreground truncate">
                         · {sourceLabels} · {protocolShortLabel(cand.apiProtocol, t)}
@@ -944,7 +917,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
 
                   {probeErr && (
                     <p role="alert" className="pl-6 text-xs text-destructive">
-                      {isZh ? '读取模型失败，请重试。' : 'Could not load the models. Try again.'}
+                      {t('onboarding:importErrors.models')}
                     </p>
                   )}
                 </div>

@@ -465,7 +465,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   cueBranchTints,
   pulsedCue,
 }) => {
-  const { t } = useTranslation(['learningHub']);
+  const { t } = useTranslation(['learningHub', 'common']);
   const [query, setQuery] = useState('');
   // 记住主动定位的段，播放经过下一句后仍能继续找下一处。
   const [matchIdx, setMatchIdx] = useState<number | null>(null);
@@ -999,6 +999,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           </div>
           {searching && !selecting && ([-1, 1] as const).map((step) => {
             const previous = step < 0;
+            const shortcut = previous ? 'Shift+Enter' : 'Enter';
             const Icon = previous ? CaretUp : CaretDown;
             const label = t(previous ? 'learningHub:mediaTranscript.previousMatch' : 'learningHub:mediaTranscript.nextMatch');
             return (
@@ -1009,8 +1010,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                 size="sm"
                 iconOnly
                 aria-label={label}
-                aria-keyshortcuts={previous ? 'Shift+Enter' : 'Enter'}
-                title={`${label} (${previous ? 'Shift+Enter' : 'Enter'})`}
+                aria-keyshortcuts={shortcut}
+                title={t('common:label_with_shortcut', { label, shortcut })}
                 disabled={!visibleSegments.length}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => jumpMatch(step)}

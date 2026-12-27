@@ -5,7 +5,9 @@
  */
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useTranslation } from 'react-i18next';
+import { formatAuthoringDraftSource } from '@/utils/qbankAttribution';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -40,6 +42,7 @@ vi.mock('@/utils/tauriApi', () => ({
 }));
 
 import '@/i18n';
+import { useExamAuthoringDrafts } from '@/features/learning-hub/apps/views/exam/useExamAuthoringDrafts';
 import { QuestionBankListView } from '@/components/QuestionBankListView';
 import { AiQuestionGenerationPanel } from '@/components/AiQuestionGenerationPanel';
 import {
@@ -129,6 +132,9 @@ describe('S2-05: QBank AI question generation completion, attribution & pending-
   });
 
   it('extracts human-readable attribution metadata for AI generation, chat import, and file import drafts', () => {
+    const { result } = renderHook(() => useTranslation('exam_sheet'));
+    const label = (value: ReturnType<typeof extractAuthoringDraftAttribution>) =>
+      formatAuthoringDraftSource(result.current.t, value);
     const aiAttr = extractAuthoringDraftAttribution({
       source: 'ai_generation',
       request: {
@@ -138,27 +144,25 @@ describe('S2-05: QBank AI question generation completion, attribution & pending-
       sources: [{ source_id: 'src1', name: '高数讲义.pdf' }],
     });
     expect(aiAttr.origin).toBe('ai_generation');
-    expect(aiAttr.sourceLabel).toContain('主题：微积分中值定理');
-    expect(aiAttr.sourceLabel).toContain('资料：高数讲义.pdf');
-    expect(aiAttr.sourceLabel).toContain('知识点：罗尔定理、拉格朗日中值定理');
+    expect(label(aiAttr)).toContain('主题：微积分中值定理');
+    expect(label(aiAttr)).toContain('资料：高数讲义.pdf');
+    expect(label(aiAttr)).toContain('知识点：罗尔定理、拉格朗日中值定理');
 
     const modelFallbackAttr = extractAuthoringDraftAttribution({
       source: 'ai_generation',
       primary_model: { name: 'Claude Sonnet', model: 'claude-sonnet' },
     });
-    expect(modelFallbackAttr).toEqual({
-      origin: 'ai_generation',
-      sourceLabel: 'AI 智能出题 · Claude Sonnet',
-    });
+    expect(modelFallbackAttr.origin).toBe('ai_generation');
+    expect(label(modelFallbackAttr)).toBe('AI 智能出题 · Claude Sonnet');
 
     const taskAttr = extractGenerationTaskAttribution(makeCompletedAiTask());
     expect(taskAttr.count).toBe(2);
-    expect(taskAttr.sourceLabel).toContain('主题：极限与连续');
-    expect(taskAttr.sourceLabel).toContain('资料：calculus-ch1.pdf');
+    expect(label(taskAttr)).toContain('主题：极限与连续');
+    expect(label(taskAttr)).toContain('资料：calculus-ch1.pdf');
 
     const chatAttr = extractAuthoringDraftAttribution({ chat_session_id: 'sess-1' });
     expect(chatAttr.origin).toBe('chat_import');
-    expect(chatAttr.sourceLabel).toBe('对话导入');
+    expect(label(chatAttr)).toBe('对话导入');
   });
 
   it('notifies with count, source attribution, and one-click review action on task completion and dispatches qbank:refresh', async () => {
@@ -220,8 +224,7 @@ describe('S2-05: QBank AI question generation completion, attribution & pending-
         version: 1,
         question_count: 3,
         status: 'ready',
-        origin: 'ai_generation',
-        sourceLabel: '主题：极限与连续 · 资料：calculus-ch1.pdf',
+        ...extractAuthoringDraftAttribution(makeCompletedAiTask().authoringResult?.model_route),
         taskId: 'task-ai-1',
         localIds: ['q1', 'q2', 'q3'],
       },
@@ -251,6 +254,26 @@ describe('S2-05: QBank AI question generation completion, attribution & pending-
 
     fireEvent.click(screen.getByTestId('qbank-review-pending-draft'));
     expect(onReview).toHaveBeenCalledWith(pendingDrafts[0]);
+  });
+
+  it('retains the error details and opens the failed batch for review', async () => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'qbank_commit_authoring_draft') throw new Error('Version conflict');
+      return [];
+    });
+    const { result } = renderHook(() => useExamAuthoringDrafts({
+      sessionId: 'exam-42', sessionDetail: null, setSessionDetail: vi.fn(),
+      latestSessionIdRef: { current: 'exam-42' }, questionsLength: 0,
+      loadQuestions: vi.fn(), refreshQuestionsAndStats: vi.fn(), switchViewMode: vi.fn(),
+    }));
+    await act(() => result.current.handleConfirmPendingDraft({
+      job_id: 'failed', version: 1, question_count: 1, status: 'ready', localIds: ['q1'],
+      ...extractAuthoringDraftAttribution({ source: 'ai_generation' }),
+    }));
+    expect(mocks.notify).toHaveBeenCalledWith('warning', '导入失败: Version conflict');
+    expect(result.current.showAiGenerationPanel).toBe(true);
+    expect(result.current.aiGenerationTarget?.jobId).toBe('failed');
+    expect(result.current.confirmingDraftJobId).toBeNull();
   });
 
   it('still shows standard empty state when there are 0 published questions and 0 pending drafts', () => {

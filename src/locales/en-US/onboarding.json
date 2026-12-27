@@ -1,0 +1,90 @@
+{
+  "welcome": {
+    "checking": "Checking models and study history…",
+    "checkFailed": "Could not load your models or study history. Retry or start studying locally.",
+    "languageFailed": "Could not update your language preference. You can retry in Settings.",
+    "chooseStart": "Choose where to start",
+    "localStart": "Start studying locally. You can set up AI later.",
+    "manageModels": "Manage AI Models"
+  },
+  "openSettings": "Open AI Settings",
+  "features": {
+    "hub": {
+      "title": "1. Import your study materials",
+      "mobileDescription": "Choose a PDF or notes from your phone in Library.",
+      "description": "Add PDFs, textbooks, or class notes to your private local workspace."
+    },
+    "chat": {
+      "title": "2. Ask AI & take notes",
+      "description": "Ask AI questions grounded in your materials, solve problems, and capture notes."
+    },
+    "anki": {
+      "title": "3. Make flashcards & review",
+      "description": "Turn key points and mistakes into flashcards with automatic spaced review."
+    }
+  },
+  "legal": {
+    "document": "{{label}}",
+    "notice": "By continuing, you agree to the <terms>{{termsTitle}}</terms> and <privacy>{{privacyTitle}}</privacy>."
+  },
+  "importErrors": {
+    "import": "Import did not finish. Check your selection and try again.",
+    "source": "Could not read the source. Select a file again or paste the configuration.",
+    "scan": "Could not load the configuration. Retry or choose another import method.",
+    "models": "Could not load the models. Try again."
+  },
+  "roles": {
+    "primary_chat": "Chat & Problem Solving",
+    "fast_utility": "Quick Summaries & Titles",
+    "summary_memory": "Notes & Study Memory",
+    "coding_agent": "Practice & Study Helper",
+    "vision_parse": "Image & Problem Reading",
+    "document_ocr": "PDF & Document Reading",
+    "text_embedding": "Smart Material Search",
+    "rag_reranker": "Search Result Ranking"
+  },
+  "setup": {
+    "expand": "Quick Setup",
+    "steps": {
+      "detect": "Identify provider",
+      "probe": "Check available models",
+      "assign": "Set up study features"
+    },
+    "resultTitle": "Model setup results",
+    "optionalTitle": "Connect an AI service (optional)",
+    "title": "Connect an AI Service",
+    "method": "AI connection method",
+    "pasteKey": "Paste Key",
+    "connecting": "Connecting & setting up…",
+    "connect": "Connect & Set Up",
+    "customAddress": "Custom server address",
+    "autoDetect": "Auto-detect",
+    "optionalAddress": "Custom server address (optional)",
+    "ready": "Your AI study assistant is ready",
+    "searchReady": "Smart search ready",
+    "chatReady": "AI chat & study features are ready",
+    "anotherKey": "Use Another Key",
+    "startLearning": "Start Learning",
+    "checkingModels": "Checking chat models…",
+    "inactive": "Not enabled",
+    "collapsedPrompt": "Paste one API key to automatically set up AI models for chat, reading, and search",
+    "description": "Paste a single provider API key to identify your provider and set up chat, reading, and material search.",
+    "detectedProvider": "Provider detected: {{provider}}",
+    "chooseProvider": "Choose your provider, or let us detect it automatically:",
+    "fullSummary": "Models enabled: {{models}}. Study features configured: {{features}}. Smart search is ready.",
+    "searchPreserved": "Kept your existing material search setup and linked the new search model.",
+    "chatSummary": "Chat and study features configured: {{features}}. This provider does not offer semantic search yet. Your library will use keyword search until you add a compatible service in Settings.",
+    "unconfirmed": "No chat model confirmed yet. Start studying locally and check AI Settings later.",
+    "errors": {
+      "empty_key": "Please paste a valid API key first.",
+      "keyRejected": "Could not verify this API key. Check the key, available credit, and custom server address.",
+      "auth_failed": "Authentication failed (HTTP {{status}}). Check your API key or custom server address.",
+      "no_models": "Connected, but no chat models are available on this account. Please check permissions or add a model in Settings.",
+      "network_timeout": "Connection timed out. Please check your network or enter a custom server address and try again.",
+      "probe_failed": "Could not connect or save settings right now. Please check your connection and key, then try again.",
+      "providerChanged": "The saved provider or key changed. Setup stopped. Check the account and re-enter your key to reconnect.",
+      "vendorSaved": "Provider saved. Submit again to finish setting up models for this account.",
+      "profilesSaved": "Models saved. Submit again to finish configuring assignments."
+    }
+  }
+}

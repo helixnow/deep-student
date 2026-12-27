@@ -1,3 +1,4 @@
+import { onboardingI18n } from '../../__tests__/onboardingI18n';
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -74,6 +75,27 @@ describe('external import preview lifecycle (offline IPC)', () => {
     fireEvent.click(confirm());
     expect(invoke).toHaveBeenCalledWith('import_external_llm_configs', expect.objectContaining({
       sessionId: 'B', selections: [{ candidateId: 'same', selectedModelIds: ['model-B'] }],
+    }));
+  });
+
+  it('localizes import errors and the retry result without exposing the host error', async () => {
+    await onboardingI18n.changeLanguage('en-US');
+    const onCompleted = vi.fn();
+    invoke.mockResolvedValueOnce(report('A')).mockRejectedValueOnce(new Error('private fixture detail'));
+    render(<QuickByokProvisionerCard mode="onboarding" onCompleted={onCompleted} />);
+    fireEvent.click(screen.getByRole('radio', { name: 'Import Tools' }));
+    await screen.findByText('model-A');
+    expect(screen.getByText('New')).toHaveClass('text-success');
+    fireEvent.click(confirm());
+    const error = await screen.findByRole('alert');
+    expect(error).toHaveTextContent('Import did not finish. Check your selection and try again.');
+    expect(error).not.toHaveTextContent('private fixture detail');
+    fireEvent.click(confirm());
+    const start = await screen.findByRole('button', { name: 'Start Learning' });
+    expect(await screen.findByText(/No chat model confirmed yet/)).toBeInTheDocument();
+    fireEvent.click(start);
+    expect(onCompleted).toHaveBeenCalledWith(expect.objectContaining({
+      enabledModelCount: 1, assignedSlotCount: 1, status: 'completed',
     }));
   });
 

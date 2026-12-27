@@ -1,4 +1,4 @@
-import i18n from 'i18next';
+import { useTranslation } from 'react-i18next';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowsClockwise,
@@ -15,6 +15,8 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   KnowledgeError,
+  MISSING_STEPS_WARNING,
+  NOTE_BODY_LIMIT,
   ProjectKnowledgeStore,
   ProjectKnowledgeDagStore,
   withStepsCheck,
@@ -91,6 +93,9 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
   embedded = false,
   className,
 }) => {
+  const { t, i18n } = useTranslation(['chatV2', 'common']);
+  const locale = i18n.resolvedLanguage || i18n.language;
+  const dependencyList = useMemo(() => new Intl.ListFormat(locale, { style: 'narrow' }), [locale]);
   const [plans, setPlans] = useState<KnowledgePlan[]>(() =>
     store ? store.listPlans() : (data?.plans ?? []),
   );
@@ -111,8 +116,9 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingDraftBody, setEditingDraftBody] = useState<string>('');
   const [editingExpectedBody, setEditingExpectedBody] = useState<string>('');
-  const [noteConflictError, setNoteConflictError] = useState<string | null>(null);
-  const [noteSaveSuccess, setNoteSaveSuccess] = useState<string | null>(null);
+  const [noteFeedback, setNoteFeedback] = useState<
+    'saved' | 'empty' | 'conflict' | 'tooLong' | 'failed' | Error | null
+  >(null);
 
   const syncFromStore = useCallback(() => {
     if (!store) return;
@@ -275,15 +281,14 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
     setEditingNoteId(note.id);
     setEditingDraftBody(note.body);
     setEditingExpectedBody(note.body);
-    setNoteConflictError(null);
-    setNoteSaveSuccess(null);
+    setNoteFeedback(null);
   }, []);
 
   const handleCancelEditNote = useCallback(() => {
     setEditingNoteId(null);
     setEditingDraftBody('');
     setEditingExpectedBody('');
-    setNoteConflictError(null);
+    setNoteFeedback(null);
   }, []);
 
   // 保存笔记（执行乐观锁版本校验）
@@ -291,7 +296,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
     if (!editingNoteId) return;
     const trimmed = editingDraftBody.trim();
     if (!trimmed) {
-      setNoteConflictError('笔记正文不能为空');
+      setNoteFeedback('empty');
       return;
     }
 
@@ -307,10 +312,8 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
       } else {
         const latestNote = (data?.notes ?? notes).find((n) => n.id === editingNoteId);
         if (latestNote && latestNote.body !== editingExpectedBody) {
-          throw new KnowledgeError(
-            'KNOWLEDGE_EXPECTED_CONFLICT',
-            '正文已变更，请重新读取后再保存',
-          );
+          setNoteFeedback('conflict');
+          return;
         }
         const saved: KnowledgeNote = {
           id: editingNoteId,
@@ -323,12 +326,15 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
         onSaveNote?.(saved, editingExpectedBody);
       }
       setEditingNoteId(null);
-      setNoteConflictError(null);
-      setNoteSaveSuccess('笔记已保存');
+      setNoteFeedback('saved');
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : '正文已变更，请重新读取后再保存';
-      setNoteConflictError(message);
+      if (err instanceof KnowledgeError) {
+        if (err.code === 'KNOWLEDGE_EXPECTED_CONFLICT') setNoteFeedback('conflict');
+        else if (err.code === 'KNOWLEDGE_INVALID_BODY') setNoteFeedback('tooLong');
+        else setNoteFeedback('failed');
+      } else {
+        setNoteFeedback(err instanceof Error && err.message ? err : 'failed');
+      }
     }
   }, [
     editingNoteId,
@@ -350,7 +356,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
       setNotes(latestList);
       setEditingDraftBody(latest.body);
       setEditingExpectedBody(latest.body);
-      setNoteConflictError(null);
+      setNoteFeedback(null);
     }
   }, [editingNoteId, store, data?.notes, notes]);
 
@@ -358,7 +364,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
 
   return (
     <aside
-      aria-label="项目知识与学习计划拓扑抽屉"
+      aria-label={t('projectKnowledge.title')}
       data-testid="project-knowledge-dag-drawer"
       className={cn(
         'w-full text-card-foreground flex flex-col overflow-hidden',
@@ -372,7 +378,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
           <div className="flex items-center gap-2">
             <GitBranch size={16} className="text-primary shrink-0" />
             <h2 className="text-sm font-semibold text-foreground">
-              学习计划与任务拓扑
+              {t('projectKnowledge.title')}
             </h2>
           </div>
 
@@ -389,7 +395,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                 size="icon"
                 iconOnly
                 onClick={onClose}
-                aria-label="关闭计划抽屉"
+                aria-label={t('projectKnowledge.close')}
                 className="!h-auto !w-auto !p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-foreground"
               >
                 <X size={16} />
@@ -442,7 +448,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                 </span>
               ) : (
                 <span className="text-xs font-mono tabular-nums text-muted-foreground shrink-0">
-                  步骤 {currentPlan.progress.done}/{currentPlan.progress.total}
+                  {t('projectKnowledge.progress', currentPlan.progress)}
                 </span>
               )}
             </div>
@@ -459,7 +465,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
             {/* 拓扑状态概览计数器 */}
             <div className="flex items-center justify-between text-xs text-muted-foreground pt-0.5">
               <span className="inline-flex items-center gap-1.5">
-                <span>现在可做</span>
+                <span>{t('projectKnowledge.ready')}</span>
                 <strong
                   data-testid="dag-ready-count"
                   className="font-mono tabular-nums text-success"
@@ -468,7 +474,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                 </strong>
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span>等待前置步骤</span>
+                <span>{t('projectKnowledge.waiting')}</span>
                 <strong
                   data-testid="dag-blocked-count"
                   className="font-mono tabular-nums text-warning"
@@ -477,7 +483,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                 </strong>
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span>已完成</span>
+                <span>{t('common:completed')}</span>
                 <strong
                   data-testid="dag-completed-count"
                   className="font-mono tabular-nums text-foreground"
@@ -489,13 +495,15 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
 
             {currentPlan.warning && (
               <div className="text-xs text-warning bg-warning/10 px-2.5 py-1.5 rounded border border-warning/25">
-                {currentPlan.warning}
+                {currentPlan.warning === MISSING_STEPS_WARNING
+                  ? t('projectKnowledge.missingSteps')
+                  : currentPlan.warning}
               </div>
             )}
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs text-muted-foreground">当前暂无关联学习计划</p>
+            <p className="text-xs text-muted-foreground">{t('projectKnowledge.noPlan')}</p>
             {embedded && (
               <span
                 data-testid="dag-completion-badge"
@@ -512,10 +520,10 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
       <section className={cn('border-b border-border/35 flex flex-col gap-2', embedded ? 'px-4 py-3' : 'p-4')}>
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-semibold text-foreground">
-            学习步骤顺序
+            {t('projectKnowledge.steps')}
           </h3>
           <span className="text-xs font-mono tabular-nums text-muted-foreground">
-            共 {enrichedTodos.length} 项
+            {t('projectKnowledge.stepCount', { count: enrichedTodos.length })}
           </span>
         </div>
 
@@ -543,7 +551,8 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                       size="icon"
                       iconOnly
                       disabled={isBlocked}
-                      aria-label={`勾选任务：${todo.body}`}
+                      aria-label={t('projectKnowledge.toggleTask', { title: todo.body })}
+                      aria-pressed={isCompleted}
                       onClick={() => handleCompleteOrToggleTodo(todo)}
                       className={cn(
                         'mt-0.5 !w-4 !h-4 !p-0 rounded border flex items-center justify-center shrink-0 transition-colors',
@@ -573,7 +582,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {isReady && (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded bg-success/15 text-success">
-                            就绪可执行
+                            {t('projectKnowledge.readyBadge')}
                           </span>
                         )}
                         {isBlocked && (
@@ -581,12 +590,14 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                             data-testid={`dag-blocked-badge-${todo.id}`}
                             className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-medium rounded bg-warning/15 text-warning border border-warning/25"
                           >
-                            等待前置：{todo.unfinishedDependencyTitles.join('、')}
+                            {t('projectKnowledge.dependencies', {
+                              titles: dependencyList.format(todo.unfinishedDependencyTitles),
+                            })}
                           </span>
                         )}
                         {isCompleted && (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs rounded bg-muted text-muted-foreground">
-                            已完成
+                            {t('common:completed')}
                           </span>
                         )}
                       </div>
@@ -602,7 +613,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                       className="!h-auto inline-flex items-center gap-1 !px-2 !py-1 text-xs font-medium rounded border border-success/30 bg-success/10 text-success hover:bg-success/20 hover:text-success shrink-0"
                     >
                       <Play size={12} />
-                      <span>{i18n.t('chatV2:agentPanel.insertReadyTask', { defaultValue: '填入输入框' })}</span>
+                      <span>{t('agentPanel.insertReadyTask')}</span>
                     </DsButton>
                   )}
                 </div>
@@ -616,25 +627,25 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
       <section className={cn('flex flex-col gap-2.5', embedded ? 'px-4 py-3' : 'p-4 gap-3')}>
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-semibold text-foreground">
-            关联课堂笔记
+            {t('projectKnowledge.notes')}
           </h3>
           <span className="text-xs font-mono tabular-nums text-muted-foreground">
-            {notes.length} 条
+            {t('projectKnowledge.noteCount', { count: notes.length })}
           </span>
         </div>
 
-        {noteSaveSuccess && (
+        {noteFeedback === 'saved' && (
           <div
             role="status"
             className="text-xs px-3 py-1.5 rounded bg-success/10 text-success border border-success/25"
           >
-            {noteSaveSuccess}
+            {t('projectKnowledge.noteSaved')}
           </div>
         )}
 
         <div className={cn(embedded ? 'divide-y divide-border/35' : 'flex flex-col gap-2.5')}>
           {notes.length === 0 ? (
-            <p className="text-xs text-muted-foreground py-2">暂无关联课堂笔记</p>
+            <p className="text-xs text-muted-foreground py-2">{t('projectKnowledge.noNotes')}</p>
           ) : (
             notes.map((note) => {
               const isEditing = editingNoteId === note.id;
@@ -652,7 +663,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                      笔记 #{note.id}
+                      {t('projectKnowledge.note', { id: note.id })}
                     </span>
                     {!isEditing && (
                       <DsButton
@@ -662,7 +673,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                         className="!h-auto inline-flex items-center gap-1 !px-2 !py-0.5 text-xs rounded border border-border/35 hover:bg-muted/60 text-foreground"
                       >
                         <PencilSimple size={12} />
-                        <span>编辑笔记</span>
+                        <span>{t('projectKnowledge.editNote')}</span>
                       </DsButton>
                     )}
                   </div>
@@ -671,13 +682,13 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                     <div className="flex flex-col gap-2">
                       <textarea
                         rows={3}
-                        aria-label={`编辑笔记 ${note.id}`}
+                        aria-label={t('projectKnowledge.editNoteLabel', { id: note.id })}
                         value={editingDraftBody}
                         onChange={(e) => setEditingDraftBody(e.target.value)}
                         className="w-full px-2.5 py-2 text-xs rounded border border-border/35 bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                       />
 
-                      {noteConflictError && (
+                      {noteFeedback && noteFeedback !== 'saved' && (
                         <div
                           role="alert"
                           data-testid="dag-note-conflict-alert"
@@ -685,17 +696,23 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                         >
                           <div className="flex items-center gap-1.5 font-medium">
                             <WarningCircle size={14} className="shrink-0" />
-                            <span>版本冲突：{noteConflictError}</span>
+                            <span>
+                              {noteFeedback instanceof Error
+                                ? noteFeedback.message
+                                : t(`projectKnowledge.errors.${noteFeedback}`, { limit: NOTE_BODY_LIMIT })}
+                            </span>
                           </div>
-                          <DsButton
-                            variant="ghost"
-                            size="sm"
-                            onClick={handleRefreshConflictedNote}
-                            className="!h-auto inline-flex items-center gap-1 self-start !px-2 !py-1 text-xs rounded border border-destructive/40 bg-background text-foreground hover:bg-muted/50"
-                          >
-                            <ArrowsClockwise size={12} />
-                            <span>重新读取最新内容</span>
-                          </DsButton>
+                          {noteFeedback === 'conflict' && (
+                            <DsButton
+                              variant="ghost"
+                              size="sm"
+                              onClick={handleRefreshConflictedNote}
+                              className="!h-auto inline-flex items-center gap-1 self-start !px-2 !py-1 text-xs rounded border border-destructive/40 bg-background text-foreground hover:bg-muted/50"
+                            >
+                              <ArrowsClockwise size={12} />
+                              <span>{t('projectKnowledge.reloadNote')}</span>
+                            </DsButton>
+                          )}
                         </div>
                       )}
 
@@ -706,7 +723,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                           onClick={handleCancelEditNote}
                           className="!h-auto !px-2.5 !py-1 text-xs rounded border border-border/35 bg-background hover:bg-muted/60"
                         >
-                          取消
+                          {t('common:cancel')}
                         </DsButton>
                         <DsButton
                           variant="primary"
@@ -715,7 +732,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                           className="!h-auto inline-flex items-center gap-1 !px-2.5 !py-1 text-xs font-medium rounded bg-primary text-primary-foreground"
                         >
                           <FloppyDisk size={12} />
-                          <span>保存修改</span>
+                          <span>{t('projectKnowledge.saveNote')}</span>
                         </DsButton>
                       </div>
                     </div>

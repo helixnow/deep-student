@@ -1323,7 +1323,7 @@
     "start_test": "开始测试",
     "engines_count": "个引擎",
     "upload_hint": "点击或拖拽上传图片",
-    "upload_formats": "支持 JPG、PNG、WebP，最大 50MB",
+    "upload_formats": "JPG · PNG · WebP · GIF · BMP · HEIC · ≤ {{limit}} MB",
     "test_results": "测试结果对比",
     "free": "免费",
     "system_engine_name": "系统 OCR",

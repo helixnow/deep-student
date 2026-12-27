@@ -197,6 +197,7 @@
     "icon_group_symbols": "Symbols",
     "icon_group_nature": "Nature & life",
     "change_icon": "Change icon",
+    "font_sample": "Ag",
     "font_default": "Default",
     "font_serif": "Serif",
     "font_mono": "Mono",
@@ -822,6 +823,7 @@
     "no_insight": "No insights yet"
   },
   "editingProfile": {
+    "blocks": "Blocks",
     "label": "Editing shortcuts",
     "hint": "Switch typing rules, indentation and shortcuts for rich-text notes. The Markdown file format stays the same.",
     "noParent": "No parent folder is available for this note.",

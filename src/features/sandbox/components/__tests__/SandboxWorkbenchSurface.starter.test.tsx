@@ -1,6 +1,17 @@
+import path from 'node:path';
 import React from 'react';
+import { createInstance } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
+import zhWorkbench from '@/locales/zh-CN/workbench.json';
+import enWorkbench from '@/locales/en-US/workbench.json';
+import zhCommon from '@/locales/zh-CN/common.json';
+import enCommon from '@/locales/en-US/common.json';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+
+vi.mock('react-i18next', () => vi.importActual(
+  path.resolve(process.cwd(), 'node_modules/react-i18next/dist/es/index.js'),
+));
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -33,6 +44,21 @@ import {
 } from '../../store/useSandboxWorkbenchStore';
 import { SandboxWorkbenchSurface } from '../SandboxWorkbenchSurface';
 
+const language = createInstance();
+await language.init({
+  lng: 'zh-CN',
+  fallbackLng: false,
+  resources: {
+    'zh-CN': { workbench: zhWorkbench, common: zhCommon },
+    'en-US': { workbench: enWorkbench, common: enCommon },
+  },
+  interpolation: { escapeValue: false },
+});
+
+function renderSandbox() {
+  render(<I18nextProvider i18n={language}><SandboxWorkbenchSurface /></I18nextProvider>);
+}
+
 // jsdom mounts srcdoc frames but does not run their ready bridge.
 function reportPreviewReady() {
   const frame = document.querySelector<HTMLIFrameElement>('iframe.interactive-html-canvas-frame')!;
@@ -43,8 +69,9 @@ function reportPreviewReady() {
 }
 
 describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgrade (S3-08)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     cleanup();
+    await language.changeLanguage('zh-CN');
     invokeMock.mockReset();
     window.localStorage.clear();
     useSandboxWorkbenchStore.setState({
@@ -94,7 +121,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
   });
 
   it('renders starter canvas button in empty state and mounts sandbox="allow-scripts" iframe cleanly', () => {
-    render(<SandboxWorkbenchSurface />);
+    renderSandbox();
 
     const starterBtn = screen.getByTestId('sandbox-create-starter-button');
     expect(starterBtn).toHaveTextContent('新建 HTML 画布');
@@ -107,8 +134,30 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     expect(frame?.getAttribute('srcdoc')).toContain('data-ds-sandbox-runtime-guard="1"');
   });
 
+  it('keeps runtime errors localized across reset cancellation and language changes', async () => {
+    await language.changeLanguage('en-US');
+    renderSandbox();
+    fireEvent.click(screen.getByRole('button', { name: 'New HTML Canvas' }));
+    expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('Loading · v1');
+    reportPreviewReady();
+    expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('Running · v1');
+    fireEvent(window, new MessageEvent('message', {
+      source: document.querySelector('iframe')!.contentWindow,
+      data: { source: 'ds-sandbox-runtime', type: 'runtime-error', lineno: 12, colno: 5 },
+    }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Runtime error (line 12:5): Unknown script error');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+    expect(screen.getByRole('alertdialog', { name: 'Confirm reset' })).toHaveTextContent('Reset to v1?');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await act(async () => { await language.changeLanguage('zh-CN'); });
+    expect(screen.getByRole('alert')).toHaveTextContent('脚本运行错误（第 12 行，第 5 列）：未知脚本运行错误');
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sandbox-runtime-ok-message')).toHaveTextContent('运行控制台 · v1 · 运行正常');
+  });
+
   it('tracks runtime errors via postMessage, bumps v1->v2 on Apply & Run, persists draft to localStorage, and renders allow-scripts inspector notice', () => {
-    render(<SandboxWorkbenchSurface />);
+    renderSandbox();
     fireEvent.click(screen.getByTestId('sandbox-create-starter-button'));
 
     reportPreviewReady();
@@ -172,7 +221,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
       activeOwnerKey: LEGACY_SANDBOX_OWNER_KEY,
     });
 
-    render(<SandboxWorkbenchSurface />);
+    renderSandbox();
     reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
     const restoredFrame = document.querySelector('iframe');
@@ -216,7 +265,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
   });
 
   it('keeps canvas toolbar & range sliders unclipped across Inspector toggles and viewport switches, supports natural-language local edits, and adjusts runtime error line offsets (S3-08)', async () => {
-    render(<SandboxWorkbenchSurface />);
+    renderSandbox();
     fireEvent.click(screen.getByTestId('sandbox-create-starter-button'));
 
     // Verify starter canvas contains interactive <input type="range"> controls and visible toolbar

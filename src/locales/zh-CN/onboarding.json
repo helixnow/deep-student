@@ -1,0 +1,90 @@
+{
+  "welcome": {
+    "checking": "正在读取模型和学习记录…",
+    "checkFailed": "无法读取模型或学习记录。可以重试，或先在本地学习。",
+    "languageFailed": "未能更新语言偏好，可稍后在设置中重试。",
+    "chooseStart": "选择学习起点",
+    "localStart": "可先在本地学习，稍后再配置 AI 模型",
+    "manageModels": "管理 AI 模型"
+  },
+  "openSettings": "前往完整模型设置",
+  "features": {
+    "hub": {
+      "title": "1. 导入学习资料",
+      "mobileDescription": "打开资料库，从手机选择 PDF 或课堂笔记。",
+      "description": "拖入 PDF、教材或课堂笔记，整理到你本地私密的学习空间。"
+    },
+    "chat": {
+      "title": "2. 向 AI 提问与记笔记",
+      "description": "结合你的资料向 AI 提问、拆解难题，并随时沉淀学习笔记。"
+    },
+    "anki": {
+      "title": "3. 制作闪卡与复习",
+      "description": "把重点与错题一键生成记忆闪卡，按遗忘规律自动安排复习。"
+    }
+  },
+  "legal": {
+    "document": "《{{label}}》",
+    "notice": "继续使用即表示同意<terms>{{termsTitle}}</terms>与<privacy>{{privacyTitle}}</privacy>"
+  },
+  "importErrors": {
+    "import": "未能完成导入。请检查已选配置后重试。",
+    "source": "读取失败。请重新选择文件或手动粘贴。",
+    "scan": "未能读取配置。请重试或换一种导入方式。",
+    "models": "读取模型失败，请重试。"
+  },
+  "roles": {
+    "primary_chat": "日常问答与解题",
+    "fast_utility": "快速摘要与标题",
+    "summary_memory": "笔记整理与回顾",
+    "coding_agent": "练习生成与辅助",
+    "vision_parse": "图片与拍题识别",
+    "document_ocr": "PDF 与文档识别",
+    "text_embedding": "资料智能搜索",
+    "rag_reranker": "搜索结果精选"
+  },
+  "setup": {
+    "expand": "快速连接",
+    "steps": {
+      "detect": "识别服务商",
+      "probe": "检查可用模型",
+      "assign": "配置学习功能"
+    },
+    "resultTitle": "模型配置结果",
+    "optionalTitle": "连接 AI 模型服务（可选）",
+    "title": "连接 AI 模型服务",
+    "method": "AI 服务连接方式",
+    "pasteKey": "粘贴密钥",
+    "connecting": "正在连接并配置…",
+    "connect": "一键连接并配置",
+    "customAddress": "自定义服务地址",
+    "autoDetect": "自动识别",
+    "optionalAddress": "自定义服务地址（可选）",
+    "ready": "AI 学习助手已就绪",
+    "searchReady": "资料智能搜索已就绪",
+    "chatReady": "AI 对话与学习功能已就绪",
+    "anotherKey": "换一个密钥",
+    "startLearning": "开始学习",
+    "checkingModels": "正在检查对话模型…",
+    "inactive": "暂未启用",
+    "collapsedPrompt": "粘贴一个 API 密钥，几秒内自动配置对话、文档阅读与搜索所需的 AI 模型",
+    "description": "粘贴一个服务商 API 密钥，自动识别服务商并配置日常对话、文档阅读与资料搜索。",
+    "detectedProvider": "已识别服务商：{{provider}}",
+    "chooseProvider": "请选择你的服务商，或让系统自动识别：",
+    "fullSummary": "已启用 {{models}} 个模型，完成 {{features}} 项学习功能配置，并开启资料智能搜索。",
+    "searchPreserved": "已保留你现有的资料搜索配置，并关联了新的搜索模型。",
+    "chatSummary": "已为你配置 {{features}} 项对话与学习功能。当前服务商暂未提供语义搜索模型，资料库将先使用关键词搜索。你随时可以在设置中补充支持语义搜索的服务。",
+    "unconfirmed": "暂未确认有可用的对话模型。可以先在本地学习，稍后在模型设置中检查。",
+    "errors": {
+      "empty_key": "请先粘贴有效的 API 密钥。",
+      "keyRejected": "密钥验证未通过，请确认 API 密钥是否正确、余额是否充足，或检查自定义服务地址。",
+      "auth_failed": "密钥校验未通过（HTTP {{status}}），请检查 API 密钥或自定义服务地址。",
+      "no_models": "连接成功，但当前账号下暂无可用的对话模型，请检查账号权限或在设置中手动添加。",
+      "network_timeout": "连接服务商超时，请检查网络或填写自定义服务地址后重试。",
+      "probe_failed": "暂时无法连接或保存配置，请检查网络与密钥后重试。",
+      "providerChanged": "已保存的服务商或密钥已变更，已停止配置。请确认账号后重新输入密钥连接。",
+      "vendorSaved": "服务商已保存，模型尚未配置。再次提交可继续配置该账号。",
+      "profilesSaved": "模型已保存，配置尚未完成。再次提交可继续设置模型分配。"
+    }
+  }
+}

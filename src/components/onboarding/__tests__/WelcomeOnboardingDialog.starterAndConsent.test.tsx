@@ -1,6 +1,8 @@
+import './onboardingI18n';
 import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { addTypedEventListener } from '@/events';
 import zhCommon from '@/locales/zh-CN/common.json';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
@@ -55,6 +57,8 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     const importRow = screen.getByTestId('welcome-feature-card-hub');
     const setup = screen.getByTestId('byok-mock-complete');
     expect(importRow.compareDocumentPosition(setup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(importRow.textContent).toContain('from your phone');
+    fireEvent.click(screen.getByRole('radio', { name: '简体中文' }));
     expect(importRow.textContent).toContain('从手机选择');
   });
 
@@ -63,11 +67,8 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     localStorage.setItem('onboarding_starter_cue_dismissed', 'true');
     const activateSpy = vi.spyOn(workbenchBus, 'activate').mockResolvedValue(true);
     const onSkip = vi.fn();
-    let starterEventCount = 0;
-    const onStarterUpdated = () => {
-      starterEventCount += 1;
-    };
-    window.addEventListener('deepstudent:onboarding-starter-updated', onStarterUpdated);
+    const onStarterUpdated = vi.fn();
+    onTestFinished(addTypedEventListener('deepstudent:onboarding-starter-updated', onStarterUpdated));
 
     render(
       <WelcomeOnboardingDialog
@@ -90,10 +91,8 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     });
     expect(localStorage.getItem('onboarding_starter_focus')).toBe('chat');
     expect(localStorage.getItem('onboarding_starter_cue_dismissed')).toBeNull();
-    expect(starterEventCount).toBeGreaterThanOrEqual(1);
+    expect(onStarterUpdated).toHaveBeenCalled();
     expect(onSkip).toHaveBeenCalledTimes(1);
-
-    window.removeEventListener('deepstudent:onboarding-starter-updated', onStarterUpdated);
   });
 
   it('activates Notes or Flashcards workbench app when corresponding starter card is selected', () => {
@@ -184,6 +183,11 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     expect(screen.getByTestId('onboarding-legal-agreed-badge')).toHaveTextContent(
       zhCommon.legal.userAgreement.agreedBadge,
     );
+    expect(screen.getByTestId('onboarding-safety-link')).toHaveAccessibleName('《内容使用规范》');
+    fireEvent.click(screen.getByRole('radio', { name: 'English' }));
+    expect(screen.getByTestId('onboarding-legal-agreed-badge')).toHaveTextContent('Agreed');
+    fireEvent.click(screen.getByRole('button', { name: 'Content Usage Guidelines' }));
+    expect(screen.getByRole('tab', { name: 'Content Usage Guidelines', selected: true })).toHaveFocus();
   });
 
   it('enforces explicit checkbox + Agree & Continue in mandatory UserAgreementDialog and persists consent record', () => {
