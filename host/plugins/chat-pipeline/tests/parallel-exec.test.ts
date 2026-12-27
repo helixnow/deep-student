@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ToolResultInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { annotateAutoRetry, buildRunScopedStreamEvent, isRetryableLlmError, isTransientToolError,
-  PARALLEL_TOOL_CONCURRENCY, pinToolResultToBlock, planParallelSegments, runBoundedOrdered,
+  mergeRoundResultsInCallOrder, PARALLEL_TOOL_CONCURRENCY, pinToolResultToBlock, planParallelSegments, runBoundedOrdered,
   TOOL_TRANSIENT_RETRY_BACKOFF_MS } from '../src/parallel-exec.ts';
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -11,6 +11,26 @@ const result = (success: boolean, output: unknown, error: string | null): ToolRe
 });
 afterEach(() => vi.useRealTimers());
 describe('parallel_exec_tests.rs', () => {
+  it('consumes duplicate IDs in order and preserves unmatched results in their original order', () => {
+    const item = (toolCallId: string | null, blockId: string) => ({ ...result(true, {}, null), toolCallId, blockId });
+    const first = item('a', 'first'), second = item('a', 'second'), extra = item('a', 'extra');
+    const orphan = item(null, 'unbound'), tail = item('other', 'orphan'), b = item('b', 'b');
+    const executed = [orphan, first, b], synthetic = [second, tail, extra];
+    const merged = mergeRoundResultsInCallOrder(['b', 'missing', 'a', 'b', 'a'].map(id => ({ id })), executed, synthetic);
+    expect(merged).toEqual([b, first, second, orphan, tail, extra]);
+    expect(executed).toEqual([orphan, first, b]);
+    expect(synthetic).toEqual([second, tail, extra]);
+  });
+
+  it('reads each result ID only once when the completion order is reversed', () => {
+    const calls = Array.from({ length: 128 }, (_, index) => ({ id: String(index) }));
+    let reads = 0;
+    const results = calls.map(({ id }) => ({ ...result(true, id, null), get toolCallId() { reads++; return id; } }));
+    const merged = mergeRoundResultsInCallOrder(calls, results.reverse(), []);
+    expect(merged.map(info => info.output)).toEqual(calls.map(call => call.id));
+    expect(reads).toBe(calls.length);
+  });
+
   it('plan_segments_groups_consecutive_parallel_calls', () => {
     expect(planParallelSegments([true, true, false, true, false, false, true])).toEqual([
       [true, { start: 0, end: 2 }], [false, { start: 2, end: 3 }], [true, { start: 3, end: 4 }],

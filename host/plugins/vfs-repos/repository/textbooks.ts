@@ -1,5 +1,6 @@
 /** Port of dstu-vfs textbook_repo.rs. All functions take the caller's connection. */
 import { logError, logWarn } from './logger.ts';
+import { detachPurgedFileLinks } from './id-alias.ts';
 import { nanoid } from 'nanoid';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
@@ -615,6 +616,7 @@ export class TextbookRepo implements TextbookRepository {
         }
 
         conn.run('DELETE FROM folder_items WHERE item_id = ?1', [textbookId]);
+        detachPurgedFileLinks(conn, textbookId);
         const deleted = conn.run('DELETE FROM files WHERE id = ?1', [textbookId]).changes;
         if (deleted === 0) throw notFound('Textbook', textbookId);
         if (resourceId !== undefined) {

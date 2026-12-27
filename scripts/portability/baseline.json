@@ -1665,12 +1665,6 @@
       "node-builtin:fs",
       "node-global-type:Buffer"
     ],
-    "host/plugins/vfs-handlers/src/upload-file.ts": [
-      "node-builtin:crypto",
-      "node-builtin:path",
-      "node-global:Buffer",
-      "node-global:setImmediate"
-    ],
     "host/plugins/vfs-handlers/src/vector-cache-files.ts": [
       "node-builtin:fs",
       "node-builtin:path"

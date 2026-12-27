@@ -341,3 +341,14 @@ it('shared_warning_switches_semantics_by_write_path', () => {
   expect(buildEditFidelityWarning(
     clean, roundtripWording, [['overwritten_formula_cells', ['Sheet1!B1']]])).not.toBeNull();
 });
+
+it('guards Word equations before rebuilding a document from replaceable plain text', () => {
+  const inspect = (body: string) => preflightForEdit(zipOf([
+    CONTENT_TYPES,
+    ['word/document.xml', '<doc xmlns:eq="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+      + body + '</doc>'],
+  ])).criticalFeatures;
+  expect(inspect('<eq:oMath><eq:r><eq:t>x</eq:t></eq:r></eq:oMath>')).toContain('formulas');
+  expect(inspect('<eq:oMath xmlns:eq="urn:unrelated"/>')).toEqual([]);
+  expect(inspect('<p>oMath</p>')).toEqual([]);
+});

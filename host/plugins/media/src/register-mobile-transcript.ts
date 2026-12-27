@@ -7,7 +7,7 @@ import { posix } from '../../../platform/util/path.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsIndexService } from '../../vfs-index/api.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
-import { buildTranscriptView, exportTranscript, loadMediaFile, replaceSubtitle } from './media-commands.ts';
+import { buildTranscriptView, exportTranscript, replaceSubtitle, resolveMediaFile } from './media-commands.ts';
 import { MAX_SUBTITLE_BYTES } from './subtitle.ts';
 import { MediaError } from './errors.ts';
 
@@ -28,7 +28,8 @@ export function registerMobileTranscript(ctx: Context, deps: Pick<PortableMediaD
     'media_transcript_export', async ({ resourceId, format, dest }) => {
       try {
         const conn = deps.vfsDatabase().getConnSafe();
-        const result = exportTranscript(conn, deps.vfsRepo().mediaTranscripts, loadMediaFile(conn, resourceId), format);
+        const repo = deps.vfsRepo();
+        const result = exportTranscript(conn, repo.mediaTranscripts, resolveMediaFile(conn, repo, resourceId), format);
         const directory = posix.join(ctx.paths.appDataDir, 'recovery', 'exports');
         if (posix.dirname(dest) !== directory || !/^[0-9a-f-]{36}\.(srt|vtt|txt)$/i.test(posix.basename(dest))) {
           throw new MediaError('InvalidInput', '字幕必须写入移动端导出暂存区');
@@ -50,7 +51,7 @@ export function registerMobileTranscript(ctx: Context, deps: Pick<PortableMediaD
         } else bytes = await files().readBytes(path, { maxBytes: MAX_SUBTITLE_BYTES });
         const conn = deps.vfsDatabase().getConnSafe();
         const repo = deps.vfsRepo();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, repo, resourceId);
         const index = ctx.get('vfsIndex') as VfsIndexService | undefined;
         if (index?.pdf.isRunning(info.fileId)) throw new MediaError('InvalidInput', '请先停止当前转写任务再导入字幕');
         replaceSubtitle(conn, repo, info, name, bytes);

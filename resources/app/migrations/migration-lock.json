@@ -282,6 +282,22 @@
       "dangers": []
     },
     {
+      "database": "chat_v2",
+      "version": 20261227,
+      "name": "goal_continuation_limits",
+      "path": "chat_v2/V20261227__goal_continuation_limits.sql",
+      "sha256": "53f16fc1e8d3994152c8353446ad04e31b6be3322eb039c640d0edbd5b35affb",
+      "dangers": []
+    },
+    {
+      "database": "chat_v2",
+      "version": 20261228,
+      "name": "contentless_session_search",
+      "path": "chat_v2/V20261228__contentless_session_search.sql",
+      "sha256": "c964b85690bf653eb45082d30afecd44c9357ad37e9893269139c5daaf756d11",
+      "dangers": []
+    },
+    {
       "database": "llm_usage",
       "version": 20260130,
       "name": "init",

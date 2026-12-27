@@ -9,8 +9,7 @@ import type { LLMManager } from '../llm/api.ts';
 import type { LlmHttp } from '../llm/api.ts';
 import { webImage } from '../../platform/native/image/web.ts';
 import { posix } from '../../platform/util/path.ts';
-import { loadMediaFileRow } from './repository/media-commands.ts';
-import { fileBlobHash } from './repository/textbook-files.ts';
+import { resolveMediaFileRow } from './repository/media-commands.ts';
 import { isLinkItem, mediaKind } from './src/media-types.ts';
 import { ExamSheetSessionCordisService } from './src/exam-sheet-session-core.ts';
 import { MediaError } from './src/errors.ts';
@@ -166,13 +165,11 @@ export default definePlugin({
     ctx.commands.register<{ id: string }, string | null>('vfs_get_file_blob_path', async ({ id }) => {
       const db = vfsDatabase(), conn = db.getConnSafe();
       const repos = vfsRepo();
-      const fileId = repos.attachments.resolveFileId(conn, id);
-      if (!fileId) return null;
-      const row = loadMediaFileRow(conn, fileId);
+      const row = resolveMediaFileRow(conn, repos, id);
       if (!row || isLinkItem(row.mime_type, row.file_name) || !mediaKind(row.mime_type, row.file_name)) return null;
       // A .ts source file is not an MPEG transport stream without a video MIME type.
       if (/\.ts$/i.test(row.file_name) && !/^video\//i.test(row.mime_type)) return null;
-      const hash = fileBlobHash(conn, row.id);
+      const hash = row.blob_hash;
       if (!hash) return null;
       // Never use original_path. The repository confines synced paths to the active blob store.
       const path = repos.blobs.getBlobPath(conn, db.blobsDir(), hash);

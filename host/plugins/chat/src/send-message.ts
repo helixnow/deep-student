@@ -1,6 +1,6 @@
 import type { WindowRef } from '../../../kernel/api.ts';
 import type { LLMManager, ApiConfig } from '../../llm/api.ts';
-import type { SendMessageRequest, ChatV2Database } from '../api.ts';
+import type { SendMessageRequest, ChatV2Database, GoalRecord } from '../api.ts';
 import type { SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { BackendSendOptions } from '../../chat-pipeline/api.ts';
 import { charCount, rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
@@ -8,7 +8,7 @@ import { ensureSessionWritable, validateSessionId } from './handlers.ts';
 import { generateMessageId } from './message-values.ts';
 import { ChatV2Error } from './error.ts';
 import { ChatV2State, StreamGuard, KILL_SWITCH_BLOCKED_MESSAGE, type StreamRegistration } from './state.ts';
-import { getGoal, updateStatus } from '../repository/goals.ts';
+import { getGoal, updateStatus, type StoredGoal } from '../repository/goals.ts';
 import { buildGoalUpdatedPayload, type BackendEventsLike } from './events.ts';
 import { errorText, type ChatLogger } from './logger.ts';
 
@@ -36,8 +36,10 @@ export function createSendExecution(pipeline: SendPipelinePort, state: ChatV2Sta
   };
 }
 export interface SendGoalRuntime {
-  spawnContinuation(window: WindowRef, sessionId: string): void;
-  settleActive(window: WindowRef, sessionId: string, status: 'paused' | 'blocked'): void;
+  arm?(goal: GoalRecord): boolean;
+  bindForeground?(goal: StoredGoal): void;
+  spawnContinuation(window: WindowRef, sessionId: string, generation?: bigint): void;
+  settleActive(window: WindowRef, sessionId: string, status: 'paused' | 'blocked', expected?: StoredGoal, generation?: bigint): void;
 }
 export interface SendModelLookup {
   getApiConfigs(): Promise<Pick<ApiConfig, 'id' | 'model' | 'isMultimodal'>[]>;
@@ -147,7 +149,6 @@ export class MessageSender {
     const id = request.assistantMessageId ?? generateMessageId();
     const prepared = { ...request, assistantMessageId: id,
       options: options == null ? options : replayOverrides(options) };
-    this.resumeWaitingGoal(request.sessionId);
     this.start(prepared, window, false);
     return id;
   }
@@ -181,21 +182,21 @@ export class MessageSender {
     catch (error) { this.log.warn(`[ChatV2::handlers] Failed to emit chat_v2_request_audit event: ${errorText(error)}`); }
   }
 
-  private resumeWaitingGoal(sessionId: string): void {
-    let conn;
-    try { conn = this.db.getConn(); }
-    catch (error) { this.log.warn(`[ChatV2::handlers] get_conn failed for waiting_user flip: session=${sessionId}, error=${errorText(error)}`); return; }
-    let goal;
-    try { goal = getGoal(conn, sessionId); }
-    catch (error) { this.log.warn(`[ChatV2::handlers] Failed to load goal for waiting_user flip: session=${sessionId}, error=${errorText(error)}`); return; }
-    if (goal?.status !== 'waiting_user') return;
-    let updated;
-    try { updated = updateStatus(conn, sessionId, goal.goalId, 'active'); }
-    catch (error) { this.log.warn(`[ChatV2::handlers] Failed to resume waiting_user goal: session=${sessionId}, error=${errorText(error)}`); return; }
-    if (updated !== null) {
-      this.log.info(`[ChatV2::handlers] Goal resumed on user reply: session=${sessionId}, goal=${updated.goalId}`);
+  /** Capture the version this turn can settle. An unsuccessful admission must never resume a goal. */
+  private goalAtAdmission(sessionId: string, wake: boolean): StoredGoal | undefined {
+    try {
+      const conn = this.db.getConn();
+      const goal = getGoal(conn, sessionId);
+      if (wake || goal?.status !== 'waiting_user') return goal ?? undefined;
+      const updated = updateStatus(conn, sessionId, goal.goalId, 'active', goal.revision);
+      if (!updated) return goal;
+      this.deps.goals.arm?.(updated);
       try { this.deps.events.emit(`chat_v2_session_${sessionId}`, buildGoalUpdatedPayload(sessionId, updated)); }
       catch (error) { this.log.warn(`[ChatV2::goal] Failed to emit goal_updated event: session=${sessionId}, error=${errorText(error)}`); }
+      return updated;
+    } catch (error) {
+      this.log.warn(`[ChatV2::goal] could not load goal on admission: session=${sessionId}, error=${errorText(error)}`);
+      return undefined;
     }
   }
 
@@ -204,6 +205,8 @@ export class MessageSender {
     const registration = state.tryRegisterStreamOwned(request.sessionId);
     if (registration === null) throw new ChatV2Error('Other', state.killSwitch.isTripped()
       ? KILL_SWITCH_BLOCKED_MESSAGE : 'Session has an active stream. Please wait for completion or cancel first.');
+    const goal = this.goalAtAdmission(request.sessionId, wake);
+    if (goal) goals.bindForeground?.(goal);
     const prefix = wake ? 'Wake pipeline' : 'Pipeline';
     const work = async () => {
       let result: string;
@@ -211,15 +214,15 @@ export class MessageSender {
       catch (error) {
         if (registration.token.signal.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled')) {
           this.log.info(`[ChatV2::handlers] ${prefix} cancelled: session_id=${request.sessionId}`);
-          if (!state.hasActiveStream(request.sessionId)) goals.settleActive(window, request.sessionId, 'paused');
+          if (!state.hasActiveStream(request.sessionId)) goals.settleActive(window, request.sessionId, 'paused', goal, registration.generation);
         } else {
           this.log.error(`[ChatV2::handlers] ${prefix} error: session_id=${request.sessionId}, error=${errorText(error)}`);
-          goals.settleActive(window, request.sessionId, 'blocked');
+          if (!state.hasActiveStream(request.sessionId)) goals.settleActive(window, request.sessionId, 'blocked', goal, registration.generation);
         }
         return;
       }
       this.log.info(`[ChatV2::handlers] ${prefix} completed: session_id=${request.sessionId}, assistant_message_id=${result}`);
-      if (!registration.token.signal.aborted) goals.spawnContinuation(window, request.sessionId);
+      if (!registration.token.signal.aborted) goals.spawnContinuation(window, request.sessionId, registration.generation);
     };
     state.spawnTracked(work());
   }

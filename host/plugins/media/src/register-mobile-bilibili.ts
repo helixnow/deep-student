@@ -15,7 +15,7 @@ import { AuthClient } from './bilibili-auth.ts';
 import { accountStatus, loadSession, loginQrPoll, logout, startLoginQr } from './bilibili-account.ts';
 import { currentAuthEpoch } from './bilibili-auth-generation.ts';
 import type { BiliRequest, BiliResponse } from './bilibili-attempt.ts';
-import { buildTranscriptView, isLinkItem, loadMediaFile, readLinkDescriptor, replaceSubtitle } from './media-commands.ts';
+import { buildTranscriptView, isLinkItem, readLinkDescriptor, replaceSubtitle, resolveMediaFile } from './media-commands.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
 import { MediaError } from './errors.ts';
 import { attachmentToDstuNode, createdEvent } from '../../vfs/api.ts';
@@ -159,7 +159,7 @@ export function registerMobileBilibili(ctx: Context, deps: Pick<PortableMediaDep
   ctx.commands.register<Commands['media_bilibili_import_subtitle']['args'], Commands['media_bilibili_import_subtitle']['result']>(
     'media_bilibili_import_subtitle', ({ resourceId, input, page, lan, taskId }) => withClient(taskId, async client => {
       const db = deps.vfsDatabase(), repos = deps.vfsRepo(), conn = db.getConnSafe();
-      const info = loadMediaFile(conn, resourceId);
+      const info = resolveMediaFile(conn, repos, resourceId);
       const result = await client.lookup(input, page);
       if (isLinkItem(info)) {
         const own = readLinkDescriptor(conn, repos.files, db.blobsDir(), info);
@@ -178,7 +178,8 @@ export function registerMobileBilibili(ctx: Context, deps: Pick<PortableMediaDep
   ctx.commands.register<Commands['media_bilibili_link_get']['args'], Commands['media_bilibili_link_get']['result']>(
     'media_bilibili_link_get', ({ resourceId }) => {
       try {
-        const db = deps.vfsDatabase(), conn = db.getConnSafe(), info = loadMediaFile(conn, resourceId);
+        const db = deps.vfsDatabase(), conn = db.getConnSafe();
+        const info = resolveMediaFile(conn, deps.vfsRepo(), resourceId);
         if (!isLinkItem(info)) throw new MediaError('InvalidInput', '不是 B 站链接条目');
         return readLinkDescriptor(conn, deps.vfsRepo().files, db.blobsDir(), info);
       } catch (error) { return fail(error); }

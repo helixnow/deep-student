@@ -15,7 +15,7 @@ import { matchesSubmissionSource } from './question-source.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
 import { attachPracticeVerdicts, localDate, pendingResetQuestion, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
-import { updateImmediateVerdict } from '../repository/practice.ts';
+import { updatePracticeVerdict } from '../repository/practice.ts';
 import { advanceDueReviewPlan, ensureReviewPlan, type ReviewPlanHost } from './review-plan-effects.ts';
 import { vfsCreateParams, vfsFilters, vfsSearchFilters, vfsUpdateParams } from './question-repository-adapter.ts';
 
@@ -465,7 +465,7 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
   // The caller already bound `submission` to this question in the same executor.
   const outcome = host.questions.applySubmissionVerdict(conn, questionId, submission.id,
     newIsCorrect, gradingMethod, now);
-  if (outcome.changed || ai) updateImmediateVerdict(conn, submission.id, newIsCorrect, now, ai);
+  if (outcome.changed || ai) updatePracticeVerdict(conn, question, submission, newIsCorrect, now, ai);
   if (!outcome.changed) {
     return { changed: false, updated_question: outcome.updated_question,
       updated_stats: host.questions.refreshStats(conn, question.exam_id),

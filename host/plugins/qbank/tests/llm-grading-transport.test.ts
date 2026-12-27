@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { createTestHost } from '../../../kernel/testing.ts';
+import llmPlugin from '../../llm/index.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { ApiConfig, LLMManager, LlmStreamingService } from '../../llm/api.ts';
 import type { Question } from '../api.ts';
@@ -192,6 +194,71 @@ describe('qbank_grading/pipeline.rs stream transport', () => {
     });
     // 已经有完整 verdict，但取消仍必须让调用方看到非空 error，practice-grading-queue 只记录失败草稿。
     expect(result.content).toContain('<verdict>correct</verdict>');
+    expect(result.error).not.toBeNull();
+    expect(stream.diagnostics.status).toBe('cancelled');
+  });
+
+  it.each(['after-check', 'after-subscribe'])('consumes pre-dispatch cancellation once (%s)', async phase => {
+    const host = await createTestHost({ plugins: [llmPlugin], provide: {
+      settings: { get: () => null }, secrets: { isEncryptedFormat: () => false },
+      vfsDatabase: {}, vfsRepo: { essays: {} }, llmAdapters: {}, nativeTokenizer: {}, nativeImage: {},
+      injectionBudget: {}, llmCodexAuth: {},
+    } });
+    try {
+      const eventName = 'qbank_grading_stream_reused';
+      const chunks: string[] = [];
+      let sends = 0;
+      const streaming = {
+        async singleShotCompletion(_config: ApiConfig, _body: unknown, _key: string | null,
+          _session: string | null, _context: string, _options: unknown, onDelta: (delta: string) => boolean) {
+          sends++;
+          onDelta('draft');
+          return completion('draft');
+        },
+      } as unknown as LlmStreamingService;
+      const run = (stream: GradingStreamState) => runSingleShotGrading(host.ctx.llm, streaming, {
+        config: config(), apiKey: 'key', systemPrompt: 'judge', userPrompt: 'q',
+        eventName, images: [], stream, onChunk: chunk => chunks.push(chunk),
+      });
+      const stream = new GradingStreamState({ id: 'cfg-test', model: 'test-reasoner' });
+      const pending = run(stream);
+      if (phase === 'after-subscribe') await Promise.resolve();
+      await host.ctx.llm.requestCancelStream(eventName);
+      expect((await pending).error).not.toBeNull();
+      expect(stream.diagnostics.status).toBe('cancelled');
+      expect(sends).toBe(0);
+      expect(chunks).toEqual([]);
+      const next = await run(new GradingStreamState({ id: 'cfg-test', model: 'test-reasoner' }));
+      expect(next.error).toBeNull();
+      expect(sends).toBe(1);
+      expect(chunks).toEqual(['draft']);
+    } finally { await host.dispose(); }
+  });
+
+  it('passes queue disposal to the transport and ignores late chunks', async () => {
+    const lifetime = new AbortController();
+    const deltas: string[] = [];
+    const stream = new GradingStreamState({ id: 'cfg-test', model: 'test-reasoner' });
+    let aborted = false;
+    const streaming = {
+      async singleShotCompletion(_config: ApiConfig, _body: unknown, _key: string | null,
+        _session: string | null, _context: string, opts: { cancel: AbortSignal },
+        onDelta: (delta: string) => boolean) {
+        onDelta('draft');
+        lifetime.abort();
+        aborted = opts.cancel.aborted;
+        onDelta('<verdict>correct</verdict>');
+        return completion('draft <verdict>correct</verdict>');
+      },
+    } as unknown as LlmStreamingService;
+    const result = await runSingleShotGrading(fakeLlm(), streaming, {
+      config: config(), apiKey: 'key', systemPrompt: 'judge', userPrompt: 'q',
+      eventName: 'practice_stop', images: [], stream, signal: lifetime.signal,
+      onChunk: delta => deltas.push(delta),
+    });
+    expect(aborted).toBe(true);
+    expect(deltas).toEqual(['draft']);
+    expect(result.content).toBe('draft');
     expect(result.error).not.toBeNull();
     expect(stream.diagnostics.status).toBe('cancelled');
   });

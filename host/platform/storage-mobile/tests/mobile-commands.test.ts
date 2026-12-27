@@ -260,6 +260,19 @@ describe('storage-mobile commands', () => {
       expect(await host.invoke('get_file_size', { path: txtPath })).toBe(expectedBytes.byteLength);
       const readRaw = await host.invoke<Uint8Array>('read_file_bytes', { path: txtPath });
       expect(readRaw).toEqual(expectedBytes);
+      const growingPath = '/deep-student/local/growing.mp4';
+      const limit = 8;
+      await files.writeBytes(growingPath, new Uint8Array(limit));
+      const read = { path: growingPath, maxBytes: limit };
+      expect(await host.invoke('read_file_bytes', read)).toEqual(new Uint8Array(limit));
+      const stat = files.stat.bind(files);
+      vi.spyOn(files, 'stat').mockImplementationOnce(async path => {
+        const before = await stat(path);
+        await files.writeBytes(path, new Uint8Array(limit + 1));
+        return before;
+      });
+      await expect(host.invoke('read_file_bytes', read)).rejects.toMatchObject({ error_type: 'FileSystem' });
+
       const hash = await host.invoke<string>('hash_file', { path: txtPath });
       expect(hash).toMatch(/^[0-9a-f]{64}$/);
 

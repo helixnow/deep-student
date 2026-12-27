@@ -11,7 +11,7 @@ import { MediaError } from './errors.ts';
 import {
   buildTranscriptView,
   exportTranscript, replaceSubtitle, isLinkItem, linkOnlyError,
-  loadMediaFile, toTranscriptStatusView,
+  resolveMediaFile, toTranscriptStatusView,
 } from './media-commands.ts';
 import type { MediaBlobReader } from './media-library.ts';
 import { estimateImpl } from './pipeline.ts';
@@ -50,7 +50,7 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
     async ({ resourceId, format, dest }) => {
       try {
         const conn = vfsDatabase().getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         const result = exportTranscript(conn, vfsRepo().mediaTranscripts, info, format);
         await mediaFileIo(() => writeTextFile(dest, result.content));
         return {
@@ -68,7 +68,7 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
       try {
         const database = vfsDatabase();
         const conn = database.getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         let bytes: Uint8Array;
         let fileName: string;
         if (path.startsWith('dstu-staged:')) {
@@ -98,7 +98,7 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
       try {
         const database = vfsDatabase();
         const conn = database.getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         let asrModel = '';
         let asrConfigured = false;
         try {
@@ -121,7 +121,7 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
       try {
         const database = vfsDatabase();
         const conn = database.getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         const pdf = deps.pdfService();
         if (pdf === undefined) {
           throw new CommandError(AppError.configuration(
@@ -159,7 +159,7 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
       try {
         const database = vfsDatabase();
         const conn = database.getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         const pdf = deps.pdfService();
         if (pdf !== undefined) cancelMedia(pdf, info.fileId);
         return toTranscriptStatusView(

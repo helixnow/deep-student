@@ -18,6 +18,7 @@ import { posix } from '../../../platform/util/path.ts';
 import { ZipReader, memoryZipSource } from '../../../platform/zip/core/index.ts';
 import type { LlmOcrPages } from '../../llm/api.ts';
 import { parseDocumentFromBase64, parseDocumentFromPath } from './document-commands.ts';
+import { wordMathText } from '../../../platform/native/office/word-math.ts';
 import { htmlToText, xmlTokens } from './document-xml.ts';
 import { testOcrEngine } from './ocr-engine-test.ts';
 import { registerHandoutCommands } from './register-handout.ts';
@@ -103,7 +104,8 @@ async function extractText(fileName: string, bytes: Uint8Array): Promise<string>
       if (!doc || doc.size > MAX_DOCUMENT_XML_BYTES) throw new Error('DOCX 缺少正文或正文过大');
       let inText = false;
       const text: string[] = [];
-      for (const token of xmlTokens(new TextDecoder().decode(await zip.readEntry(doc)))) {
+      const xml = new TextDecoder().decode(await zip.readEntry(doc));
+      for (const token of xmlTokens(wordMathText(xml, 'mobile'))) {
         if (token.kind === 'text') {
           if (inText) text.push(token.text);
         } else if (token.local === 't') inText = token.kind === 'start';

@@ -94,7 +94,11 @@ function canReadRowSchema(database: string, local: number, remote: number): bool
   // V20261219 adds triggers for an existing table. V20261202 adds local
   // compaction state (chat) or a nullable, omitted-on-legacy folder ID (VFS).
   return (database === 'mistakes' && local === 20261219 && remote === 20261201)
+    // Goal limits are local runtime data, with no changes to replicated rows.
+    || (database === 'chat_v2' && local === 20261227 && (remote === 20261202 || remote === 20261201))
     || (database === 'chat_v2' && local === 20261202 && remote === 20261201)
+    // The new chat indexes and their backfill state are derived locally.
+    || (database === 'chat_v2' && local === 20261228 && [20261227, 20261202, 20261201].includes(remote))
     || (database === 'vfs' && local === 20261228
       && [20261227, 20261226, 20261225, 20261224, 20261223, 20261222, 20261221, 20261202, 20261129].includes(remote))
     || (database === 'vfs' && local === 20261224 && [20261223, 20261222, 20261221, 20261202, 20261129].includes(remote))

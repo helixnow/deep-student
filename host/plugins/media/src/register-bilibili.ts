@@ -23,7 +23,7 @@ import { biliStreamUrl, normalizeQn, parseStreamPath, rememberSource, type PlayI
 import { BiliTaskRegistry } from './bilibili-tasks.ts';
 import { BiliTransportState, decodeTransportSettings, transportStatus } from './bilibili-transport.ts';
 import { MediaError } from './errors.ts';
-import { isLinkItem, loadMediaFile, readLinkDescriptor, replaceSubtitle } from './media-commands.ts';
+import { isLinkItem, loadMediaFile, readLinkDescriptor, replaceSubtitle, resolveMediaFile } from './media-commands.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
 import { cancelMedia, mediaFailure } from './plugin-deps.ts';
 import { parseSubtitle } from './subtitle.ts';
@@ -270,7 +270,7 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
       try {
         const database = vfsDatabase();
         const repos = vfsRepo();
-        const info = loadMediaFile(database.getConnSafe(), resourceId);
+        const info = resolveMediaFile(database.getConnSafe(), repos, resourceId);
         const started = await taskClient(taskId);
         done = started.done;
         const found = await lookupWithFallback(started.attempt, input, page);
@@ -336,7 +336,7 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
       try {
         const database = vfsDatabase();
         const conn = database.getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         if (!isLinkItem(info)) {
           throw new MediaError('InvalidInput', `不是 B 站链接条目: ${info.fileName}`);
         }

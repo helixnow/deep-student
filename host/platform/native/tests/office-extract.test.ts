@@ -3,6 +3,7 @@ import { readZip, writeZip } from '../../util/node.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import native from '../index.ts';
 import { OfficeParsingError } from '../office/api.ts';
+import { wordReaderInput } from '../office/word-reader.ts';
 
 type Host = Awaited<ReturnType<typeof createTestHost>>;
 let host: Host;
@@ -33,6 +34,17 @@ async function failure(name: string, bytes: Uint8Array): Promise<OfficeParsingEr
 }
 
 describe('nativeOffice docx (document_parser.rs extract_docx_text, docx-rs 0.4.19 via WASI)', () => {
+  it('leaves large ordinary documents intact and finds formulas late in the main part', async () => {
+    const prefix = '<!--' + 'z'.repeat(1024 * 1024) + '--><w:p>';
+    const plain = docx(prefix + '<w:r><w:t>plain</w:t></w:r></w:p>');
+    expect(await wordReaderInput(plain)).toBe(plain);
+
+    const math = docx(prefix + '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>');
+    const converted = await wordReaderInput(math);
+    expect(readZip(converted).read('word/document.xml').toString()).toContain('$x$');
+    expect(readZip(math).read('word/document.xml').toString()).toContain('<m:oMath>');
+  });
+
   it('paragraph runs keep Text / DeleteText / Tab / Break, hyperlink / ins / del runs, and skip blank lines', async () => {
     const text = await extract('a.DOCX', docx([
       '<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>World</w:t><w:tab/><w:t>x</w:t><w:br/><w:t>y</w:t></w:r></w:p>',
@@ -53,7 +65,7 @@ describe('nativeOffice docx (document_parser.rs extract_docx_text, docx-rs 0.4.1
     expect(text).toBe('before\n| 名称 x | 值 |\n| --- | --- |\n| a |  |\n| outer |  |\n\nafter');
   });
 
-  it('keeps the docx-rs streaming quirks: inline sdt/smartTag runs kept, body sdt, math, fallback and textbox text dropped', async () => {
+  it('keeps inline sdt, smartTag and literal math runs while excluding body sdt, fallback and textbox text', async () => {
     const text = await extract('q.docx', docx([
       '<w:sdt><w:sdtContent><w:p><w:r><w:t>SDT-BODY</w:t></w:r></w:p></w:sdtContent></w:sdt>',
       '<w:p><w:sdt><w:sdtContent><w:r><w:t>inline-sdt</w:t></w:r></w:sdtContent></w:sdt><w:smartTag><w:r><w:t>+tag</w:t></w:r></w:smartTag></w:p>',
@@ -63,7 +75,7 @@ describe('nativeOffice docx (document_parser.rs extract_docx_text, docx-rs 0.4.1
       '<w:p><w:r><w:instrText/><w:t>eaten-by-instrText</w:t><w:t>kept</w:t></w:r></w:p>',
       '<w:p><w:r><w:t><![CDATA[cdata]]>plain</w:t></w:r></w:p>',
     ].join('')));
-    expect(text).toBe('inline-sdt+tag\nE=!\nshape-run\n7\nkept\nplain');
+    expect(text).toBe('inline-sdt+tag\nE=$mc2$!\nshape-run\n7\nkept\nplain');
   });
 
   it('round-trips text written by the production DOCX generator', async () => {

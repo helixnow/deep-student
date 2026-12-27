@@ -12,6 +12,7 @@ import type { BlockReplayData } from './repository/block-replay.ts';
 export type { BlockReplayData } from './repository/block-replay.ts';
 import type { CompactionRecord } from './repository/compactions.ts';
 export type { CompactionRecord } from './repository/compactions.ts';
+export { rebuildSessionSearchCopy } from './repository/search-index.ts';
 export { historyBoundaryId } from './repository/compactions.ts';
 import type {
   ChatSession, ChatMessage, MessageBlock, SessionState, McpToolSchema, ToolResultInfo, TokenUsage, Variant, SharedContext, ReplaySkillPayloadSnapshot,
@@ -123,7 +124,7 @@ export * as variantRetryResult from './repository/variant-retry-result.ts';
 export * as streamingRetry from './repository/streaming-retry.ts';
 export { createBlock as createBlockWithConn, createBlocksBatch as createBlocksBatchWithConn,
   getCompactionSummaryMessageIds as getCompactionSummaryMessageIdsWithConn } from './repository/blocks.ts';
-export { getGoal as goalGetWithConn, insertGoal as goalInsertWithConn,
+export { MAX_CONTINUATIONS as MAX_GOAL_CONTINUATIONS, getGoal as goalGetWithConn, insertGoal as goalInsertWithConn,
   updateStatus as goalUpdateStatusWithConn, addUsage as goalAddUsageWithConn } from './repository/goals.ts';
 export { saveSessionState as saveSessionStateWithConn } from './repository/session-state.ts';
 export type { SessionSkillState } from './repository/session-state.ts';

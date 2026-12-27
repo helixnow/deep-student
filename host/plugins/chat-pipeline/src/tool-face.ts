@@ -123,10 +123,21 @@ export function requiredFieldsForEmptyToolCall(call: { name: string; arguments: 
 export function mergeRoundResultsInCallOrder(calls: readonly { id: string }[],
   executed: ToolResultInfo[], synthetic: ToolResultInfo[]): ToolResultInfo[] {
   const pool: (ToolResultInfo | null)[] = [...executed, ...synthetic];
+  // Index backwards so each pop takes the first unused result, even for repeated IDs.
+  const positions = new Map<string, number[]>();
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const id = pool[i]!.toolCallId;
+    if (id == null) continue;
+    const indices = positions.get(id);
+    if (indices) indices.push(i);
+    else positions.set(id, [i]);
+  }
   const merged: ToolResultInfo[] = [];
   for (const call of calls) {
-    const index = pool.findIndex(info => info !== null && info.toolCallId === call.id);
-    if (index !== -1) { merged.push(pool[index]!); pool[index] = null; }
+    const index = positions.get(call.id)?.pop();
+    if (index === undefined) continue;
+    merged.push(pool[index]!);
+    pool[index] = null;
   }
   for (const info of pool) if (info !== null) merged.push(info);
   return merged;

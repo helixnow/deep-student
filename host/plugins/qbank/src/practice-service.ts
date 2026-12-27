@@ -11,7 +11,7 @@ import type {
 import { AppError } from '../../../platform/errors/api.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { chronoRfc3339Error } from './chrono-rfc3339.ts';
-import { practiceSource } from './question-source.ts';
+import { matchesSubmissionSource, practiceSource } from './question-source.ts';
 import { difficultyFrom } from './question-enums.ts';
 import {
   QbankServiceError, checkQuestionMaterials, requireMastery, submissionMasteryTags, submitAnswer, type MasteryRecorder,
@@ -659,7 +659,12 @@ export function gradePracticeManually(host: PracticeServiceHost, id: string, que
         const original = attempt.questions.find(item => item.id === questionId);
         const live = practiceSource(host.questions.getQuestion(tx, questionId), original);
         const submission = host.questions.getSubmissionById(tx, target.submission_id);
-        if (!original || live === null || submission === null || submission.question_id !== questionId) {
+        const snapshot = host.questions.getSubmissionSnapshot(tx, target.submission_id);
+        if (!original || !matchesSubmissionSource(original, snapshot) || (submission &&
+            (submission.question_id !== questionId || submission.user_answer !== attempt.answers[questionId]))) {
+          validation('题目或作答已更改，请核对后重新批改。');
+        }
+        if (live === null || submission === null) {
           target.source_available = false;
         } else {
           const verdict = applyVerdictForPractice(host, tx, original, submission, resolvedCorrect, 'manual');

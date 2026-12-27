@@ -130,6 +130,26 @@ it('resumes a staged account only after the matching public address is durable',
   expect(await store.getStagedCloudCredentialsRecord()).toBeNull();
 });
 
+it.each(['before', 'after'])('recovers a password-only change interrupted %s the active credential write', async phase => {
+  const { host, settings, store, expected, status } = await setup();
+  const previousConfig = settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY)!;
+  const credentials = { encryptionPassword: second.encryptionPassword };
+  const rotated = { ...first, ...credentials };
+  await store.writeStagedCloudCredentials(credentials, false, {
+    publication: { previousConfig, nextConfig: previousConfig },
+  });
+  // The store writes the active credentials before advancing the generation.
+  if (phase === 'after') await store.saveCloudCredentials(rotated);
+  expect(await store.cloudCredentialsActiveGeneration()).toBe(BigInt(expected.generation));
+  expect((await status()).generation).toBe(phase === 'before' ? expected.generation : expected.generation + 1);
+  expect(await store.getStagedCloudCredentialsRecord()).toBeNull();
+  expect(await store.getCloudCredentials()).toStrictEqual(phase === 'before' ? first : rotated);
+  expect(settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY)).toBe(previousConfig);
+  if (phase === 'before') await host.invoke('cloud_config_publish', { config, credentials, expected });
+  expect((await status()).generation).toBe(expected.generation + 1);
+  expect(await store.getCloudCredentials()).toStrictEqual(rotated);
+});
+
 it('requires explicit recovery for an old stage and expires that permission once it is resolved', async () => {
   const { host, status, store, expected } = await setup();
   await store.writeStagedCloudCredentials(second, false);
@@ -146,14 +166,14 @@ it('requires explicit recovery for an old stage and expires that permission once
   expect(await store.getCloudCredentials()).toStrictEqual(second);
 });
 
-it('retains a committed account if deleting the staging record fails, then cleans it on read', async () => {
-  const { host, store, status } = await setup();
+it.each(['same', 'new'])('cleans a leftover stage after committing to the %s directory without advancing again', async root => {
+  const { host, store, status, expected } = await setup();
   vi.spyOn(host.ctx.secrets, 'openStore').mockReturnValue(store);
   vi.spyOn(store, 'deleteSecret').mockRejectedValueOnce(new Error('simulated cleanup failure'));
-  const next = { ...config, root: 'new' };
+  const next = root === 'same' ? config : { ...config, root };
   await expect(host.invoke('cloud_config_publish', { config: next, credentials: second })).resolves.toMatchObject({ config: next });
   expect(await store.getStagedCloudCredentialsRecord()).not.toBeNull();
-  await status();
+  expect((await status()).generation).toBe(expected.generation + 1);
   expect(await store.getStagedCloudCredentialsRecord()).toBeNull();
   expect(await store.getCloudCredentials()).toStrictEqual(second);
   await expect(host.invoke('cloud_config_ssot_get')).resolves.toMatchObject({ config: next });

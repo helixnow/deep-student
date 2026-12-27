@@ -10,6 +10,7 @@
  * L05 `CHATANKI_READONLY_TOOLS` (portable exports replaced with vi.mock).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createBackgroundTasks } from '../../../platform/diagnostics/api.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import workspace from '../../agent-workspace/index.ts';
@@ -17,7 +18,7 @@ import pipelinePlugin from '../../chat-pipeline/index.ts';
 import { HighConfidentialityTaintStore } from '../../chat-pipeline/api.ts';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 import { newSession } from '../src/types.ts';
-import { ChatV2Error, ensureGrantLive, lookupGrantForSession } from '../api.ts';
+import { ChatV2Error, GoalRuntime, goalInsertWithConn, goalGetWithConn, ensureGrantLive, lookupGrantForSession } from '../api.ts';
 import type { BackendSendRequest } from '../src/send-message.ts';
 import {
   agentCompletionEnvelope, resolveProfileSkillSnapshot, workerRuntimeSurfaces,
@@ -205,6 +206,44 @@ describe('worker runtime commands (production entry)', () => {
     expect(events('workspace_agent_completion')).toEqual([envelope]);
     expect(events('workspace_worker_ready')).toEqual([{ workspace_id: ws, agent_session_id: agentId, skill_id: null,
       run_id: request.assistantMessageId, runtime_managed: true }]);
+  });
+
+  it('resumes a goal only after its workspace worker has delivered the result', async () => {
+    const ws = await newWorkspace();
+    let complete!: (message: string) => void;
+    const worker = new Promise<string>(resolve => { complete = resolve; });
+    behavior = () => worker;
+    const background = createBackgroundTasks();
+    const window = { window: 'main', webview: 'main' };
+    const observed: number[] = [];
+    const goals = host.ctx.chatSession.createGoalRuntime({
+      background, state: host.ctx.chatState, events: host.ctx.backendEvents,
+      resolveWindow: () => window, escapeObjective: text => text,
+      pipeline: () => ({ async execute(_window, request, signal) {
+        GoalRuntime.enterModelStep(signal);
+        observed.push(host.ctx.agentWorkspace.listMessages(ws, 100).filter(m => m.messageType === 'result').length);
+        return request.assistantMessageId!;
+      } }),
+    });
+    goals.arm(goalInsertWithConn(f.db, { sessionId: 'owner', goalId: 'goal_worker', objective: 'review', status: 'active',
+      tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, continuationCount: 0, maxContinuations: 1, createdAtMs: 1, updatedAtMs: 1 }));
+    try {
+      await host.invoke('workspace_create_agent', { request: {
+        workspace_id: ws, requester_session_id: 'owner', initial_task: 'review this text',
+      } });
+      const waiting = vi.spyOn(host.ctx.chatState.workspaceWorkers, 'waitForChildren');
+      goals.spawnContinuation(window, 'owner');
+      await waitFor(() => waiting.mock.calls.length > 0);
+      expect(host.ctx.chatState.hasActiveStream('owner')).toBe(false);
+      expect(goalGetWithConn(f.db, 'owner')?.continuationCount).toBe(0);
+      complete('worker done');
+      await waitFor(() => background.size === 0);
+      expect(observed).toEqual([1]);
+      expect(goalGetWithConn(f.db, 'owner')).toMatchObject({ status: 'budget_limited', continuationCount: 1 });
+    } finally {
+      complete('worker done');
+      await background.shutdown();
+    }
   });
 
   it('pipeline failure and cancellation settle agent, task and envelope', async () => {

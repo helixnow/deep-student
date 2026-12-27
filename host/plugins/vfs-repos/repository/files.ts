@@ -1,5 +1,6 @@
 /** Port of dstu-vfs file_repo.rs. All functions take the caller's connection. */
 import { logError, logWarn } from './logger.ts';
+import { detachPurgedFileLinks } from './id-alias.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
 import { nanoid } from 'nanoid';
@@ -13,9 +14,8 @@ import type {
   VfsFile,
   VfsImageAssetLookup,
 } from '../api.ts';
-import { AttachmentRepo } from './attachments.ts';
+import { readLiveBlobHash } from './attachments.ts';
 import { BlobRepo } from './blobs.ts';
-import { resolvePersistedIdAlias } from './id-alias.ts';
 import { normalizeAttachmentBase64 } from './attachment-utils.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseMessage, databaseResult, internalError, notFound } from './errors.ts';
@@ -554,6 +554,8 @@ export class FileRepo implements FileRepository {
         }
       }
 
+      try { detachPurgedFileLinks(conn, fileId); }
+      catch (error) { this.failPurge(conn, 'Failed to detach file references', error); }
       const deleted = conn.run('DELETE FROM files WHERE id = ?1', [fileId]).changes;
       if (deleted === 0) {
         logError(`[VFS::FileRepo] CRITICAL: File record disappeared during deletion: ${fileId}`);
@@ -1008,35 +1010,9 @@ export class FileRepo implements FileRepository {
   }
 }
 
-// SQL NULL means a local row exists but is unavailable. Only a missing row
-// (undefined) may fall through to a synchronized alias.
-function readWithAlias(
-  conn: SqlExecutor, table: 'files' | 'resources', id: string, read: (key: string) => string | null | undefined,
-): string | null {
-  const local = read(id);
-  if (local !== undefined) return local;
-  const canonical = resolvePersistedIdAlias(conn, table, id);
-  return canonical === id ? null : read(canonical) ?? null;
-}
-
 /** Resolve a streamable blob without loading attachment content, previews or extracted text. */
 export function readFileBlobHash(conn: SqlExecutor, id: string): string | null {
-  const hash = (key: string) => conn.pluck<string | null>(
-    `SELECT CASE WHEN f.deleted_at IS NULL AND f.status = 'active'
-       AND (f.resource_id IS NULL OR EXISTS (
-         SELECT 1 FROM resources r WHERE r.id = f.resource_id AND r.deleted_at IS NULL
-       )) THEN f.blob_hash END
-     FROM files f WHERE f.id = ?1`, [key]);
-  if (!id.startsWith('res_')) return readWithAlias(conn, 'files', id, hash);
-
-  const exact = hash(id);
-  if (exact !== undefined) return exact;
-  const resource = readWithAlias(conn, 'resources', id, key => conn.pluck<string | null>(
-    'SELECT CASE WHEN deleted_at IS NULL THEN id END FROM resources WHERE id = ?1', [key]));
-  if (resource === null) return null;
-  // Uploads own a file directly, while reference resources may name a file or another upload.
-  const fileId = new AttachmentRepo().resolveFileId(conn, resource);
-  return fileId === null ? null : readWithAlias(conn, 'files', fileId, hash);
+  return readLiveBlobHash(conn, id);
 }
 
 /**

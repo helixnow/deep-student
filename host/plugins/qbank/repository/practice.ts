@@ -1,8 +1,9 @@
 /** Durable practice drafts, papers and submitted attempts, mirroring qbank_practice.rs. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
-  GeneratedPaper, PaperConfig, PracticeAttempt, PracticeDraft, PracticeSummary,
+  AnswerSubmission, GeneratedPaper, PaperConfig, PracticeAttempt, PracticeDraft, PracticeSummary, Question,
 } from '../api.ts';
+import { practiceSource } from '../src/question-source.ts';
 import { generatedPaper, practiceAttempt, practiceDraft } from './practice-decode.ts';
 import { fromStr, type Decoder } from './serde-decode.ts';
 
@@ -43,9 +44,10 @@ export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string
   return null;
 }
 
-export function loadAttempt(db: SqlExecutor, id: string): PracticeAttempt | null {
+export function loadAttempt(db: SqlExecutor, id: string, deviceId?: string): PracticeAttempt | null {
   const raw = db.pluck<string>(
-    'SELECT document_json FROM qbank_practice_attempts WHERE id = ?1 AND deleted_at IS NULL', [id]);
+    `SELECT document_json FROM qbank_practice_attempts WHERE id = ?1 AND deleted_at IS NULL
+     AND (?2 IS NULL OR device_id = ?2)`, [id, deviceId ?? null]);
   return raw === undefined ? null : json(raw, practiceAttempt);
 }
 
@@ -54,19 +56,27 @@ export function refreshStatus(attempt: PracticeAttempt): void {
     : attempt.results.some(result => result.status === 'failed' || result.status === 'needs_review') ? 'needs_review' : 'completed';
 }
 
-/** The inline grader owns these submissions. A later AI or manual verdict
- * belongs to the exact round and submission, even after a retry or restart. */
-export function updateImmediateVerdict(db: SqlExecutor, submissionId: string, correct: boolean,
-  now: string, ai?: { score: number | null; feedback: string; partial: boolean }): void {
+/** The answer command and the practice queue can grade the same submission.
+ * Reflect its verdict and retire its job in the same write transaction. */
+export function updatePracticeVerdict(db: SqlExecutor, question: Question, submission: AnswerSubmission,
+  correct: boolean, now: string, ai?: { score: number | null; feedback: string; partial: boolean }): void {
   const clientId = db.pluck<string | null>(
-    'SELECT client_request_id FROM answer_submissions WHERE id = ?1', [submissionId]);
-  if (!clientId?.startsWith('drill:')) return;
-  const [, id] = clientId.split(':');
+    'SELECT client_request_id FROM answer_submissions WHERE id = ?1', [submission.id]);
+  if (!clientId) return;
+  const inline = clientId.startsWith('drill:');
+  const suffix = ':' + submission.question_id;
+  const id = inline ? clientId.split(':')[1]
+    : clientId.startsWith('practice:') && clientId.endsWith(suffix)
+      ? clientId.slice('practice:'.length, -suffix.length) : null;
   if (!id) return;
-  const draft = loadDraft(db, id);
+  const draft = inline ? loadDraft(db, id) : null;
   const attempt = draft ? null : loadAttempt(db, id);
-  const result = (draft?.immediate_results ?? attempt?.results)?.find(r => r.submission_id === submissionId);
-  if (!result || (draft ?? attempt)?.mode !== 'immediate') return;
+  const paper = draft ?? attempt;
+  if (!paper || (inline && paper.mode !== 'immediate')) return;
+  const result = (draft?.immediate_results ?? attempt?.results)?.find(r => r.submission_id === submission.id);
+  if (!result || result.question_id !== submission.question_id ||
+      paper.answers[result.question_id] !== submission.user_answer ||
+      !practiceSource(question, paper.questions.find(item => item.id === result.question_id))) return;
   result.is_correct = correct;
   result.status = ai?.partial ? 'partial' : correct ? 'correct' : 'incorrect';
   result.score = ai?.partial ? ai.score : ai?.score ?? (correct ? 100 : 0);
@@ -77,6 +87,7 @@ export function updateImmediateVerdict(db: SqlExecutor, submissionId: string, co
     // inside its write transaction and never sends a stale copy from the UI.
     updateDraft(db, draft, draft.revision);
   } else if (attempt) {
+    finishJob(db, attempt.id, result.question_id, now);
     refreshStatus(attempt);
     persistAttempt(db, attempt, now);
   }
@@ -147,7 +158,7 @@ export function queueJob(db: SqlExecutor, attemptId: string, questionId: string,
   db.run(`INSERT INTO qbank_practice_jobs(id, attempt_id, question_id, status, updated_at)
     VALUES (?1, ?2, ?3, 'queued', ?4)
     ON CONFLICT(attempt_id, question_id) DO UPDATE SET
-      status = 'queued', error = NULL, updated_at = excluded.updated_at`,
+      status = 'queued', error = NULL, updated_at = MAX(qbank_practice_jobs.updated_at, excluded.updated_at)`,
   [`${attemptId}:${questionId}`, attemptId, questionId, updatedAt]);
 }
 
@@ -234,20 +245,48 @@ export function draftDeadlineDocuments(db: SqlExecutor): PracticeDraft[] {
     .map(row => json(row.document_json, practiceDraft));
 }
 
-export function resetRunningJobs(db: SqlExecutor): void {
-  db.run("UPDATE qbank_practice_jobs SET status = 'queued' WHERE status = 'running'");
+export interface GradingJob {
+  id: string;
+  attempt_id: string;
+  question_id: string;
+  updated_at: string;
 }
 
-export function nextQueuedJob(db: SqlExecutor, deviceId: string): { id: string; attempt_id: string; question_id: string } | null {
-  return db.get<{ id: string; attempt_id: string; question_id: string }>(
-    `SELECT j.id, j.attempt_id, j.question_id FROM qbank_practice_jobs j
+/** Called under the same immediate transaction as selection and claim. */
+export function recoverExpiredJobs(db: SqlExecutor, deviceId: string, cutoffMs: number): number | null {
+  const running = db.all<GradingJob>(`SELECT j.id, j.attempt_id, j.question_id, j.updated_at
+    FROM qbank_practice_jobs j JOIN qbank_practice_attempts a ON a.id = j.attempt_id
+    WHERE j.status = 'running' AND a.deleted_at IS NULL AND a.device_id = ?1`, [deviceId]);
+  let oldest: number | null = null;
+  for (const job of running) {
+    const stamp = Date.parse(job.updated_at);
+    if (!Number.isFinite(stamp) || stamp <= cutoffMs) releaseClaim(db, job);
+    else if (oldest === null || stamp < oldest) oldest = stamp;
+  }
+  return oldest;
+}
+
+export function nextQueuedJob(db: SqlExecutor, deviceId: string): GradingJob | null {
+  return db.get<GradingJob>(
+    `SELECT j.id, j.attempt_id, j.question_id, j.updated_at FROM qbank_practice_jobs j
      JOIN qbank_practice_attempts a ON a.id = j.attempt_id
      WHERE j.status = 'queued' AND a.deleted_at IS NULL AND a.device_id = ?1
      ORDER BY j.updated_at, j.id LIMIT 1`, [deviceId]) ?? null;
 }
 
-export function markJobRunning(db: SqlExecutor, jobId: string, now: string): void {
-  db.run("UPDATE qbank_practice_jobs SET status = 'running', updated_at = ?2 WHERE id = ?1", [jobId, now]);
+export function claimJob(db: SqlExecutor, job: GradingJob, stamp: string): boolean {
+  return db.run(`UPDATE qbank_practice_jobs SET status = 'running', updated_at = ?3
+    WHERE id = ?1 AND status = 'queued' AND updated_at = ?2`, [job.id, job.updated_at, stamp]).changes === 1;
+}
+
+export function renewClaim(db: SqlExecutor, job: GradingJob, stamp: string): boolean {
+  return db.run(`UPDATE qbank_practice_jobs SET updated_at = ?3
+    WHERE id = ?1 AND status = 'running' AND updated_at = ?2`, [job.id, job.updated_at, stamp]).changes === 1;
+}
+
+export function releaseClaim(db: SqlExecutor, job: GradingJob): boolean {
+  return db.run(`UPDATE qbank_practice_jobs SET status = 'queued'
+    WHERE id = ?1 AND status = 'running' AND updated_at = ?2`, [job.id, job.updated_at]).changes === 1;
 }
 
 export function markJobDone(db: SqlExecutor, jobId: string, now: string): void {
@@ -255,7 +294,7 @@ export function markJobDone(db: SqlExecutor, jobId: string, now: string): void {
 }
 
 export function markJobFailed(db: SqlExecutor, jobId: string, error: string, now: string): void {
-  db.run('UPDATE qbank_practice_jobs SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1',
+  db.run('UPDATE qbank_practice_jobs SET status = ?2, error = ?3, updated_at = MAX(updated_at, ?4) WHERE id = ?1',
     [jobId, 'failed', error, now]);
 }
 

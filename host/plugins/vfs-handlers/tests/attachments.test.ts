@@ -90,6 +90,95 @@ describe('attachment config and command layer', { timeout: 120_000 }, () => {
     expect(error).toHaveBeenCalledWith('[VFS::handlers] vfs_get_attachment_content: ERROR id=%s, error=%s', 'att_1', 'read failed');
     error.mockRestore();
   });
+  it('recovers historical image bytes only through a live reference and a matching digest', async () => {
+    vi.restoreAllMocks();
+    const db = vfs.storage.database('vfs');
+    const bytes = Buffer.from('original image');
+    const { hash } = vfs.host.ctx.vfsRepo.blobs.storeBlob(db, vfs.host.ctx.vfsDatabase.blobsDir(), bytes, 'image/png', 'png');
+    db.run(`INSERT INTO resources (id, hash, type, source_id, created_at, updated_at)
+      VALUES ('res_history', 'old-image', 'image', 'att_missing', 1, 1)`);
+    db.exec('CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT)');
+    db.run("INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id) VALUES ('resources', 'res_archive', 'res_history')");
+    const read = (attachmentId: string, expectedImageHash?: string, maxBytes = bytes.length) =>
+      invoke('vfs_get_attachment_content', { attachmentId, expectedImageHash, maxBytes });
+    expect(await read('res_history', hash)).toMatchObject({ found: true });
+    db.run(`INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+      VALUES ('files', 'att_missing', 'file_middle'), ('files', 'file_middle', 'file_local')`);
+    for (const deleted of [null, 1, null]) {
+      db.run("UPDATE resources SET deleted_at = ?1 WHERE id = 'res_history'", [deleted]);
+      expect(await read('att_missing', hash)).toEqual({ content: bytes.toString('base64'), found: true });
+      for (const id of ['res_history', 'res_archive']) {
+        expect(await read(id, hash)).toEqual(deleted
+          ? { content: null, found: false }
+          : { content: bytes.toString('base64'), found: true });
+        expect(await read(id)).toMatchObject({ found: false });
+        expect(await read(id, 'f'.repeat(64))).toMatchObject({ found: false });
+        expect(await read(id, hash, bytes.length - 1)).toMatchObject({ found: false });
+      }
+    }
+    db.run(`INSERT INTO files (id, file_name, type, mime_type, size, sha256, deleted_at, created_at, updated_at)
+      VALUES ('file_local', 'old.png', 'image', 'image/png', ?1, ?2, 'removed', '1', '1')`, [bytes.length, hash]);
+    for (const id of ['att_missing', 'res_history', 'res_archive']) {
+      expect(await read(id, hash)).toMatchObject({ found: false });
+    }
+  });
+  it.each(['blob', 'inline'])('applies the byte limit to the saved image before a larger %s revision', async storage => {
+    vi.restoreAllMocks();
+    const db = vfs.storage.database('vfs');
+    const { attachments, blobs, files, resources } = vfs.host.ctx.vfsRepo;
+    const dir = vfs.host.ctx.vfsDatabase.blobsDir();
+    const original = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    const larger = Buffer.concat([original.subarray(0, -1), Buffer.from([0x21, 0xfe, 1, 65, 0, 0x3b])]);
+    const save = (bytes: Buffer) => blobs.storeBlob(db, dir, bytes, 'image/gif', 'gif').hash;
+    const hash = save(original);
+    const other = Buffer.from(original);
+    other[14] = 85;
+    const unrelated = save(other);
+    const current = attachments.computeHash(larger);
+    const id = storage === 'inline'
+      ? (await attachments.uploadWithConn(db, dir, {
+        name: 'new.gif', mimeType: 'image/gif', base64Content: larger.toString('base64'),
+      })).sourceId
+      : files.createFile(db, current, 'new.gif', larger.length, 'image', 'image/gif', save(larger)).id;
+    const { resourceId } = resources.createOrReuseExternal(db, 'image', hash, hash, 'att_saved', 'files', null);
+    db.exec('CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT)');
+    db.run(`INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+      VALUES ('files', 'att_saved', 'file_middle'), ('files', 'file_middle', ?1), ('resources', 'res_old', ?2)`,
+    [id, resourceId]);
+    const read = (attachmentId: string, expectedImageHash?: string, maxBytes = 42) =>
+      invoke('vfs_get_attachment_content', { attachmentId, expectedImageHash, maxBytes });
+    for (const key of [id, 'att_saved', resourceId, 'res_old']) {
+      expect(await read(key, hash.toUpperCase())).toEqual({ content: original.toString('base64'), found: true });
+      expect(await read(key, hash, 41)).toMatchObject({ content: null, found: false });
+      expect(await read(key, unrelated)).toMatchObject({ content: null, found: false });
+      expect(await read(key, current)).toMatchObject({ content: null, found: false });
+      expect(await read(key)).toMatchObject({ content: null, found: false });
+      expect(await read(key, undefined, 47)).toEqual({ content: larger.toString('base64'), found: true });
+    }
+    for (const attachmentId of [resourceId, 'res_old']) {
+      for (const maxBytes of [47, undefined]) {
+        const readSaved = (expectedImageHash: string) =>
+          invoke('vfs_get_attachment_content', { attachmentId, expectedImageHash, maxBytes });
+        expect(await readSaved(hash)).toEqual({ content: original.toString('base64'), found: true });
+        expect(await readSaved(unrelated)).toEqual({ content: null, found: false });
+        expect(await readSaved(current)).toEqual({ content: null, found: false });
+      }
+      expect(attachments.getContentBounded(db, dir, attachmentId, 47, unrelated)).toBeNull();
+    }
+    db.run("UPDATE files SET deleted_at = 'removed' WHERE id = ?1", [id]);
+    for (const key of [resourceId, 'res_old']) {
+      expect(await read(key, hash, 47)).toEqual({ content: null, found: false });
+      expect(attachments.getContentBounded(db, dir, key, 47, hash)).toBe(original.toString('base64'));
+      expect(attachments.getContentBounded(db, dir, key, 47, unrelated)).toBeNull();
+    }
+    db.run('UPDATE files SET deleted_at = NULL WHERE id = ?1', [id]);
+    db.run('UPDATE resources SET deleted_at = 1 WHERE id = ?1', [resourceId]);
+    expect(await read(id, hash)).toMatchObject({ found: false });
+    expect(await read('res_old', hash)).toEqual({ content: null, found: false });
+    db.run('UPDATE resources SET deleted_at = NULL WHERE id = ?1', [resourceId]);
+    db.run('UPDATE resources SET deleted_at = 1 WHERE id = (SELECT resource_id FROM files WHERE id = ?1)', [id]);
+    expect(await read('res_old', hash)).toEqual({ content: null, found: false });
+  });
   it('reads img_ question blobs and rejects oversize data before the read', async () => {
     const db = vfs.storage.database('vfs'); const repos = vfs.host.ctx.vfsRepo;
     const blob = repos.blobs.storeBlob(db, vfs.host.ctx.vfsDatabase.blobsDir(), Buffer.from('image'), 'image/png', 'png');

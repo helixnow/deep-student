@@ -403,6 +403,26 @@ export const V20261202_COMPACTION_MEMORY_FLUSH_SCOPE: MigrationDefSpec = {
   ],
 };
 
+export const V20261227_GOAL_CONTINUATION_LIMITS: MigrationDefSpec = {
+  refineryVersion: 20261227,
+  name: 'goal_continuation_limits',
+  file: 'chat_v2/V20261227__goal_continuation_limits.sql',
+  expectedColumns: [
+    ['chat_v2_goals', 'revision'],
+    ['chat_v2_goals', 'max_continuations'],
+    ['chat_v2_goals', 'blocked_reason_json'],
+  ],
+};
+
+export const V20261228_CONTENTLESS_SESSION_SEARCH: MigrationDefSpec = {
+  refineryVersion: 20261228,
+  name: 'contentless_session_search',
+  file: 'chat_v2/V20261228__contentless_session_search.sql',
+  expectedTables: ['chat_v2_content_fts', 'chat_v2_short_fts', 'chat_v2_search_docs'],
+  expectedIndexes: ['idx_chat_v2_search_pending'],
+  expectedColumns: [['chat_v2_search_docs', 'block_id'], ['chat_v2_search_docs', 'dirty']],
+};
+
 export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -436,6 +456,8 @@ export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20261111_SESSION_GROUP_ROOT_FOLDER,
   V20261201_STRUCTURED_SYNC_RECORD_IDS,
   V20261202_COMPACTION_MEMORY_FLUSH_SCOPE,
+  V20261227_GOAL_CONTINUATION_LIMITS,
+  V20261228_CONTENTLESS_SESSION_SEARCH,
 ];
 
-export const CHAT_V2_SCHEMA_VERSION = 20261202;
+export const CHAT_V2_SCHEMA_VERSION = 20261228;

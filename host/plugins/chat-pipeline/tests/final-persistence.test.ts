@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createBackgroundTasks } from '../../../platform/diagnostics/api.ts';
+import { GoalRuntime, goalInsertWithConn } from '../../chat/api.ts';
 import { createPipelineHost } from './chat-host.ts';
 import { persistenceStorePort } from './persistence-store-port.ts';
 import type { PipelineFinalStore, PipelinePostCommitEffects, PersistenceBlock } from '../api.ts';
@@ -36,6 +38,52 @@ function block(messageId: string, id: string, type: string, content: string, blo
 }
 
 describe('persistence.rs:860–1549 final save production orchestration', () => {
+  it.each(['intermediate', 'final'])('checks continuation ownership inside a delayed %s transaction', async phase => {
+    const { ctx, save, db } = setup();
+    const background = createBackgroundTasks();
+    const peer = host.ctx.storage.openFile(db.path, { profile: 'chat_v2', mustExist: true });
+    onTestFinished(async () => { await background.shutdown(); host.ctx.storage.close(peer); });
+    const goal = goalInsertWithConn(db, { sessionId: ctx.sessionId, goalId: 'original', objective: 'original',
+      status: 'active', tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, continuationCount: 0,
+      createdAtMs: 0, updatedAtMs: 0 });
+    const window = { window: 'main', webview: 'main' };
+    const incremental = host.ctx.chatPipeline.createPersistence(store);
+    let failure: unknown, attempts = 0;
+    let reply: typeof ctx | undefined;
+    const runtime = host.ctx.chatSession.createGoalRuntime({
+      state: host.ctx.chatState, background, resolveWindow: () => window, events: host.ctx.backendEvents,
+      escapeObjective: text => text, pipeline: () => ({ async execute(_window, request, signal) {
+        const execution = host.ctx.chatPipeline.createPipelineContext(request);
+        reply = execution;
+        execution.setCancellationToken(signal);
+        incremental.captureRetry(execution);
+        GoalRuntime.enterModelStep(signal);
+        execution.addInterleavedBlock(block(execution.assistantMessageId, `delayed_${phase}`, 'content', 'late'));
+        // Change owner after any preflight but before the writer acquires its lock.
+        const begin = db.begin.bind(db);
+        const delayed = vi.spyOn(db, 'begin').mockImplementation(options => {
+          attempts++;
+          peer.run("UPDATE chat_v2_goals SET goal_id='replacement', continuation_count=0 WHERE session_id=?", [ctx.sessionId]);
+          return begin(options);
+        });
+        try {
+          if (phase === 'intermediate') await incremental.saveIntermediateResultsWithRetry(execution, 'pre-tool-execution');
+          else await save.saveResults(execution);
+          return execution.assistantMessageId;
+        } catch (error) { failure = error; throw error; }
+        finally { delayed.mockRestore(); }
+      } }),
+    });
+    runtime.arm(goal);
+    runtime.spawnContinuation(window, ctx.sessionId);
+    await vi.waitFor(() => expect(background.size).toBe(0), { timeout: 5000 });
+    expect(attempts).toBe(1);
+    expect(failure).toMatchObject({ kind: 'Cancelled' });
+    await expect(incremental.saveIntermediateResults(reply!)).rejects.toMatchObject({ kind: 'Cancelled' });
+    expect(peer.pluck('SELECT COUNT(*) FROM chat_v2_blocks WHERE message_id=?', [reply!.assistantMessageId])).toBe(0);
+    expect(effects.onTurnCommitted).not.toHaveBeenCalled();
+  });
+
   it('saves normal answer metadata and replay before owner effects, preserving duplicate reference increments', async () => {
     const { ctx, save, db } = setup();
     ctx.finalContent = 'answer'; ctx.finalReasoning = 'reason'; ctx.modelDisplayName = 'display model';

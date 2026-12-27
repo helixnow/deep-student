@@ -427,6 +427,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       return () => {
         port = undefined;
         if (goalRuntime === goals) goalRuntime = undefined;
+        goals.dispose();
       };
     });
     ctx.inject(['chatPipeline', 'llm', 'vfsRepo'], linked => {

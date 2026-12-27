@@ -126,8 +126,10 @@ function spawnPipeline(deps: RetryCommandDeps, window: WindowRef, request: Backe
   const { state, pipeline, log } = deps;
   const sessionId = request.sessionId;
   state.spawnTracked((async () => {
+    let completed = false;
     try {
       const result = await pipeline.execute(window, request, registration.token.signal, state);
+      completed = true;
       log.info(`[ChatV2::handlers] ${label} pipeline completed: session_id=${sessionId}, assistant_message_id=${result}`);
     } catch (error) {
       if (error instanceof ChatV2Error && error.kind === 'Cancelled') {
@@ -135,7 +137,7 @@ function spawnPipeline(deps: RetryCommandDeps, window: WindowRef, request: Backe
       } else {
         log.error(`[ChatV2::handlers] ${label} pipeline error: session_id=${sessionId}, error=${errorText(error)}`);
       }
-    } finally { guard.dispose(); }
+    } finally { guard.dispose(completed); }
   })());
 }
 
@@ -278,7 +280,7 @@ export async function retryMessageAction(deps: RetryCommandDeps, sessionId: stri
       ...(next ? { new_variant_id: next.id } : {}),
       ...(toDelete.length === 0 ? {} : { deleted_message_ids: toDelete }),
     };
-  } finally { if (!spawned) guard.dispose(); }
+  } finally { if (!spawned) guard.dispose(false); }
 }
 
 /** `chat_v2_edit_and_resend` (send_message.rs:1268-1698). */
@@ -397,5 +399,5 @@ export async function editAndResendAction(deps: RetryCommandDeps, sessionId: str
     spawnPipeline(deps, window, request, registration, guard, 'Edit and resend');
     spawned = true;
     return { new_message_id: assistantMessageId, ...(toDelete.length === 0 ? {} : { deleted_message_ids: toDelete }) };
-  } finally { if (!spawned) guard.dispose(); }
+  } finally { if (!spawned) guard.dispose(false); }
 }

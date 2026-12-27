@@ -60,3 +60,11 @@ it('keeps local operation receipts out of VFS row sync and checksums', () => {
     expect(checksumTables('vfs').some(entry => entry.table_name === table)).toBe(false);
   }
 });
+
+it('keeps both chat indexes and the pending backfill out of sync', () => {
+  for (const table of ['chat_v2_content_fts', 'chat_v2_short_fts', 'chat_v2_search_docs']) {
+    expect(find('chat_v2', table).category).toBe('DerivedRebuild');
+    expect(isExcludedFromChecksum('chat_v2', table)).toBe(true);
+    expect(checksumTables('chat_v2').some(entry => entry.table_name === table)).toBe(false);
+  }
+});

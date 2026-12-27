@@ -8,7 +8,7 @@ import type { VfsIndexService } from '../../vfs-index/api.ts';
 import { AsrConfigError } from './asr.ts';
 import { HttpAsrBackend } from './asr-backend.ts';
 import { MediaError } from './errors.ts';
-import { buildTranscriptView, isLinkItem, linkOnlyError, loadMediaFile, toTranscriptStatusView,
+import { buildTranscriptView, isLinkItem, linkOnlyError, resolveMediaFile, toTranscriptStatusView,
   type MediaFileInfo } from './media-commands.ts';
 import { transcribeResource } from './pipeline-core.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
@@ -91,7 +91,7 @@ export function registerMobileTranscription(ctx: Context, deps: Pick<PortableMed
     'media_transcribe_estimate', async ({ resourceId }) => {
       try {
         const db = vfsDatabase(), conn = db.getConnSafe(), repo = vfsRepo().mediaTranscripts;
-        const info = loadMediaFile(conn, resourceId);
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId);
         let asrModel: string, asrConfigured: boolean;
         try { asrModel = (await endpoint()).model; asrConfigured = true; }
         catch (error) {
@@ -109,7 +109,7 @@ export function registerMobileTranscription(ctx: Context, deps: Pick<PortableMed
     'media_transcribe_start', async ({ resourceId }) => {
       try {
         const conn = vfsDatabase().getConnSafe(), repo = vfsRepo().mediaTranscripts;
-        const info = loadMediaFile(conn, resourceId), tasks = pdf();
+        const info = resolveMediaFile(conn, vfsRepo(), resourceId), tasks = pdf();
         if (!tasks) throw new MediaError('Database', '媒体任务调度服务不可用');
         const current = buildTranscriptView(conn, repo, info, tasks.isRunning(info.fileId), false);
         if (current.status === 'completed' || tasks.isRunning(info.fileId)) return toTranscriptStatusView(current);
@@ -124,7 +124,7 @@ export function registerMobileTranscription(ctx: Context, deps: Pick<PortableMed
   ctx.commands.register<Commands['media_transcribe_cancel']['args'], Commands['media_transcribe_cancel']['result']>(
     'media_transcribe_cancel', ({ resourceId }) => {
       try {
-        const conn = vfsDatabase().getConnSafe(), info = loadMediaFile(conn, resourceId);
+        const conn = vfsDatabase().getConnSafe(), info = resolveMediaFile(conn, vfsRepo(), resourceId);
         pdf()?.cancelMedia(info.fileId);
         return toTranscriptStatusView(buildTranscriptView(conn, vfsRepo().mediaTranscripts, info, false, false));
       } catch (error) { return fail(error); }

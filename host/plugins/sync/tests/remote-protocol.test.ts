@@ -322,10 +322,43 @@ it('fresh_device_cursor_zero_is_not_a_prune_gap', () => {
   expect(missingSequenceIsProven(6n, 7n, 5n)).toBe(true);
 });
 
+it('reads older chat rows after rebuilding local search without accepting unknown or newer schemas', () => {
+  const manifest = (schema_version: number) => createManifest('peer', {
+    chat_v2: { schema_version, data_version: 0, checksum: 'same' },
+  });
+  const current = manifest(20261228);
+  for (const previous of [20261201, 20261202, 20261227]) {
+    expect(detectConflicts(current, manifest(previous)).needs_migration).toBe(false);
+    expect(detectConflicts(manifest(previous), current).needs_migration).toBe(true);
+  }
+  for (const unknown of [20261111, 20261203, 20261229]) {
+    expect(detectConflicts(current, manifest(unknown)).needs_migration).toBe(true);
+  }
+});
+
+it('downloads chat rows from a peer with local goal limits after indexing search', async () => {
+  const manifest = (id: string, version: number) => createManifest(id, {
+    chat_v2: { schema_version: version, data_version: 0, checksum: 'same' },
+  });
+  const cloud = new Cloud();
+  cloud.seed(INSTANCE_KEY, { instance_id: 'history' });
+  cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
+  cloud.seed(deviceManifestKey('writer'), { ...manifest('writer', 20261227), published_max_seq: 1 });
+  cloud.seed(shard(cloud, 1), { total_count: 1, device_id: 'writer', source_seq: 1, format_version: 3, changes: [{
+    database_name: 'chat_v2', table_name: 'chat_v2_sessions', record_id: 'study', operation: 'Insert',
+    data: { id: 'study', mode: 'chat' }, changed_at: '2026-11-30T00:00:00Z',
+  }] });
+  const [, result] = await service.executeDownload(cloud.storage(), manifest('reader', 20261228), 'KeepLatest', options);
+  expect(result.changes).toMatchObject([{ table_name: 'chat_v2_sessions', record_id: 'study' }]);
+  cloud.seed(deviceManifestKey('writer'), { ...manifest('writer', 20261228), published_max_seq: 1 });
+  await expect(service.executeDownload(cloud.storage(), manifest('reader', 20261227), 'KeepLatest', options))
+    .rejects.toThrow('chat_v2 (local=20261227, cloud=20261228)');
+});
+
 it('accepts only known backward-compatible versions and still blocks old clients and unrelated migrations', async () => {
   const state = (schema_version: number) => ({ schema_version, data_version: 0, checksum: 'same' });
   const previous = { mistakes: state(20261201), chat_v2: state(20261201), vfs: state(20261129) };
-  const current = { mistakes: state(20261219), chat_v2: state(20261202), vfs: state(20261202) };
+  const current = { mistakes: state(20261219), chat_v2: state(20261227), vfs: state(20261202) };
   const cloud = new Cloud();
   cloud.seed(INSTANCE_KEY, { instance_id: 'history' });
   cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
@@ -338,7 +371,12 @@ it('accepts only known backward-compatible versions and still blocks old clients
   const local = createManifest('reader', current);
   const [, downloaded] = await service.executeDownload(cloud.storage(), local, 'KeepLatest', options);
   expect(downloaded.changes).toMatchObject([{ table_name: 'fsrs_review_logs', record_id: 'old-review' }]);
+  const beforeGoalLimits = { ...current, chat_v2: state(20261202) };
+  cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', beforeGoalLimits), published_max_seq: 1 });
+  await expect(service.executeDownload(cloud.storage(), local, 'KeepLatest', options)).resolves.toBeDefined();
   cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', current), published_max_seq: 1 });
+  await expect(service.executeDownload(cloud.storage(), createManifest('reader', beforeGoalLimits), 'KeepLatest', options))
+    .rejects.toThrow('chat_v2 (local=20261202, cloud=20261227)');
   await expect(service.executeDownload(cloud.storage(), createManifest('reader', previous), 'KeepLatest', options))
     .rejects.toThrow('升级当前客户端');
   cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', { ...previous, mistakes: state(20261130) }), published_max_seq: 1 });

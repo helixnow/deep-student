@@ -1,5 +1,7 @@
 /** goal_executor.rs:35–117,160–166. */
 
+import { MAX_GOAL_CONTINUATIONS } from '../../chat/api.ts';
+
 export const GOAL_CREATE = 'goal_create';
 export const GOAL_UPDATE = 'goal_update';
 export const GOAL_GET = 'goal_get';
@@ -27,6 +29,8 @@ export function goalCreateSchema(): GoalToolSchema {
         type: 'object',
         properties: {
           objective: { type: 'string', description: '要达成的目标描述，需具体、可验证' },
+          max_continuations: { type: 'integer', minimum: 0, maximum: MAX_GOAL_CONTINUATIONS,
+            description: '自动续跑次数上限。仅当用户明确指定时设置，0 表示不自动续跑。' },
           token_budget: { type: 'integer', description: 'token 预算上限（正整数）。除非用户明确要求，否则省略。' },
         },
         required: ['objective'],
@@ -44,6 +48,8 @@ export function goalUpdateSchema(): GoalToolSchema {
       parameters: {
         type: 'object',
         properties: {
+          expected_revision: { type: 'integer', minimum: 0, description: '上次读取的目标 revision，防止覆盖并发修改。' },
+          blocked_reason: { type: 'string', maxLength: 500, description: '阻塞时简述原因及所需帮助，不含敏感信息。' },
           status: { type: 'string', enum: ['complete', 'blocked', 'waiting_user'], description: '新状态' },
         },
         required: ['status'],

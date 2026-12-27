@@ -623,19 +623,10 @@ export function createChatPipelinePlugin(options: ChatPipelinePluginOptions = {}
     let disposed = false;
     ctx.effect(() => () => { disposed = true; });
     const port = { execute: service.execute };
-    // goal/runtime.rs:435 resolve_emit_window: `app.webview_windows()` keyed by webview label ("main", else the first).
-    const webviews = new Map<string, WindowRef>();
-    ctx.on('host/window', (ref, windowState) => {
-      if (windowState === 'created') webviews.set(ref.webview, { ...ref });
-      else if (windowState === 'destroyed') webviews.delete(ref.webview);
-    });
     ctx.provide(SUPER_INBOX_SEND_SERVICE, createSuperInboxSendPipeline({
       sessions: () => ctx.chatSession,
       state: () => ctx.get('chatState'),
-      background: () => ctx.get('backgroundTasks'),
       port: () => disposed ? undefined : port,
-      resolveWindow: () => webviews.get('main') ?? webviews.values().next().value ?? null,
-      emit: (event, payload) => { ctx.backendEvents.emit(event, payload); },
     }));
   },
   });

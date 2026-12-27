@@ -124,6 +124,39 @@ describe('live VFS references', () => {
     expect(await resolve(refs)).toEqual(live);
   });
 
+  it('hides expired and deleted files without loading their inline bytes as a legacy wrapper', async () => {
+    const { attachments, files } = deps.repos;
+    const bytes = Buffer.from('Complete lesson');
+    const params = { name: 'lesson.txt', mimeType: 'text/plain', base64Content: bytes.toString('base64') };
+    const { sourceId } = await attachments.uploadBytesWithConn(db, deps.blobsDir(), params, bytes);
+    const resourceId = files.getFile(db, sourceId)!.resourceId!;
+    const direct = repo.getResourceRef(db, sourceId)!;
+    const refs = [direct, { ...direct, sourceId: resourceId }];
+    const wrapper = { ...direct, sourceId: await container(sourceId, [direct], 'file') };
+    const lookup = vi.spyOn(db, 'get');
+    const reads = () => lookup.mock.results.map(call => call.value);
+    try {
+      expect(files.getContent(db, deps.blobsDir(), sourceId)).toBe(params.base64Content);
+      expect(reads()).toContainEqual({ data: params.base64Content });
+      const live = await resolve([...refs, wrapper]);
+      expect(live.map(row => row.content)).toEqual(Array(3).fill(bytes.toString()));
+      const checkHidden = async () => {
+        lookup.mockClear();
+        expect((await list([sourceId])).refs).toEqual([]);
+        expect((await resolve([...refs, wrapper])).every(row => !row.found)).toBe(true);
+        expect(repo.getExtractedText(db, sourceId)).toBeNull();
+        expect(reads()).not.toContainEqual(expect.objectContaining({ data: params.base64Content }));
+      };
+      db.run("UPDATE files SET status='expired' WHERE id=?1", [sourceId]);
+      await checkHidden();
+      db.run("UPDATE files SET status='active' WHERE id=?1", [sourceId]);
+      files.deleteFile(db, sourceId);
+      await checkHidden();
+      files.restoreFile(db, sourceId);
+      expect(await resolve([...refs, wrapper])).toEqual(live);
+    } finally { lookup.mockRestore(); }
+  });
+
   it('chooses a live owner for a resource alias without redirecting an explicit deleted file', async () => {
     const { files } = deps.repos;
     const file = files.createFile(db, 'source-file', 'old.txt', 42, 'document', 'text/plain');
@@ -134,6 +167,10 @@ describe('live VFS references', () => {
     const ref = repo.getResourceRef(db, file.id)!;
     const refs = [ref, { ...ref, sourceId: file.resourceId! }, { ...ref, sourceId: 'legacy', resourceId: file.resourceId! },
       { ...ref, sourceId: 'file_sibling' }];
+    expect((await resolve(refs)).map(row => row.name)).toEqual(['old.txt', 'old.txt', 'old.txt', 'sibling.txt']);
+    db.run("UPDATE files SET status='expired' WHERE id=?1", [file.id]);
+    expect((await resolve(refs)).map(row => row.content)).toEqual([undefined, 'current text', 'current text', 'current text']);
+    db.run("UPDATE files SET status='active' WHERE id=?1", [file.id]);
     files.deleteFile(db, file.id);
     const rows = await resolve(refs);
     expect(rows.map(row => row.sourceId)).toEqual(refs.map(r => r.sourceId));
@@ -555,5 +592,15 @@ describe('synced file references', () => {
     await restore('file', a.id);
     expect(await count()).toBe(7);
     expect(await resolve(rows)).toEqual(before);
+
+    const saved = await container(a.id, [refs[2]!], 'file');
+    const handles = [...rows, { ...refs[2]!, sourceId: saved }, { ...refs[2]!, sourceId: a.resourceId! }];
+    expect((await resolve(handles)).slice(-2).map(row => row.content)).toEqual(['A', 'A']);
+    files.deleteFile(db, a.id);
+    files.purgeFileWithConn(db, a.id, deps.blobsDir());
+    expect((await list(ids)).refs).toEqual([]);
+    expect(await count()).toBe(0);
+    expect((await resolve(handles)).every(row => !row.found && !row.content)).toBe(true);
+    expect((await resolve((await list([b.id])).refs))[0]?.content).toBe('B');
   });
 });

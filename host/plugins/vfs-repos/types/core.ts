@@ -6,6 +6,8 @@ export interface PathCacheStats { totalCount: number; folderCount: number; resou
 /** Explicit connection keeps a caller's VFS transaction on that same connection. */
 export interface IdAliasRepository {
   tableExists(conn: SqlExecutor, tableName: string): boolean;
+  /** Prefer local ownership, including removed records, on every media alias hop. */
+  resolveFileAlias(conn: SqlExecutor, table: 'files' | 'resources', id: string): string;
   resolvePersistedIdAlias(conn: SqlExecutor, tableName: string, recordId: string): string;
   resolveAliasWithLookup(tableName: string, recordId: string, lookup: (id: string) => string | null): string;
 }

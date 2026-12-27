@@ -2,7 +2,7 @@
 import type { WindowRef } from '../../../kernel/api.ts';
 import type { PipelinePersistence } from './incremental-persistence.ts';
 import { projectToolDelivery, type EvidenceAuthority } from './tool-evidence.ts';
-import { ChatV2Error, type ChatV2Emitter, type WaitingUserToolReason } from '../../chat/api.ts';
+import { ChatV2Error, GoalRuntime, type ChatV2Emitter, type WaitingUserToolReason } from '../../chat/api.ts';
 import {
   computeReasoningStateScope, effectiveApiProtocolForConfig,
   LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED,
@@ -295,7 +295,7 @@ export class ToolLoop {
     }
 
     const roundId = `tool-round-${depth}`;
-    const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter), ctx.assistantMessageId, {
+    const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter, () => GoalRuntime.replyCurrent(signal)), ctx.assistantMessageId, {
       enableThinking, skillStateVersion: ctx.options.skillStateVersion, roundId, modelConfig: wrapConfig,
     });
     ctx.currentAdapter = adapter;
@@ -575,7 +575,11 @@ export class ToolLoop {
     const { ctx, emitter, systemPrompt, ensureActive } = turn;
     const { log } = this.deps;
     const { adapter, foldedMessages, context, modelOverride, requestSignal, streamEvent, activity, hooks, idle } = prepared;
-    const outlet = this.deps.streamSinkFor(emitter);
+    // Model events (including the final reasoning packet) can bypass the chat adapter.
+    const sink = this.deps.streamSinkFor(emitter);
+    const outlet: LlmStreamEventSink = {
+      emit(channel, payload) { if (GoalRuntime.replyCurrent(turn.signal)) sink.emit(channel, payload); },
+    };
     const hasPartialText = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
     const hasOutput = () => hasPartialText() || adapter.hasPreparingBlocks() || adapter.hasToolCalls();
 
@@ -601,7 +605,13 @@ export class ToolLoop {
           memoryEnabled: ctx.options.memoryEnabled,
         });
         const history = budgetRoundImages(delivery.messages).map(messageForModel2);
+        const turnSignal = ctx.cancellationToken();
+        const checkRequest = () => {
+          if (abandoned.aborted || requestSignal?.aborted) throw new ChatV2Error('Cancelled');
+        };
         return this.deps.model2.callUnifiedModel2Stream({
+          checkModelDispatch: () => { checkRequest(); GoalRuntime.checkModelDispatch(turnSignal); },
+          beforeModelDispatch: () => { checkRequest(); GoalRuntime.enterModelStep(turnSignal, emitter); },
           streamRoute, context, chatHistory: history,
           ...(prepared.officeModelScope ? {
             officeSampleForProvider: (id: string, scope: string, vision: boolean) => {
@@ -858,6 +868,7 @@ export class ToolLoop {
       adapter.failPreparingBlocks(missingServiceMsg);
       throw new ChatV2Error('Tool', missingServiceMsg);
     }
+    GoalRuntime.checkModelDispatch(turn.signal);
     adapter.markPreparingPromoted();
     const next = await this.deps.toolRounds.run({
       ctx, emitter, adapter, toolCalls, recursionDepth: depth, desktopSignal: prepared.desktop?.signal,

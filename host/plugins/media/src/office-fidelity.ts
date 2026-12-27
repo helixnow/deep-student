@@ -5,6 +5,7 @@
  * migrated; `inspectBytes`/`preflightForEdit` only need raw bytes.
  */
 import { createHash } from 'node:crypto';
+import { containsWordMath } from '../../../platform/native/office/word-math.ts';
 import { readZipEntries } from './zip.ts';
 
 export const OFFICE_FIDELITY_CONTRACT = 'office-fidelity-inspection/v1';
@@ -275,6 +276,9 @@ export function inspectOoxml(bytes: Uint8Array): Record<string, unknown> {
   ];
   if (format === 'docx') {
     features.push(
+      matchingFeatureIf(parts, 'formulas', 'critical', part =>
+        part.name.endsWith('.xml') && containsBytes(part.bytes, bytesOf('oMath'))
+        && containsWordMath(new TextDecoder().decode(part.bytes))),
       matchingFeature(parts, 'tracked_revisions', 'critical', () => false, [
         bytesOf('<w:ins '), bytesOf('<w:ins>'), bytesOf('<w:del '), bytesOf('<w:del>'),
         bytesOf('<w:moveFrom '), bytesOf('<w:moveFrom>'), bytesOf('<w:moveTo '), bytesOf('<w:moveTo>'),

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { databaseFixture, vfsStub } from './database-fixture.ts';
+import { databaseFixture } from './database-fixture.ts';
 import type { GoalRecord } from '../api.ts';
 import * as goals from '../repository/goals.ts';
 
@@ -14,18 +14,19 @@ describe('chat_v2/repo.rs goal_tests', () => {
   afterEach(() => f.dispose());
   it('goal_crud_roundtrip', () => {
     const record = sample('sess_goal_1', 'goal_aaa');
-    goals.insertGoal(f.db, record);
-    expect(goals.getGoal(f.db, record.sessionId)).toEqual(record);
+    const saved = goals.insertGoal(f.db, record);
+    expect(goals.getGoal(f.db, record.sessionId)).toEqual({ ...record, revision: 0, maxContinuations: 20, blockedReasonJson: null });
     expect(goals.getGoal(f.db, 'sess_missing')).toBeNull();
-    const updated = goals.updateObjective(f.db, record.sessionId, '学完线性代数第 4 章', null)!;
+    const updated = goals.updateObjective(f.db, saved, '学完线性代数第 4 章', null)!;
     expect(updated.objective).toBe('学完线性代数第 4 章');
     expect(updated.tokenBudget).toBeNull();
     expect(updated.status).toBe('active');
     expect(updated.updatedAtMs).toBeGreaterThanOrEqual(record.updatedAtMs);
-    expect(goals.updateStatus(f.db, record.sessionId, record.goalId, 'complete')!.status).toBe('complete');
-    goals.deleteGoal(f.db, record.sessionId);
+    const complete = goals.updateStatus(f.db, record.sessionId, record.goalId, 'complete', updated.revision)!;
+    expect(complete.status).toBe('complete');
+    expect(goals.deleteGoal(f.db, complete)).toBe(true);
     expect(goals.getGoal(f.db, record.sessionId)).toBeNull();
-    goals.deleteGoal(f.db, record.sessionId);
+    expect(goals.deleteGoal(f.db, complete)).toBe(false);
   });
   it('goal_update_status_optimistic_concurrency', () => {
     goals.insertGoal(f.db, sample('sess_occ', 'goal_real'));
@@ -42,24 +43,46 @@ describe('chat_v2/repo.rs goal_tests', () => {
     expect(goals.getGoal(f.db, 'sess_usage')).toMatchObject({ tokensUsed: 150, timeUsedSeconds: 12 });
   });
   it('goal_claim_continuation_counts', () => {
-    goals.insertGoal(f.db, sample('sess_cont', 'goal_c1'));
-    expect(goals.claimContinuation(f.db, 'sess_cont', 'goal_c1', 20)).toBe(true);
-    expect(goals.claimContinuation(f.db, 'sess_cont', 'goal_c1', 20)).toBe(true);
-    expect(goals.claimContinuation(f.db, 'sess_cont', 'goal_stale', 20)).toBe(false);
-    expect(goals.getGoal(f.db, 'sess_cont')!.continuationCount).toBe(2);
+    const goal = goals.insertGoal(f.db, sample('sess_cont', 'goal_c1'));
+    expect(goals.claimContinuation(f.db, goal)).toBe(true);
+    expect(goals.claimContinuation(f.db, goal)).toBe(false);
+    const next = goals.getGoal(f.db, goal.sessionId)!;
+    expect(goals.claimContinuation(f.db, { ...next, goalId: 'stale' })).toBe(false);
+    expect(goals.claimContinuation(f.db, next)).toBe(true);
+    expect(goals.getGoal(f.db, 'sess_cont')).toMatchObject({ continuationCount: 2, revision: 2 });
   });
   it('goal_claim_continuation_rejects_stale_or_exhausted_goal', () => {
-    goals.insertGoal(f.db, sample('sess_claim', 'goal_p1'));
-    goals.updateStatus(f.db, 'sess_claim', 'goal_p1', 'paused');
-    expect(goals.claimContinuation(f.db, 'sess_claim', 'goal_p1', 20)).toBe(false);
+    const goal = goals.insertGoal(f.db, { ...sample('sess_claim', 'goal_p1'), maxContinuations: 1 });
+    const paused = goals.updateStatus(f.db, goal.sessionId, goal.goalId, 'paused', goal.revision)!;
+    expect(goals.claimContinuation(f.db, paused)).toBe(false);
     expect(goals.getGoal(f.db, 'sess_claim')!.continuationCount).toBe(0);
-    goals.updateStatus(f.db, 'sess_claim', 'goal_p1', 'active');
-    expect(goals.claimContinuation(f.db, 'sess_claim', 'goal_p1', 1)).toBe(true);
-    expect(goals.claimContinuation(f.db, 'sess_claim', 'goal_p1', 1)).toBe(false);
-    goals.addUsage(f.db, 'sess_claim', 'goal_p1', 100_000, 0);
-    expect(goals.claimContinuation(f.db, 'sess_claim', 'goal_p1', 20)).toBe(false);
-    goals.deleteGoal(f.db, 'sess_claim');
-    expect(goals.claimContinuation(f.db, 'sess_claim', 'goal_p1', 20)).toBe(false);
+    const active = goals.updateStatus(f.db, goal.sessionId, goal.goalId, 'active', paused.revision)!;
+    expect(goals.claimContinuation(f.db, active)).toBe(true);
+    const last = goals.getGoal(f.db, goal.sessionId)!;
+    expect(goals.claimContinuation(f.db, last)).toBe(false);
+    const raised = goals.updateObjective(f.db, last, goal.objective, goal.tokenBudget, 20)!;
+    const exhausted = goals.addUsage(f.db, goal.sessionId, goal.goalId, 100_000, 0, raised.revision)!;
+    expect(goals.claimContinuation(f.db, exhausted)).toBe(false);
+    goals.deleteGoal(f.db, exhausted);
+    expect(goals.claimContinuation(f.db, exhausted)).toBe(false);
+  });
+  it('rejects stale writes after a second connection edits the same goal', () => {
+    const goal = goals.insertGoal(f.db, sample('sess_stale', 'goal_a'));
+    const writer = f.storage.openFile(f.db.path, { profile: 'chat_v2', mustExist: true });
+    try {
+      const edited = goals.updateObjective(writer, goal, '新目标', 10, 2)!;
+      expect(goals.updateStatus(f.db, goal.sessionId, goal.goalId, 'blocked', goal.revision)).toBeNull();
+      expect(goals.updateObjective(f.db, goal, 'lost', null)).toBeNull();
+      expect(goals.addUsage(f.db, goal.sessionId, goal.goalId, 1, 1, goal.revision)).toBeNull();
+      expect(goals.claimContinuation(f.db, goal)).toBe(false);
+      expect(goals.deleteGoal(f.db, goal)).toBe(false);
+      expect(goals.getGoal(f.db, goal.sessionId)).toEqual(edited);
+      const complete = goals.updateStatus(writer, goal.sessionId, goal.goalId, 'complete', edited.revision)!;
+      const next = sample(goal.sessionId, 'goal_b');
+      expect(() => goals.insertGoal(f.db, next, edited)).toThrow(/concurrently/);
+      expect(goals.insertGoal(f.db, next, complete)).toMatchObject({ goalId: 'goal_b', revision: 3 });
+      expect(goals.deleteGoal(writer, complete)).toBe(false);
+    } finally { f.storage.close(writer); }
   });
   it('goal_status_check_constraint_enforced', () => {
     expect(() => goals.insertGoal(f.db, { ...sample('sess_bad', 'goal_bad'), status: 'flying' })).toThrow();

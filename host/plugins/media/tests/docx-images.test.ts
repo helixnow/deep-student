@@ -166,3 +166,26 @@ it('reports docx-rs package failures and the image relationship limit', async ()
 it('replace_escaped decodes a second entity layer like docx-rs', () => {
   expect(replaceEscaped('&lt;a&gt; &amp;amp; &quot;&#39;&apos;&nbsp;')).toBe('<a> &amp; "\'\' ');
 });
+
+it('retains the equation between two images without moving image references', async () => {
+  const formula = '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+    + '<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>';
+  const bytes = docx('<w:p><w:r>' + drawing('r1') + '</w:r>' + formula + '<w:r>' + drawing('r2') + '</w:r></w:p>',
+    rels([['r1', IMAGE_TYPE, 'media/one.png'], ['r2', IMAGE_TYPE, 'media/two.png']]),
+    [['word/media/one.png', IMG_A], ['word/media/two.png', IMG_B]]);
+  expect(await withDocs(docs => docs.extractDocxWithImages(bytes))).toEqual({
+    text: '<<IMG:0>>$x^{2}$<<IMG:1>>\n', images: [IMG_A, IMG_B],
+  });
+});
+
+it('keeps images inside a mixed equation in their original reading order', async () => {
+  const formula = '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+    + '<m:r><m:t>x</m:t></m:r><w:r>' + drawing('r2') + '</w:r><m:r><m:t>y</m:t></m:r></m:oMath>';
+  const bytes = docx('<w:p><w:r>' + drawing('r1') + '</w:r>' + formula + '<w:r>' + drawing('r1') + '</w:r></w:p>',
+    rels([['r1', IMAGE_TYPE, 'media/one.png'], ['r2', IMAGE_TYPE, 'media/two.png']]),
+    [['word/media/one.png', IMG_A], ['word/media/two.png', IMG_B]]);
+  const result = await withDocs(docs => docs.extractDocxWithImages(bytes));
+  expect(result.images).toEqual([IMG_A, IMG_B]);
+  expect(result.text.match(/<<IMG:\d+>>/gu)).toEqual(['<<IMG:0>>', '<<IMG:1>>', '<<IMG:0>>']);
+  expect(result.text).not.toContain('$xy$');
+});

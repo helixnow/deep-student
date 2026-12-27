@@ -176,7 +176,15 @@ describe('real pipeline', () => {
     const received: UnifiedModel2StreamInput[] = [];
     const model2 = host.ctx.llmModel2Streaming.callUnifiedModel2Stream.bind(host.ctx.llmModel2Streaming);
     vi.spyOn(host.ctx.llmModel2Streaming, 'callUnifiedModel2Stream').mockImplementation(async value => {
-      received.push(structuredClone({ ...value, sink: null, window: null }) as unknown as UnifiedModel2StreamInput);
+      received.push(structuredClone({
+        ...value,
+        sink: null,
+        window: null,
+        checkModelDispatch: undefined,
+        beforeModelDispatch: undefined,
+        officeSampleForProvider: undefined,
+        isDeliveryCurrent: undefined,
+      }) as unknown as UnifiedModel2StreamInput);
       return model2(value);
     });
     const info = vi.spyOn(host.ctx.logger, 'info');

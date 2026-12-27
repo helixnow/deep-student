@@ -10,6 +10,7 @@ import {
   OfficeParsingError, type DocxMetadata, type DocxSpec, type NativeOffice, type OfficeFormat, type OfficeParsingErrorKind,
   type PptxMetadata,
 } from './api.ts';
+import { wordReaderInput } from './word-reader.ts';
 import { removeRun, runWasm } from '../wasm/loader.ts';
 
 /** Rust `Path::extension()` (last `.` of the final component, not a leading dot), lowercased. */
@@ -34,6 +35,9 @@ interface OfficeResponse { ok?: boolean; text?: unknown; pages?: unknown; value?
 type OfficeOp = 'extract_text' | 'pptx_pages' | 'pptx_metadata' | 'docx_structured' | 'docx_tables' | 'docx_metadata' | 'docx_as_spec';
 
 async function invoke(op: OfficeOp, format: string, bytes: Uint8Array): Promise<OfficeResponse> {
+  if (format === 'docx' && (op === 'extract_text' || op === 'docx_structured' || op === 'docx_tables')) {
+    bytes = await wordReaderInput(bytes, op === 'docx_tables' ? 'tables' : op === 'docx_structured' ? 'markdown' : 'text');
+  }
   const run = await runWasm({ engine: 'office', op, format, input: '/out/input' }, { files: { input: bytes } });
   try {
     const response = run.response as OfficeResponse;
@@ -75,7 +79,9 @@ export const office: NativeOffice = {
     return structuredValue<DocxMetadata>('docx_metadata', 'docx', bytes, isObject);
   },
   async extractDocxAsSpec(bytes) {
-    return structuredValue<DocxSpec>('docx_as_spec', 'docx', bytes, isObject);
+    const input = await wordReaderInput(bytes, 'spec');
+    const spec = await structuredValue<DocxSpec>('docx_as_spec', 'docx', input, isObject);
+    return { ...spec, textSource: 'word', ...(input !== bytes && { escapedMathText: true }) };
   },
   async extractPptxMetadata(bytes) {
     return structuredValue<PptxMetadata>('pptx_metadata', 'pptx', bytes, isObject);

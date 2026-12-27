@@ -205,7 +205,7 @@ export interface AttachmentRepository {
   getProcessingStatus(conn: SqlExecutor, attachmentId: string): [string | null, number | null, string[] | null];
   /** Resource IDs and sync aliases are opt-in for reads. Mutations must always address the original row. */
   getById(conn: SqlExecutor, id: string, options?: { resolveAlias?: boolean }): VfsAttachment | null;
-  resolveFileId(conn: SqlExecutor, rawId: string): string | null;
+  resolveFileId(conn: SqlExecutor, rawId: string, options?: { recoverImage?: boolean }): string | null;
   list(conn: SqlExecutor, typeFilter: string | null, limit: number, offset: number): VfsAttachment[];
   getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null;
   getContent(conn: SqlExecutor, blobsDir: string, id: string): string | null;

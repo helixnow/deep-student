@@ -75,7 +75,15 @@ export function variantEndQueue(deps: PersistDeps, emitter: ChatV2Emitter) {
     // A second write failure must never release a speculative success event.
     for (const [error, versions] of groups) {
       try {
-        transaction(deps, tx => variantRetryResult.settle(tx, { ...reserved, versions }, error));
+        try {
+          transaction(deps, tx => variantRetryResult.settle(tx, { ...reserved, versions }, error));
+        } catch (orderError) {
+          if (![...versions.keys()].some(id => (reserved.tools.get(id)?.size ?? 0) > 1)) throw orderError;
+          // Storage may have rolled back the entire transaction. Reload the
+          // original identities under a fresh lock before marking them done.
+          transaction(deps, tx => variantRetryResult.settle(tx, { ...reserved, versions, tools: new Map() }, error));
+          deps.log.warn('[ChatV2::pipeline] Failed to restore tool call order during settlement');
+        }
       } catch (saveError) {
         deps.log.warn(`[ChatV2::pipeline] Failed to settle variants after error: ${errorMessage(saveError)}`);
       }

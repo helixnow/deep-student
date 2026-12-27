@@ -20,7 +20,10 @@ function database(
   query: (sql: string) => string | null | undefined,
 ): VfsDatabase {
   return {
-    getConnSafe: () => ({ pluck: (sql: string) => query(sql) }) as unknown as SqlExecutor,
+    getConnSafe: () => ({
+      // This fixture models a database without optional placement or alias tables.
+      pluck: (sql: string) => sql.includes('FROM sqlite_master') ? 0 : query(sql),
+    }) as unknown as SqlExecutor,
     blobsDir: () => dir,
   } as unknown as VfsDatabase;
 }
@@ -112,16 +115,35 @@ it('vfs_get_file_blob_path maps VFS configuration and query failures', async () 
     });
   } finally { await noConn.dispose(); }
 
-  const fileQuery = await createTestHost({
+  const schemaQuery = await createTestHost({
     plugins: [media],
-    provide: { storage: unusedStorage(),
-      settings: settings(), paths: testPaths,
+    provide: {
+      storage: unusedStorage(), settings: settings(), paths: testPaths,
       vfsDatabase: {
         getConnSafe: () => ({
-          pluck: () => { throw new Error('files broken'); },
+          pluck: (sql: string) => {
+            if (sql.includes('FROM sqlite_master')) throw new Error('schema unavailable');
+            throw new Error('unexpected query');
+          },
         }) as unknown as SqlExecutor,
-        blobsDir: () => '/nonexistent',
+        blobsDir: () => testPaths.appDataDir,
       } as unknown as VfsDatabase,
+    },
+  });
+  try {
+    await expect(schemaQuery.invoke('vfs_get_file_blob_path', { id: 'file-1' })).rejects.toEqual({
+      error_type: 'Database', message: '查询 blob_hash 失败: 检查快照表是否存在失败: schema unavailable', details: null,
+    });
+  } finally { await schemaQuery.dispose(); }
+
+  const fileQuery = await createTestHost({
+    plugins: [media],
+    provide: {
+      storage: unusedStorage(), settings: settings(), paths: testPaths,
+      vfsDatabase: database(testPaths.appDataDir, sql => {
+        if (sql.includes('FROM files')) throw new Error('files broken');
+        throw new Error('unexpected query');
+      }),
     },
   });
   try {
@@ -132,17 +154,13 @@ it('vfs_get_file_blob_path maps VFS configuration and query failures', async () 
 
   const blobQuery = await createTestHost({
     plugins: [media],
-    provide: { storage: unusedStorage(),
-      settings: settings(), paths: testPaths,
-      vfsDatabase: {
-        getConnSafe: () => ({
-          pluck: (sql: string) => {
-            if (sql.includes('FROM files')) return 'abcdef';
-            throw new Error('blobs broken');
-          },
-        }) as unknown as SqlExecutor,
-        blobsDir: () => '/nonexistent',
-      } as unknown as VfsDatabase,
+    provide: {
+      storage: unusedStorage(), settings: settings(), paths: testPaths,
+      vfsDatabase: database(testPaths.appDataDir, sql => {
+        if (sql.includes('FROM files')) return 'abcdef';
+        if (sql.includes('FROM blobs')) throw new Error('blobs broken');
+        throw new Error('unexpected query');
+      }),
     },
   });
   try {
@@ -176,6 +194,35 @@ it('RF-W04-blob-relative-path-escape: vfs_get_file_blob_path never hands out a p
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('distinguishes a missing files table from a missing blobs table', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'media-lookup-'));
+  const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+  try {
+    const conn = storage.openFile(join(root, 'lookup.db'));
+    const vfsDatabase = { getConnSafe: () => conn, blobsDir: () => root } as unknown as VfsDatabase;
+    const host = await createTestHost({ plugins: [media], provide: {
+      storage, settings: settings(), paths: { appDataDir: root }, vfsDatabase,
+    } });
+    try {
+      const lookup = () => host.invoke('vfs_get_file_blob_path', { id: 'file-1' });
+      await expect(lookup()).rejects.toEqual({
+        error_type: 'Database', message: '查询 blob_hash 失败: no such table: files', details: null,
+      });
+      conn.exec(`
+        CREATE TABLE files (id TEXT PRIMARY KEY, blob_hash TEXT, resource_id TEXT, deleted_at INTEGER, status TEXT);
+        CREATE TABLE resources (id TEXT PRIMARY KEY, deleted_at INTEGER);
+        INSERT INTO files VALUES ('file-1', 'abcdef', NULL, NULL, 'active');
+      `);
+      await expect(lookup()).rejects.toEqual({
+        error_type: 'Database', message: '查询 blob 路径失败: no such table: blobs', details: null,
+      });
+    } finally { await host.dispose(); }
+  } finally {
+    storage.dispose();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

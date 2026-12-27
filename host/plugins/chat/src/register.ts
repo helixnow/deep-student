@@ -5,10 +5,10 @@
 import { rustTrim } from '../../../platform/util/index.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
-import type { ChatRetrievalScope, Commands, StudyContextResolution, UpdateGroupRequest } from '../api.ts';
+import type { ChatRetrievalScope, Commands, GoalRecord, StudyContextResolution, UpdateGroupRequest } from '../api.ts';
 import { ChatV2Error, ChatV2State } from '../api.ts';
 import { StudySpaceRepo } from '../../vfs-repos/api.ts';
-import { asyncCommandResult, chatDatabase, commandResult, snapshotCommandResult, editGoal, ensureSessionWritable,
+import { asyncCommandResult, chatDatabase, commandResult, snapshotCommandResult, ensureSessionWritable,
   validateSessionId } from './handlers.ts';
 import { performOcr, type OcrManager } from './ocr.ts';
 import { emitFailureCount, SESSION_EVENT_TYPE } from './events.ts';
@@ -20,7 +20,7 @@ import {
   ankiCardsFromBlockByDocumentId, copyBlockContent, updateBlockContentAction, updateBlockToolOutputAction,
   upsertStreamingBlockAction,
 } from './block-actions.ts';
-import { clearGoal, pauseGoal, resumeGoal } from './goal-actions.ts';
+import { clearGoal, editGoal, pauseGoal, resumeGoal } from './goal-actions.ts';
 import { cancelVariantAction, deleteVariantAction, switchVariantAction } from './variant-actions.ts';
 import { exportSessionJsonl, exportSessionResponse } from './session-export.ts';
 import { exportSessionMessages, exportSessionMeta, importSession } from './snapshot.ts';
@@ -47,7 +47,8 @@ import { checkMigrationStatus, migrateLegacyChat, rollbackMigration } from './le
 import { compactSessionAction, undoCompactionAction, type CompactionPipelinePort } from './compaction-actions.ts';
 import { branchSessionAction } from './session-branch.ts';
 import { editAndResendAction, retryMessageAction, type RetryCommandDeps } from './retry-actions.ts';
-import type { MessageSender, SendGoalRuntime } from './send-message.ts';
+import type { GoalRuntime } from './goal-runtime.ts';
+import type { MessageSender } from './send-message.ts';
 import { continueMessageAction, type ContinueCommandDeps } from './continue-actions.ts';
 import { retryVariantAction, retryVariantsAction, type VariantRetryDeps, type VariantsRetryDeps } from './variant-retry.ts';
 import { planGateRespondAction } from './plan-gate.ts';
@@ -60,6 +61,7 @@ import { countSessions, getSession, listAgentSessions, listSessions, listSession
   updateSessionGroup } from '../repository/sessions.ts';
 import { getGroup, reorderGroups } from '../repository/groups.ts';
 import { getGoal } from '../repository/goals.ts';
+import { prepareSearchIndex } from '../repository/search-index.ts';
 import { addManualTag, getSessionTags, getTagsForSessions, listAllTags, rebuildContentFts,
   removeTag, searchContent, searchSessions } from '../repository/search.ts';
 import { countSessionMessages, loadSessionMessagesWindow, messageSummary } from '../repository/messages.ts';
@@ -142,7 +144,7 @@ export interface ChatCommandDeps {
   workspaceCoordinator: () => WorkspaceRuntimeCoordinator | undefined;
   ocrManager: () => OcrManager | undefined;
   /** Bound only while the L03 execute entry is available (same binding as send/wake). */
-  goals: () => Pick<SendGoalRuntime, 'spawnContinuation'> | undefined;
+  goals: () => Pick<GoalRuntime, 'arm' | 'isArmed' | 'disarm' | 'cancelInFlight' | 'spawnContinuation'> | undefined;
   vfsRefs: VfsReferenceAccess;
   cleanupRuntimeRoots(sessionId: string): void | Promise<void>;
   initializeRuntimeRoots(sessionId: string): void;
@@ -408,7 +410,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       cancelVariantAction(db(), state, a.sessionId, a.variantId, log);
       return null;
     }));
-    ctx.commands.register<Args<'chat_v2_cancel_stream'>>('chat_v2_cancel_stream', a => commandResult(() => {
+    ctx.commands.register<Args<'chat_v2_cancel_stream'>>('chat_v2_cancel_stream', a => asyncCommandResult(async () => {
       log.info(`[ChatV2::handlers] chat_v2_cancel_stream: session_id=${a.sessionId}, message_id=${a.messageId}`);
       if (!state.cancelStream(a.sessionId, {
         streamRequestId: a.streamRequestId ?? undefined,
@@ -419,6 +421,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         throw new ChatV2Error('Other', 'No active stream to cancel');
       }
       log.info(`[ChatV2::handlers] Stream cancellation requested: session=${a.sessionId}, message=${a.messageId}`);
+      await state.waitForGoalStop(a.sessionId);
       return null;
     }));
     ctx.commands.register('chat_v2_get_emit_failure_count', () => emitFailureCount());
@@ -468,38 +471,54 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       if (!rustTrim(a.query)) return [];
       return searchSessions(db(), a.query, Math.min(a.limit ?? 50, 200), a.includeArchived ?? false, log);
     }));
-    ctx.commands.register<Args<'chat_v2_search_content'>>('chat_v2_search_content', a => commandResult(() => {
+    ctx.commands.register<Args<'chat_v2_search_content'>>('chat_v2_search_content', a => asyncCommandResult(async () => {
       if (!rustTrim(a.query)) return [];
       const id = a.sessionId && rustTrim(a.sessionId) ? a.sessionId : null;
       if (id !== null) validateSessionId(id);
-      return searchContent(db(), a.query, Math.min(a.limit ?? 50, 200), a.dateFrom ?? null, a.dateTo ?? null, id, a.includeArchived ?? false, log);
+      if (a.limit === 0 || a.fields?.length === 0) return [];
+      const connection = db();
+      await prepareSearchIndex(connection);
+      return searchContent(connection, a.query, Math.min(a.limit ?? 50, 200), a.dateFrom ?? null, a.dateTo ?? null,
+        id, a.includeArchived ?? false, log, a.fields);
     }));
-    ctx.commands.register('rebuild_chat_fts', () => commandResult(() => rebuildContentFts(db())));
-    ctx.commands.register<Args<'chat_v2_goal_get'>>('chat_v2_goal_get', a => commandResult(() => getGoal(db(), a.sessionId)));
+    ctx.commands.register('rebuild_chat_fts', () => asyncCommandResult(() => rebuildContentFts(db())));
+    const withActivation = (goal: GoalRecord): GoalRecord => ({ ...goal,
+      armed: goal.status === 'active' && !!deps.goals()?.isArmed(goal.sessionId, goal.goalId, goal.revision) });
+    ctx.commands.register<Args<'chat_v2_goal_get'>>('chat_v2_goal_get', a => commandResult(() => {
+      const goal = getGoal(db(), a.sessionId);
+      return goal && withActivation(goal);
+    }));
     const emitGoal = (sessionId: string, goal: unknown) =>
       ctx.backendEvents.emit(`chat_v2_session_${sessionId}`, { eventType: 'goal_updated', sessionId, goal });
     ctx.commands.register<Args<'chat_v2_goal_edit'>>('chat_v2_goal_edit', a => commandResult(() => {
-      const goal = editGoal(db(), a.sessionId, a.objective, a.tokenBudget ?? null);
-      emitGoal(a.sessionId, goal);
-      return goal;
+      const goal = editGoal(db(), a.sessionId, a.objective, a.tokenBudget ?? null, a);
+      // A response already in flight must not schedule work against the edited goal.
+      // Disarming cancels only the owned continuation, never the foreground stream.
+      if (state.hasActiveStream(a.sessionId)) deps.goals()?.disarm(a.sessionId);
+      const result = withActivation(goal);
+      emitGoal(a.sessionId, result);
+      return result;
     }));
     ctx.commands.register<Args<'chat_v2_goal_pause'>>('chat_v2_goal_pause', a => commandResult(() => {
-      const { goal, changed } = pauseGoal(db(), a.sessionId);
-      if (changed) emitGoal(a.sessionId, goal);
-      return goal;
+      const { goal, changed } = pauseGoal(db(), a.sessionId, a);
+      deps.goals()?.disarm(a.sessionId);
+      const result = withActivation(goal);
+      if (changed) emitGoal(a.sessionId, result);
+      return result;
     }));
     ctx.commands.register<Args<'chat_v2_goal_resume'>>('chat_v2_goal_resume', (a, call) => commandResult(() => {
-      const { goal, changed } = resumeGoal(db(), a.sessionId);
-      if (!changed) return goal;
-      emitGoal(a.sessionId, goal);
-      // goal_handlers.rs:167 spawn_goal_continuation_if_idle.
+      const { goal, changed } = resumeGoal(db(), a.sessionId, a);
       const goals = deps.goals();
-      if (goals === undefined) log.debug(`[ChatV2::goal] ChatV2Pipeline unavailable; stop continuation: session=${a.sessionId}`);
-      else goals.spawnContinuation(call.source, a.sessionId);
-      return goal;
+      const armed = goal.status === 'active' && goals?.arm(goal, 'resume');
+      const result = withActivation(goal);
+      if (changed || armed) emitGoal(a.sessionId, result);
+      // A previous attempt may have stopped with no window. Scheduling coalesces concurrent resumes.
+      if (goal.status === 'active') goals?.spawnContinuation(call.source, a.sessionId);
+      return result;
     }));
     ctx.commands.register<Args<'chat_v2_goal_clear'>>('chat_v2_goal_clear', a => commandResult(() => {
-      clearGoal(db(), a.sessionId);
+      clearGoal(db(), a.sessionId, a);
+      deps.goals()?.disarm(a.sessionId);
       emitGoal(a.sessionId, null);
       return null;
     }));

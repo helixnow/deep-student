@@ -42,7 +42,15 @@ export type DocxSpecBlock =
   | { type: 'heading'; level: number; text: string }
   | { type: 'paragraph'; text: string; bold: boolean; italic: boolean }
   | { type: 'table'; rows: string[][] };
-export interface DocxSpec { title: string; blocks: DocxSpecBlock[]; block_count: number }
+export interface DocxSpec {
+  title: string;
+  blocks: DocxSpecBlock[];
+  block_count: number;
+  /** Extracted runs contain visible Word text, including the labels of native links. */
+  textSource?: 'word';
+  /** Literal backslashes and dollars in prose are escaped separately from equation delimiters. */
+  escapedMathText?: true;
+}
 export interface PptxMetadata { slide_count: number; total_text_length: number; format: 'pptx' }
 /** `dstu_docs::document_parser::ParsingError` variants produced by the engines. */
 export type OfficeParsingErrorKind = 'UnsupportedFormat' | 'IoError' | 'DocxParsingError' | 'PptxParsingError' | 'RtfParsingError' | 'ExcelParsingError' | 'Other';

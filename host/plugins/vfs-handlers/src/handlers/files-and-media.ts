@@ -104,7 +104,7 @@ export function registerFilesAndMediaHandlers(
     log: ctx.logger,
     service: {
       getById: id => repos.attachments.getById(conn(), id, { resolveAlias: true }),
-      resolveFileId: id => repos.attachments.resolveFileId(conn(), id),
+      resolveFileId: (id, options) => repos.attachments.resolveFileId(conn(), id, options),
       getContent: id => repos.attachments.getContent(conn(), database.blobsDir(), id),
       getContentBounded: (id, limit, hash) => repos.attachments.getContentBounded(conn(), database.blobsDir(), id, limit, hash),
       deleteAttachment: id => repos.attachments.deleteAttachment(conn(), id),

@@ -5,6 +5,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
 import type { ChatMessage, ChatSession, LoadMessagesPageResponse, LoadSessionResponse } from '../api.ts';
+import { getGoal, insertGoal } from '../repository/goals.ts';
 import { createBlock } from '../repository/blocks.ts';
 import { createCompaction, getActiveCompaction, setSessionLastCompaction } from '../repository/compactions.ts';
 import { getActiveHistoryCompaction, historyDeletionSnapshot } from '../repository/history-replay.ts';
@@ -66,6 +67,15 @@ describe('branching the visible chat history', () => {
     try { expect(persisted(reader)).toEqual(before); } finally { f.storage.close(reader); }
     expect(increments).toEqual([]);
   }
+
+  it('does not copy a live goal or its continuation budget into a branch', async () => {
+    text('msg_cut', 'original');
+    const goal = insertGoal(f.db, { sessionId: source, goalId: 'goal_source', objective: 'finish', status: 'active',
+      tokenBudget: 500, tokensUsed: 40, timeUsedSeconds: 5, continuationCount: 1, createdAtMs: 1, updatedAtMs: 1 });
+    const copy = await branch('msg_cut');
+    expect(getGoal(f.db, copy.id)).toBeNull();
+    expect(getGoal(f.db, source)).toEqual(goal);
+  });
 
   it.each(['session', 'cut'])('rejects a retained sync-deleted %s without side effects, then allows explicit recovery', async kind => {
     text('msg_cut', 'original', { _meta: context('res_live') });

@@ -1,4 +1,4 @@
-import { ExternalHyperlink, Math as DocxMath, MathRun, TextRun, type IRunOptions } from 'docx';
+import { ExternalHyperlink, Math as DocxMath, MathRun, TextRun, type IContext, type IRunOptions } from 'docx';
 import { latexToMath } from 'docx/math';
 import type { Nodes } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -9,7 +9,17 @@ const greekAliases = new Map(Object.entries({
   Kappa: 'Κ', Mu: 'Μ', Nu: 'Ν', Omicron: 'Ο', Rho: 'Ρ', Tau: 'Τ', Chi: 'Χ',
 }));
 
-export function latexToDocxMath(latex: string): DocxMath {
+// In a Word-derived specification only m:oMathPara uses double dollars.
+// Keep the native wrapper so the next reader still sees a display equation.
+class DisplayMath extends DocxMath {
+  override prepForXml(context: IContext) {
+    const math = super.prepForXml(context);
+    return math && { 'm:oMathPara': [math] };
+  }
+}
+
+export function latexToDocxMath(latex: string, display = false): DocxMath {
+  const Equation = display ? DisplayMath : DocxMath;
   // Word's document XML must remain readable even when a formula falls back to literal text.
   // eslint-disable-next-line no-control-regex -- XML 1.0 character range
   const xmlSafe = latex.replace(/[^\u0009\u000a\u000d\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '\uFFFD');
@@ -19,9 +29,9 @@ export function latexToDocxMath(latex: string): DocxMath {
       return name === undefined ? command : greekAliases.get(name) ?? command;
     });
     // Keep matrices, accents, binomials and limit annotations as native Office Math.
-    return new DocxMath({ children: latexToMath(normalized) });
+    return new Equation({ children: latexToMath(normalized) });
   } catch {
-    return new DocxMath({ children: [new MathRun(xmlSafe)] });
+    return new Equation({ children: [new MathRun(xmlSafe)] });
   }
 }
 
@@ -55,19 +65,24 @@ function paragraphLinks(value: string): Map<number, InlineLink> {
 
 type RichChild = TextRun | DocxMath | ExternalHyperlink;
 
-export function buildRichParagraphChildren(value: string, runOptions: IRunOptions): RichChild[] {
-  const links = paragraphLinks(value);
+export type ParagraphTextMode = 'markdown' | 'plain' | 'word-math';
+
+export function buildRichParagraphChildren(value: string, runOptions: IRunOptions, mode: ParagraphTextMode = 'markdown'): RichChild[] {
+  // Only authored Markdown can introduce a link. A Word run can look like
+  // a link destination after its neighboring equations are serialized.
+  const links = mode === 'markdown' ? paragraphLinks(value) : undefined;
+  const escapedMathText = mode === 'word-math';
   const spans: Array<{ start: number; end: number; child: RichChild }> = [];
   let openerStart = 0;
   let openerWidth = 0;
   let spansBeforeOpener = 0;
-  // A backslash consumes the next character, including a dollar or another backslash.
-  const tokens = /\\[\s\S]|\$+|\r?\n|\[/gu;
+  // A backslash can quote a dollar or another backslash, but cannot join two lines of inline math.
+  const tokens = /\\[^\r\n]|\$+|\r\n?|\n|\[/gu;
   let token;
-  while ((token = tokens.exec(value)) !== null) {
+  while (mode !== 'plain' && (token = tokens.exec(value)) !== null) {
     const delimiter = token[0];
     if (delimiter === '[') {
-      const link = links.get(token.index);
+      const link = links?.get(token.index);
       if (link) {
         spans.push({ start: token.index, end: link.end, child: new ExternalHyperlink({
           link: link.target,
@@ -78,7 +93,7 @@ export function buildRichParagraphChildren(value: string, runOptions: IRunOption
       continue;
     }
     if (delimiter.startsWith('\\')) continue;
-    if (delimiter.endsWith('\n')) {
+    if (delimiter.startsWith('\r') || delimiter === '\n') {
       if (openerWidth === 1) openerWidth = 0;
       continue;
     }
@@ -93,7 +108,7 @@ export function buildRichParagraphChildren(value: string, runOptions: IRunOption
       if (latex.trim() !== '') {
         // Markdown-looking text inside a complete equation belongs to LaTeX.
         spans.length = spansBeforeOpener;
-        spans.push({ start: openerStart, end, child: latexToDocxMath(latex) });
+        spans.push({ start: openerStart, end, child: latexToDocxMath(latex, escapedMathText && width === 2) });
         openerWidth = 0;
         continue;
       }
@@ -104,14 +119,26 @@ export function buildRichParagraphChildren(value: string, runOptions: IRunOption
     openerWidth = width === 2 || /\S/u.test(after) ? width : 0;
   }
   const children: RichChild[] = [];
+  // Word line breaks belong to the run, outside its text. Split prose only
+  // after resolving links and math so display equations can span lines.
+  function appendProse(text: string) {
+    const lines = text.split(/\r\n?|\n/u);
+    for (const [index, line] of lines.entries()) {
+      if (!index && !line && lines.length > 1) continue;
+      children.push(new TextRun({
+        ...runOptions, break: index ? 1 : 0,
+        text: escapedMathText ? line.replace(/\\([\\$])/gu, '$1') : line,
+      }));
+    }
+  }
   let textStart = 0;
   for (const span of spans) {
-    if (textStart < span.start) children.push(new TextRun({ text: value.slice(textStart, span.start), ...runOptions }));
+    if (textStart < span.start) appendProse(value.slice(textStart, span.start));
     children.push(span.child);
     textStart = span.end;
   }
   if (textStart < value.length || children.length === 0) {
-    children.push(new TextRun({ text: value.slice(textStart), ...runOptions }));
+    appendProse(value.slice(textStart));
   }
   return children;
 }

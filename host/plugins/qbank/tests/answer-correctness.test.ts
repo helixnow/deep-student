@@ -121,6 +121,30 @@ describe('question_bank_service.rs answer correctness', () => {
     expect(check('随便写的', null, 'matching', sd)).toEqual([false, false]);
     expect(check('{"pairs":[]}', null, 'matching')).toEqual([false, true]);
   });
+
+  it('deduplicates the answer key but rejects repeated normalized submissions', () => {
+    const a = { left: ' Ａ ', right: 'ｘ' };
+    const b = { left: 'a', right: 'X' };
+    const c = { left: 'A', right: 'y' };
+    const grade = (...pairs: unknown[]) => check(JSON.stringify(pairs), null, 'matching', { pairs: [a, b, c] });
+    expect(grade(c, b)).toEqual([true, false]);
+    expect(grade(a, b)).toEqual([false, false]);
+    expect(grade(a, b, c)).toEqual([false, false]);
+    expect(grade(a, { left: 'y', right: 'A' })).toEqual([false, false]);
+    expect(grade(a, { left: 'A', right: 1 })).toEqual([false, false]);
+    expect(check('[]', null, 'matching', [a, null])).toEqual([false, true]);
+  });
+
+  it('keeps label boundaries in a large reordered matching answer', () => {
+    const first = { left: 'a\0b', right: 'c' };
+    const second = { left: 'a', right: 'b\0c' };
+    const pairs = Array.from({ length: 2048 }, (_, i) => ({ left: String(i), right: 'a,"b"' }));
+    const key = [first, second, ...pairs];
+    const grade = (last: typeof first) => check(JSON.stringify({ pairs: [...pairs, first, last].reverse() }), null, 'matching', key);
+    expect(grade(second)).toEqual([true, false]);
+    expect(grade(first)).toEqual([false, false]);
+  });
+
   // question_bank_service.rs:1366-1379：answer_value/tolerance 取 `Value::as_f64`（arbitrary_precision 下按原文解析，
   // 非有限为 None），Rust 写出的 2.50 / 1e-2 / 大整数 / 1e400 与普通数字同样参与判分。
   it('numeric_structured_data_reads_rust_written_numbers_with_as_f64', () => {

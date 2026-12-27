@@ -182,26 +182,43 @@ export function collectDeleteManyResourceIdsWithConn(
   return ids;
 }
 
-/** Columns fetched by `collect_column_strings` for the empty-trash preflight. */
-export function collectTrashResourceIdsWithConn(conn: SqlExecutor): string[] {
-  const ids: string[] = [];
-  for (const sql of [
-    'SELECT resource_id FROM notes WHERE deleted_at IS NOT NULL AND resource_id IS NOT NULL',
-    'SELECT resource_id FROM files WHERE deleted_at IS NOT NULL AND resource_id IS NOT NULL',
-    'SELECT resource_id FROM exam_sheets WHERE deleted_at IS NOT NULL AND resource_id IS NOT NULL',
-    'SELECT resource_id FROM translations WHERE deleted_at IS NOT NULL AND resource_id IS NOT NULL',
-    'SELECT resource_id FROM mindmaps WHERE deleted_at IS NOT NULL AND resource_id IS NOT NULL',
-    'SELECT e.resource_id FROM essays e INNER JOIN essay_sessions s ON e.session_id = s.id WHERE s.deleted_at IS NOT NULL AND e.resource_id IS NOT NULL',
-  ]) {
+/** Only existing resources can be released by this purge. Multiple items may share one. */
+export function collectTrashResourceIdsWithConn(conn: SqlExecutor, include: (type: string) => boolean): string[] {
+  const ids = new Set<string>();
+  for (const [type, sql] of [
+    ['note', 'SELECT resource_id FROM notes WHERE deleted_at IS NOT NULL'],
+    ['note', `SELECT id FROM resources WHERE source_table = 'notes'
+      AND source_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL)`],
+    ['file', "SELECT resource_id FROM files WHERE status = 'deleted' OR deleted_at IS NOT NULL"],
+    ['exam', 'SELECT resource_id FROM exam_sheets WHERE deleted_at IS NOT NULL'],
+    ['translation', 'SELECT resource_id FROM translations WHERE deleted_at IS NOT NULL'],
+    ['mindmap', 'SELECT resource_id FROM mindmaps WHERE deleted_at IS NOT NULL'],
+    ['mindmap', `SELECT resource_id FROM mindmap_versions
+      WHERE mindmap_id IN (SELECT id FROM mindmaps WHERE deleted_at IS NOT NULL)`],
+    ['essay', 'SELECT resource_id FROM essays WHERE deleted_at IS NOT NULL'],
+    ['essay', 'SELECT e.resource_id FROM essays e JOIN essay_sessions s ON e.session_id = s.id WHERE s.deleted_at IS NOT NULL'],
+  ] as const) {
+    if (!include(type) && !(type === 'file' && include('textbook'))) continue;
     try {
-      for (const row of conn.all<{ resource_id: string | null }>(sql)) {
-        if (typeof row.resource_id === 'string') ids.push(row.resource_id);
-      }
+      for (const row of conn.all<{ id: string }>(`SELECT id FROM resources WHERE id IN (${sql})`)) ids.add(row.id);
     } catch { // boundary-allow empty-catch: Rust `collect_column_strings(..).unwrap_or_default()` 忽略读取失败
       continue;
     }
   }
-  return ids;
+  return [...ids];
+}
+
+/** Check the actual result of cascades and shared ownership before committing the purge. */
+export function removedIdsWithConn(conn: SqlExecutor, table: 'notes' | 'resources', candidates: readonly string[]): string[] {
+  const batchSize = 500;
+  const removed: string[] = [];
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    const rows = conn.all<{ id: string }>(
+      `SELECT c.value AS id FROM json_each(?1) c WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE id = c.value)`,
+      [JSON.stringify(candidates.slice(start, start + batchSize))]);
+    for (const row of rows) removed.push(row.id);
+  }
+  return removed;
 }
 
 /** `SELECT id FROM notes WHERE deleted_at IS NOT NULL` (trash_handlers.rs:676-678). */

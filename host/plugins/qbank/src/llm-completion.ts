@@ -27,6 +27,7 @@ export interface StreamingGradeInput {
   systemPrompt: string;
   userPrompt: string;
   eventName: string;
+  signal?: AbortSignal;
   images: readonly StreamingGradeImage[];
   stream: GradingStreamState;
   onChunk: (chunk: string) => void;
@@ -109,11 +110,16 @@ export async function runSingleShotGrading(llm: LLMManager, streaming: LlmStream
   let content = '';
   let cancel: AbortSignal | null = null;
   try {
-    if (await llm.consumePendingCancel(input.eventName)) {
+    if (input.signal?.aborted || await llm.consumePendingCancel(input.eventName)) {
       // Rust stream_grade 把取消失败作为 Err 传播；不能当作成功让调用方落正式成绩。
       return { content, error: input.stream.complete(true, null) };
     }
-    cancel = await llm.subscribeCancelStream(input.eventName);
+    const channel = await llm.subscribeCancelStream(input.eventName);
+    cancel = input.signal ? AbortSignal.any([input.signal, channel]) : channel;
+    // Cancellation may arrive between checking the registry and subscribing.
+    if (await llm.consumePendingCancel(input.eventName) || cancel.aborted) {
+      return { content, error: input.stream.complete(true, null) };
+    }
     const completion = await streaming.singleShotCompletion(
       input.config, body, input.apiKey, input.eventName, '评判请求构建失败',
       { ...defaultSingleShotOptions(`AI评判(${input.config.model})`),
@@ -125,11 +131,13 @@ export async function runSingleShotGrading(llm: LLMManager, streaming: LlmStream
         // Rust qbank stream_grade 每次点击只发一次请求；L02 默认 maxRetries=2 会重复计费/重复投递。
         maxRetries: 0, cancel },
       delta => {
+        if (cancel?.aborted) return false;
         content += delta;
         input.onChunk(delta);
         return true;
       });
-    if (completion.aborted) {
+    // Consume the manager's pending flag even when the transport reports success after cancellation.
+    if (await llm.consumePendingCancel(input.eventName) || cancel.aborted || completion.aborted) {
       // `onDelta` 返回 false 只停止投递；已收到的完整 verdict 仍不能越过取消失败落库。
       return { content, error: input.stream.complete(true, null) };
     }
@@ -154,7 +162,7 @@ export async function runSingleShotGrading(llm: LLMManager, streaming: LlmStream
     return { content, error: input.stream.complete(false, null) };
   } catch (error) {
     const appError = asAppError(error);
-    if (cancel?.aborted === true || await llm.consumePendingCancel(input.eventName)) {
+    if (await llm.consumePendingCancel(input.eventName) || cancel?.aborted) {
       // 同上：取消状态必须带非空 error 返回，交由 practice-grading-queue 记录失败草稿。
       return { content, error: input.stream.complete(true, null) };
     }
@@ -167,6 +175,9 @@ export async function runSingleShotGrading(llm: LLMManager, streaming: LlmStream
     }
     return { content, error: input.stream.complete(false, appError) };
   } finally {
-    if (cancel !== null) await llm.clearCancelStream(input.eventName);
+    if (cancel !== null) {
+      if (cancel.aborted) await llm.consumePendingCancel(input.eventName);
+      await llm.clearCancelStream(input.eventName);
+    }
   }
 }

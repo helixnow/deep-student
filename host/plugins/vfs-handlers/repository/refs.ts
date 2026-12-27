@@ -120,7 +120,9 @@ function visibleSource(conn: SqlExecutor, table: string, alias: 't' | 'e' = 't')
   const hasFolders = hasColumn(conn, 'folder_items', 'deleted_at');
   if (hasFolders) filters.push(visibleLocation(table, `${alias}.id`));
   if (hasColumn(conn, table, 'deleted_at')) filters.push(`${alias}.deleted_at IS NULL`);
-  if (table === 'files' && hasColumn(conn, table, 'status')) filters.push(`${alias}.status IS NOT 'deleted'`);
+  if (table === 'files' && hasColumn(conn, table, 'status')) {
+    filters.push(`${alias}.status IS NOT 'deleted' AND ${alias}.status IS NOT 'expired'`);
+  }
   if (table !== 'essay_sessions' && hasColumn(conn, 'resources', 'deleted_at')) {
     // Files and legacy exams can be standalone. Only the resource actually
     // linked by this source matters, even when another source shares its data.
@@ -229,15 +231,6 @@ function tableSql(query: { sql: string }, table: string, title = 'id'): string {
   return query.sql.replaceAll('%TABLE%', knownTable(table)).replaceAll('%TITLE%', title);
 }
 
-// A sync merge may have removed the old file/resource ID. At every hop an
-// existing local row (even a tombstone) takes precedence over a stale alias.
-function syncedId(conn: SqlExecutor, aliases: IdAliasRepository, table: 'files' | 'resources', id: string): string {
-  if (!aliases.tableExists(conn, '__sync_id_aliases')) return id;
-  return aliases.resolveAliasWithLookup(table, id, current => conn.pluck<string>(
-    `SELECT canonical_id FROM __sync_id_aliases WHERE table_name = ?1 AND remote_id = ?2
-       AND NOT EXISTS (SELECT 1 FROM ${table} WHERE id = ?2)`, [table, current]) ?? null);
-}
-
 /** ref_handlers.rs:1553-1570 `get_attachment_type_with_conn`. */
 export function getAttachmentType(conn: SqlExecutor, sourceId: string): RefResourceType {
   const row = conn.get(attachmentTypeQuery, [sourceId]);
@@ -255,7 +248,7 @@ export function getResourceRef(conn: SqlExecutor, sourceId: string, aliases?: Id
     + ` AND ${visibleSource(conn, info.table)}`;
   const row = conn.get<{ title: string; hash: string | null }>(sql, [sourceId]);
   if (row === undefined && info.table === 'files' && aliases) {
-    const id = syncedId(conn, aliases, 'files', sourceId);
+    const id = aliases.resolveFileAlias(conn, 'files', sourceId);
     if (id !== sourceId && getSourceIdType(id)?.table === 'files') return getResourceRef(conn, id);
   }
   // SQLite can store a BLOB in a TEXT column. Don't let one damaged title
@@ -331,7 +324,7 @@ export function getResourceRefCount(conn: SqlExecutor, sourceId: string, aliases
   }
   const info = getSourceIdType(sourceId);
   if (info !== null) {
-    const id = info.table === 'files' && aliases ? syncedId(conn, aliases, 'files', sourceId) : sourceId;
+    const id = info.table === 'files' && aliases ? aliases.resolveFileAlias(conn, 'files', sourceId) : sourceId;
     if (getSourceIdType(id)?.table !== info.table) return 0;
     const sql = `SELECT COALESCE(r.ref_count, 0)
       FROM ${knownTable(info.table)} t LEFT JOIN resources r ON t.resource_id = r.id
@@ -377,8 +370,8 @@ export function resolveSourceIdByResourceId(
   const sql = sourceIdByResourceIdQuery.sql + (hasColumn(conn, 'resources', 'deleted_at') ? ' AND deleted_at IS NULL' : '');
   const resource = conn.get<{ source_id: string | null; type: string }>(sql, [resourceId]);
   if (resource === undefined) {
-    const id = aliases && syncedId(conn, aliases, 'resources', resourceId);
-    return id && id !== resourceId ? resolveSourceIdByResourceId(conn, id, type) : null;
+    const id = aliases && aliases.resolveFileAlias(conn, 'resources', resourceId);
+    return id && id !== resourceId ? resolveSourceIdByResourceId(conn, id, type, aliases) : null;
   }
   const source = rustTrim(resource.source_id ?? '');
   const table = type === undefined ? getSourceIdType(source)?.table : ownerTables[type];
@@ -390,6 +383,12 @@ export function resolveSourceIdByResourceId(
   }
   const expected = type ?? getSourceIdType(source)?.type;
   if (!expected || resource.type !== expected || !source) return null;
+  // A removed file can leave its full inline payload behind. Only inspect
+  // wrapper JSON if its target could still be resolved, including old IDs.
+  if (table === 'files') {
+    const target = aliases ? aliases.resolveFileAlias(conn, 'files', source) : source;
+    if (!resourceExists(conn, table, target)) return null;
+  }
   const data = conn.get(resourceDataQuery, [resourceId])?.data ?? null;
   return isSingleSourceRef(data, source, expected) ? source : null;
 }

@@ -3,11 +3,11 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
 import { ChatV2Error, type ChatMessage, type LoadSessionResponse, type Variant } from '../api.ts';
-import { createBlock, getBlock } from '../repository/blocks.ts';
+import { createBlock, getBlock, type BlockInput } from '../repository/blocks.ts';
 import { createMessage, getMessage } from '../repository/messages.ts';
 import { saveSessionState } from '../repository/session-state.ts';
 import { createSession } from '../repository/sessions.ts';
-import { capture, commit } from '../repository/variant-retry-result.ts';
+import { capture, commit, settle, toolRound } from '../repository/variant-retry-result.ts';
 import { newSession } from '../src/types.ts';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 
@@ -138,6 +138,72 @@ describe('variant deletion and selection through the chat host', () => {
     f.db.exec('CREATE TEMP TRIGGER skip_skill BEFORE INSERT ON chat_v2_session_state BEGIN SELECT RAISE(IGNORE); END');
     await expect(select('var_b')).rejects.toContain('DATABASE_ERROR');
     expect(persisted(f.db)).toEqual(before);
+  });
+
+  function reversedReceipts() {
+    seed([variant('var_a', ['blk_a']), variant('var_b', [], 'pending')]);
+    const reservation = f.db.transaction(tx => capture(tx, sessionId, messageId, ['var_b']));
+    const round = toolRound(reservation, 'var_b', 0);
+    const results = ['first', 'second', 'third'].map((name, index) => ({
+      blockId: 'blk_' + name, toolName: name, input: {}, success: index !== 1,
+      output: index === 1 ? { code: 'ABORTED_BEFORE_DISPATCH' } : { answer: name },
+    }));
+    for (const [blockIndex, result] of [...results].reverse().entries()) {
+      const block: BlockInput = { id: result.blockId, messageId, blockIndex, type: 'mcp_tool',
+        status: result.success ? 'success' : 'error', toolName: result.toolName,
+        toolInput: result.input, toolOutput: result.output };
+      round.save(f.db, block);
+    }
+    round.verify();
+    round.close(results);
+    return { reservation, results };
+  }
+
+  it.each([null, 'write failed'])('restores call order after the final reply rolls back (%s)', async error => {
+    const { reservation, results } = reversedReceipts();
+    const ids = results.map(r => r.blockId);
+    const before = getBlock(f.db, 'blk_a');
+    f.db.exec(`CREATE TEMP TRIGGER fail_reply BEFORE UPDATE OF block_ids_json ON chat_v2_messages
+      BEGIN SELECT RAISE(ABORT, 'reply write failed'); END`);
+    expect(() => f.db.transaction(tx => commit(tx, reservation, [variant('var_b', [])], [], 'var_b')))
+      .toThrow('reply write failed');
+    expect(getMessage(f.db, messageId)?.variants?.[1]?.blockIds).toEqual([...ids].reverse());
+    f.db.transaction(tx => settle(tx, reservation, error));
+    expect(getMessage(f.db, messageId)?.activeVariantId).toBe('var_a');
+    expect(getBlock(f.db, 'blk_a')).toEqual(before);
+    if (error) await expect(select('var_b')).rejects.toContain('VARIANT_CANNOT_ACTIVATE');
+    else await expect(select('var_b')).resolves.toBeNull();
+    const loaded = await host.invoke<LoadSessionResponse>('chat_v2_load_session', { sessionId });
+    expect(loaded.messages[0]?.activeVariantId).toBe(error ? 'var_a' : 'var_b');
+    expect(loaded.messages[0]?.variants?.[1]).toMatchObject({ status: error ? 'error' : 'cancelled', blockIds: ids });
+    expect(f.db.all('SELECT id, block_index FROM chat_v2_blocks WHERE message_id=? AND id<>? ORDER BY block_index',
+      [messageId, 'blk_a'])).toEqual(ids.map((id, block_index) => ({ id, block_index })));
+    expect(ids.map(id => getBlock(f.db, id)?.toolOutput)).toEqual(results.map(r => r.output));
+  });
+
+  it.each(['peer', 'shared', 'index', 'ABORT', 'ROLLBACK'])('leaves all positions intact when recovery is unsafe (%s)', fault => {
+    const { reservation, results } = reversedReceipts();
+    if (fault === 'peer') f.db.run("UPDATE chat_v2_blocks SET llm_content='edited' WHERE id='blk_first'");
+    if (fault === 'shared') f.db.run(`UPDATE chat_v2_messages SET variants_json =
+      json_insert(variants_json, '$[0].blockIds[#]', 'blk_first') WHERE id=?`, [messageId]);
+    if (fault === 'index') f.db.run(`UPDATE chat_v2_messages SET block_ids_json =
+      json_remove(block_ids_json, '$[#-1]') WHERE id=?`, [messageId]);
+    const failed = fault === 'ABORT' || fault === 'ROLLBACK';
+    if (failed) f.db.exec(`CREATE TEMP TRIGGER fail_position BEFORE UPDATE OF block_index ON chat_v2_blocks
+      WHEN NEW.id='blk_third' BEGIN SELECT RAISE(${fault}, 'position write failed'); END`);
+    const before = persisted(f.db).blocks;
+    if (failed) {
+      expect(() => f.db.transaction(tx => settle(tx, reservation, null))).toThrow('position write failed');
+      expect(getMessage(f.db, messageId)?.variants?.[1]?.status).toBe('pending');
+      expect(persisted(f.db).blocks).toEqual(before);
+      f.db.transaction(tx => settle(tx, { ...reservation, tools: new Map() }, null));
+    } else {
+      f.db.transaction(tx => settle(tx, reservation, null));
+    }
+    expect(persisted(f.db).blocks).toEqual(before);
+    expect(getMessage(f.db, messageId)?.variants?.[1]).toMatchObject({
+      status: 'cancelled', blockIds: results.map(r => r.blockId).reverse(),
+    });
   });
 
   it('protects the retry reservation while keeping a newer selection through final commit and reload', async () => {

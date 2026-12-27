@@ -485,7 +485,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     return { agent_session_id: agentSessionId, message_id: '', status: agent.status.toLowerCase() };
   }
 
-  const releaseWorker = state.workspaceWorkers.acquire();
+  const releaseWorker = state.workspaceWorkers.acquire(request.requester_session_id);
   let streamGuard: StreamGuard | null = null;
   let releasePermit: (() => void) | undefined;
   let spawned = false;
