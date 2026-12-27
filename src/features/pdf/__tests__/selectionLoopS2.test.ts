@@ -164,6 +164,27 @@ describe('Gap S2-A: 1-Click Append to Active Note with View & Undo', () => {
     );
   });
 
+  it('uses a single document-backed citation for a positioned selection and undo', async () => {
+    mocks.resolveOpenDesktopCanvasNoteId.mockReturnValue('note_excerpt');
+    mocks.appendTextToNote.mockResolvedValue({ ok: true, noteId: 'note_excerpt', title: 'Reading' });
+    const result = await appendSelectionToActiveNote({
+      text: 'Slope (m)', sourceId: 'file_chart', aliasResourceId: 'res_chart', page: 4,
+      rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 }, documentTitle: 'Plot.pdf',
+    }, fakeT);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.appendedMarkdown.match(/ds-anchor:\/\/v1\/pdf\/file_chart/g)).toHaveLength(1);
+    expect(result.appendedMarkdown).toContain('alias=res_chart');
+    expect(result.appendedMarkdown).toContain('Slope%20%28m%29');
+    expect(mocks.upsertAnchorEdges).not.toHaveBeenCalled();
+    mocks.dstuGet.mockResolvedValue({ ok: true, value: { id: 'note_excerpt', updatedAt: 20 } });
+    mocks.dstuGetContent.mockResolvedValue({ ok: true, value: 'Body\n\n---\n\n' + result.appendedMarkdown.trim() });
+    mocks.dstuUpdate.mockResolvedValue({ ok: true, value: { id: 'note_excerpt' } });
+    expect(await result.undo()).toEqual({ ok: true });
+    expect(mocks.dstuUpdate).toHaveBeenCalledWith('/note_excerpt', 'Body', 'note', { expectedUpdatedAtMs: 20 });
+    expect(mocks.upsertAnchorEdges).not.toHaveBeenCalled();
+  });
+
   it('refuses undo without clobbering if the user edited the note after appending', async () => {
     mocks.dstuGet.mockResolvedValue({ ok: true, value: { id: 'note_1', updatedAt: 200 } });
     mocks.dstuGetContent.mockResolvedValue({

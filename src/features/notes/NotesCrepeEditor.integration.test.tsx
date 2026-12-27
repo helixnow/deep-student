@@ -245,6 +245,18 @@ describe('real Notes host entrances', () => {
     if (imageUrl) expect(saved).toContain('vfs://frame%281%29');
   });
 
+  it('leaves excerpt backlinks to the committed note instead of publishing a draft', async () => {
+    await mount('Before\n\nAfter\n');
+    const upsert = vi.spyOn(getAppKernel().anchors, 'upsertAnchorEdges');
+    try {
+      await dropCue('Pending transcript');
+      expect(api!.getFullDocument().markdown).toContain('ds-anchor://v1/media/audio?t=49000');
+      expect(upsert).not.toHaveBeenCalled();
+    } finally {
+      upsert.mockRestore();
+    }
+  });
+
   it('never links a note closed while its video still was uploading', async () => {
     const h = await mount('Unchanged\n');
     const upsert = vi.spyOn(getAppKernel().anchors, 'upsertAnchorEdges');

@@ -3,7 +3,7 @@
  *
  * - 拦截编辑器内 `ds-anchor://v1/...` 链接点击并路由到 AnchorRegistry（只读态同样生效）；
  * - 可编辑态注册 `DS_EXCERPT_MIME` 拖放目标，上传内联摘录图片到 VFS，插入带引文标注的引用块，
- *   并在锚点图谱中写入/更新关联边。
+ *   PDF 和音视频摘录由笔记正文提交事务维护反链。
  */
 
 import { useEffect } from 'react';
@@ -231,6 +231,8 @@ export function useCrepeExcerptDrop({
       }
 
       const currentNoteId = noteId?.trim();
+      // PDF and media citations belong to the saved Markdown, not the unsaved editor state.
+      if (payload.anchor.kind === 'pdf' || payload.anchor.kind === 'media') return;
       if (currentNoteId && inserted && ownsDrop()) {
         const insertedBlockId = inserted.blockId;
         const sourceAnchor: NoteSemanticAnchor = {

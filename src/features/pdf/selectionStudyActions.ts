@@ -21,7 +21,9 @@ import type { TFunction } from 'i18next';
 import type { SaveAsNoteRequest } from '@/shared/notes/useSaveAsNoteFlow';
 import { APP_EVENTS, dispatchAppEvent, type PrefillChatInputDetail } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { parseSemanticAnchor, serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
+import {
+  excerptMarkdownDestination, parseSemanticAnchor, serializeSemanticAnchor, type NormalizedRect,
+} from '@/ui-kernel/contracts/interop';
 import {
   buildPdfQuoteHref,
   buildSelectionNoteContent,
@@ -261,7 +263,7 @@ export function buildPdfExcerptMarkdown(
 ): string {
   const text = input.text.trim();
   if (anchorUri) {
-    const uri = anchorUri.replaceAll('(', '%28').replaceAll(')', '%29');
+    const uri = excerptMarkdownDestination(anchorUri);
     const label = [input.documentTitle, `p.${input.page}`]
       .filter(Boolean).join(' · ').replace(/[\\[\]]/g, '\\$&').replace(/[\r\n]+/g, ' ');
     // Keep the citation in the same block as the excerpt so it survives note-to-card conversion.
@@ -521,17 +523,26 @@ export async function appendSelectionToActiveNote(
       noteTitle = updateRes.value.name || nodeRes.value.name || noteId;
     }
 
-    await recordPdfBacklinkEdge({
-      sourceKind: 'note',
-      sourceResourceId: noteId,
-      sourceLabel: noteTitle,
-      pdfSourceId: input.sourceId,
-      aliasResourceId: input.aliasResourceId,
-      rect: input.rect,
-      page: input.page,
-      quote: text,
-      documentTitle: input.documentTitle,
-    });
+    // A positioned excerpt is indexed by the note's save transaction. Keep the
+    // explicit backlink for page-only references and other document formats.
+    const uri = origin?.kind === 'resource' ? origin.anchorUri : undefined;
+    const body = appendedMarkdown.trimEnd();
+    const attribution = body.slice(body.lastIndexOf('\n') + 1);
+    const recordedInBody = uri?.startsWith('ds-anchor://v1/pdf/') &&
+      attribution.startsWith('> — [') && attribution.endsWith('](' + excerptMarkdownDestination(uri) + ')');
+    if (!recordedInBody) {
+      await recordPdfBacklinkEdge({
+        sourceKind: 'note',
+        sourceResourceId: noteId,
+        sourceLabel: noteTitle,
+        pdfSourceId: input.sourceId,
+        aliasResourceId: input.aliasResourceId,
+        rect: input.rect,
+        page: input.page,
+        quote: text,
+        documentTitle: input.documentTitle,
+      });
+    }
 
     const openNote = () => {
       if (typeof sharedNotes.openSavedNote === 'function') {
