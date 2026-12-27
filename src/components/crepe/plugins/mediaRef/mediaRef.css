@@ -5,7 +5,6 @@
   border-radius: 4px;
   padding: 0 2px;
   font-variant-numeric: tabular-nums;
-  cursor: pointer;
   transition: background-color 0.15s ease;
 }
 
@@ -15,16 +14,37 @@
   display: none;
 }
 
-/* stylelint-disable-next-line selector-class-pattern */
-.crepe-media-ref--badge {
+button.crepe-media-ref {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  min-height: 24px;
+  cursor: pointer;
+  border: 0;
   padding: 0 4px;
   font-size: 0.875em;
   white-space: nowrap;
   user-select: none;
 }
 
-.crepe-media-ref:hover {
-  background-color: hsl(var(--primary) / 16%);
+button.crepe-media-ref:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  button.crepe-media-ref {
+    min-width: 44px;
+    min-height: 44px;
+    margin-block: 2px;
+  }
+}
+
+@media (hover: hover) {
+  .crepe-media-ref:hover {
+    background-color: hsl(var(--primary) / 16%);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
