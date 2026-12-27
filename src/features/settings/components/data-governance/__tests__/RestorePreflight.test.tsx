@@ -54,6 +54,7 @@ const snapshot = {
   backup_type: 'full', restorable: true, databases: ['vfs'],
 };
 const idle = { is_syncing: false, has_pending_changes: false, total_pending_changes: 0, databases: [] };
+const pendingChanges = (count: number) => ({ ...idle, has_pending_changes: true, total_pending_changes: count });
 const enoughSpace = { has_enough_space: true, managed_record_count: 0 };
 
 beforeEach(() => {
@@ -63,7 +64,8 @@ beforeEach(() => {
   api.checkDiskSpaceForRestore.mockResolvedValue(enoughSpace);
 });
 
-async function openConfirmation(entry: 'backup' | 'recovery' | 'import') {
+async function openConfirmation(entry: 'backup' | 'recovery' | 'import', pendingCount?: number) {
+  if (pendingCount !== undefined) api.getSyncStatus.mockResolvedValue(pendingChanges(pendingCount));
   const fromImport = entry === 'import';
   if (fromImport) {
     const button = { name: 'data:governance.import_button' };
@@ -90,18 +92,51 @@ async function openConfirmation(entry: 'backup' | 'recovery' | 'import') {
   }
   const dialog = within(await screen.findByRole('alertdialog'));
   const confirm = dialog.getByRole('button', { name: fromImport ? 'data:governance.restore_now' : 'data:governance.restore' });
+  if (pendingCount !== undefined) {
+    const ack = await dialog.findByTestId('restore-pending-overwrite-ack');
+    expect(confirm).toBeDisabled();
+    fireEvent.click(ack);
+  }
   await waitFor(() => expect(confirm).toBeEnabled());
   const cancel = dialog.getByRole('button', { name: fromImport ? 'data:governance.restore_later' : 'common:actions.cancel' });
   return { confirm, cancel };
 }
 
 describe.each(['backup', 'recovery', 'import'] as const)('restore from %s', entry => {
-  async function prepare() {
+  async function prepare(pendingCount?: number) {
     const { unmount } = render(<DataGovernanceDashboard embedded />);
     const name = entry === 'recovery' ? 'data:governance.tab_recovery' : 'data:governance.tab_backup';
     fireEvent.click(await screen.findByRole('tab', { name }));
-    return { unmount, ...await openConfirmation(entry) };
+    return { unmount, ...await openConfirmation(entry, pendingCount) };
   }
+
+  it.each([
+    { initial: 5, fresh: 30, duringDiskCheck: false },
+    { initial: 0, fresh: 3, duringDiskCheck: false },
+    { initial: 3, fresh: 0, duringDiskCheck: false },
+    { initial: 5, fresh: 30, duringDiskCheck: true },
+  ])('requires new consent for $initial → $fresh pending edits (during disk check: $duringDiskCheck)', async ({
+    initial, fresh, duringDiskCheck,
+  }) => {
+    const { confirm } = await prepare(initial);
+    if (duringDiskCheck) {
+      api.checkDiskSpaceForRestore.mockImplementationOnce(async () => {
+        api.getSyncStatus.mockResolvedValue(pendingChanges(fresh));
+        return enoughSpace;
+      });
+    } else {
+      api.getSyncStatus.mockResolvedValue(pendingChanges(fresh));
+    }
+    await act(async () => { fireEvent.click(confirm); });
+    expect(api.checkDiskSpaceForRestore).toHaveBeenCalledTimes(duringDiskCheck ? 1 : 0);
+    expect(api.restoreBackup).not.toHaveBeenCalled();
+    const ack = screen.getByTestId('restore-pending-overwrite-ack');
+    expect(ack).not.toBeChecked();
+    expect(confirm).toBeDisabled();
+    fireEvent.click(ack);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(api.restoreBackup).toHaveBeenCalledExactlyOnceWith(snapshot.path));
+  });
 
   it.each(['continue', 'cancel', 'unmount'])('handles delayed sync status on %s', async action => {
     const { confirm, cancel, unmount } = await prepare();
@@ -126,19 +161,21 @@ describe.each(['backup', 'recovery', 'import'] as const)('restore from %s', entr
     expect.soft(listener.startListening).not.toHaveBeenCalled();
   });
 
-  it.each(['sync', 'disk'])('can retry before the cancelled %s check settles', async phase => {
+  it.each(['sync', 'disk', 'final sync'])('can retry before the cancelled %s check settles', async phase => {
     const { confirm, cancel } = await prepare();
     const pending = Promise.withResolvers<typeof idle | typeof enoughSpace>();
-    const probe = phase === 'sync' ? api.getSyncStatus : api.checkDiskSpaceForRestore;
-    probe.mockClear().mockReturnValueOnce(pending.promise);
+    const probe = phase === 'disk' ? api.checkDiskSpaceForRestore : api.getSyncStatus;
+    probe.mockClear();
+    if (phase === 'final sync') probe.mockResolvedValueOnce(idle);
+    probe.mockReturnValueOnce(pending.promise);
     fireEvent.click(confirm);
-    await waitFor(() => expect(probe).toHaveBeenCalledOnce());
+    await waitFor(() => expect(probe).toHaveBeenCalledTimes(phase === 'final sync' ? 2 : 1));
     fireEvent.click(cancel);
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     const retry = await openConfirmation(entry === 'import' ? 'backup' : entry);
     fireEvent.click(retry.confirm);
     await waitFor(() => expect(listener.startListening).toHaveBeenCalledWith('restore-job'));
-    await act(async () => pending.resolve(phase === 'sync' ? idle : enoughSpace));
+    await act(async () => pending.resolve(phase === 'disk' ? enoughSpace : idle));
     expect(api.restoreBackup).toHaveBeenCalledExactlyOnceWith(snapshot.path);
     expect(listener.startListening).toHaveBeenCalledExactlyOnceWith('restore-job');
   });
@@ -190,4 +227,25 @@ it.each(['continue', 'cancel'])('allows %s while rechecking a managed restore', 
   await act(async () => sync.resolve(idle));
   expect(api.restoreBackup).toHaveBeenCalledExactlyOnceWith(snapshot.path, undefined, undefined, 'review');
   expect(listener.startListening).toHaveBeenCalledExactlyOnceWith('restore-job');
+});
+
+it.each([5, 30])('rechecks the original consent during managed review with %i pending changes', async count => {
+  api.checkDiskSpaceForRestore.mockResolvedValueOnce({
+    ...enoughSpace, managed_record_count: 1, managed_review_id: 'review',
+  });
+  render(<DataGovernanceDashboard embedded />);
+  fireEvent.click(await screen.findByRole('tab', { name: 'data:governance.tab_backup' }));
+  fireEvent.click((await openConfirmation('backup', 5)).confirm);
+  fireEvent.click(await screen.findByTestId('managed-restore-review-ack'));
+  const confirm = screen.getByRole('button', { name: 'data:governance.managed_restore_review_confirm' });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  api.getSyncStatus.mockClear().mockResolvedValue(pendingChanges(count));
+  await act(async () => { fireEvent.click(confirm); });
+  expect(api.getSyncStatus).toHaveBeenCalledOnce();
+  if (count === 5) {
+    expect(api.restoreBackup).toHaveBeenCalledExactlyOnceWith(snapshot.path, undefined, undefined, 'review');
+  } else {
+    expect(api.restoreBackup).not.toHaveBeenCalled();
+    expect(listener.startListening).not.toHaveBeenCalled();
+  }
 });
