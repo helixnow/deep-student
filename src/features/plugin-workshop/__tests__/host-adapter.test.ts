@@ -75,7 +75,12 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
   it('reads stopped intent from manager and exposes the exported managed file', async () => {
     const { adapter, remote, manager } = fixture();
     vi.mocked(remote.list).mockResolvedValue([{ ...card, state: 'installed' }]);
+    vi.mocked(remote.status).mockResolvedValue({ ...card, state: 'installed' });
     expect((await adapter.list())[0].phase).toBe('disabled');
+    manager.setEnabled.mockImplementationOnce(async () => {
+      manager.list.mockResolvedValue({ plugins: [{ id: card.pluginId, enabled: true }] });
+      return { ok: true };
+    });
     await adapter.act('try', workshopItem({ ...card, state: 'installed' }, false));
     expect(manager.setEnabled).toHaveBeenCalledWith(card.pluginId, true);
     expect((await adapter.act('export', workshopItem(card))).exportPath).toBe('/managed/one.dstuplugin');
@@ -86,7 +91,10 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
     vi.mocked(remote.status).mockResolvedValue({ ...card, state: 'installed' });
     manager.setEnabled
       .mockResolvedValueOnce({ ok: false, code: 'PROFILE_CONFLICT', detail: 'PROFILE_CONFLICT: profile changed since revision "a"' })
-      .mockResolvedValueOnce({ ok: true });
+      .mockImplementationOnce(async () => {
+        manager.list.mockResolvedValue({ plugins: [{ id: card.pluginId, enabled: true }] });
+        return { ok: true };
+      });
     await adapter.act('try', workshopItem({ ...card, state: 'installed' }, false));
     expect(manager.setEnabled.mock.calls).toEqual([[card.pluginId, true], [card.pluginId, true]]);
     // Any other refusal (and a second conflict) still reaches the user.
@@ -95,6 +103,7 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
     await expect(adapter.act('disable', workshopItem({ ...card, state: 'installed' }, true))).rejects.toThrow('PROFILE_CONFLICT: again');
     expect(manager.setEnabled).toHaveBeenCalledTimes(2);
     manager.setEnabled.mockReset();
+    manager.list.mockResolvedValue({ plugins: [{ id: card.pluginId, enabled: false }] });
     manager.setEnabled.mockResolvedValue({ ok: false, code: 'CONSENT_REQUIRED', detail: 'CONSENT_REQUIRED: x' });
     await expect(adapter.act('try', workshopItem({ ...card, state: 'installed' }, false))).rejects.toThrow('CONSENT_REQUIRED: x');
     expect(manager.setEnabled).toHaveBeenCalledTimes(1);
@@ -114,7 +123,7 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
     const opened = vi.fn();
     const running = new HostWorkshopAdapter(remote, { list: vi.fn().mockResolvedValue({ plugins: [{ id: card.pluginId, enabled: true }] }), setEnabled: vi.fn() }, opened);
     vi.mocked(remote.status).mockResolvedValue({ ...card, state: 'installed', version: '1.0.0', places: [{ kind: 'selectionButton' }] });
-    await running.act('try', workshopItem({ ...card, state: 'installed', places: [{ kind: 'selectionButton' }] }, true));
+    await running.act('try', workshopItem({ ...card, state: 'installed', version: '1.0.0', places: [{ kind: 'selectionButton' }] }, true));
     expect(opened).toHaveBeenCalledWith(card.pluginId, { kind: 'selectionButton' });
   });
   it('maps progress to 正在做 / 正在自己检查 / 发现问题，正在修（第 n 次）', () => {
@@ -146,6 +155,164 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
       '让 AI 助手学会新本事「查课表」', '联网读取 calendar.example.edu.cn（只读，仅限这个域名）', '读取你订阅的教务日历（只读）',
     ]);
     expect(workshopCapabilities({ capabilities: [], declared: ['用当前对话模型生成文字'] })).toEqual(['用当前对话模型生成文字']);
+  });
+});
+
+describe('opening a workshop installation from a card', () => {
+  const release = { ...card, state: 'installed' as const, version: '1.0.0' };
+  const running = { id: card.pluginId, source: 'workshop', version: release.version, enabled: true, runtime: 'running' };
+  const stopped = { ...running, enabled: false, runtime: 'stopped' };
+
+  function setup() {
+    const { remote, manager } = fixture();
+    vi.mocked(remote.status).mockResolvedValue(release);
+    manager.list.mockResolvedValue({ plugins: [running] });
+    const open = vi.fn();
+    return { remote, manager, open, adapter: new HostWorkshopAdapter(remote, manager, open) };
+  }
+
+  it.each([stopped, { ...running, runtime: 'error' }, { ...running, runtime: 'stopped' }, undefined])(
+    'never turns Open into Enable or waits for a missing view when the manager reports %j', async plugin => {
+      const { manager, open, adapter } = setup();
+      manager.list.mockResolvedValue({ plugins: plugin ? [plugin] : [] });
+      await expect(adapter.act('try', workshopItem(release))).rejects.toThrow('WORKSHOP_CONFLICT');
+      expect(manager.setEnabled).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    { revision: release.revision + 2 }, { version: '2.0.0' }, { pluginId: 'workshop.two' }, { state: 'revoked' as const },
+  ])('rejects both Open and Enable after the installation changes (%j)', async change => {
+    const { remote, manager, open, adapter } = setup();
+    vi.mocked(remote.status).mockResolvedValue({ ...release, ...change });
+    await expect(adapter.act('try', workshopItem(release))).rejects.toThrow('WORKSHOP_CONFLICT');
+    manager.list.mockResolvedValue({ plugins: [stopped] });
+    await expect(adapter.act('try', workshopItem(release, false))).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([{ version: '2.0.0' }, { source: 'package' }])('rejects a replacement in the manager (%j)', async change => {
+    const { manager, open, adapter } = setup();
+    manager.list.mockResolvedValue({ plugins: [{ ...stopped, ...change }] });
+    await expect(adapter.act('try', workshopItem(release, false))).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([{ ok: true }, { ok: false, code: 'PROFILE_CONFLICT' }])('rechecks the target before opening or retrying after %j', async result => {
+    const { manager, open, adapter } = setup();
+    manager.list.mockResolvedValueOnce({ plugins: [stopped] }).mockResolvedValue({ plugins: [] });
+    manager.setEnabled.mockResolvedValue(result);
+    await expect(adapter.act('try', workshopItem(release, false))).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled.mock.calls).toEqual([[card.pluginId, true]]);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([{ detail: 'waiting for observation' }, { status: 'passed' as const }])(
+    'opens after the same verification adds a detail or result (%j), but not after an unrelated revision', async update => {
+      const { remote, manager, open, adapter } = setup();
+      const validation = { status: 'pending' as const, revision: 4, version: release.version };
+      const displayed = workshopItem({ ...release, revision: 5, validation });
+      vi.mocked(remote.status).mockResolvedValueOnce({ ...release, revision: 6, validation: { ...validation, ...update } })
+        .mockResolvedValue({ ...release, revision: 6, validation });
+      await adapter.act('try', displayed);
+      await expect(adapter.act('try', displayed)).rejects.toThrow('WORKSHOP_CONFLICT');
+      expect(open.mock.calls).toEqual([[card.pluginId, { kind: 'app', title: release.title }]]);
+      expect(manager.setEnabled).not.toHaveBeenCalled();
+    });
+
+  it.each(['draft', 'failed'] as const)('tries only a live installed tool while the proposal is %s', async state => {
+    const { remote, manager, open, adapter } = setup();
+    const proposal: WorkshopCard = { ...release, state, version: null, template: 'host-tool',
+      installation: { state: 'installed', version: release.version }, places: [{ kind: 'agentTool', title: '新提案' }] };
+    vi.mocked(remote.status).mockResolvedValue(proposal);
+    manager.list.mockResolvedValueOnce({ plugins: [{ ...running, agentTools: [{ name: 'lookup', title: '查课表' }] }] })
+      .mockResolvedValue({ plugins: [{ ...running, agentTools: [] }] });
+    const item = workshopCardView(workshopItem(proposal), 1);
+    await adapter.act('try', item);
+    await adapter.act('try', item);
+    const mixed: WorkshopCard = { ...proposal, places: [{ kind: 'app', title: '应用' }, ...proposal.places!] };
+    vi.mocked(remote.status).mockResolvedValue(mixed);
+    manager.list.mockResolvedValue({ plugins: [{ ...running, agentTools: [{ name: 'lookup', title: '查课表' }] }] });
+    await adapter.act('try', workshopCardView(workshopItem(mixed), 1));
+    // With no explicit destination the app discovers the running view.
+    expect(open.mock.calls).toEqual([[card.pluginId, { kind: 'agentTool', title: '查课表' }],
+      [card.pluginId, undefined], [card.pluginId, undefined]]);
+  });
+
+  it.each([
+    ['try', running, stopped], ['disable', running, { ...running, version: '2.0.0' }],
+    ['try', stopped, { ...stopped, version: '2.0.0' }],
+  ] as const)('rejects %s on %j if a newer list finishes before status', async (action, prior, latest) => {
+    const { remote, manager, open, adapter } = setup();
+    let finish!: () => void;
+    vi.mocked(remote.status).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(release); }));
+    vi.mocked(remote.list).mockResolvedValue([{ ...release, version: latest.version }]);
+    manager.list.mockResolvedValueOnce({ plugins: [prior] }).mockResolvedValue({ plugins: [latest] });
+    const pending = adapter.act(action, workshopItem(release, prior.enabled));
+    await adapter.list();
+    finish();
+    await expect(pending).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('rejects a same-version reinstall observed while the old status was in flight', async () => {
+    const { remote, manager, open, adapter } = setup();
+    vi.mocked(remote.list).mockResolvedValue([{ ...release, revision: release.revision + 3 }]);
+    vi.mocked(remote.status).mockImplementationOnce(async () => { await adapter.list(); return release; });
+    await expect(adapter.act('try', workshopItem(release))).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('keeps a valid enable click across two identical polls', async () => {
+    const { manager, open, adapter, remote } = setup();
+    manager.list.mockResolvedValue({ plugins: [stopped] });
+    manager.setEnabled.mockImplementationOnce(async () => {
+      manager.list.mockResolvedValue({ plugins: [running] });
+      return { ok: true };
+    });
+    vi.mocked(remote.list).mockResolvedValue([release]);
+    vi.mocked(remote.status).mockImplementation(async () => { await adapter.list(); return release; });
+    await adapter.act('try', workshopItem(release, false));
+    expect(remote.list).toHaveBeenCalledTimes(2);
+    expect(manager.setEnabled.mock.calls).toEqual([[card.pluginId, true]]);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write when the initial status read fails, or open when the toggle did not take effect', async () => {
+    const { manager, open, adapter, remote } = setup();
+    manager.list.mockResolvedValue({ plugins: [stopped] });
+    vi.mocked(remote.status).mockRejectedValueOnce(new Error('offline'));
+    await expect(adapter.act('try', workshopItem(release, false))).rejects.toThrow('offline');
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    await expect(adapter.act('try', workshopItem(release, false))).rejects.toThrow('WORKSHOP_CONFLICT');
+    expect(manager.setEnabled).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('discards a pending poll on a stale open so the next read can show the stopped plugin', async () => {
+    const { manager, adapter, remote } = setup();
+    let finish!: () => void;
+    vi.mocked(remote.list).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([release]); }))
+      .mockResolvedValue([release]);
+    const poll = adapter.list();
+    manager.list.mockResolvedValue({ plugins: [stopped] });
+    await expect(adapter.act('try', workshopItem(release))).rejects.toThrow('WORKSHOP_CONFLICT');
+    const refresh = adapter.list();
+    finish();
+    expect((await poll)[0].phase).toBe('installed');
+    expect((await refresh)[0].phase).toBe('disabled');
+  });
+
+  it('opens an already re-enabled installation once without another write or a stale destination', async () => {
+    const { manager, open, adapter, remote } = setup();
+    vi.mocked(remote.status).mockResolvedValue({ ...release, places: [] });
+    await adapter.act('try', workshopItem({ ...release, places: [{ kind: 'selectionButton' }] }, false));
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+    expect(open.mock.calls).toEqual([[card.pluginId, undefined]]);
   });
 });
 
