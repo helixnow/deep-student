@@ -1,5 +1,11 @@
 import React, { useCallback } from 'react';
 import i18n from 'i18next';
+import { useTranslation } from 'react-i18next';
+import { CircleNotch, Warning } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
+import { DsDialog, DsDialogBody, DsDialogHeader, DsDialogTitle } from '@/components/ui/DsDialog';
+import { cn } from '@/lib/utils';
+import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { useStore } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import type { StoreApi } from 'zustand';
@@ -43,7 +49,9 @@ function focusAdjacent(stack: HTMLElement | null, state: ChatStore) {
     .filter(row => remaining.has(row.dataset.queueId ?? ''))
     .map(row => row.querySelector('button'))
     .find(button => button && !button.disabled);
-  (adjacent ?? composerFor(stack))?.focus();
+  // The only correction may be waiting for the bridge. Keep subsequent Tab
+  // events in the focus trap even when every remaining row is disabled.
+  (adjacent ?? composerFor(stack) ?? stack.closest<HTMLElement>('[role="dialog"][tabindex="-1"]'))?.focus();
 }
 
 interface Props {
@@ -250,3 +258,153 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
 });
 
 QueuedMessageStack.displayName = 'QueuedMessageStack';
+
+function queueNotice(state: ChatStore) {
+  const failure = state.queuedMessages?.find(item => item.status === 'failed');
+  if (failure) return failure.failedSteerThreadId ? 'guidance' : 'failed';
+  if (state.queueDraftSaveFailed) return 'unsaved';
+  if (state.queuedMessages?.some(item => item.status === 'steering')) return 'steering';
+  return null;
+}
+
+function useQueueFocus(
+  store: StoreApi<ChatStore>,
+  collapsed: boolean,
+  open: boolean,
+  itemCount: number,
+) {
+  const slot = React.useRef<HTMLDivElement>(null);
+  const trigger = React.useRef<HTMLButtonElement | null>(null);
+  const focused = React.useRef<typeof store | null>(null);
+  const openDialog = React.useRef<typeof store | null>(null);
+  const bindTrigger = useCallback((button: HTMLButtonElement | null) => {
+    trigger.current = button;
+    // The floating action row can remount a focused disclosure.
+    if (button && focused.current === store && button.ownerDocument.activeElement === button.ownerDocument.body) {
+      button.focus({ preventScroll: true });
+    }
+  }, [store]);
+  const focusEvents = {
+    onFocus: () => { focused.current = store; },
+    onBlur: (event: React.FocusEvent<HTMLElement>) => {
+      // CSS can hide the inline stack before ResizeObserver runs.
+      const node = event.currentTarget;
+      if (event.relatedTarget || node === trigger.current || (!node.inert && node.clientHeight > 0)) {
+        focused.current = null;
+      }
+    },
+  };
+
+  React.useEffect(() => {
+    const dock = slot.current;
+    const closing = openDialog.current === store && !open;
+    openDialog.current = open ? store : null;
+    if (focused.current !== store) focused.current = null;
+    if (open || (!closing && !focused.current)) return;
+    // DsDialog already handles a surviving opener. Only recover lost focus
+    // after a resize or removal, never over a control in another pane.
+    if (!dock || dock.ownerDocument.activeElement !== dock.ownerDocument.body) return;
+    focused.current = null;
+    const next = collapsed
+      ? trigger.current
+      : dock.querySelector<HTMLButtonElement>('[data-queue-id] button:not(:disabled)');
+    (next ?? composerFor(dock))?.focus({ preventScroll: true });
+  }, [collapsed, itemCount, open, store]);
+
+  return { slot, bindTrigger, focusEvents };
+}
+
+// Keep the measured inline slot and the short-screen disclosure in sync.
+// They occupy different positions in the composer and share one queue.
+export function useComposerQueue({ store, allowSteer, isCompactingContext }: Props & { isCompactingContext: boolean }) {
+  const { t } = useTranslation(['chatV2', 'common']);
+  const itemCount = useStore(store, s => (s.queuedMessages?.length ?? 0) + (s.unsentDrafts?.length ?? 0));
+  const [collapsedFor, setCollapsedFor] = React.useState<typeof store | null>(null);
+  const [dialogOwner, setDialogOwner] = React.useState<typeof store | null>(null);
+  const collapsed = collapsedFor === store && itemCount > 0;
+  const open = collapsed && dialogOwner === store;
+  const { slot, bindTrigger, focusEvents } = useQueueFocus(store, collapsed, open, itemCount);
+
+  React.useLayoutEffect(() => {
+    const dock = slot.current;
+    if (!dock) return;
+    if (!open) setDialogOwner(null);
+    // Keep the inline stack inert while a resized dialog is still open.
+    const measure = () => {
+      const hidden = open || (itemCount > 0 && dock.clientHeight < (dock.querySelector('button')?.offsetHeight || 1));
+      dock.inert = hidden;
+      setCollapsedFor(hidden ? store : null);
+    };
+    measure();
+    if (!itemCount || open || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(dock);
+    return () => observer.disconnect();
+  }, [itemCount, open, slot, store]);
+
+  const title = t('chatV2:queue.viewPending', { count: itemCount });
+  const stack = <QueuedMessageStack store={store} allowSteer={allowSteer} />;
+  const compacting = isCompactingContext ? t('chatV2:inputBar.plusMenu.compactingContext') : '';
+  const notice = useStore(store, state => collapsed && !open ? queueNotice(state) : null);
+  const failed = notice === 'guidance' || notice === 'failed';
+  const failureLabel = failed ? t('common:status.failed') : '';
+  let progress = compacting;
+  if (notice === 'guidance') progress = `${failureLabel} · ${t('chatV2:queue.error.guidanceNotSent')}`;
+  else if (notice === 'failed') progress = failureLabel;
+  else if (notice === 'unsaved') progress = t('chatV2:queue.bubble.saveFailed');
+  else if (notice === 'steering') progress = t('chatV2:queue.bubble.steering');
+  const label = progress && !open ? `${title} · ${progress}` : title;
+
+  const queue = (
+    <>
+      <div ref={slot} {...focusEvents} className={cn('chat-queue-slot w-full px-4 md:px-8', collapsed && 'invisible')}>
+        <ThreadContentShell>
+          {stack}
+          {compacting && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex min-w-0 items-center gap-2 py-2 text-xs text-muted-foreground"
+              data-testid="context-compaction-progress"
+            >
+              <CircleNotch className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              <span className="min-w-0 break-words">{compacting}</span>
+            </div>
+          )}
+        </ThreadContentShell>
+      </div>
+      {open && (
+        <DsDialog open onOpenChange={() => setDialogOwner(null)} aria-label={title}>
+          <DsDialogHeader><DsDialogTitle>{title}</DsDialogTitle></DsDialogHeader>
+          <DsDialogBody>{stack}</DsDialogBody>
+        </DsDialog>
+      )}
+    </>
+  );
+
+  const collapsedQueueControl = collapsed && (
+    <>
+      <DsButton
+        variant="ghost" size="sm" aria-haspopup="dialog" data-testid="open-message-queue"
+        aria-expanded={open}
+        aria-label={label}
+        className="min-w-0 max-w-full !px-1 !text-xs [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+        ref={bindTrigger}
+        {...focusEvents}
+        onClick={() => setDialogOwner(store)}
+      >
+        {failed || notice === 'unsaved' ? (
+          <Warning size={16} weight="fill" className="shrink-0 text-danger" aria-hidden="true" />
+        ) : progress && !open ? (
+          <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+        ) : null}
+        <span className="truncate">{title}</span>
+        {failed && <span className="shrink-0 text-danger">{failureLabel}</span>}
+      </DsButton>
+      <span className="sr-only" role="status" aria-atomic="true">
+        {!open && progress ? label : ''}
+      </span>
+    </>
+  );
+  return { queue, collapsedQueueControl };
+}

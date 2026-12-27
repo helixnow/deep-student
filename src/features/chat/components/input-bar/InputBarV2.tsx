@@ -14,7 +14,6 @@ import { useStore } from 'zustand';
 import { sameMessageIds } from '../message/messageItemUtils';
 import { useShallow } from 'zustand/react/shallow';
 import { invoke } from '@tauri-apps/api/core';
-import { CircleNotch } from '@phosphor-icons/react';
 import * as InputBarUIModule from './InputBarUI';
 import { useInputBarV2 } from './useInputBarV2';
 
@@ -23,10 +22,7 @@ const getGlobalSessionDraftLru = () =>
     ? InputBarUIModule.globalSessionDraftLru
     : undefined;
 import { useQueueSettings } from '../../queue/useQueueSettings';
-import { QueuedMessageStack } from './QueuedMessageStack';
-import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
-import { DsDialog, DsDialogBody, DsDialogHeader, DsDialogTitle } from '@/components/ui/DsDialog';
+import { useComposerQueue } from './QueuedMessageStack';
 import { modeRegistry, resolveSessionFeatureFlags } from '../../registry';
 import { ModelPicker, type ModelPickerMode } from './ModelPicker';
 import { parseLeadingSkillCommands } from '../../skills/slashCommands';
@@ -52,7 +48,6 @@ async function runBuiltinSlashCommandLazy(
   const { executeBuiltinSlashCommand } = await import('../../commands/slashCommandExecutor');
   await executeBuiltinSlashCommand(deps, action);
 }
-import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { useLoadedSkills } from '../../skills/hooks/useLoadedSkills';
 import type { InputBarV2Props } from './types';
 import {
@@ -2349,66 +2344,12 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     const closeResourcePicker = useCallback(() => setResourcePickerOwner(null), []);
 
     const ResolvedInputBarUI = InputBarUIModule.InputBarUI;
-    const queueSlot = useRef<HTMLDivElement>(null);
-    const draftCount = useStore(store, s => s.unsentDrafts?.length ?? 0);
-    const itemCount = queueLength + draftCount;
-    const [collapsed, setCollapsed] = useState(false);
-    const [queueOpen, setQueueOpen] = useState(false);
-    React.useLayoutEffect(() => {
-      const slot = queueSlot.current;
-      if (!slot || !itemCount) {
-        if (slot) slot.inert = false;
-        setCollapsed(false);
-        setQueueOpen(false);
-        return;
-      }
-      // Keep the measured slot in flow. If even a single control no longer fits
-      // (keyboard, split pane or search), remove the whole stack from tab order.
-      const measure = () => {
-        const button = slot.querySelector('button');
-        const hidden = slot.clientHeight < (button?.offsetHeight || 1);
-        slot.inert = hidden;
-        setCollapsed(hidden);
-      };
-      measure();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(measure);
-      observer.observe(slot);
-      return () => observer.disconnect();
-    }, [itemCount, store]);
-    useEffect(() => { setQueueOpen(false); }, [store]);
-    const queueTitle = t('chatV2:queue.viewPending', { count: itemCount });
-    const queueStack = (
-      <QueuedMessageStack store={store} allowSteer={queueSettings.allowSteer || Boolean(activeExternalThread)} />
-    );
+    const allowSteer = queueSettings.allowSteer || Boolean(activeExternalThread);
+    const { queue, collapsedQueueControl } = useComposerQueue({ store, allowSteer, isCompactingContext });
 
     return (
       <>
-        {/* 🆕 排队气泡的横向布局与 InputBarUI 内部容器保持一致：
-            外层 px-4 / md:px-8 + 内层 mx-auto max-w-thread，
-            使「引导」气泡和下方 chat 输入栏左右边对齐。 */}
-        <div ref={queueSlot} className={cn('chat-queue-slot w-full px-4 md:px-8', collapsed && 'invisible')}>
-          <ThreadContentShell>
-            {queueStack}
-            {isCompactingContext && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="flex min-w-0 items-center gap-2 py-2 text-xs text-muted-foreground"
-                data-testid="context-compaction-progress"
-              >
-                <CircleNotch className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                <span className="min-w-0 break-words">{t('chatV2:inputBar.plusMenu.compactingContext')}</span>
-              </div>
-            )}
-          </ThreadContentShell>
-        </div>
-        {queueOpen && (
-          <DsDialog open onOpenChange={setQueueOpen} aria-label={queueTitle}>
-            <DsDialogHeader><DsDialogTitle>{queueTitle}</DsDialogTitle></DsDialogHeader>
-            <DsDialogBody>{queueStack}</DsDialogBody>
-          </DsDialog>
-        )}
+        {queue}
         {resourcePickerOwner === store && (
           <ComposerResourcePicker
             store={store}
@@ -2426,17 +2367,9 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         // 🆕 队列模式：允许流式时入队，并在队列满时禁用发送
         queueEnabled={queueSettings.queueEnabled}
         queueLength={queueLength}
-        collapsedQueueControl={collapsed && itemCount > 0 && (
-          <DsButton
-            variant="ghost" size="sm" aria-haspopup="dialog" data-testid="open-message-queue"
-            className="min-w-0 max-w-full !px-1 !text-xs [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-            onClick={() => setQueueOpen(true)}
-          >
-            {queueTitle}
-          </DsButton>
-        )}
+        collapsedQueueControl={collapsedQueueControl}
         queueFull={queueLength >= QUEUE_HARD_CAP}
-        allowSteer={queueSettings.allowSteer || Boolean(activeExternalThread)}
+        allowSteer={allowSteer}
         canSubmit={canSubmit && !isCompactingContext}
         contextWindowUsage={contextWindowUsage}
         sessionUsage={sessionUsage}

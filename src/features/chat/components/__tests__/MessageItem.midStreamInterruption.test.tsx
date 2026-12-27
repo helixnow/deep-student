@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageItem } from '../MessageItem';
 import { createChatStore } from '../../core/store/createChatStore';
@@ -123,6 +123,32 @@ describe('MessageItem mid-stream interruption banner and in-place continue', () 
     });
   });
 
+  it('shows one reconnect status while an empty block receives its first text', () => {
+    const store = createChatStore('sess_reconnect');
+    const msg: Message = {
+      id: 'reconnect', role: 'assistant', blockIds: ['body'], timestamp: 1,
+      _meta: { streamReconnect: { retryAttempt: 1, retryMax: 3 } },
+    };
+    const body: Block = {
+      id: 'body', messageId: msg.id, type: 'content', status: 'running', content: '  ',
+    };
+    store.setState({
+      sessionStatus: 'streaming',
+      currentStreamingMessageId: msg.id,
+      messageMap: new Map([[msg.id, msg]]),
+      blocks: new Map([[body.id, body]]),
+    });
+    render(<MessageItem store={store} messageId={msg.id} isLatest />);
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('正在重试 1/3');
+    expect(screen.queryByTestId('thinking-indicator')).toBeNull();
+    act(() => store.getState().updateBlock(body.id, { content: 'First text' }));
+    expect(screen.getByText('First text')).toBeVisible();
+    expect(screen.getByRole('status')).toBe(status);
+    act(() => store.setState({ sessionStatus: 'idle', currentStreamingMessageId: null }));
+    expect(screen.queryByText('正在重试 1/3')).toBeNull();
+  });
+
   it('does not show interruption banner for a completed reply whose earlier tool call errored and recovered', () => {
     const store = createChatStore('sess_tool_recovered');
     const msg: Message = {
@@ -149,12 +175,13 @@ describe('MessageItem mid-stream interruption banner and in-place continue', () 
     };
 
     store.setState({
-      sessionStatus: 'idle',
+      sessionStatus: 'streaming',
+      currentStreamingMessageId: msg.id,
       messageOrder: ['msg_recovered'],
       messageMap: new Map([['msg_recovered', msg]]),
       blocks: new Map([
         ['blk_tool_err', toolBlock],
-        ['blk_ok', contentBlock],
+        ['blk_ok', { ...contentBlock, status: 'running', content: '' }],
       ]),
     });
 
@@ -166,6 +193,15 @@ describe('MessageItem mid-stream interruption banner and in-place continue', () 
       />,
     );
 
+    expect(screen.getByTestId('timeline-blk_tool_err')).toBeInTheDocument();
+    expect(screen.queryByText('timeout')).toBeNull();
+    act(() => store.setState(state => ({
+      sessionStatus: 'idle', currentStreamingMessageId: null,
+      blocks: new Map(state.blocks).set(contentBlock.id, contentBlock),
+    })));
+    expect(screen.getByText(contentBlock.content!)).toBeVisible();
+    expect(screen.getByTestId('chat-message-model-label')).toBeInTheDocument();
+    expect(screen.queryByTitle('点击选择模型重试')).toBeNull();
     expect(screen.queryByTestId('chat-truncated-banner')).toBeNull();
     expect(screen.queryByTestId('chat-continue-generation')).toBeNull();
   });

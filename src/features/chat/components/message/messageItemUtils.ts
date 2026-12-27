@@ -11,6 +11,7 @@
  */
 
 import type { Block, TokenUsage } from '../../core/types';
+import type { BlockSegmentMeta } from '../../hooks/useChatStore';
 import { isTimelineBlockType } from '../ActivityTimeline';
 import i18n from 'i18next';
 
@@ -143,17 +144,9 @@ export function extractNoteTitle(content: string, locale?: string): string {
 // 助手消息块分段
 // ============================================================================
 
-/**
- * 渲染段落：一段连续的时间线块，或一个独立内容块
- */
-export interface AssistantRenderSegment {
-  type: 'timeline' | 'content';
-  /** 段内的 blockId 列表（content 段恒为单元素） */
-  blockIds: string[];
-  key: string;
-  /** 附加的流式空 content 块：需要单独渲染但不分割时间线 */
-  streamingEmptyBlockIds?: string[];
-}
+export type AssistantRenderSegment =
+  | { type: 'timeline'; blockIds: string[] }
+  | { type: 'content'; blockId: string };
 
 /**
  * 有独立交互的工具使用专用块渲染，
@@ -169,86 +162,24 @@ export function isStandaloneToolBlock(block: Pick<Block, 'type' | 'toolName'>): 
   );
 }
 
-/**
- * 把助手消息的块列表分组为渲染段落（时间线段 / 内容段）。
- *
- * 规则（与历史行为逐条对齐）：
- * - 连续的时间线类型块累积为一个 timeline 段
- * - 空 content 块不分割时间线；其中流式进行中（pending/running）的空块
- *   附加到当前时间线段（保证 BlockRenderer 挂载以订阅后续 chunk）
- * - 没有时间线块但有流式空 content 块时，空块降级为独立 content 段
- */
-export function buildAssistantSegments(blocks: Block[]): AssistantRenderSegment[] {
+/** Both views subscribe to isEmpty, so a placeholder can stay out of the DOM
+ * without missing its first token or separating two adjacent tool calls. */
+export function buildAssistantSegments(blocks: readonly BlockSegmentMeta[]): AssistantRenderSegment[] {
   const segments: AssistantRenderSegment[] = [];
-  let currentTimelineBlockIds: string[] = [];
-  // 收集流式空 content 块，附加到当前时间线 segment
-  let currentStreamingEmptyBlockIds: string[] = [];
-
   for (const block of blocks) {
+    if (block.type === 'content' && block.isEmpty) continue;
+
     if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
-      // 时间线类型块，累积
-      currentTimelineBlockIds.push(block.id);
-      continue;
-    }
-
-    // 非时间线类型块
-    // content 块内容为空或只有空白时视为时间线块的一部分，
-    // 避免 LLM 在工具调用之间返回的空内容分隔时间线
-    const isEmptyContent =
-      block.type === 'content' && (!block.content || block.content.trim() === '');
-    // 流式进行中的块（pending/running）即使内容为空也必须渲染，
-    // 否则 BlockRenderer 不会挂载，无法订阅后续 chunk 更新
-    const isStreamingBlock = block.status === 'pending' || block.status === 'running';
-
-    if (isEmptyContent) {
-      if (isStreamingBlock) {
-        currentStreamingEmptyBlockIds.push(block.id);
+      const previous = segments[segments.length - 1];
+      if (previous?.type === 'timeline') {
+        previous.blockIds.push(block.id);
+      } else {
+        segments.push({ type: 'timeline', blockIds: [block.id] });
       }
-      // 空 content 块不分隔时间线
-      continue;
-    }
-
-    // 1. 先把累积的时间线块作为一个段落
-    if (currentTimelineBlockIds.length > 0) {
-      segments.push({
-        type: 'timeline',
-        blockIds: currentTimelineBlockIds,
-        key: `timeline-${currentTimelineBlockIds[0]}`,
-        streamingEmptyBlockIds:
-          currentStreamingEmptyBlockIds.length > 0 ? currentStreamingEmptyBlockIds : undefined,
-      });
-      currentTimelineBlockIds = [];
-      currentStreamingEmptyBlockIds = [];
-    }
-    // 2. 当前块作为单独段落
-    segments.push({
-      type: 'content',
-      blockIds: [block.id],
-      key: `content-${block.id}`,
-    });
-  }
-
-  // 处理末尾可能残留的时间线块
-  if (currentTimelineBlockIds.length > 0) {
-    segments.push({
-      type: 'timeline',
-      blockIds: currentTimelineBlockIds,
-      key: `timeline-${currentTimelineBlockIds[0]}`,
-      streamingEmptyBlockIds:
-        currentStreamingEmptyBlockIds.length > 0 ? currentStreamingEmptyBlockIds : undefined,
-    });
-  } else if (currentStreamingEmptyBlockIds.length > 0) {
-    // 没有时间线块但有流式空 content 块时，直接作为 content segment 渲染，
-    // 确保 BlockRendererWithStore 挂载，订阅后续 chunk 更新
-    for (const blockId of currentStreamingEmptyBlockIds) {
-      segments.push({
-        type: 'content',
-        blockIds: [blockId],
-        key: `streaming-content-${blockId}`,
-      });
+    } else {
+      segments.push({ type: 'content', blockId: block.id });
     }
   }
-
   return segments;
 }
 

@@ -191,23 +191,17 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   const targetDataLoaded = useStore(targetStore, (s) => s.isDataLoaded);
   const targetCanRender = targetDataLoaded || adapterReady;
 
-  // 切换至未加载会话时保留上一会话画面，避免空白等待（LRU 命中则 targetCanRender 为 true，不走此路径）
-  const lastRenderableRef = useRef<{ sessionId: string; store: StoreApi<ChatStore> } | null>(null);
+  // 切换期间保留最后可展示的 Store。同一会话被淘汰后重开时，旧 Store 也只能作为占位。
+  const lastRenderableRef = useRef<StoreApi<ChatStore> | null>(null);
   React.useLayoutEffect(() => {
     if (targetCanRender && !adapterError) {
-      lastRenderableRef.current = { sessionId, store: targetStore };
+      lastRenderableRef.current = targetStore;
     }
-  }, [sessionId, targetStore, targetCanRender, adapterError]);
+  }, [targetStore, targetCanRender, adapterError]);
 
-  const isSwitchingToUnloaded =
-    !targetCanRender
-    && lastRenderableRef.current !== null
-    && lastRenderableRef.current.sessionId !== sessionId;
+  const store = targetCanRender ? targetStore : (lastRenderableRef.current ?? targetStore);
+  const isSwitchingToUnloaded = store !== targetStore;
   const isColdStart = !targetCanRender && lastRenderableRef.current === null;
-
-  const store = targetCanRender
-    ? targetStore
-    : (lastRenderableRef.current?.store ?? targetStore);
 
   // 子代理会话只读：按当前展示的 store 判定。切换到未加载会话时仍展示旧
   // store，不能用目标 prop sessionId 提前隐藏其输入栏或错误显示只读提示。
@@ -366,7 +360,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
       ) : null}
       <MessageList
         store={store}
-        searchTarget={displayedSessionId === sessionId ? searchTarget : undefined}
+        searchTarget={!isSwitchingToUnloaded && displayedSessionId === sessionId ? searchTarget : undefined}
         emptyStateGroupName={resolvedEmptyStateGroupName}
         forceEmptyPreview={forceEmptyPreview}
         emptyStateCardAvailable={shouldUseEmptyComposerLayout && reviewHintAvailability.hasContent}
@@ -403,7 +397,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     >
       <div className="w-full">
         <InputBarV2
-          store={targetCanRender ? targetStore : store}
+          store={store}
           textbookOpen={textbookOpen}
           onTextbookToggle={onTextbookToggle}
           availableModels={availableModels}

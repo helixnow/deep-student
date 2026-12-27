@@ -40,6 +40,7 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification,
 }));
 
+import { adapterConsole } from '../tauri/diagnostics';
 import { ChatV2TauriAdapter } from '../TauriAdapter';
 import {
   clearAdapterErrorFlag,
@@ -259,6 +260,119 @@ describe('ChatV2TauriAdapter error channel surfacing', () => {
       causeMessage: 'stream setup failed',
     });
     expect(adapter.getListenerRegistrationError()?.message).toBe('stream setup failed');
+  });
+
+  it.each(['closed', 'reopened', 'recovered'])('ignores a stale listener retry after the session has %s', async mode => {
+    const { store, storeApi } = createStreamingStore();
+    const adapter = new ChatV2TauriAdapter('sess_err', store as any, storeApi as any);
+    vi.spyOn(adapter, 'saveSession').mockResolvedValue(undefined);
+    const listen = vi.spyOn(adapter as any, 'registerEventListenersWithRollback')
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue([vi.fn()]);
+    await expect(adapter.setup()).rejects.toThrow('offline');
+    const retry = showGlobalNotification.mock.calls.at(-1)![3].action.onClick;
+    if (mode !== 'recovered') await adapter.cleanup();
+    const current = mode === 'reopened'
+      ? new ChatV2TauriAdapter('sess_err', store as any, storeApi as any)
+      : adapter;
+    if (current !== adapter) {
+      vi.spyOn(current, 'saveSession').mockResolvedValue(undefined);
+      vi.spyOn(current as any, 'registerEventListenersWithRollback').mockResolvedValue([vi.fn()]);
+    }
+    if (mode !== 'closed') await current.setup();
+    const calls = listen.mock.calls.length;
+    retry();
+    expect(listen).toHaveBeenCalledTimes(calls);
+    expect(current.isListenersHealthy()).toBe(mode !== 'closed');
+    await current.cleanup();
+  });
+
+  it('keeps one listener set after retry followed by full setup', async () => {
+    const { store, storeApi } = createStreamingStore();
+    const adapter = new ChatV2TauriAdapter('sess_err', store as any, storeApi as any);
+    vi.spyOn(adapter, 'saveSession').mockResolvedValue(undefined);
+    const releases = [vi.fn(), vi.fn()];
+    vi.spyOn(adapter as any, 'registerEventListenersWithRollback')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([releases[0]])
+      .mockResolvedValueOnce([releases[1]]);
+    await expect(adapter.setup()).rejects.toThrow('offline');
+    expect(await adapter.retrySetupListeners()).toBe(true);
+    expect(getAdapterErrorFlag('sess_err')).toBeNull();
+    await adapter.setup();
+    expect(adapter.isListenersHealthy()).toBe(true);
+    expect(releases[0]).toHaveBeenCalledOnce();
+    expect(releases[1]).not.toHaveBeenCalled();
+    await adapter.cleanup();
+    for (const release of releases) expect(release).toHaveBeenCalledOnce();
+  });
+
+  it.each(['resolve', 'reject'])('ignores an old pending retry on %s after reopening', async outcome => {
+    const old = createStreamingStore();
+    const adapter = new ChatV2TauriAdapter('sess_err', old.store as any, old.storeApi as any);
+    const release = vi.fn();
+    let settle!: () => void;
+    const pending = new Promise<Array<() => void>>((resolve, reject) => {
+      settle = () => {
+        if (outcome === 'resolve') resolve([release]);
+        else reject(new Error('late failure'));
+      };
+    });
+    vi.spyOn(adapter as any, 'registerEventListenersWithRollback')
+      .mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(pending);
+    await expect(adapter.setup()).rejects.toThrow('offline');
+    const retry = adapter.retrySetupListeners();
+    const closing = adapter.cleanup();
+
+    const fresh = createStreamingStore();
+    const next = new ChatV2TauriAdapter('sess_err', fresh.store as any, fresh.storeApi as any);
+    vi.spyOn(next, 'saveSession').mockResolvedValue(undefined);
+    vi.spyOn(next as any, 'registerEventListenersWithRollback').mockResolvedValueOnce([vi.fn()]);
+    await next.setup();
+    const notices = showGlobalNotification.mock.calls.length;
+    settle();
+    expect(await retry).toBe(false);
+    await closing;
+    expect(next.isListenersHealthy()).toBe(true);
+    expect(getAdapterErrorFlag('sess_err')).toBeNull();
+    expect(showGlobalNotification).toHaveBeenCalledTimes(notices);
+    expect(release).toHaveBeenCalledTimes(outcome === 'resolve' ? 1 : 0);
+    await next.cleanup();
+  });
+
+  it('replaces retried listeners without waiting for unlisten or losing its errors', async () => {
+    const { store, storeApi } = createStreamingStore();
+    const adapter = new ChatV2TauriAdapter('sess_err', store as any, storeApi as any);
+    vi.spyOn(adapter, 'saveSession').mockResolvedValue(undefined);
+    let reject!: (error: Error) => void;
+    const pending = new Promise<void>((_, fail) => { reject = fail; });
+    const old = [
+      vi.fn(() => pending),
+      vi.fn(() => { throw new Error('sync failure'); }),
+      vi.fn(() => Promise.reject(new Error('async failure'))),
+      vi.fn(),
+    ];
+    const current = vi.fn();
+    vi.spyOn(adapter as any, 'registerEventListenersWithRollback')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(old)
+      .mockResolvedValueOnce([current]);
+    await expect(adapter.setup()).rejects.toThrow('offline');
+    expect(await adapter.retrySetupListeners()).toBe(true);
+    const errors = vi.spyOn(adapterConsole, 'error').mockImplementation(() => {});
+    try {
+      await adapter.setup();
+      for (const release of old) expect(release).toHaveBeenCalledOnce();
+      expect(current).not.toHaveBeenCalled();
+      reject(new Error('late failure'));
+      await Promise.resolve();
+      expect(errors.mock.calls.filter(([, message]) => String(message).includes('Error during unlisten'))).toHaveLength(3);
+      expect(adapter.isListenersHealthy()).toBe(true);
+      expect(getAdapterErrorFlag('sess_err')).toBeNull();
+    } finally {
+      errors.mockRestore();
+      await adapter.cleanup();
+    }
+    expect(current).toHaveBeenCalledOnce();
   });
 
   it('surfaces abortStream failure as a user-visible recovery notice', async () => {

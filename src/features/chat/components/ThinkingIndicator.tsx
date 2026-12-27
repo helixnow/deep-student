@@ -9,9 +9,9 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import './ThinkingIndicator.css';
 
-export const ThinkingIndicator: React.FC<{ className?: string }> = ({ className }) => {
+export const ThinkingIndicator: React.FC<{ className?: string; stopping?: boolean }> = ({ className, stopping }) => {
   const { t } = useTranslation('chatV2');
-  const label = t('messageList.waitingLabel');
+  const label = t(stopping ? 'inputBar.stopping' : 'messageList.waitingLabel');
   return (
     <div className={`thinking-indicator ${className ?? ''}`} role="status" aria-label={label}>
       <span className="chat-wait-text">{label}</span>

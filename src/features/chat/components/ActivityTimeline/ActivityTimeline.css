@@ -45,6 +45,8 @@ button.timeline-node-dot {
 .activity-timeline-icon-column {
   height: var(--chat-activity-summary-row-height, 1.75rem);
   width: 1.25rem;
+  /* The icon decorates the collapse rail and must not intercept its tap. */
+  pointer-events: none;
 }
 
 .activity-timeline-summary,
@@ -59,6 +61,11 @@ button.timeline-node-dot {
 .activity-timeline-thinking-trigger,
 .activity-timeline-tool-trigger {
   min-height: var(--chat-activity-summary-row-height, 1.75rem);
+}
+
+/* Let the tool name truncate before the status or disclosure leaves a narrow card. */
+.activity-timeline-tool-trigger {
+  max-width: 100%;
 }
 
 .activity-timeline-thinking-details,
@@ -98,9 +105,51 @@ button.timeline-node-dot {
   margin-top: 0;
 }
 
-.thinking-summary-trigger:hover,
+@media (hover: hover) {
+  .thinking-summary-trigger:hover {
+    background: transparent;
+  }
+}
+
 .thinking-summary-trigger:focus-visible {
   background: transparent;
+}
+
+@media (pointer: coarse) {
+  .activity-timeline {
+    --activity-touch-gap: max(0px, (var(--touch-target-size) - var(--chat-activity-summary-row-height, 1.75rem)) / 2);
+  }
+
+  .activity-timeline > [role="button"] {
+    left: 0;
+    width: var(--touch-target-size);
+  }
+
+  .activity-timeline-icon-column {
+    width: var(--touch-target-size);
+    height: var(--touch-target-size);
+  }
+
+  /* The hidden-steps button is the only direct sibling outside the node grid. */
+  .activity-timeline > [role="button"] + button {
+    margin-inline-start: var(--touch-target-size);
+    max-width: calc(100% - var(--touch-target-size));
+    white-space: normal;
+  }
+
+  /* Reserve the disclosure's extended hit area in flow, including nested commands. */
+  .activity-timeline :is(.activity-timeline-thinking-trigger, .activity-timeline-tool-trigger) {
+    position: relative;
+    margin-block: var(--activity-touch-gap);
+    border-block-width: 0;
+  }
+
+  .activity-timeline :is(.activity-timeline-thinking-trigger, .activity-timeline-tool-trigger)::after {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    inset-block: calc(-1 * var(--activity-touch-gap));
+  }
 }
 
 /* ============================================================================

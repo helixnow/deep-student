@@ -59,7 +59,7 @@ it('groups narrow message actions and requires a fresh delete confirmation after
 
 it('opens native details inside an inactive answer without switching models', () => {
   const store = createStore(() => ({
-    blocks: new Map([['block', { id: 'block', type: 'content' }]]),
+    blocks: new Map([['block', { id: 'block', messageId: 'message', type: 'content', status: 'success', content: 'Answer body' }]]),
   })) as unknown as StoreApi<ChatStore>;
   const onSwitch = vi.fn();
   render(

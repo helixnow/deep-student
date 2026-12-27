@@ -7,7 +7,7 @@
  * 每个变体卡片内部渲染与单变体完全一致（使用 BlockRenderer 统一渲染所有块）
  */
 
-import React, { useCallback, useState, useRef, useEffect } from 'react';
+import React, { useCallback, useMemo, useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from 'zustand';
 import i18n from 'i18next';
@@ -36,11 +36,11 @@ import {
   AppMenuContent,
   AppMenuItem,
 } from '@/components/ui/app-menu/AppMenu';
-import { BlockRendererWithStore } from '../BlockRenderer';
+import { useBlocksSegmentMeta } from '../../hooks/useChatStore';
 import { TokenUsageDisplay } from '../TokenUsageDisplay';
 import { SourcePanelV2, hasSourcesInBlocks } from '../panels';
-import { ActivityTimelineWithStore, isTimelineBlockType } from '../ActivityTimeline';
-import { extractMessageContentFromBlocks, isStandaloneToolBlock } from '../message/messageItemUtils';
+import { AssistantBlockSegments } from '../message/AssistantBlockSegments';
+import { buildAssistantSegments, extractMessageContentFromBlocks } from '../message/messageItemUtils';
 import { MessageCopyButton } from '../message/MessageCopyButton';
 import type { StoreApi } from 'zustand';
 import type { ChatStore } from '../../core/types/store';
@@ -238,18 +238,14 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
     return block?.messageId === messageId && block.type === 'content' && !!block.content?.trim();
   }));
 
-  // 图标地址变化时重置加载失败状态
+  // Block IDs can arrive before the blocks themselves, including on inactive cards.
+  const segmentMetas = useBlocksSegmentMeta(store, blockIds);
+  const segments = useMemo(() => buildAssistantSegments(segmentMetas), [segmentMetas]);
+  const waitingForContent = isStreaming && segments.length === 0;
+
   useEffect(() => {
     setIconLoadFailed(false);
   }, [modelIcon]);
-
-  // 🚀 P0修复：即时获取 blocks 用于操作回调（不订阅，避免不必要的重渲染）
-  const getBlocks = useCallback((ids = blockIds): Block[] => {
-    const blocksMap = store.getState().blocks;
-    return ids
-      .map((id) => blocksMap.get(id))
-      .filter((b): b is Block => b !== undefined);
-  }, [store, blockIds]);
 
   // 检查是否有来源（与单变体一致）
   // 订阅 Store 计算布尔值：流式过程中 citations 到达时也能及时显示来源面板
@@ -283,13 +279,16 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
   // 🚀 P0修复：复制内容时即时获取 blocks
   const handleCopy = useCallback(async () => {
     // A terminal event may have just reordered this card, including an inactive one.
-    const latest = store.getState().getVariants(messageId).find(v => v.id === variant.id);
+    const state = store.getState();
+    const latest = state.getVariants(messageId).find(v => v.id === variant.id);
     const text = extractMessageContentFromBlocks(
-      getBlocks(latest?.blockIds ?? []).filter(block => block.messageId === messageId)
+      (latest?.blockIds ?? [])
+        .map(id => state.blocks.get(id))
+        .filter((block): block is Block => block?.messageId === messageId)
     );
     if (!text) throw new Error(t('messageItem.actions.emptyContent'));
     await copyTextToClipboard(text);
-  }, [getBlocks, messageId, store, variant.id, t]);
+  }, [messageId, store, variant.id, t]);
 
   // 切换（仅非激活卡片可切换）
   const handleSwitch = useCallback(() => {
@@ -347,11 +346,11 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
   return (
     <div
       className={cn(
-        'flex flex-col rounded-xl border transition-colors motion-reduce:transition-none',
+        'flex flex-col rounded-[var(--radius-card)] border transition-colors motion-reduce:transition-none',
         'bg-card dark:bg-card/80',
         isActive
           ? 'border-primary/50 shadow-sm'
-          : 'border-border hover:border-border/80',
+          : 'border-border [@media(hover:hover)]:hover:border-border/80',
         !isActive && isStreaming && 'border-primary/30',
         // 移动端：按面板宽度 + snap 对齐 + 高度上限（长内容由内部 CustomScrollArea 滚动，
         // 避免卡片撑满整页把横向 snap 滚动淹没）；桌面端：flex-1 自适应填满容器
@@ -402,19 +401,20 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
                 aria-pressed={isActive}
                 aria-label={t('variant.switchTo', { model: modelName })}
                 onClick={handleSwitch}
-                className="!h-auto !min-w-0 !justify-start !whitespace-normal !p-0 text-left !leading-snug [overflow-wrap:anywhere]"
+                className="w-full !h-auto !min-w-0 !justify-start !whitespace-normal !p-0 text-left !leading-snug [overflow-wrap:anywhere]"
               >
                 {modelName}
               </DsButton>
             ) : (
               <span className="text-sm font-medium text-foreground">{modelName}</span>
             )}
-            <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+            <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground [@media(pointer:coarse)]:text-caption">
               {variant.createdAt ? formatTimestamp(variant.createdAt) : null}
               <span role="status" className="inline-flex min-w-0 items-center gap-1">
                 {!unconfirmed && <VariantStatusIcon status={variant.status} size="sm" />}
-                {unconfirmed ? t('variant.unconfirmed') : variant.status === 'interrupted'
-                  ? t('messageItem.truncation.interruptedBanner')
+                {unconfirmed ? t('variant.unconfirmed')
+                  : waitingForContent ? t('messageList.waitingLabel')
+                  : variant.status === 'interrupted' ? t('messageItem.truncation.interruptedBanner')
                   : t(`variant.${variant.status}`)}
               </span>
             </span>
@@ -422,88 +422,22 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
         </div>
 
         <div className="min-w-0 px-4 py-3" aria-busy={canCancel}>
-        {blockIds.length > 0 ? (
-          <div className="space-y-2">
-            {(() => {
-              // 🔧 与 MessageItem 保持一致的分组渲染逻辑
-              const blocks = getBlocks();
-
-              // 收集分组信息：记录 blockId 和是否为时间线类型
-              type RenderSegment = {
-                type: 'timeline' | 'content';
-                blockIds: string[];
-                key: string;
-              };
-
-              const segments: RenderSegment[] = [];
-              let currentTimelineBlockIds: string[] = [];
-
-              for (const block of blocks) {
-                if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
-                  // 时间线类型块，累积
-                  currentTimelineBlockIds.push(block.id);
-                } else {
-                  // 非时间线类型块
-                  // 1. 先把累积的时间线块作为一个段落
-                  if (currentTimelineBlockIds.length > 0) {
-                    segments.push({
-                      type: 'timeline',
-                      blockIds: currentTimelineBlockIds,
-                      key: `timeline-${currentTimelineBlockIds[0]}`,
-                    });
-                    currentTimelineBlockIds = [];
-                  }
-                  // 2. 当前块作为单独段落
-                  segments.push({
-                    type: 'content',
-                    blockIds: [block.id],
-                    key: `content-${block.id}`,
-                  });
-                }
-              }
-              // 处理末尾可能残留的时间线块
-              if (currentTimelineBlockIds.length > 0) {
-                segments.push({
-                  type: 'timeline',
-                  blockIds: currentTimelineBlockIds,
-                  key: `timeline-${currentTimelineBlockIds[0]}`,
-                });
-              }
-
-              // 渲染所有段落
-              return segments.map((segment, index) => {
-                if (segment.type === 'timeline') {
-                  // A limit before a later answer segment has already been handled.
-                  return (
-                    <ActivityTimelineWithStore
-                      key={segment.key}
-                      store={store}
-                      blockIds={segment.blockIds}
-                      onContinue={!isLocked && onContinue && index === segments.length - 1
-                        ? () => onContinue(variant.id) : undefined}
-                    />
-                  );
-                } else {
-                  // 普通块使用 BlockRendererWithStore 独立订阅
-                  return segment.blockIds.map((blockId) => (
-                    <BlockRendererWithStore
-                      key={blockId}
-                      store={store}
-                      blockId={blockId}
-                    />
-                  ));
-                }
-              });
-            })()}
-          </div>
-        ) : variant.status === 'success' ? (
-          <p className="text-sm text-muted-foreground">{t('queue.bubble.empty')}</p>
-        ) : null}
-        {variant.status === 'error' && variant.error && (
-          <p className="text-sm text-destructive whitespace-pre-wrap [overflow-wrap:anywhere]">
-            {variant.error}
-          </p>
-        )}
+          {segments.length > 0 ? (
+            <div className="space-y-2">
+              <AssistantBlockSegments
+                store={store}
+                segments={segments}
+                onContinue={!isLocked && onContinue ? () => onContinue(variant.id) : undefined}
+              />
+            </div>
+          ) : variant.status === 'success' ? (
+            <p className="text-sm text-muted-foreground">{t('queue.bubble.empty')}</p>
+          ) : null}
+          {variant.status === 'error' && variant.error && (
+            <p className="text-sm text-destructive whitespace-pre-wrap [overflow-wrap:anywhere]">
+              {variant.error}
+            </p>
+          )}
         </div>
         {hasSources && (
           <div className="px-4 pb-3">
@@ -902,9 +836,17 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
   const { isSmallScreen } = useBreakpoint();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [previewId, setPreviewId] = useState<string>();
+  const alignmentFrame = useRef<number | null>(null);
+  const cancelAlignment = useCallback(() => {
+    if (alignmentFrame.current === null) return;
+    cancelAnimationFrame(alignmentFrame.current);
+    alignmentFrame.current = null;
+  }, []);
 
   // 滚动到指定变体卡片
   const scrollToVariant = useCallback((index: number, smooth: boolean = true) => {
+    // A pending alignment to the saved answer must not undo a newer preview.
+    cancelAlignment();
     setPreviewId(undefined);
     if (!scrollContainerRef.current) return;
 
@@ -929,7 +871,7 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
         behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant',
       });
     }
-  }, []);
+  }, [cancelAlignment]);
 
   // Failed answers and read-only conversations can be browsed without changing
   // the persisted answer. Keep navigation anchored to the card being read.
@@ -939,9 +881,12 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
   const hasCards = variants.length > 1;
   useEffect(() => {
     if (!hasCards) return;
-    const frame = requestAnimationFrame(() => scrollToVariant(activeIndex, false));
-    return () => cancelAnimationFrame(frame);
-  }, [messageId, activeVariantId, activeIndex, isSmallScreen, hasCards, scrollToVariant]);
+    alignmentFrame.current = requestAnimationFrame(() => {
+      alignmentFrame.current = null;
+      scrollToVariant(activeIndex, false);
+    });
+    return cancelAlignment;
+  }, [messageId, activeVariantId, activeIndex, isSmallScreen, hasCards, scrollToVariant, cancelAlignment]);
 
   const browse = (index: number) => {
     const target = variants[index];

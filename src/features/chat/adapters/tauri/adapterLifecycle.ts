@@ -81,104 +81,80 @@ export async function registerEventListenersWithRollback(host: TauriAdapterHost)
 
 /** 逐个安全释放 unlisten 函数（单个失败不影响其余释放）。 */
 export function releaseUnlisteners(host: TauriAdapterHost, unlisteners: UnlistenFn[], reason: string): void {
+  const report = (error: unknown) => {
+    console.error(LOG_PREFIX, `Error during unlisten (${reason}):`, getErrorMessage(error));
+  };
   for (const unlisten of unlisteners) {
     try {
-      unlisten();
+      // Tauri types unlisten as void, but the bridge returns an async acknowledgement.
+      void Promise.resolve(unlisten()).catch(report);
     } catch (error) {
-      console.error(LOG_PREFIX, `Error during unlisten (${reason}):`, getErrorMessage(error));
+      report(error);
     }
   }
 }
 
-export async function retrySetupListeners(host: TauriAdapterHost): Promise<boolean> {
-  // 🔧 重入检查：防止并发调用导致重复监听器注册
-  if (host.isRetryingListeners) {
-    console.warn(LOG_PREFIX, 'retrySetupListeners already in progress, skipping');
-    return false;
-  }
-
-  host.isRetryingListeners = true;
-  console.log(LOG_PREFIX, 'Retrying event listener setup...');
-
-  try {
-    // 清理旧的监听器（如果有）
-    for (const unlisten of host.unlisteners) {
-      try {
-        unlisten();
-      } catch (error) {
-        console.error(LOG_PREFIX, 'Error during unlisten in retry:', getErrorMessage(error));
-      }
+// Notifications can outlive a session. Only the registration that failed may
+// retry, and a superseded registration must never publish errors or take ownership.
+function startListeners(host: TauriAdapterHost, source: 'setup' | 'retrySetupListeners'): number {
+  const generation = ++host.setupGeneration;
+  const current = () => host.setupGeneration === generation && host.isSessionRuntimeOwner();
+  const retry = source === 'retrySetupListeners';
+  // A notification retry can succeed before the manager repeats full setup.
+  host.releaseUnlisteners(host.unlisteners.splice(0), source);
+  host.listenerRegistrationError = null;
+  host.listenersReadyPromise = host.registerEventListenersWithRollback().then(unlisteners => {
+    if (!current()) {
+      host.releaseUnlisteners(unlisteners, 'stale listener registration');
+      throw new Error(`Listener setup became stale for session ${host.sessionId}`);
     }
-    host.unlisteners = [];
-    host.listenerRegistrationError = null;
-
-    const currentGeneration = ++host.setupGeneration;
-
-    // 重新注册监听器（🔧 P1: 逐个注册 + 部分失败回滚，见 registerEventListenersWithRollback）
-    const listenPromise = host.registerEventListenersWithRollback();
-
-    host.listenersReadyPromise = listenPromise.then((unlistenFns) => {
-      if (host.setupGeneration !== currentGeneration) {
-        console.warn(LOG_PREFIX, `Releasing stale retry listeners (gen=${currentGeneration}, current=${host.setupGeneration})`);
-        host.releaseUnlisteners(unlistenFns, 'stale retry generation');
-        throw new Error(`Retry listener setup became stale for session ${host.sessionId}`);
-      }
-
-      host.unlisteners.push(...unlistenFns);
-      host.claimAnkiEventOwnership('retrySetupListeners');
-      host.listenerRegistrationError = null;
-      clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), [
-        'listener_registration_failed',
-        'listener_retry_failed',
-      ]);
-    }).catch((err) => {
-      const isStaleSetupError = err instanceof Error && err.message.includes('Retry listener setup became stale');
-      if (isStaleSetupError) {
-        console.warn(LOG_PREFIX, 'Retry listener setup cancelled due to stale generation');
-        throw err;
-      }
-
-      const errorMsg = getErrorMessage(err);
-      host.listenerRegistrationError = err instanceof Error ? err : new Error(errorMsg);
-      throw host.listenerRegistrationError;
-    });
-
-    await host.waitForListenersReady();
-    await restoreActiveStream(host, currentGeneration);
-    if (currentGeneration !== host.setupGeneration || !host.isSessionRuntimeOwner()) return false;
-
-    console.log(LOG_PREFIX, `Retry successful: ${host.unlisteners.length} event listeners registered`);
+    host.unlisteners.push(...unlisteners);
+    host.claimAnkiEventOwnership(source);
+    if (!retry) sessionSwitchPerf.mark('listen_end');
     clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), [
       'listener_registration_failed',
       'listener_retry_failed',
     ]);
-    
+  }).catch(error => {
+    if (!current()) throw error;
+    host.listenerRegistrationError = error instanceof Error ? error : new Error(getErrorMessage(error));
+    reportAdapterError({
+      code: retry ? 'listener_retry_failed' : 'listener_registration_failed',
+      level: 'user',
+      sessionId: host.sessionId,
+      message: retry ? i18n.t('chatV2:error.listenerRetryFailedMessage') : i18n.t('chatV2:error.listenerRegistrationFailedMessage'),
+      title: retry ? i18n.t('chatV2:error.listenerRetryFailed') : i18n.t('chatV2:error.listenerRegistrationFailed'),
+      cause: error,
+      retryable: true,
+      retry: () => { if (current()) void host.retrySetupListeners(); },
+      storeApi: host.getErrorStoreApi(),
+    });
+    throw host.listenerRegistrationError;
+  });
+  return generation;
+}
+
+export async function retrySetupListeners(host: TauriAdapterHost): Promise<boolean> {
+  if (host.isRetryingListeners || !host.isSessionRuntimeOwner()) return false;
+  host.isRetryingListeners = true;
+  try {
+    const generation = startListeners(host, 'retrySetupListeners');
+    try {
+      await host.waitForListenersReady();
+    } catch {
+      // startListeners reports a current failure and releases stale registrations.
+      return false;
+    }
+    if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return false;
+    await restoreActiveStream(host, generation);
+    if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return false;
     showGlobalNotification(
       'success',
       i18n.t('chatV2:success.listenerRetrySuccessMessage'),
       i18n.t('chatV2:success.listenerRetrySuccess')
     );
-    
     return true;
-  } catch (error) {
-    const errorMsg = getErrorMessage(error);
-    host.listenerRegistrationError = error instanceof Error ? error : new Error(errorMsg);
-
-    reportAdapterError({
-      code: 'listener_retry_failed',
-      level: 'user',
-      sessionId: host.sessionId,
-      message: i18n.t('chatV2:error.listenerRetryFailedMessage'),
-      title: i18n.t('chatV2:error.listenerRetryFailed'),
-      cause: error,
-      retryable: true,
-      retry: () => { void host.retrySetupListeners(); },
-      storeApi: host.getErrorStoreApi(),
-    });
-    
-    return false;
   } finally {
-    // 🔧 确保标志在方法结束时被重置
     host.isRetryingListeners = false;
   }
 }
@@ -261,58 +237,7 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
     // 📊 细粒度打点：listen 开始
     sessionSwitchPerf.mark('listen_start');
     
-    // 🔧 P0修复：记录当前 setup generation，防止 cleanup→re-setup 场景下旧 listener 泄漏到新 session
-    const currentGeneration = ++host.setupGeneration;
-    host.listenerRegistrationError = null;
-    
-    // 启动事件监听（不立即 await，后台注册）
-    // 🔧 P1: 逐个注册 + 部分失败回滚，见 registerEventListenersWithRollback
-    const listenPromise = host.registerEventListenersWithRollback();
-
-    host.listenersReadyPromise = listenPromise.then((unlistenFns) => {
-      // 守卫：如果 cleanup/re-setup 已使当前 generation 失效，立即释放过期监听器
-      if (host.setupGeneration !== currentGeneration) {
-        console.warn(LOG_PREFIX, `Releasing stale listeners (gen=${currentGeneration}, current=${host.setupGeneration})`);
-        host.releaseUnlisteners(unlistenFns, 'stale setup generation');
-        throw new Error(`Listener setup became stale for session ${host.sessionId}`);
-      }
-
-      host.unlisteners.push(...unlistenFns);
-      host.claimAnkiEventOwnership('setup');
-      sessionSwitchPerf.mark('listen_end');
-      host.listenerRegistrationError = null;
-      clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), [
-        'listener_registration_failed',
-        'listener_retry_failed',
-      ]);
-      console.log(LOG_PREFIX, `Listeners ready for session: ${host.sessionId}`);
-      console.log(LOG_PREFIX, `Successfully registered ${host.unlisteners.length} event listeners`);
-    }).catch((err) => {
-      const isStaleSetupError = err instanceof Error && err.message.includes('Listener setup became stale');
-      if (isStaleSetupError) {
-        console.warn(LOG_PREFIX, 'Listener setup cancelled due to stale generation');
-        throw err;
-      }
-
-      // 🆕 P1 修复：事件监听注册失败处理
-      const errorMsg = getErrorMessage(err);
-      
-      // 保存错误状态，供健康检查和重试使用
-      host.listenerRegistrationError = err instanceof Error ? err : new Error(errorMsg);
-
-      reportAdapterError({
-        code: 'listener_registration_failed',
-        level: 'user',
-        sessionId: host.sessionId,
-        message: i18n.t('chatV2:error.listenerRegistrationFailedMessage'),
-        title: i18n.t('chatV2:error.listenerRegistrationFailed'),
-        cause: err,
-        retryable: true,
-        retry: () => { void host.retrySetupListeners(); },
-        storeApi: host.getErrorStoreApi(),
-      });
-      throw host.listenerRegistrationError;
-    });
+    const currentGeneration = startListeners(host, 'setup');
 
     // 📊 细粒度打点：loadSession 开始
     sessionSwitchPerf.mark('load_start', { alreadyLoaded });
@@ -727,15 +652,7 @@ export async function cleanup(host: TauriAdapterHost): Promise<void> {
     console.error(LOG_PREFIX, 'Error clearing streamingBlockSaver callback:', getErrorMessage(error));
   }
 
-  for (const unlisten of host.unlisteners) {
-    try {
-      unlisten();
-    } catch (error) {
-      console.error(LOG_PREFIX, 'Error during unlisten:', getErrorMessage(error));
-    }
-  }
-
-  host.unlisteners = [];
+  host.releaseUnlisteners(host.unlisteners.splice(0), 'cleanup');
   host.releaseAnkiEventOwnershipIfHeld('cleanup');
   host.chatAnkiChunkLogCounter.clear();
   host.retryingAnkiDocumentIds.clear();

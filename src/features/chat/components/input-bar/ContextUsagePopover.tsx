@@ -11,11 +11,10 @@
  * （移动端小屏自动 clamp 到视口内）。
  */
 
-import React, { useCallback, useState } from 'react';
+import React, { useId, useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Archive, CircleNotch } from '@phosphor-icons/react';
-import { AppMenu, AppMenuContent, AppMenuTrigger } from '@/components/ui/app-menu/AppMenu';
-import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu/AppMenu';
 import { Z_INDEX } from '@/config/zIndex';
 import type { SessionUsageSummary } from '@/api/llmUsageApi';
 import {
@@ -35,7 +34,7 @@ export interface ContextUsagePopoverProps {
   isCompactingContext?: boolean;
   /** 流式中禁用压缩（与加号菜单的现有约束一致） */
   compactDisabled?: boolean;
-  /** 懒读 active compaction 元数据（弹层打开时才调用） */
+  /** 仅在弹层可见时懒读压缩元数据 */
   getCompactionInfo?: () => ContextCompactionInfo | null;
   /** 触发器（上下文水位环） */
   children: React.ReactNode;
@@ -63,21 +62,34 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
   const [open, setOpen] = useState(false);
   const [compactionInfo, setCompactionInfo] = useState<ContextCompactionInfo | null>(null);
 
-  const handleOpenChange = useCallback(
-    (next: boolean) => {
-      setOpen(next);
-      if (next) {
-        // compaction 元数据只在打开瞬间读取一次（懒读 store，避免流式期间反复扫描）
-        setCompactionInfo(getCompactionInfo?.() ?? null);
-      }
-    },
-    [getCompactionInfo],
-  );
+  const hintId = useId();
+  // An older session can finish while this menu still awaits its own request.
+  const [pending, setPending] = useState(false);
+  const busy = pending || isCompactingContext;
+  const disabledHint = compactDisabled && !busy
+    ? t('chatV2:contextUsagePopover.compactDisabledStreaming')
+    : '';
+  const compactLabel = busy
+    ? t('chatV2:inputBar.plusMenu.compactingContext')
+    : t('chatV2:inputBar.plusMenu.compactContext');
 
-  const handleCompact = useCallback(() => {
-    if (!onCompactContext || compactDisabled || isCompactingContext) return;
-    void onCompactContext();
-  }, [compactDisabled, isCompactingContext, onCompactContext]);
+  // Read the last saved summary on open and after a reload, never per token.
+  useLayoutEffect(() => {
+    if (open && !busy) setCompactionInfo(getCompactionInfo?.() ?? null);
+  }, [busy, getCompactionInfo, open]);
+
+  const handleCompact = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault(); // Keep the usage details open for the result.
+    if (!onCompactContext || compactDisabled || busy) return;
+    const request = onCompactContext();
+    if (!request) return;
+    setPending(true);
+    try {
+      await request;
+    } finally {
+      setPending(false);
+    }
+  };
 
   const usageColor =
     usage.usedPercent >= 90
@@ -102,7 +114,7 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
       : null;
 
   return (
-    <AppMenu open={open} onOpenChange={handleOpenChange}>
+    <AppMenu open={open} onOpenChange={setOpen}>
       <AppMenuTrigger asChild>
         {/* 实体触控目标：coarse pointer 下按钮本体撑到 ≥44×44（--touch-target-size），
             不再用透明 after:-inset 伪元素外扩命中区（会与相邻控件命中区重叠）。
@@ -122,6 +134,7 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
         align="end"
         width="min(300px, calc(100vw - 16px))"
         style={{ zIndex: Z_INDEX.composerPanel }}
+        aria-describedby={onCompactContext && disabledHint ? hintId : undefined}
         data-testid="context-usage-popover"
       >
         <div className="px-3 py-2.5 text-xs">
@@ -209,30 +222,27 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
           {/* 快捷操作：压缩上下文 */}
           {onCompactContext && (
             <div className="mt-2.5 border-t border-[color:var(--input-shell-border)] pt-2.5">
-              <DsButton
-                variant="secondary"
-                size="sm"
-                className="w-full justify-center gap-1.5 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-                onClick={handleCompact}
-                disabled={compactDisabled || isCompactingContext}
-                title={
-                  compactDisabled
-                    ? t('chatV2:contextUsagePopover.compactDisabledStreaming')
-                    : undefined
-                }
+              <AppMenuItem
                 data-testid="context-usage-compact-action"
-              >
-                {isCompactingContext ? (
-                  <CircleNotch className="h-3.5 w-3.5 animate-spin" />
+                disabled={compactDisabled || busy}
+                aria-busy={busy || undefined}
+                aria-describedby={disabledHint ? hintId : undefined}
+                icon={busy ? (
+                  <CircleNotch className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 ) : (
-                  <Archive className="h-3.5 w-3.5" />
+                  <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>
-                  {isCompactingContext
-                    ? t('chatV2:inputBar.plusMenu.compactingContext')
-                    : t('chatV2:inputBar.plusMenu.compactContext')}
-                </span>
-              </DsButton>
+                onClick={handleCompact}
+              >
+                {compactLabel}
+              </AppMenuItem>
+              <span
+                id={hintId}
+                role="status"
+                className={disabledHint ? 'block text-xs text-muted-foreground' : 'sr-only'}
+              >
+                {busy ? compactLabel : disabledHint}
+              </span>
             </div>
           )}
         </div>

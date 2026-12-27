@@ -558,16 +558,24 @@ export function useComposerSlashAndSend({
       const viewport = textareaScrollViewportRef.current;
       if (!textarea || !ghost || !viewport) return;
       if (viewport.scrollHeight <= viewport.clientHeight) return;
-      const caret = textarea.selectionEnd ?? textarea.value.length;
+      const backward = textarea.selectionDirection === 'backward' && textarea.selectionStart !== textarea.selectionEnd;
+      const caret = backward ? textarea.selectionStart : textarea.selectionEnd;
       setGhostText(ghost, textarea.value.slice(0, caret) + '\u200b');
       const caretBottom = ghost.scrollHeight;
       const lineHeight = Number.parseFloat(ghost.style.lineHeight) || 24;
+      // Keep the leading edge of a backward selection clear of the ghost's padding.
+      const padding = backward
+        ? (Number.parseFloat(ghost.style.paddingTop) || 0) + (Number.parseFloat(ghost.style.paddingBottom) || 0)
+        : 0;
+      const caretTop = caret === 0 || caretBottom <= INPUT_BAR_CONFIG.heights.textareaMin
+        ? 0
+        : Math.max(0, caretBottom - lineHeight - padding);
       const top = viewport.scrollTop;
       const bottom = top + viewport.clientHeight;
       if (caretBottom > bottom) {
-        viewport.scrollTop = caretBottom - viewport.clientHeight;
-      } else if (caretBottom - lineHeight < top) {
-        viewport.scrollTop = Math.max(0, caretBottom - lineHeight);
+        viewport.scrollTop = Math.min(caretTop, caretBottom - viewport.clientHeight);
+      } else if (caretTop < top) {
+        viewport.scrollTop = caretTop;
       }
     }
   }, [

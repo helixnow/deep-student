@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createChatStore } from '../../../core/store/createChatStore';
 import { readUnsentDrafts } from '../../../core/store/queueDraftStorage';
+import { DsDialog } from '@/components/ui/DsDialog';
 import { QueuedMessageStack } from '../QueuedMessageStack';
 
 const bridge = vi.hoisted(() => ({
@@ -130,6 +131,35 @@ describe('queue priority across async delivery', () => {
 });
 
 describe('queue keyboard focus', () => {
+  it('keeps Tab in the dialog during the last correction and its retry', async () => {
+    const store = createChatStore('queue-dialog-focus');
+    store.setState({ sessionStatus: 'streaming' });
+    store.getState().enqueueMessage('last correction', [], []);
+    render(
+      <DsDialog open onOpenChange={vi.fn()} aria-label="Queue">
+        <QueuedMessageStack store={store} allowSteer />
+      </DsDialog>,
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Queue' });
+    const close = document.activeElement;
+    expect(close).toHaveRole('button');
+    for (const action of ['引导', '重试引导']) {
+      const settle = holdSteer();
+      const button = within(dialog).getByRole('button', { name: action });
+      button.focus();
+      fireEvent.click(button);
+      expect(dialog).toHaveFocus();
+      fireEvent.keyDown(dialog, { key: 'Tab' });
+      expect(close).toHaveFocus();
+      fireEvent.keyDown(close!, { key: 'Tab', shiftKey: true });
+      expect(close).toHaveFocus();
+      await act(async () => { settle(action === '重试引导'); });
+    }
+    expect(store.getState().queuedMessages).toHaveLength(0);
+    expect(bridge.steer).toHaveBeenCalledTimes(2);
+    store.getState().disposeRuntimeTimers?.();
+  });
+
   it('focuses only its own composer on recall and protects uncommitted composition text', () => {
     const store = createChatStore('queue-composition');
     store.getState().enqueueMessage('待编辑', [], []);
