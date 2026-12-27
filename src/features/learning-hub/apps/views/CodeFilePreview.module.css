@@ -1,32 +1,38 @@
-.reader :global(.cm-editor) {
+.reader :global .cm-editor {
   height: 100%;
   font-size: 0.875rem;
 }
 
-.reader :global(.cm-editor.cm-focused) {
+.reader :global .cm-editor.cm-focused {
   outline: 2px solid hsl(var(--ring));
   outline-offset: -2px;
 }
 
-.reader :global(.cm-scroller) {
+.reader :global .cm-scroller {
   font-family: var(--font-mono);
   line-height: 1.7;
   overflow: auto;
   overscroll-behavior: contain;
 }
 
-.reader :global(.cm-scroller) * {
+/* Keep code and line numbers monospace even when language-specific fonts apply. */
+.reader :global .cm-content,
+.reader :global .cm-line,
+.reader :global .cm-line span,
+.reader :global .cm-gutters,
+.reader :global .cm-gutter,
+.reader :global .cm-gutterElement {
   font-family: inherit;
 }
 
-.reader :global(.cm-editor .cm-gutters) {
+.reader :global .cm-editor .cm-gutters {
   background: hsl(var(--muted));
   color: hsl(var(--foreground) / 0.8);
   border-color: hsl(var(--border));
   padding-inline: 0.25rem;
 }
 
-.reader :global(.cm-line) {
+.reader :global .cm-line {
   padding-inline: 0.75rem;
 }
 
