@@ -70,7 +70,7 @@ interface ApisTabProps {
   onReorderVendors: (reorderedVendors: VendorConfig[]) => void;
   onAddVendorModels?: (vendor: VendorConfig, models: Array<{ modelId: string; label: string }>) => Promise<void>;
   isSmallScreen?: boolean;
-  triggerPostSaveAutoFlow?: (vendor: VendorConfig) => Promise<void>;
+  modelLibrary?: VendorSettingsContextValue['modelLibrary'];
   /** 移动端两级导航：是否处于「供应商详情」态（P1-6，由 Settings 顶栏返回键联动） */
   mobileVendorDetailOpen?: boolean;
   /** 移动端两级导航：详情态切换回调（P1-6） */
@@ -89,6 +89,11 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
   );
 
   const [externalImportTriggerSeq, setExternalImportTriggerSeq] = React.useState(0);
+
+  const request = props.modelLibrary?.importRequest;
+  React.useEffect(() => {
+    if (isSmallScreen && request) props.onMobileVendorDetailOpenChange?.(true);
+  }, [isSmallScreen, request, props.onMobileVendorDetailOpenChange]);
 
   const session = useModelSettingsSession();
   const state = props.vendorLoadState ?? session?.vendorLoadState ?? 'ready';
@@ -140,7 +145,7 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
     handleBatchConfigsCreated: props.handleBatchConfigsCreated,
     onReorderVendors: props.onReorderVendors,
     onAddVendorModels: props.onAddVendorModels,
-    triggerPostSaveAutoFlow: props.triggerPostSaveAutoFlow,
+    modelLibrary: props.modelLibrary,
     onOpenExternalImport: () => setExternalImportTriggerSeq((prev) => prev + 1),
   };
 

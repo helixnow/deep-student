@@ -6,7 +6,36 @@
  */
 
 import React, { createContext, useContext } from 'react';
-import type { VendorConfig, ModelProfile, ApiConfig } from '@/types';
+import type { TFunction } from 'i18next';
+import type { VendorConfig, ModelProfile, ApiConfig, ModelAssignments } from '@/types';
+import type { VendorModelAddPayload } from './vendorModelService';
+
+export type ModelBatchPatch = Partial<Pick<ModelProfile,
+  'enabled' | 'isFavorite' | 'isMultimodal' | 'isReasoning' | 'isEmbedding' | 'isReranker' |
+  'isImageGeneration' | 'supportsTools' | 'apiProtocol' | 'modelAdapter' | 'temperature' |
+  'maxOutputTokens' | 'maxTokensLimit' | 'contextWindow'
+>>;
+
+export interface ModelRemoval {
+  profileIds: string[];
+  skipped: number;
+  slots: (keyof ModelAssignments)[];
+  /** Provider catalog when confirmation opened. Only profileIds may be removed. */
+  originals: ModelProfile[];
+}
+
+export interface ModelLibraryActions {
+  profiles: ModelProfile[];
+  importRequest: number;
+  prepareRemoval: (profileIds: string[]) => ModelRemoval;
+  remove: (confirmed: ModelRemoval) => Promise<boolean>;
+  update: (profileIds: string[], patch: ModelBatchPatch) => Promise<boolean>;
+  sync: (additions: VendorModelAddPayload[], removal?: ModelRemoval) => Promise<void>;
+}
+
+export function getModelSlotLabel(slot: keyof ModelAssignments, t: TFunction) {
+  return t(`settings:model_library.slots.${slot}`);
+}
 
 // 内联编辑状态类型
 export interface InlineEditState {
@@ -62,8 +91,7 @@ export interface VendorSettingsContextValue {
   handleBatchConfigsCreated: (mapping: { [key: string]: string }) => void | Promise<void>;
   onReorderVendors: (reorderedVendors: VendorConfig[]) => void;
   onAddVendorModels?: (vendor: VendorConfig, models: Array<{ modelId: string; label: string }>) => Promise<void>;
-  /** 保存 API Key 后自动获取模型 + 自动分配 */
-  triggerPostSaveAutoFlow?: (vendor: VendorConfig) => Promise<void>;
+  modelLibrary?: ModelLibraryActions;
   /** 展开顶部内联外部工具导入面板 */
   onOpenExternalImport?: () => void;
 }

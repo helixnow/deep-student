@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { tauriFetchMock, showGlobalNotificationMock, debugWarnMock } = vi.hoisted(() => ({
+const { tauriFetchMock, showGlobalNotificationMock } = vi.hoisted(() => ({
   tauriFetchMock: vi.fn(),
   showGlobalNotificationMock: vi.fn(),
-  debugWarnMock: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/plugin-http', () => ({
@@ -14,25 +13,8 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: showGlobalNotificationMock,
 }));
 
-vi.mock('@/debug-panel/debugMasterSwitch', () => ({
-  debugLog: {
-    log: vi.fn(),
-    debug: vi.fn(),
-    warn: debugWarnMock,
-    info: vi.fn(),
-    error: vi.fn(),
-  },
-}));
-
-vi.mock('@/utils/tauriApi', () => ({
-  TauriAPI: {
-    getSetting: vi.fn(),
-  },
-}));
-
 import type { VendorConfig } from '@/types';
 import {
-  autoPostSaveFlow,
   buildVendorModelsUrl,
   fetchModelsFromVendor,
   formatVendorModelFetchError,
@@ -56,7 +38,6 @@ describe('vendorModelService request headers', () => {
   beforeEach(() => {
     tauriFetchMock.mockReset();
     showGlobalNotificationMock.mockReset();
-    debugWarnMock.mockReset();
   });
 
   it.each([
@@ -222,42 +203,10 @@ describe('vendorModelService request headers', () => {
     expect(formatVendorModelFetchError({ error_type: 'Network', message: http }, t)).toBe(http);
   });
 
-  it('logs unreachable provider errors via debugLog.warn and notifies UI without console.error (G22)', async () => {
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    tauriFetchMock.mockRejectedValueOnce({
-      error_type: 'Network',
-      message: 'fetch failed: connect ECONNREFUSED 127.0.0.1:19999',
-      details: null,
-    });
-
-    try {
-      await autoPostSaveFlow(
-        {
-          ...vendor,
-          id: 'unreachable-local',
-          name: 'Local Unreachable',
-          authMode: 'none',
-          apiKey: '',
-          baseUrl: 'http://127.0.0.1:19999/v1',
-        },
-        {
-          existingModelIds: [],
-          onAddModels: vi.fn(),
-        }
-      );
-
-      expect(consoleErrorSpy).not.toHaveBeenCalled();
-      expect(debugWarnMock).toHaveBeenCalledTimes(1);
-      expect(debugWarnMock.mock.calls[0]?.[0]).toContain('ECONNREFUSED 127.0.0.1:19999');
-      expect(showGlobalNotificationMock).toHaveBeenCalledTimes(1);
-      expect(showGlobalNotificationMock).toHaveBeenCalledWith(
-        'warning',
-        expect.stringContaining('ECONNREFUSED 127.0.0.1:19999')
-      );
-      expect(String(showGlobalNotificationMock.mock.calls[0]?.[1])).not.toContain('Unknown error');
-      expect(String(showGlobalNotificationMock.mock.calls[0]?.[1])).not.toContain('获取供应商模型失败');
-    } finally {
-      consoleErrorSpy.mockRestore();
-    }
+  it('returns discovery failures to the selecting panel without a duplicate notification', async () => {
+    const failure = new TypeError('fetch failed');
+    tauriFetchMock.mockRejectedValueOnce(failure);
+    await expect(fetchModelsFromVendor({ ...vendor, authMode: 'none', apiKey: '' }, '')).rejects.toBe(failure);
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 });

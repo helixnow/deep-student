@@ -20,8 +20,8 @@ import {
   providerSupportsOpenAiResponses,
   resolveOfficialNativeProtocol,
 } from '@/utils/providerProtocolRegistry';
-import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
-import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
+import { isOpenAICodexOAuthVendor } from '@/utils/vendorAuth';
+import { useModelLibrary } from './useModelLibrary';
 import { announceCredentialChange } from './VendorApiKeyField';
 import type { VendorModelAddPayload } from './vendorModelService';
 import { type UnifiedModelInfo } from '@/components/shared/UnifiedModelSelector';
@@ -43,6 +43,11 @@ import { isChatGenerationModel } from '@/utils/chatModelEligibility';
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 const isTauri = typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__;
 const invoke = isTauri ? tauriInvoke : null;
+const PAUSED_WITHOUT_KEY = 'missing_api_key';
+
+function usesDedicatedDirectory(vendor: VendorConfig) {
+  return vendor.providerType?.toLowerCase() === 'siliconflow' || vendor.id === 'builtin-siliconflow';
+}
 
 function modelReferenceKeys(assignments: ModelAssignments, profileId: string) {
   return (Object.keys(assignments) as Array<keyof ModelAssignments>).filter(
@@ -67,7 +72,7 @@ function applyModelEdits(original: ModelProfile, initial: ApiConfig, submitted: 
   for (const key of Object.keys(after) as (keyof ModelProfile)[]) apply(key);
   if (!isModelProfileEnabled(current)) {
     merged.enabled = false;
-    merged.status = 'disabled';
+    merged.status = current.status === PAUSED_WITHOUT_KEY ? PAUSED_WITHOUT_KEY : 'disabled';
   }
   return merged;
 }
@@ -95,7 +100,6 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   const [testingApi, setTestingApi] = useState<string | null>(null);
   const [updatingReferences, setUpdatingReferences] = useState(false);
   const [modelSave, setModelSave] = useState<ModelSettingsSession['modelSave']>(null);
-  const vendorBusy = vendorLoading || vendorSaving || updatingReferences || modelSave?.status === 'saving';
   const sortedVendors = useMemo(() => {
     return sortVendorsBySettingsOrder(vendors);
   }, [vendors]);
@@ -126,6 +130,43 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
     return sortedVendors.find(v => v.id === selectedVendorId) ?? defaultVendor;
   }, [sortedVendors, selectedVendorId, defaultVendor]);
+  // 手动添加/启用模型后，自动为空模型槽位补齐默认分配（不覆盖用户已选模型）
+  const autoAssignEmptySlotsAfterModelAdded = useCallback(async () => {
+    try {
+      const result = await runAssignmentWrite(async () => {
+        const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
+        return autoAssignAllModels();
+      });
+      if (result.assigned && result.assignedCount > 0) {
+        showGlobalNotification(
+          'info',
+          t('settings:notifications.auto_assigned_slots', {
+            count: result.assignedCount,
+            models: [...new Set(result.assignedModelNames)].join('、'),
+          }),
+        );
+      }
+    } catch (error) {
+      console.warn('[useSettingsVendorState] Auto-assign after model add skipped:', error);
+    }
+  }, [t]);
+
+  const selectedVendorProfiles = useMemo(
+    () => (selectedVendor ? modelProfiles.filter(mp => mp.vendorId === selectedVendor.id) : []),
+    [modelProfiles, selectedVendor]
+  );
+  const [importTarget, setImportTarget] = useState({ id: '', sequence: 0 });
+  useEffect(() => {
+    if (selectedVendorId && selectedVendorId !== importTarget.id && importTarget.id) {
+      setImportTarget(current => ({ ...current, id: '' }));
+    }
+  }, [selectedVendorId, importTarget.id]);
+  const { modelLibrary, busy: libraryBusy } = useModelLibrary(
+    deps, selectedVendor, selectedVendorProfiles,
+    selectedVendor?.id === importTarget.id ? importTarget.sequence : 0,
+    autoAssignEmptySlotsAfterModelAdded,
+  );
+  const vendorBusy = vendorLoading || vendorSaving || updatingReferences || libraryBusy || modelSave?.status === 'saving';
   const owner = selectedVendor?.id;
   const inlineEditState = owner ? inlineEditors.get(owner) ?? null : null;
   const isAddingNewModel = Boolean(inlineEditState?.adding);
@@ -196,10 +237,6 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     });
   }, [vendors, modelProfiles]);
 
-  const selectedVendorProfiles = useMemo(
-    () => (selectedVendor ? modelProfiles.filter(mp => mp.vendorId === selectedVendor.id) : []),
-    [modelProfiles, selectedVendor]
-  );
   const selectedVendorModels = useMemo(() => {
     if (!selectedVendor) return [];
     const seenIds = new Set<string>();
@@ -342,7 +379,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // its directory immediately, even if a later profile or assignment save fails.
   const upsertVendor = useCallback(async (draft: VendorConfig) => {
     const saved = await persistVendor(draft);
-    if (draft.providerType?.toLowerCase() === 'siliconflow' || saved.id === 'builtin-siliconflow') {
+    if (usesDedicatedDirectory(saved)) {
       const previous = vendors.find(vendor => vendor.id === saved.id);
       const primary = draft.apiKey?.trim() ?? '';
       const backups = draft.apiKeys ?? [];
@@ -460,6 +497,26 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     setVendorFormData({});
   };
 
+  const afterCredentialSave = async (vendor: VendorConfig, fromModal = false) => {
+    if (isOpenAICodexOAuthVendor(vendor)) return;
+    const dedicated = usesDedicatedDirectory(vendor);
+    if (!dedicated && (fromModal || editors.current.owner === vendor.id)) {
+      setImportTarget(current => ({ id: vendor.id, sequence: current.sequence + 1 }));
+    }
+
+    // Old dedicated-provider configurations have no pause reason. Preserve
+    // their existing resume behaviour until a credential is cleared again.
+    const legacy = dedicated && !modelProfiles.some(row =>
+      row.vendorId === vendor.id && row.status === PAUSED_WITHOUT_KEY);
+    let changed = false;
+    const restored = modelProfiles.map(row => {
+      if (row.vendorId !== vendor.id || (row.status !== PAUSED_WITHOUT_KEY && !(legacy && !row.enabled))) return row;
+      changed = true;
+      return { ...row, enabled: true, status: 'enabled' };
+    });
+    if (changed) await persistModelProfiles(restored);
+  };
+
   const handleSaveEditVendor = async () => {
     if (savingLockRef.current) return;
     savingLockRef.current = true;
@@ -545,11 +602,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         setIsEditingVendor(false);
         setVendorFormData({});
       }
-      showGlobalNotification('success', t('common:config_saved'));
-      // noApiKey 供应商：编辑保存后自动获取模型列表
-      if (saved.authMode === 'none' || saved.noApiKey) {
-        triggerPostSaveAutoFlow(saved);
+      if (saved.authMode === 'none' || saved.noApiKey || isEnteredCredential(saved.apiKey) || saved.apiKeys?.some(isEnteredCredential)) {
+        await afterCredentialSave(saved);
       }
+      showGlobalNotification('success', t('common:config_saved'));
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.vendor_save_failed', { error: errorMessage }));
@@ -571,11 +627,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       if (isSmallScreen) {
         closeRightPanel();
       }
-      showGlobalNotification('success', t('common:config_saved'));
-      // noApiKey 供应商：创建后自动获取模型列表
-      if (saved.authMode === 'none' || saved.noApiKey) {
-        triggerPostSaveAutoFlow(saved);
+      if (saved.authMode === 'none' || saved.noApiKey || isEnteredCredential(saved.apiKey) || saved.apiKeys?.some(isEnteredCredential)) {
+        await afterCredentialSave(saved, true);
       }
+      showGlobalNotification('success', t('common:config_saved'));
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.vendor_save_failed', { error: errorMessage }));
@@ -600,27 +655,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       if (!vendor) {
         throw new Error(t('settings:mcp.vendor_not_found'));
       }
-      const updated = { ...vendor, apiKey };
-      await upsertVendor(updated);
-      // 保存 Key 后：该供应商所有模型 → 启用滑块
-      const vendorProfiles = modelProfiles.filter(p => p.vendorId === vendorId);
-      if (vendorProfiles.length > 0) {
-        const nextProfiles = modelProfiles.map(p =>
-          p.vendorId === vendorId && !p.enabled
-            ? { ...p, enabled: true, status: 'enabled' as const }
-            : p
-        );
-        await persistModelProfiles(nextProfiles);
-      }
-      // SiliconFlow 由 SiliconFlowSection (variant="models") 独立负责拉取模型列表与错误提示，
-      // 跳过通用 post-save 自动流以避免同一 401 触发多次重复通知。
-      const isSiliconFlowVendor =
-        (vendor.providerType ?? '').toLowerCase() === 'siliconflow' ||
-        vendor.id === 'builtin-siliconflow';
-      if (!isSiliconFlowVendor) {
-        // 保存成功后触发自动获取模型 + 自动分配（fire-and-forget）
-        triggerPostSaveAutoFlow(updated);
-      }
+      const saved = await upsertVendor({ ...vendor, apiKey });
+      await afterCredentialSave(saved);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       throw new Error(errorMessage);
@@ -693,6 +729,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       }
       const updated = { ...vendor, apiKey: '' };
       await upsertVendor(updated);
+      setImportTarget(current => current.id === vendorId ? { ...current, id: '' } : current);
 
       // 仅清除主 key；仍有备用 key 时供应商依然可用，不应禁用模型或清空分配。
       if (vendor.apiKeys?.some(key => key.trim())) {
@@ -706,8 +743,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       if (vendorProfileIds.size > 0) {
         // 禁用模型
         const updatedProfiles = modelProfiles.map(p =>
-          vendorProfileIds.has(p.id)
-            ? { ...p, enabled: false, status: 'disabled' as const }
+          vendorProfileIds.has(p.id) && isModelProfileEnabled(p)
+            ? { ...p, enabled: false, status: PAUSED_WITHOUT_KEY }
             : p
         );
         await persistModelProfiles(updatedProfiles);
@@ -841,27 +878,6 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       setScreenPosition('right');
     }
   };
-
-  // 手动添加/启用模型后，自动为空模型槽位补齐默认分配（不覆盖用户已选模型）
-  const autoAssignEmptySlotsAfterModelAdded = useCallback(async () => {
-    try {
-      const result = await runAssignmentWrite(async () => {
-        const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
-        return autoAssignAllModels();
-      });
-      if (result.assigned && result.assignedCount > 0) {
-        showGlobalNotification(
-          'info',
-          t('settings:notifications.auto_assigned_slots', {
-            count: result.assignedCount,
-            models: [...new Set(result.assignedModelNames)].join('、'),
-          }),
-        );
-      }
-    } catch (error) {
-      console.warn('[useSettingsVendorState] Auto-assign after model add skipped:', error);
-    }
-  }, [t]);
 
   // A fresh IPC read can differ from this render. In standalone mode the
   // persistence callback already owns the same local snapshot.
@@ -1133,7 +1149,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   };
 
   const handleDeleteModelProfile = (profile: ModelProfile, options?: { skipConfirm?: boolean }) => {
-    if (profile.isBuiltin) {
+    if (profile.isBuiltin || profile.isReadOnly) {
       showGlobalNotification('error', t('settings:common_labels.builtin_cannot_delete'));
       return;
     }
@@ -1219,124 +1235,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   };
 
-  // 通用供应商模型批量添加（由 VendorModelFetcher 调用）
-  const handleAddVendorModels = useCallback(async (
-    vendor: VendorConfig,
-    models: VendorModelAddPayload[]
-  ) => {
-    const nextProfiles = [...modelProfiles];
-    let changed = false;
-    for (const { modelId, label, contextWindow, maxOutputTokens } of models) {
-      const trimmedModelId = (modelId ?? '').trim();
-      if (!trimmedModelId) continue;
-      const normalizedModel = trimmedModelId.toLowerCase();
-      const existingIdx = nextProfiles.findIndex(
-        p => p.vendorId === vendor.id && p.model.trim().toLowerCase() === normalizedModel
-      );
-      if (existingIdx >= 0) {
-        // 已存在但被禁用 → 重新启用
-        const existingProfile = nextProfiles[existingIdx];
-        if (!existingProfile.enabled) {
-          nextProfiles[existingIdx] = { ...existingProfile, enabled: true, status: 'enabled' };
-          changed = true;
-        }
-        continue;
-      }
-
-      const trimmedLabel = (label ?? '').trim() || trimmedModelId;
-      const caps = inferCapabilities({ id: trimmedModelId, providerScope: vendor.providerType, name: trimmedLabel });
-      const extCaps = inferApiCapabilities({ id: trimmedModelId, name: trimmedLabel, providerScope: vendor.providerType });
-      const defaults = getModelDefaultParameters(trimmedModelId, { providerScope: vendor.providerType });
-      const isNvidiaProvider = vendor.providerType?.toLowerCase() === 'nvidia';
-
-      const effectiveSupportsReasoning =
-        caps.supportsReasoning ||
-        extCaps.reasoning ||
-        extCaps.supportsReasoningEffort ||
-        extCaps.supportsThinkingTokens ||
-        extCaps.supportsHybridReasoning;
-
-      const enableThinkingDefault = effectiveSupportsReasoning && !isNvidiaProvider
-        ? defaults.enableThinking ?? (extCaps.supportsThinkingTokens || extCaps.supportsHybridReasoning || caps.isReasoning)
-        : false;
-
-      // 「选 Google 类型获取模型 404」修复：google 与 gemini 均按 Gemini 原生适配器处理
-      const vendorProviderTypeLower = vendor.providerType?.toLowerCase();
-      const isGoogleVendor = vendorProviderTypeLower === 'gemini' || vendorProviderTypeLower === 'google';
-      const modelAdapter = isGoogleVendor ? 'google' : caps.modelAdapter;
-      const geminiApiVersion = isGoogleVendor ? 'v1beta' : undefined;
-
-      const profile: ModelProfile = {
-        id: `vm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        vendorId: vendor.id,
-        label: trimmedLabel,
-        model: trimmedModelId,
-        modelAdapter,
-        isMultimodal: caps.isMultimodal,
-        isReasoning: effectiveSupportsReasoning,
-        isEmbedding: caps.isEmbedding,
-        isReranker: caps.isReranker,
-        supportsTools: caps.supportsTools,
-        supportsReasoning: effectiveSupportsReasoning,
-        status: 'enabled',
-        enabled: true,
-        // 供应商回填 > 显式默认表 > 注册表确认值（方案 E）> 8192 兜底
-        maxOutputTokens: maxOutputTokens ?? defaults.maxOutputTokens ?? extCaps.maxOutputTokens ?? 8192,
-        temperature: defaults.temperature ?? 0.7,
-        thinkingEnabled: enableThinkingDefault,
-        includeThoughts: effectiveSupportsReasoning && !isNvidiaProvider ? (defaults.includeThoughts ?? extCaps.supportsThinkingTokens) : false,
-        enableThinking: enableThinkingDefault,
-        thinkingBudget: effectiveSupportsReasoning && !isNvidiaProvider ? defaults.thinkingBudget : undefined,
-        reasoningEffort: effectiveSupportsReasoning ? defaults.reasoningEffort : undefined,
-        minP: defaults.minP,
-        topK: defaults.topK,
-        contextWindow: contextWindow ?? extCaps.contextWindow,
-        geminiApiVersion,
-        isBuiltin: false,
-      };
-
-      // 供应商特定调整
-      const adjustments = applyProviderSpecificAdjustments({
-        modelId: trimmedModelId,
-        supportsTools: caps.supportsTools,
-        supportsReasoning: caps.supportsReasoning,
-      });
-      if (adjustments.enableThinking !== undefined) {
-        profile.enableThinking = adjustments.enableThinking;
-        profile.thinkingEnabled = adjustments.enableThinking;
-      }
-      if (adjustments.includeThoughts !== undefined) profile.includeThoughts = adjustments.includeThoughts;
-      if (adjustments.thinkingBudget !== undefined) profile.thinkingBudget = adjustments.thinkingBudget;
-
-      nextProfiles.push(profile);
-      changed = true;
-    }
-    if (changed) {
-      await persistModelProfiles(nextProfiles);
-      void autoAssignEmptySlotsAfterModelAdded();
-    }
-  }, [modelProfiles, persistModelProfiles, autoAssignEmptySlotsAfterModelAdded]);
-
-  // ===== 自动流程编排（保存 Key → 获取模型 → 自动分配） =====
-
-  /** 保存 API Key 后的自动流程：获取模型 → 添加模型 → 自动分配槽位 */
-  const triggerPostSaveAutoFlow = useCallback(
-    async (vendor: VendorConfig) => {
-      try {
-        const existingModelIds = modelProfiles
-          .filter(p => p.vendorId === vendor.id)
-          .map(p => p.model);
-        const { autoPostSaveFlow } = await import('./vendorModelService');
-        await autoPostSaveFlow(vendor, {
-          existingModelIds,
-          onAddModels: handleAddVendorModels,
-        });
-      } catch (error) {
-        console.warn('[useSettingsVendorState] Post-save auto-flow failed:', error);
-      }
-    },
-    [modelProfiles, handleAddVendorModels]
-  );
+  const handleAddVendorModels = async (vendor: VendorConfig, models: VendorModelAddPayload[]) => {
+    if (vendor.id !== owner || vendor.baseUrl !== selectedVendor?.baseUrl) throw new ConfigEditConflict();
+    await modelLibrary.sync(models);
+  };
 
   // 获取所有启用的对话模型，支持包含当前已分配但被禁用的模型
   const getAllEnabledApis = (currentValue?: string) => {
@@ -1555,5 +1457,5 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     return sensitivePatterns.some(pattern => key.includes(pattern));
   };
 
-  return { selectedVendorId, setSelectedVendorId, vendorModalOpen, setVendorModalOpen, editingVendor, setEditingVendor, isEditingVendor, vendorFormData, setVendorFormData, modelEditor, setModelEditor, inlineEditState, setInlineEditState, isAddingNewModel, setIsAddingNewModel, modelDeleteDialog, setModelDeleteDialog, vendorDeleteDialog, setVendorDeleteDialog, testingApi, vendorBusy, modelSave, sortedVendors, selectedVendor, selectedVendorModels, profileCountByVendor, selectedVendorIsSiliconflow, testApiConnection, handleOpenVendorModal, handleStartEditVendor, handleCancelEditVendor, handleSaveEditVendor, handleSaveVendorModal, handleDeleteVendor, handleSaveVendorApiKey, handleSaveVendorBaseUrl, handleReorderVendors, confirmDeleteVendor, handleOpenModelEditor, handleSaveModelProfile, handleSaveInlineEdit, handleAddModelInline, handleCloseModelEditor, handleSaveModelProfileAndClose, handleDeleteModelProfile, confirmDeleteModelProfile, handleToggleModelProfile, handleToggleFavorite, handleSiliconFlowConfig, handleAddVendorModels, getAllEnabledApis, getEmbeddingApis, getRerankerApis, getAsrApis, getImageGenerationApis, toUnifiedModelInfo, handleBatchCreateConfigs, handleApplyPreset, handleBatchConfigsCreated, handleClearVendorApiKey, triggerPostSaveAutoFlow, isSensitiveKey, maskApiKey, apiConfigsForApisTab };
+  return { selectedVendorId, setSelectedVendorId, vendorModalOpen, setVendorModalOpen, editingVendor, setEditingVendor, isEditingVendor, vendorFormData, setVendorFormData, modelEditor, setModelEditor, inlineEditState, setInlineEditState, isAddingNewModel, setIsAddingNewModel, modelDeleteDialog, setModelDeleteDialog, vendorDeleteDialog, setVendorDeleteDialog, testingApi, vendorBusy, modelSave, sortedVendors, selectedVendor, selectedVendorModels, profileCountByVendor, selectedVendorIsSiliconflow, testApiConnection, handleOpenVendorModal, handleStartEditVendor, handleCancelEditVendor, handleSaveEditVendor, handleSaveVendorModal, handleDeleteVendor, handleSaveVendorApiKey, handleSaveVendorBaseUrl, handleReorderVendors, confirmDeleteVendor, handleOpenModelEditor, handleSaveModelProfile, handleSaveInlineEdit, handleAddModelInline, handleCloseModelEditor, handleSaveModelProfileAndClose, handleDeleteModelProfile, confirmDeleteModelProfile, handleToggleModelProfile, handleToggleFavorite, handleSiliconFlowConfig, handleAddVendorModels, getAllEnabledApis, getEmbeddingApis, getRerankerApis, getAsrApis, getImageGenerationApis, toUnifiedModelInfo, handleBatchCreateConfigs, handleApplyPreset, handleBatchConfigsCreated, handleClearVendorApiKey, modelLibrary, isSensitiveKey, maskApiKey, apiConfigsForApisTab };
 }
