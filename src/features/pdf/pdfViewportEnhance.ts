@@ -294,7 +294,7 @@ export const STANDARD_MAX_CANVAS_PIXELS = 4_800_000;
 export const LARGE_FORMAT_MAX_CANVAS_EDGE_PX = 1800;
 /** 大幅面 CAD/工程图纸画布总像素预算（~9.6 MB RGBA 缓冲） */
 export const LARGE_FORMAT_MAX_CANVAS_PIXELS = 2_400_000;
-/** 极端超大视口下允许下探的最小安全 DPR */
+/** 正常画布的首选 DPR 下限，像素预算优先 */
 export const MIN_SAFE_RENDER_DPR = 0.25;
 
 export function isLargeFormatPdfPage(widthPt?: number, heightPt?: number): boolean {
@@ -326,7 +326,7 @@ export interface SafeRenderDprInput {
   maxEdgePx?: number;
   /** 可选自定义总像素上限 */
   maxCanvasPixels?: number;
-  /** 可选最小 DPR 下限（默认 0.25） */
+  /** 首选 DPR 下限（默认 0.25），不能突破画布预算 */
   minDpr?: number;
 }
 
@@ -348,12 +348,12 @@ export function computeSafeRenderDpr(input: SafeRenderDprInput): number {
   const maxPixels =
     input.maxCanvasPixels ??
     (largeFormat ? LARGE_FORMAT_MAX_CANVAS_PIXELS : STANDARD_MAX_CANVAS_PIXELS);
-  const minDpr = input.minDpr ?? MIN_SAFE_RENDER_DPR;
+  const preferred = Math.max(input.minDpr ?? MIN_SAFE_RENDER_DPR, requested);
 
   const maxDprForEdge = maxEdge / Math.max(safeW, safeH);
   const maxDprForPixels = Math.sqrt(maxPixels / (safeW * safeH));
-  const bounded = Math.min(requested, maxDprForEdge, maxDprForPixels);
-  const clamped = Math.max(minDpr, Math.min(requested, bounded));
-  return Math.floor(clamped * 100) / 100;
+  const bounded = Math.min(preferred, maxDprForEdge, maxDprForPixels);
+  // 超大图纸可能需要低于 0.01 的倍率，此时按百分位取整会得到空白画布。
+  return bounded < MIN_SAFE_RENDER_DPR ? bounded : Math.floor(bounded * 100) / 100;
 }
 

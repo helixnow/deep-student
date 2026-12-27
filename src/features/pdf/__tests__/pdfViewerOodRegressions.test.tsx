@@ -53,6 +53,7 @@ const mockState = vi.hoisted(() => ({
     customTextRenderer: unknown;
   }>,
   virtualItemCount: 1,
+  thumbnailPage: { cleanup: vi.fn() },
   getOutline: vi.fn(async (): Promise<unknown> => null),
   getDestination: vi.fn(),
   loads: [] as Array<{ succeed: () => void; fail: () => void }>,
@@ -262,13 +263,17 @@ vi.mock('react-pdf', () => {
   return {
     Document,
     Page,
-    Thumbnail: ({ pageNumber, onItemClick }: { pageNumber: number; onItemClick?: () => void }) => (
+    Thumbnail: ({ pageNumber, onItemClick, children }: {
+      pageNumber: number;
+      onItemClick?: () => void;
+      children?: (props: { page: typeof mockState.thumbnailPage }) => React.ReactNode;
+    }) => (
       <a href="#" data-testid={`mock-thumbnail-${pageNumber}`} onClick={event => {
         event.preventDefault();
         // A standalone react-pdf thumbnail has no Document link service.
         if (!onItemClick) throw new Error('Thumbnail requires onItemClick');
         onItemClick();
-      }}>{pageNumber}</a>
+      }}>{pageNumber}{children?.({ page: mockState.thumbnailPage })}</a>
     ),
     pdfjs: { GlobalWorkerOptions: { workerSrc: '' } },
     PasswordResponses: { INCORRECT_PASSWORD: 2 },
@@ -811,6 +816,17 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       rerender(<EnhancedPdfViewer url="long.pdf" initialPage={152} />);
       await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(152, { align: 'start' }));
       expect(container.querySelector('input[inputmode="numeric"]')).toHaveValue('153');
+    });
+
+    it('releases a thumbnail page when the reader closes its sidebar', async () => {
+      mockState.thumbnailPage.cleanup.mockClear();
+      render(<EnhancedPdfViewer url="reading.pdf" />);
+      const panel = screen.getByRole('button', { name: enPdfLocale.toolbar.document_panel });
+      fireEvent.click(panel);
+      await screen.findByTestId('mock-thumbnail-1');
+      expect(mockState.thumbnailPage.cleanup).not.toHaveBeenCalled();
+      fireEvent.click(panel);
+      await waitFor(() => expect(mockState.thumbnailPage.cleanup).toHaveBeenCalledTimes(1));
     });
 
     it('navigates once from a standalone thumbnail link and also accepts its page caption', async () => {
