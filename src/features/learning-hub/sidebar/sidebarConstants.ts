@@ -38,7 +38,7 @@ const IMAGE_EXTENSIONS = new Set([
 
 /** 音视频扩展名集合（作为附件导入，打开即进入音视频学习：转写、字幕、讲义） */
 const MEDIA_EXTENSIONS = new Set<string>([
-  ...ATTACHMENT_AUDIO_EXTENSIONS,
+  ...ATTACHMENT_AUDIO_EXTENSIONS, 'm4b', 'weba',
   ...ATTACHMENT_VIDEO_EXTENSIONS,
 ]);
 
