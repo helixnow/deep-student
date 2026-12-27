@@ -290,9 +290,9 @@ export class BlobRepo implements BlobRepository {
     const releaseGuard = enterBlobHashGuard(hash);
     try {
       if (!runtime.writeDurableFile) {
-        return await this.verifyRegistered(conn, blobsDir, hash, { kind: 'bytes', data }, true);
+        return await this.verifyRegistered(conn, blobsDir, hash, { kind: 'bytes', data });
       }
-      return await this.persistBytes(conn, blobsDir, data, hash, extension ?? null, runtime.writeDurableFile, expectedHash !== undefined);
+      return await this.persistBytes(conn, blobsDir, data, hash, extension ?? null, runtime.writeDurableFile);
     } finally {
       releaseGuard();
     }
@@ -360,7 +360,7 @@ export class BlobRepo implements BlobRepository {
     try {
       if (!runtime.writeDurableFile) {
         if (!staged.path || preparedUploads.has(staged)) throw invalidState('staged blob already consumed or prepared');
-        return await this.verifyRegistered(conn, blobsDir, staged.hash, { kind: 'staged', staged }, expectedHash !== undefined);
+        return await this.verifyRegistered(conn, blobsDir, staged.hash, { kind: 'staged', staged });
       }
       let data: Uint8Array;
       if (staged.path === null && staged.size === 0) {
@@ -373,7 +373,7 @@ export class BlobRepo implements BlobRepository {
       if (data.byteLength !== staged.size || computeBlobHash(data) !== staged.hash) {
         throw invalidState('staged attachment changed before persistence');
       }
-      return await this.persistBytes(conn, blobsDir, data, staged.hash, extension ?? null, runtime.writeDurableFile, expectedHash !== undefined);
+      return await this.persistBytes(conn, blobsDir, data, staged.hash, extension ?? null, runtime.writeDurableFile);
     } finally {
       releaseGuard();
     }
@@ -381,13 +381,10 @@ export class BlobRepo implements BlobRepository {
 
   // A duplicate can return before the metadata transaction. Verify its physical
   // payload here, without incrementing the reference count or changing its suffix.
-  private async verifyRegistered(conn: SqlExecutor, dir: string, hash: string, source: BlobSource, required: boolean): Promise<string | undefined> {
+  private async verifyRegistered(conn: SqlExecutor, dir: string, hash: string, source: BlobSource): Promise<string | undefined> {
     this.assertNotDeleting(conn, hash);
     const row = this.getBlob(conn, hash);
-    if (!row) {
-      if (required) throw notFound(hash);
-      return undefined;
-    }
+    if (!row) return undefined;
     const size = source.kind === 'bytes' ? source.data.length : source.staged.size;
     if (row.size !== size) throw conflict('blob.size', 'The recorded size does not match the upload');
     const target = safeBlobPath(dir, row.relativePath, BLOB_PATH_REASON);
@@ -442,14 +439,14 @@ export class BlobRepo implements BlobRepository {
   }
 
   private async persistBytes(conn: SqlExecutor, blobsDir: string, data: Uint8Array, hash: string, extension: string | null,
-    write: NonNullable<ReturnType<typeof localRuntime>['writeDurableFile']>, required: boolean): Promise<string> {
+    write: NonNullable<ReturnType<typeof localRuntime>['writeDurableFile']>): Promise<string> {
     this.assertNotDeleting(conn, hash);
-    if (required && !this.blobExists(conn, hash)) throw notFound(hash);
+    const existedBefore = this.blobExists(conn, hash);
     const [, target] = this.blobPath(conn, blobsDir, hash, extension);
     try { await write(target, data, hash); }
     catch (error) { throw ioError('Failed to persist attachment', error); }
     this.assertNotDeleting(conn, hash);
-    if ((required && !this.blobExists(conn, hash)) || this.blobPath(conn, blobsDir, hash, extension)[1] !== target) {
+    if ((existedBefore && !this.blobExists(conn, hash)) || this.blobPath(conn, blobsDir, hash, extension)[1] !== target) {
       throw conflict('blob.reimport', 'Blob metadata changed during persistence');
     }
     return target;

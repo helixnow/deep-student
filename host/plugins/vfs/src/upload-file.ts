@@ -498,7 +498,10 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     // be linked to the destination under the old content hash.
     const latest = repos.files.getBySha256(conn, fileKey);
     if (latest?.id !== existing.id || latest.status !== 'active' || latest.deletedAt
-      || latest.blobHash !== existing.blobHash) throw new Error('CONFLICT(vfs.file.reimport)');
+      || latest.blobHash !== existing.blobHash
+      || (existing.blobHash && !repos.blobs.blobExists(conn, existing.blobHash))) {
+      throw new Error('CONFLICT(vfs.file.reimport)');
+    }
     let placementReceipt: VfsItemPlacementReceipt | null = null;
     if (folderIdParam !== null && folderIdParam !== '') {
       placementReceipt = ensureVfsItemFolderPlacement(conn, repos, {

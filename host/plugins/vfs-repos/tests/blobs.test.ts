@@ -215,6 +215,34 @@ describe('blob_repo.rs', { timeout: 120_000 }, () => {
     }
   });
 
+  it('allows fresh durable persistence with expectedHash before registration while rejecting concurrent deletion', async () => {
+    const freshData = Buffer.from('fresh mobile textbook bytes');
+    const freshHash = computeBlobHash(freshData);
+    const runtime = vfsReposLocalRuntime();
+    const written: string[] = [];
+    setVfsReposLocalRuntime({
+      ...runtime,
+      writeDurableFile: async (target, payload) => {
+        mkdirSync(join(target, '..'), { recursive: true });
+        writeFileSync(target, payload);
+        written.push(target);
+      },
+    });
+    try {
+      const persisted = await repo().persistBlob(db, blobsDir, freshData, 'pdf', freshHash);
+      expect(persisted).toBeTruthy();
+      expect(written).toEqual([persisted]);
+      const registered = repo().storeBlob(db, blobsDir, freshData, 'application/pdf', 'pdf', persisted);
+      setVfsReposLocalRuntime({
+        ...runtime,
+        writeDurableFile: async () => { db.run('DELETE FROM blobs WHERE hash = ?1', [registered.hash]); },
+      });
+      await expect(repo().persistBlob(db, blobsDir, freshData, 'pdf', registered.hash)).rejects.toThrow(/blob.reimport/);
+    } finally {
+      setVfsReposLocalRuntime(runtime);
+    }
+  });
+
   it('test_get_blob_path', () => {
     const data = Buffer.from('Test data');
     const blob = repo().storeBlob(db, blobsDir, data, null, 'dat');
