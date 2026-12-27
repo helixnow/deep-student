@@ -81,7 +81,8 @@ export interface CompactionDependencies {
   connection(): DatabaseHandle;
   owner: CompactionOwnerStore;
   /** llm_manager.call_agent_compaction_raw_prompt (L02 owner); rejects when unpublished. */
-  summarize(modelConfigId: string, prompt: string, sessionId: string, effort?: AuxiliaryEffort): Promise<StandardModel2Output>;
+  summarize(modelConfigId: string, prompt: string, sessionId: string,
+    effort?: AuxiliaryEffort, signal?: AbortSignal): Promise<StandardModel2Output>;
   /** compaction/memory_flush.rs worker drain after commit. */
   flushPendingMemorySegments(sessionId: string): Promise<void>;
   /** Captures the originating Study Space scope when compaction enqueues pending memory flushes. */
@@ -188,6 +189,7 @@ export class CompactionRunner {
   async runWithFeedback(sessionId: string, modelId: string | null, reason: string, excludeIds: readonly string[],
     contextLimit: number | null, memoryEnabled: boolean | null, signal: AbortSignal | null,
     emitter: ChatV2Emitter | null): Promise<CompactionOutcome> {
+    if (signal?.aborted) return { kind: 'skipped', reason: 'cancelled' };
     if (reason !== 'manual' && reason !== 'overflow') {
       const until = this.cooldowns.get(sessionId);
       if (until !== undefined && performance.now() < until) {
@@ -411,8 +413,10 @@ export class CompactionRunner {
           let actualModel: string | null = null;
           let usedFallback = false;
           const hardCap = clamp(Math.floor(tailBudgetRaw / 2), 512, 12_000);
-          const race = async (call: Promise<StandardModel2Output>): Promise<StandardModel2Output | null | Error> => {
-            const settled = call.then(value => value, error => (error instanceof Error ? error : new Error(text(error))));
+          const summarize = async (prompt: string): Promise<StandardModel2Output | null | Error> => {
+            if (signal?.aborted) return null;
+            const call = deps.summarize(effectiveModelId, prompt, sessionId, route?.reasoningEffort, signal ?? undefined);
+            const settled = call.then(value => value.cancelled ? null : value, error => (error instanceof Error ? error : new Error(text(error))));
             if (signal === null) return settled;
             if (signal.aborted) return null;
             let remove = () => {};
@@ -433,8 +437,8 @@ export class CompactionRunner {
               : truncateTextToTokenBudget(rolling, clamp(Math.floor(requestBudget / 3), 256, 12_000), modelForTokens);
             const prompt = buildCompactionPrompt(profile, headText, chunk, rolling);
             if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
-            const result = await race(deps.summarize(effectiveModelId, prompt, sessionId, route?.reasoningEffort));
-            if (result === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
+            const result = await summarize(prompt);
+            if (result === null || signal?.aborted) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
             if (result instanceof Error) {
               log.error(`[compaction] summary failed session=${sessionId} chunk=${chunkIndex + 1}/${chunks.length}: ${result.message}`);
               if (reason === 'manual') { abort.reason = 'summaryFailed'; return { ok: true, value: null }; }
@@ -452,8 +456,8 @@ export class CompactionRunner {
                 : `\n\n以下关键标识符缺失，必须逐字出现在摘要中（不得改写、截断或省略）：\n${missing.map(id => `- ${id}`).join('\n')}`;
               const repairPrompt = `${profile.system}\n\n上一次输出未通过结构、长度或标识符保真校验。请完整保留全部 ${profile.requiredHeadings.length} 个规定标题，在不超过约 ${hardCap} tokens 的前提下重新输出；不要解释。${missingSection}\n\n<invalid_summary_data>\n${escapeUntrustedPromptData(repairInput)}\n</invalid_summary_data>`;
               if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
-              const repaired = await race(deps.summarize(effectiveModelId, repairPrompt, sessionId, route?.reasoningEffort));
-              if (repaired === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
+              const repaired = await summarize(repairPrompt);
+              if (repaired === null || signal?.aborted) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
               if (repaired instanceof Error) {
                 log.error(`[compaction] summary repair failed session=${sessionId} chunk=${chunkIndex + 1}/${chunks.length}: ${repaired.message}`);
                 if (reason === 'manual') { abort.reason = 'summaryFailed'; return { ok: true, value: null }; }
@@ -523,6 +527,7 @@ export class CompactionRunner {
           } };
         }, prepared => {
           try {
+            if (signal?.aborted) { abort.reason = 'cancelled'; return { ok: true, value: false }; }
             // A summary call may have crossed a permission change.
             if (flushScope?.policy !== undefined && prepared.memoryFlushes.length > 0) {
               const latest = deps.resolveFlushScope?.(sessionId);
