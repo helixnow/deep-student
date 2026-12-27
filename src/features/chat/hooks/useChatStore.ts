@@ -356,6 +356,8 @@ export interface BlockSegmentMeta {
   toolName?: string;
   /** content 是否为空/纯空白（流式期间可能翻转：空→非空，会改变分段） */
   isEmpty: boolean;
+  /** A live thought may be waiting for its first visible token. */
+  thinkingPlaceholder?: boolean;
   /** 是否存在 citations（hasSources 判定用；仅布尔，不看具体来源） */
   hasCitations: boolean;
   /** 是否存在 toolOutput（hasSources 判定用） */
@@ -393,6 +395,7 @@ function segmentMetaEquals(a: BlockSegmentMeta, b: BlockSegmentMeta): boolean {
     a.status === b.status &&
     a.toolName === b.toolName &&
     a.isEmpty === b.isEmpty &&
+    a.thinkingPlaceholder === b.thinkingPlaceholder &&
     a.hasCitations === b.hasCitations &&
     a.hasToolOutput === b.hasToolOutput &&
     a.error === b.error
@@ -417,8 +420,8 @@ function segmentMetaEquals(a: BlockSegmentMeta, b: BlockSegmentMeta): boolean {
  */
 export function useBlocksSegmentMeta(store: ChatStoreApi, blockIds: string[]): BlockSegmentMeta[] {
   const prevRef = useRef<BlockSegmentMeta[]>([]);
-  // 上一次结果的源块数组：身份快路径的比较基准（元信息是块对象的纯函数，
-  // 全部块对象身份未变 ⇒ 元信息必然相同，可直接复用上次结果，零分配）
+  // A stop or resume can change placeholder visibility without replacing the block.
+  const prevActiveRef = useRef<ReadonlySet<string> | undefined>(undefined);
   const prevSourceRef = useRef<Block[]>([]);
 
   const stableIdsRef = useRef<string[]>(blockIds);
@@ -439,9 +442,18 @@ export function useBlocksSegmentMeta(store: ChatStoreApi, blockIds: string[]): B
         stableBlockIds,
         prevSourceRef.current,
       );
-      if (!changed) return prevRef.current;
+      const activeChanged = prevActiveRef.current !== s.activeBlockIds;
+      prevActiveRef.current = s.activeBlockIds;
+      if (!changed && (!activeChanged || !prevRef.current.some(b => b.type === 'thinking' && b.isEmpty))) {
+        return prevRef.current;
+      }
 
-      const next = sourceBlocks.map(blockToSegmentMeta);
+      const next = sourceBlocks.map(block => {
+        const meta = blockToSegmentMeta(block);
+        return meta.type === 'thinking' && meta.isEmpty && !block.aborted && s.activeBlockIds.has(block.id)
+          ? { ...meta, thinkingPlaceholder: true }
+          : meta;
+      });
       if (
         next.length === prevRef.current.length &&
         next.every((meta, i) => segmentMetaEquals(meta, prevRef.current[i]))

@@ -13,6 +13,7 @@
 import type { Block, TokenUsage } from '../../core/types';
 import type { BlockSegmentMeta } from '../../hooks/useChatStore';
 import { isTimelineBlockType } from '../ActivityTimeline';
+import { isVisibleTimelineBlock } from '../ActivityTimeline/types';
 import i18n from 'i18next';
 
 // ============================================================================
@@ -166,10 +167,20 @@ export function isStandaloneToolBlock(block: Pick<Block, 'type' | 'toolName'>): 
  * without missing its first token or separating two adjacent tool calls. */
 export function buildAssistantSegments(blocks: readonly BlockSegmentMeta[]): AssistantRenderSegment[] {
   const segments: AssistantRenderSegment[] = [];
+  // Keep the first ID stable when an empty placeholder precedes a tool.
+  // Drop a whole group only if it has no visible steps.
+  let hasVisibleStep = false;
+  const finishTimeline = () => {
+    if (!hasVisibleStep && segments.at(-1)?.type === 'timeline') segments.pop();
+    hasVisibleStep = false;
+  };
   for (const block of blocks) {
     if (block.type === 'content' && block.isEmpty) continue;
 
-    if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
+    const inTimeline = isTimelineBlockType(block.type) && !isStandaloneToolBlock(block);
+    if (!inTimeline) finishTimeline();
+    if (inTimeline) {
+      hasVisibleStep ||= isVisibleTimelineBlock(block, !!block.thinkingPlaceholder);
       const previous = segments[segments.length - 1];
       if (previous?.type === 'timeline') {
         previous.blockIds.push(block.id);
@@ -180,6 +191,7 @@ export function buildAssistantSegments(blocks: readonly BlockSegmentMeta[]): Ass
       segments.push({ type: 'content', blockId: block.id });
     }
   }
+  finishTimeline();
   return segments;
 }
 
