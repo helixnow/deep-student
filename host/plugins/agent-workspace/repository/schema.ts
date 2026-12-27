@@ -158,8 +158,20 @@ export function writeUserVersion(db: SqlExecutor, version: number): void {
 
 /** `PRAGMA quick_check`：损坏时返回非 `ok` 的描述。 */
 export function quickCheck(db: SqlExecutor): string {
-  const value = db.pluck<string>('PRAGMA quick_check');
-  return typeof value === 'string' ? value : String(value ?? '');
+  const value = db.pluck<unknown>('PRAGMA quick_check');
+  if (value === 'ok') return value;
+  // Only act on a SQLite integrity diagnostic. Unknown responses stop the open.
+  if (typeof value === 'string' && /^(?:\*\*\* in database |NULL value in |CHECK constraint failed in |non-\S+ value in )/.test(value)) {
+    return value;
+  }
+  throw new Error('Inconclusive PRAGMA quick_check result');
+}
+
+/** Exclude even a reserved writer while verifying and archiving a damaged database. */
+export function withWorkspaceRecoveryLock<T>(db: SqlExecutor, inspect: () => T): T {
+  db.exec('BEGIN EXCLUSIVE');
+  try { return inspect(); }
+  finally { db.exec('ROLLBACK'); }
 }
 
 export function checkpointTruncate(db: SqlExecutor): void {
