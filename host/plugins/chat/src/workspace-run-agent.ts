@@ -41,6 +41,7 @@ import { issueWorkerGrant, type GrantRegistrationGuard } from './grants.ts';
 import { debugTaskError, type CompletionDispatcherRuntime } from './completion-dispatcher.ts';
 import { Semaphore } from './semaphore.ts';
 import { errorText, type ChatLogger } from './logger.ts';
+import type { Job } from './job-registry.ts';
 import { ulid } from './ulid.ts';
 
 /** `WORKER_RESULT_SUMMARY_MAX_CHARS`. */
@@ -229,12 +230,6 @@ export function workerAssistantOutput(db: ChatV2Database, assistantMessageId: st
   const output = rustTrim(blocks.filter(block => block.type === 'content')
     .flatMap(block => block.content == null ? [] : [block.content]).join('\n'));
   return output === '' ? null : output;
-}
-
-/** `summarize_worker_assistant_message`. */
-function summarizeWorkerAssistantMessage(db: ChatV2Database, assistantMessageId: string): string | null {
-  const output = workerAssistantOutput(db, assistantMessageId);
-  return output === null ? null : truncateChars(output, WORKER_RESULT_SUMMARY_MAX_CHARS);
 }
 
 /** `worker_message_usage`: message meta usage → active variant → any variant. */
@@ -456,12 +451,20 @@ async function executeWithTimeout(deps: WorkerRuntimeDeps, window: WindowRef, re
   throw new ChatV2Error('Other', `Worker pipeline timed out after ${WORKER_PIPELINE_TIMEOUT_SECS}s`);
 }
 
+/** Trusted tool dispatch only. IPC requests cannot claim another caller's completion. */
+export interface SubagentDispatch {
+  taskId: string;
+  taskMessageId: string;
+  signal: AbortSignal | null;
+  start(): Job;
+}
+
 /**
  * `run_workspace_agent_backend`. Errors are Rust `Err(String)` (thrown as Error
  * with that text); the background pipeline is tracked by `ChatV2State`.
  */
 export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request: RunAgentRequest,
-  window: WindowRef): Promise<RunAgentResponse> {
+  window: WindowRef, dispatch?: SubagentDispatch): Promise<RunAgentResponse> {
   const { coordinator, state, db, log } = deps;
   const workspaceId = request.workspace_id;
   const agentSessionId = request.agent_session_id;
@@ -489,13 +492,32 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
   try {
     coordinator.updateAgentStatus(workspaceId, agentSessionId, 'queued');
     const workerDepth = workerDepthForScheduling(db, agentSessionId);
-    releasePermit = await workerSemaphoreForDepth(workerDepth).acquire();
+    try {
+      releasePermit = await workerSemaphoreForDepth(workerDepth).acquire(dispatch?.signal);
+      dispatch?.signal?.throwIfAborted();
+    } catch (error) {
+      if (!dispatch?.signal?.aborted) throw error;
+      // A concurrent dispatch can already own this worker. Cancel only this queued task.
+      try {
+        const tasks = coordinator.getTaskManager(workspaceId);
+        const latest = tasks.getAgentTask(agentSessionId);
+        tasks.updateStatus(dispatch.taskId, 'cancelled', 'execution cancelled');
+        if (latest?.id === dispatch.taskId && !state.hasActiveStream(agentSessionId)
+          && coordinator.getAgent(workspaceId, agentSessionId)?.status === 'queued') {
+          coordinator.updateAgentStatus(workspaceId, agentSessionId, 'cancelled');
+        }
+      } catch (cause) { log.warn(`[Workspace::handlers] Failed to cancel queued task: ${debugTaskError(cause)}`); }
+      throw new ChatV2Error('Cancelled');
+    }
     const current = coordinator.getAgent(workspaceId, agentSessionId);
     if (current !== null && (current.status === 'cancelled' || current.status === 'closed')) {
       log.info(`[Workspace::handlers] [RUN_AGENT] Agent ${agentSessionId} was ${titleCase(current.status)} while queued, skipping run`);
       return { agent_session_id: agentSessionId, message_id: '', status: 'cancelled' };
     }
 
+    if (dispatch && state.hasActiveStream(agentSessionId)) {
+      return { agent_session_id: agentSessionId, message_id: '', status: 'running' };
+    }
     log.info(`[Workspace::handlers] [RUN_AGENT] Step 2: Draining inbox for agent ${agentSessionId}`);
     const messages = coordinator.drainInbox(workspaceId, agentSessionId, 10);
     log.info(`[Workspace::handlers] [RUN_AGENT] Drained ${messages.length} messages from inbox for agent ${agentSessionId}`);
@@ -511,6 +533,10 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const originalMessageIds = messages.map(message => message.id);
     const rollback = (error: string) => new ValueError(
       failWithDrainedRollback(coordinator, workspaceId, agentSessionId, originalMessageIds, error, log));
+
+    if (dispatch && !originalMessageIds.includes(dispatch.taskMessageId)) {
+      throw rollback('Subagent task message was not included in this dispatch');
+    }
 
     let content = messages.length === 0 ? ''
       : messages.map(message => `[来自 ${message.senderSessionId}] ${message.content}`).join('\n\n');
@@ -528,7 +554,16 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     try { coordinator.updateAgentStatus(workspaceId, agentSessionId, 'running'); }
     catch (error) { throw rollback(errorText(error)); }
 
-    if (isWorker) markTaskRunning(coordinator, workspaceId, agentSessionId, log);
+    // A concurrent resume can create a newer pending row while this dispatch waits for a permit.
+    let taskId = dispatch?.taskId ?? null;
+    if (taskId === null) {
+      try { taskId = coordinator.getTaskManager(workspaceId).getAgentTask(agentSessionId)?.id ?? null; }
+      catch { taskId = null; }
+    }
+    if (isWorker && taskId !== null) {
+      try { coordinator.getTaskManager(workspaceId).markRunning(taskId); }
+      catch (error) { log.warn(`[Workspace::handlers] Failed to mark task as running: ${debugTaskError(error)}`); }
+    }
 
     let runtimeConfig: AgentRuntimeConfig | null;
     try { runtimeConfig = AgentProfileResolver.runtimeConfigForAgent(agent); }
@@ -614,9 +649,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
       agentSessionId, deps.surfaces, log);
 
     // G02-P1 grant + G08 budget binding: same lifetime as the pipeline task.
-    let childTaskId = agentSessionId;
-    try { childTaskId = coordinator.getTaskManager(workspaceId).getAgentTask(agentSessionId)?.id ?? agentSessionId; }
-    catch { childTaskId = agentSessionId; }
+    const childTaskId = taskId ?? agentSessionId;
     const isBrowserWorker = resolvedProfileId === BROWSER_PROFILE_ID
       || workerAllowedTools.some(tool => tool.startsWith('builtin-browser_') || tool.startsWith('browser_'));
     const parentTaskId = parentSessionId ?? request.requester_session_id;
@@ -680,11 +713,14 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     };
 
     const guard = streamGuard;
+    // Start only for a real run. An idempotent resume must never take ownership of the active worker.
+    const job = dispatch?.start();
+    job?.signal.addEventListener('abort', () => cancelToken.abort(), { once: true, signal: job.finished });
     spawned = true;
     void state.spawnTracked(runWorkerPipeline(deps, {
       window, sendRequest, cancelToken, workspaceId, agentSessionId, isWorker, isBrowserWorker, assistantMessageId,
-      parentSessionId, taskId: childTaskId === agentSessionId ? null : childTaskId,
-      originalMessageIds, skillId: agent.skillId, sharedArtifactRoot,
+      parentSessionId, taskId,
+      correlationId: dispatch?.taskMessageId ?? originalMessageIds[0] ?? null, job, skillId: agent.skillId, sharedArtifactRoot,
       releasePermit, cardReadScope, streamGuard: guard, grantRegistration, budgetAttachment,
     }).finally(releaseWorker));
 
@@ -698,24 +734,10 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
   }
 }
 
-function markTaskRunning(coordinator: WorkspaceCoordinator, workspaceId: string, agentSessionId: string, log: ChatLogger): void {
-  let manager: SubagentTaskManager;
-  try { manager = coordinator.getTaskManager(workspaceId); } catch { return; }
-  let task;
-  try { task = manager.getAgentTask(agentSessionId); } catch { return; }
-  if (task === null) return;
-  try {
-    manager.markRunning(task.id);
-    log.info(`[Workspace::handlers] Marked task ${task.id} as running for agent ${agentSessionId}`);
-  } catch (error) {
-    log.warn(`[Workspace::handlers] Failed to mark task as running: ${debugTaskError(error)}`);
-  }
-}
-
 interface WorkerPipelineRun {
   window: WindowRef; sendRequest: BackendSendRequest; cancelToken: AbortController;
   workspaceId: string; agentSessionId: string; isWorker: boolean; isBrowserWorker: boolean; assistantMessageId: string;
-  parentSessionId: string | null; taskId: string | null; originalMessageIds: string[]; skillId: string | null;
+  parentSessionId: string | null; taskId: string | null; correlationId: string | null; job?: Job; skillId: string | null;
   sharedArtifactRoot: string | null;
   releasePermit: () => void; cardReadScope: WorkspaceCardReadScopeGuard | null; streamGuard: StreamGuard;
   grantRegistration: GrantRegistrationGuard; budgetAttachment: ChildBudgetAttachment;
@@ -763,7 +785,7 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
 
     let taskManager: SubagentTaskManager | null = null;
     try { taskManager = coordinator.getTaskManager(workspaceId); } catch { taskManager = null; }
-    const correlationId = run.originalMessageIds[0] ?? null;
+    const { correlationId, job } = run;
 
     const resolveHostFacts = (): BrowserHostFacts | null => {
       if (!run.isBrowserWorker || typeof deps.getBrowserHostFacts !== 'function') return null;
@@ -779,31 +801,8 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
       log.info(`[Workspace::handlers] Agent pipeline completed: agent=${agentSessionId}, message_id=${result.messageId}`);
       if (run.isWorker) {
         const finalOutput = workerAssistantOutput(db, run.assistantMessageId) ?? '';
-        const summary = summarizeWorkerAssistantMessage(db, run.assistantMessageId) ?? 'Task completed successfully';
-        const input: AgentCompletionEnvelopeInput = {
-          workspaceId, agentSessionId, parentSessionId: run.parentSessionId, taskId: run.taskId,
-          runId: run.assistantMessageId, correlationId, status: 'completed', finalOutput, error: null,
-          completedAt: toRfc3339(), tokenUsage: workerMessageUsage(db, run.assistantMessageId),
-          hostFacts: resolveHostFacts(),
-          sharedArtifactRoot: run.sharedArtifactRoot,
-        };
-        const envelope = agentCompletionEnvelope(input);
-        const payload = JSON.stringify(envelope);
-        const deliveryId = recordCompletionOutbox(input, payload);
-        try {
-          const message = coordinator.sendMessage(workspaceId, agentSessionId, run.parentSessionId, 'result', payload);
-          settleCompletionOutbox(deliveryId);
-          try { coordinator.updateMessageMetadata(workspaceId, message.id, envelopeMetadata(payload)); }
-          catch (error) { log.warn(`[Workspace::handlers] Failed to persist completion metadata: ${errorText(error)}`); }
-        } catch (error) {
-          log.error(`[Workspace::handlers] Failed to deliver runtime completion: ${errorText(error)}`);
-        }
-        setStatus('completed');
-        if (taskManager !== null && run.taskId !== null) {
-          try { taskManager.markCompleted(run.taskId, summary); }
-          catch (error) { log.warn(`[Workspace::handlers] Failed to mark task completed: ${debugTaskError(error)}`); }
-        }
-        emitCompletion(envelope);
+        const summary = truncateChars(finalOutput, WORKER_RESULT_SUMMARY_MAX_CHARS) || 'Task completed successfully';
+        settleTerminal('completed', summary, finalOutput);
       } else {
         setStatus('idle');
         if (coordinator.hasPendingMessages(workspaceId, agentSessionId)) {
@@ -820,28 +819,18 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
 
     if (isCancelled(result.error)) {
       log.info(`[Workspace::handlers] Agent pipeline cancelled: agent=${agentSessionId}`);
-      setStatus('cancelled');
-      if (taskManager !== null && run.taskId !== null) {
-        try { taskManager.updateStatus(run.taskId, 'cancelled', 'execution cancelled'); }
-        catch (error) { log.warn(`[Workspace::handlers] Failed to mark task cancelled: ${debugTaskError(error)}`); }
-      }
       settleTerminal('cancelled', 'execution cancelled');
       return;
     }
 
     log.error(`[Workspace::handlers] Agent pipeline error: agent=${agentSessionId}, error=${errorText(result.error)}`);
     const errorSummary = truncateChars(errorText(result.error), WORKER_RESULT_SUMMARY_MAX_CHARS);
-    setStatus('failed');
-    if (taskManager !== null && run.taskId !== null) {
-      try { taskManager.markFailed(run.taskId, errorSummary); }
-      catch (error) { log.warn(`[Workspace::handlers] Failed to mark task failed: ${debugTaskError(error)}`); }
-    }
     settleTerminal('failed', errorSummary);
 
-    function settleTerminal(status: 'cancelled' | 'failed', error: string): void {
+    function settleTerminal(status: AgentCompletionStatus, summary: string, finalOutput: string | null = null): void {
       const input: AgentCompletionEnvelopeInput = {
         workspaceId, agentSessionId, parentSessionId: run.parentSessionId, taskId: run.taskId,
-        runId: run.assistantMessageId, correlationId, status, finalOutput: null, error,
+        runId: run.assistantMessageId, correlationId, status, finalOutput, error: status === 'completed' ? null : summary,
         completedAt: toRfc3339(), tokenUsage: workerMessageUsage(db, run.assistantMessageId),
         hostFacts: resolveHostFacts(),
         sharedArtifactRoot: run.sharedArtifactRoot,
@@ -849,12 +838,28 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
       const envelope = agentCompletionEnvelope(input);
       const payload = JSON.stringify(envelope);
       const deliveryId = recordCompletionOutbox(input, payload);
-      try {
-        const message = coordinator.sendMessage(workspaceId, agentSessionId, run.parentSessionId, 'result', payload);
-        settleCompletionOutbox(deliveryId);
-        try { coordinator.updateMessageMetadata(workspaceId, message.id, envelopeMetadata(payload)); } catch (error) { discardError(error); /* Rust `let _ =` */ }
-      } catch (error) { discardError(error); /* Rust `if let Ok(..)` */ }
-      emitCompletion(envelope);
+      setStatus(status);
+      if (taskManager !== null && run.taskId !== null) {
+        try { taskManager.updateStatus(run.taskId, status, summary); }
+        catch (error) { log.warn(`[Workspace::handlers] Failed to mark task ${status}: ${debugTaskError(error)}`); }
+      }
+      const deliver = (consumed: boolean) => {
+        // Keep the durable row pending until either the tool or the inbox takes the result.
+        if (consumed) { settleCompletionOutbox(deliveryId); return; }
+        try {
+          const message = coordinator.sendMessage(workspaceId, agentSessionId, run.parentSessionId, 'result', payload);
+          settleCompletionOutbox(deliveryId);
+          try { coordinator.updateMessageMetadata(workspaceId, message.id, envelopeMetadata(payload)); }
+          catch (error) { log.warn(`[Workspace::handlers] Failed to persist completion metadata: ${errorText(error)}`); }
+        } catch (error) {
+          log.error(`[Workspace::handlers] Failed to deliver runtime completion: ${errorText(error)}`);
+        }
+        emitCompletion(envelope);
+      };
+      if (job) {
+        job.append(summary);
+        job.settle(status, deliver);
+      } else deliver(false);
     }
   } finally {
     // Drop order at the end of the spawned task (also on panic): permit/scope/stream already

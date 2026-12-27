@@ -1,6 +1,44 @@
 import React from 'react';
+import { useTranslation } from 'react-i18next';
+import { DsButton } from '@/components/ui/DsButton';
+import { getWorkbenchHostBridge, subscribeWorkbenchHost } from '@/shared/workbenchHost';
 import { isMobilePlatform } from '@/utils/platform';
 import { WORKBENCH_MODE_CACHE_KEY } from '@/app/hooks/useWorkbenchMode';
+import { loadWorkbenchHost } from './load';
+
+function HostRetry() {
+  const { t } = useTranslation('common');
+  const [busy, setBusy] = React.useState(false);
+  const retry = () => {
+    setBusy(true);
+    void loadWorkbenchHost().catch(() => setBusy(false));
+  };
+  return React.createElement(
+    'div',
+    {
+      role: 'alert',
+      'aria-busy': busy,
+      className: 'flex h-full flex-col items-center justify-center gap-3 p-4 text-sm text-foreground',
+    },
+    t('messages.error.load_failed'),
+    React.createElement(DsButton, { onClick: retry, disabled: busy }, t('retry')),
+  );
+}
+
+// React.lazy 会永久缓存结果。只缓存组件，宿主是否已安装始终以当前注册为准。
+async function withWorkbenchHost<P extends object>(
+  chunk: Promise<React.ComponentType<P>>,
+  fallback: React.ComponentType | null,
+) {
+  const [Component] = await Promise.all([chunk, loadWorkbenchHost().catch(() => undefined)]);
+  return {
+    default: function Hosted(props: P) {
+      const host = React.useSyncExternalStore(subscribeWorkbenchHost, getWorkbenchHostBridge, getWorkbenchHostBridge);
+      if (host) return React.createElement(Component, props);
+      return fallback ? React.createElement(fallback) : null;
+    },
+  };
+}
 
 /**
  * Workbench（学习 OS 桌面）的两个懒加载宿主。
@@ -9,19 +47,23 @@ import { WORKBENCH_MODE_CACHE_KEY } from '@/app/hooks/useWorkbenchMode';
  * 移动端由构建期平台字面量直接折叠成 `() => null`，Rollup 因此整块删除 dynamic import
  * ——**不要**把该比较提成常量/参数，否则产物会重新包含 features/workbench。
  *
- * W38：从 App.tsx 原样搬出（chunk 说明符与判定顺序不变；预热仍在 App 模块求值期调用）。
+ * 桌面与宿主桥并行加载。挂载时宿主已就绪，首个同步启动请求不会误走经典壳。
  */
 export const LazyAgentBridge = React.lazy((): Promise<{ default: React.ComponentType<{ workbenchActive: boolean }> }> =>
   import.meta.env.VITE_DS_PLATFORM === 'mobile'
     ? Promise.resolve({ default: () => null })
-    : import('@/features/workbench/agent/AgentBridge').then(({ AgentBridge }) => ({ default: AgentBridge })),
+    : withWorkbenchHost(import('@/features/workbench/agent/AgentBridge').then(m => m.AgentBridge), null),
 );
 
-// 工厂提成共享常量：React.lazy 与预热 import() 指向同一模块说明符，命中同一 chunk
+// 挂载复用在途预热。预热结束后可重新请求，失败不会锁死后续挂载。
+let loadingDesktop: Promise<{ default: React.ComponentType }> | undefined;
 const importWorkbenchDesktop = (): Promise<{ default: React.ComponentType }> =>
   import.meta.env.VITE_DS_PLATFORM === 'mobile'
     ? Promise.resolve({ default: () => null })
-    : import('@/features/workbench/components/WorkbenchDesktop');
+    : (loadingDesktop ??= withWorkbenchHost(
+      import('@/features/workbench/components/WorkbenchDesktop').then(m => m.default),
+      HostRetry,
+    ).finally(() => { loadingDesktop = undefined; }));
 export const LazyWorkbenchDesktop = React.lazy(importWorkbenchDesktop);
 
 /**

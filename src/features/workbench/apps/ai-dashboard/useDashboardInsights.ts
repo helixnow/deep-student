@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { registerDomainListener } from '../../agent/domainEvents';
 import { LlmUsageApi } from '@/api/llmUsageApi';
 import type { FsrsDailyReviewEntry, PomodoroDailyEntry } from '@/components/LearningHeatmap/studyTimeReconciliation';
 import { subscribeFlashcardsStatsRefresh } from '@/events/flashcards';
@@ -103,13 +104,50 @@ async function readReviews({ days }: DashboardRange) {
   return Array.isArray(result?.dailyReviews) ? result.dailyReviews : null;
 }
 
+// The daily maximum must not retain a deleted session from either source.
+function useFocusRefresh(range: DashboardRange, refreshHeatmap: () => Promise<void>) {
+  const [writes, onWrite] = useReducer((n: number) => n + 1, 0);
+  const [reads, onRefresh] = useReducer((n: number) => n + 1, 0);
+  const { visible } = range;
+  const wasVisible = useRef(visible);
+
+  useEffect(() => {
+    if (!visible) return;
+    // Completed tasks are absent from the pending agenda, but still emit updates.
+    const stop = registerDomainListener('todo://changed', ({ action }) => {
+      if (action === 'update') onWrite();
+    });
+    const dispose = registerEventEntries([
+      { target: 'window', type: 'pomodoro:record-saved', listener: onWrite },
+      // The heatmap already listens for committed study time.
+      { target: 'window', type: 'study-time:flushed', listener: onRefresh },
+    ]);
+    return () => { stop(); dispose(); };
+  }, [visible]);
+
+  useEffect(() => {
+    if (visible && (writes > 0 || !wasVisible.current)) void refreshHeatmap();
+    wasVisible.current = visible;
+  }, [visible, writes, refreshHeatmap]);
+
+  const refresh = useCallback(() => {
+    onRefresh();
+    return refreshHeatmap();
+  }, [refreshHeatmap]);
+  // Only invalidate the focus snapshot while its replacement is pending.
+  const focusRange = useMemo(() => ({ ...range, writes, reads }), [range, writes, reads]);
+  return { refresh, focusRange };
+}
+
 export function useDashboardInsights(days: number, visible: boolean, agenda: TodoAgendaSnapshot) {
   // Two months always cover the longest (30-day) range, including February.
   const heatmap = useLearningHeatmap(2);
   const range = useDashboardRange(days, visible, heatmap.refresh);
   const usage = useMetric(range, readUsage);
   const todos = useMetric(range, readTodos, { revision: agenda.updatedAt });
-  const pomodoro = useMetric(range, readPomodoro);
+  const { focusRange, refresh } = useFocusRefresh(range, heatmap.refresh);
+  const pomodoro = useMetric(focusRange, readPomodoro);
   const reviews = useMetric(range, readReviews, { subscribe: subscribeFlashcardsStatsRefresh });
-  return { range, heatmap, usage, todos, pomodoro, reviews };
+  const data = heatmap.loading || heatmap.error ? [] : heatmap.data;
+  return { range, heatmap: { ...heatmap, data, refresh }, usage, todos, pomodoro, reviews };
 }

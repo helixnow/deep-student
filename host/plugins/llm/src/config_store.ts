@@ -8,6 +8,7 @@
  * （SiliconFlow 兼容键 `siliconflow.api_key`）。
  */
 const randomUUID = () => globalThis.crypto.randomUUID();
+import { AUXILIARY_MODEL_KEY, parseAuxiliaryPolicy, type AuxiliaryPolicy } from './auxiliary_model.ts';
 import type { ByokResumeVendor } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { CryptoService } from '../../../platform/secrets/api.ts';
@@ -1085,6 +1086,15 @@ export class LlmConfigStore {
   }
 
   // ---------------------------------------------------------------- 模型分配
+
+  getAuxiliaryPolicy(): AuxiliaryPolicy {
+    return parseAuxiliaryPolicy(this.getSetting(AUXILIARY_MODEL_KEY, '读取辅助模型配置失败'));
+  }
+
+  saveAuxiliaryPolicy(policy: AuxiliaryPolicy): void {
+    const checked = parseAuxiliaryPolicy(JSON.stringify(policy));
+    this.saveSetting(AUXILIARY_MODEL_KEY, JSON.stringify(checked), '保存辅助模型配置失败');
+  }
 
   async getModelAssignments(): Promise<ModelAssignments> {
     const raw =

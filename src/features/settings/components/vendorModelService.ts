@@ -1,18 +1,8 @@
-/**
- * vendorModelService - 供应商模型获取与自动分配服务
- *
- * 从 VendorModelFetcher / SiliconFlowSection 中提取的纯 HTTP 获取逻辑，
- * 无 React 依赖，可在任意上下文中静默执行。
- *
- * 自动 Key 保存后的流程编排：resolveApiKey → fetchModels → addModels → autoAssignAllModels
- * 所有错误仅 console 输出，不弹出通知。
- */
+/** Provider model discovery. Callers choose which entries to import. */
 
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
-import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
 import { buildOpenAiCompatibleModelsUrl } from '@/utils/providerProtocolRegistry';
 import type { VendorConfig } from '@/types';
@@ -87,16 +77,6 @@ export interface VendorModelAddPayload {
   label: string;
   contextWindow?: number;
   maxOutputTokens?: number;
-}
-
-export interface AutoPostSaveOptions {
-  /** 该供应商已有的模型 ID 列表，用于去重 */
-  existingModelIds: string[];
-  /** 添加模型到持久化的回调（对应 useSettingsVendorState.handleAddVendorModels） */
-  onAddModels: (
-    vendor: VendorConfig,
-    models: VendorModelAddPayload[]
-  ) => Promise<void>;
 }
 
 // ============================================================================
@@ -528,109 +508,4 @@ async function fetchAnthropic(
       return { id, label: m.display_name?.trim() || id };
     })
     .sort((a: FetchedModel, b: FetchedModel) => a.id.localeCompare(b.id));
-}
-
-// ============================================================================
-// 3. autoPostSaveFlow - 自动编排：获取模型 → 添加模型 → 自动分配
-// ============================================================================
-
-/**
- * API Key 保存后的自动流程编排：
- * 1. resolveApiKey - 获取明文 Key
- * 2. fetchModelsFromVendor - 从供应商 API 获取模型列表
- * 3. onAddModels - 将新模型持久化为 ModelProfile（跳过已存在）
- * 4. autoAssignAllModels - 自动分配到空槽位
- *
- * 预期网络失败走 debugLog.warn + 本地化 UI 提示，不向控制台抛未处理 console.error。
- * 如某个步骤失败，后续步骤不再执行。
- */
-export async function autoPostSaveFlow(
-  vendor: VendorConfig,
-  options: AutoPostSaveOptions
-): Promise<void> {
-  const { existingModelIds, onAddModels } = options;
-
-  // 1. Tauri 运行时由 Rust 解析凭据；浏览器回退路径才读取当前表单中的明文 key。
-  const isTauri = typeof window !== 'undefined'
-    && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-  const resolvedKey = isTauri ? '' : await resolveApiKey(vendor);
-  if (resolvedKey === null) {
-    debugLog.warn(
-      `[autoPostSaveFlow] Cannot resolve API key for vendor ${vendor.id} (${vendor.name}), skipping auto-fetch.`
-    );
-    return;
-  }
-
-  // 2. 获取模型列表
-  let fetchedModels: FetchedModel[];
-  try {
-    fetchedModels = await fetchModelsFromVendor(vendor, resolvedKey);
-  } catch (err) {
-    const errorDetail = formatVendorModelFetchError(err);
-    debugLog.warn(
-      `[autoPostSaveFlow] Failed to fetch models for vendor ${vendor.id} (${vendor.name}): ${errorDetail}`,
-      err
-    );
-    showGlobalNotification(
-      'warning',
-      i18n.t('settings:vendor_model_fetcher.fetch_failed', {
-        error: errorDetail,
-        defaultValue: `Failed to fetch model list: ${errorDetail}`,
-      })
-    );
-    return;
-  }
-
-  if (fetchedModels.length === 0) {
-    debugLog.warn(`[autoPostSaveFlow] No models returned for vendor ${vendor.id}, skipping add.`);
-    return;
-  }
-
-  // 3. 只添加尚未存在的新模型
-  const existingSet = new Set(existingModelIds.map(id => id.trim().toLowerCase()));
-  const newModels = vendor.id === 'builtin-mistral'
-    ? []
-    : fetchedModels.filter(m => m.id.trim().length > 0 && !existingSet.has(m.id.trim().toLowerCase()));
-
-  if (newModels.length > 0) {
-    try {
-      await onAddModels(
-        vendor,
-        newModels.map(m => ({
-          modelId: m.id.trim(),
-          label: m.label.trim() || m.id.trim(),
-          contextWindow: m.contextWindow,
-          maxOutputTokens: m.maxOutputTokens,
-        }))
-      );
-      debugLog.log(
-        `[autoPostSaveFlow] Added ${newModels.length} models for vendor ${vendor.id} (${vendor.name})`
-      );
-    } catch (err) {
-      debugLog.warn(
-        `[autoPostSaveFlow] Failed to persist models for vendor ${vendor.id}:`,
-        err
-      );
-      return;
-    }
-  }
-
-  // 4. 自动分配模型到空槽位
-  try {
-    const { autoAssignAllModels } = await import(
-      '@/features/chat/readiness/autoAssignModel'
-    );
-    const result = await autoAssignAllModels();
-    if (result.assigned) {
-      debugLog.log(
-        `[autoPostSaveFlow] Auto-assigned ${result.assignedCount} model(s): ${result.assignedModelNames.join(', ')}`
-      );
-    } else {
-      debugLog.log(
-        `[autoPostSaveFlow] Auto-assign skipped or no models available: ${result.reason ?? 'unknown'}`
-      );
-    }
-  } catch (err) {
-    debugLog.warn('[autoPostSaveFlow] Auto-assignment failed:', err);
-  }
 }

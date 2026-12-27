@@ -7,6 +7,10 @@
  * rewrites message payloads for multimodal / text-model request shapes.
  */
 import type { CanonicalContentPart } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { decodeImageDimensions, projectedImageSize } from '../../llm/api.ts';
+export { projectedImageSize };
+import { toBase64 } from '../../../platform/crypto/encoding.ts';
+import type { NativeImage } from '../../../platform/native/image/api.ts';
 import { sniffImageMime } from '../../../platform/native/image/chat-payload.ts';
 import { decodeBase64Standard, rustTrim } from '../../../platform/util/index.ts';
 import {
@@ -14,12 +18,72 @@ import {
 } from './microcompact.ts';
 
 export const DEFAULT_IMAGE_BUDGET = 8;
+export const DEFAULT_MAX_INLINE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_EVICTION_QUANTUM = 2 * 1024 * 1024;
 export const DEFAULT_HISTORY_IMAGE_BUDGET = 4;
 /** Batch stride for hysteresis eviction of historical images (keeps prefix stable across intermediate turns). */
 export const DEFAULT_HISTORY_IMAGE_EVICT_BATCH = 3;
 /** Default high-water mark before historical images batch-evict back down to `DEFAULT_HISTORY_IMAGE_BUDGET`. */
 export const DEFAULT_HISTORY_IMAGE_HIGH_WATER =
   DEFAULT_HISTORY_IMAGE_BUDGET + DEFAULT_HISTORY_IMAGE_EVICT_BATCH - 1;
+
+/** Request-local only. Changing the image count must never change a prior image. */
+export interface ImageProjection {
+  deepseek: boolean;
+  codec?: NativeImage;
+}
+
+export async function projectImage(data: string, route: ImageProjection): Promise<ResolvedCanonicalImage | null> {
+  // Inspect the header without decoding megabytes again on every tool round.
+  const size = decodeImageDimensions(data.slice(0, 4096))
+    ?? (data.length > 4096 ? decodeImageDimensions(data) : null);
+  if (!size) return null;
+  const [w, h] = size;
+  const { width, height, paddedWidth, paddedHeight } = projectedImageSize(w, h, route.deepseek);
+  if (w === paddedWidth && h === paddedHeight) return null;
+  const codec = route.codec;
+  if (!codec) throw new Error('当前平台无法按模型尺寸缩放图片，请缩小后重试。');
+  const { bytes } = decodeBase64Standard(data);
+  if (!bytes) throw new Error('无法解码图片。');
+  const decoded = await codec.decodeRgba(bytes);
+  let output = codec.resizeRgba(decoded, width, height, 'triangle');
+  if (width !== paddedWidth || height !== paddedHeight) {
+    const rgba = new Uint8Array(paddedWidth * paddedHeight * 4).fill(255);
+    for (let y = 0; y < height; y++) {
+      rgba.set(output.rgba.subarray(y * width * 4, (y + 1) * width * 4), y * paddedWidth * 4);
+    }
+    output = { width: paddedWidth, height: paddedHeight, rgba };
+  }
+  const encoded = await codec.encode(output, { format: 'jpeg', quality: 86 });
+  return { mimeType: 'image/jpeg', base64: toBase64(encoded) };
+}
+
+/** Project a copy and retain provenance even when distinct originals resize to identical pixels. */
+export async function projectRequestImages(messages: LegacyChatMessage[], route: ImageProjection | undefined,
+  signal?: AbortSignal | null): Promise<LegacyChatMessage[]> {
+  if (!route) return messages;
+  const result = messages.slice();
+  const cache = new Map<string, ResolvedCanonicalImage | null>();
+  for (const [index, message] of messages.entries()) {
+    const parts = message.multimodal_content ?? (message.image_base64 && [
+      textPart(message.content), ...message.image_base64.map(data => imagePart(legacyImageMime(data), data)),
+    ]);
+    if (!parts) continue;
+    let projected: MultimodalContentPart[] | undefined;
+    for (const [slot, part] of parts.entries()) {
+      if (part.type !== 'image_url') continue;
+      signal?.throwIfAborted();
+      if (!cache.has(part.base64)) cache.set(part.base64, await projectImage(part.base64, route));
+      const image = cache.get(part.base64);
+      if (!image) continue;
+      projected ??= parts.slice();
+      projected[slot] = imagePart(image.mimeType, image.base64);
+    }
+    if (projected) result[index] = { ...message, image_base64: null, multimodal_content: projected };
+  }
+  signal?.throwIfAborted();
+  return result;
+}
 
 export interface ImageBudgetOptions {
   /**
@@ -28,9 +92,15 @@ export interface ImageBudgetOptions {
    * Pass `historyBudget` to disable hysteresis batching.
    */
   historyHighWater?: number;
+  /** Total encoded payload bytes, including the current turn. */
+  maxInlineBytes?: number;
+  /** Free space in batches to avoid invalidating the oldest prefix on every turn. */
+  byteQuantum?: number;
 }
 
 export interface ImageBudgetCandidate {
+  /** Base64 is ASCII, so its length is the number of encoded bytes. */
+  base64?: string;
   messageIndex: number;
   imageIndex: number;
   turnIndex: number;
@@ -71,12 +141,19 @@ export function selectImagesWithBudget(
 ): Set<string> {
   const safeTotalBudget = Number.isFinite(totalBudget) ? Math.max(0, Math.trunc(totalBudget)) : 0;
   const safeHistoryBudget = Number.isFinite(historyBudget) ? Math.max(0, Math.trunc(historyBudget)) : 0;
+  const bytes = (image: ImageBudgetCandidate) => image.base64?.length ?? 0;
+  const maxBytes = options?.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES;
+  let remainingBytes = Number.isFinite(maxBytes) ? Math.max(0, Math.trunc(maxBytes)) : 0;
   const ranked = [...candidates].sort(compareCandidates);
   const currentSelected: ImageBudgetCandidate[] = [];
   const historyCandidates: ImageBudgetCandidate[] = [];
   for (const candidate of ranked) {
+    if (bytes(candidate) > remainingBytes) continue;
     if (candidate.isCurrentTurn) {
-      if (currentSelected.length < safeTotalBudget) currentSelected.push(candidate);
+      if (currentSelected.length < safeTotalBudget) {
+        currentSelected.push(candidate);
+        remainingBytes -= bytes(candidate);
+      }
     } else {
       historyCandidates.push(candidate);
     }
@@ -103,27 +180,23 @@ export function selectImagesWithBudget(
     effectiveHistoryBudget = Math.min(remainingForHistory, historyCandidates.length - evictCount);
   }
 
-  const selected = new Set<string>();
-  for (const candidate of currentSelected) {
-    selected.add(imageSlotKey(candidate.messageIndex, candidate.imageIndex));
+  const history = historyCandidates.slice(0, effectiveHistoryBudget);
+  const used = history.reduce((sum, image) => sum + bytes(image), 0);
+  if (used > remainingBytes) {
+    const step = options?.byteQuantum ?? Math.min(DEFAULT_EVICTION_QUANTUM, Math.floor(maxBytes / 10));
+    const quantum = Number.isFinite(step) ? Math.max(1, Math.trunc(step)) : 1;
+    const free = Math.ceil((used - remainingBytes) / quantum) * quantum;
+    // Never evict the highest-ranked image solely to meet the batch stride.
+    let freed = 0;
+    while (history.length > 1 && freed < free) freed += bytes(history.pop()!);
   }
-  for (let index = 0; index < historyCandidates.length && index < effectiveHistoryBudget; index += 1) {
-    const candidate = historyCandidates[index]!;
-    selected.add(imageSlotKey(candidate.messageIndex, candidate.imageIndex));
-  }
-  return selected;
+  return new Set([...currentSelected, ...history].map(image => imageSlotKey(image.messageIndex, image.imageIndex)));
 }
 
-export interface RuntimeImage {
-  messageIndex: number;
-  imageIndex: number;
-  turnIndex: number;
-  isCurrentTurn: boolean;
+export interface RuntimeImage extends ImageBudgetCandidate {
   imageId: string;
   mimeType: string;
   base64: string;
-  pinned: boolean;
-  retrievalHit: boolean;
 }
 
 /** images.rs::ResolvedCanonicalImage — canonical Blob bytes replacing a preview. */
@@ -319,7 +392,7 @@ export function collectRuntimeImages(messages: readonly LegacyChatMessage[],
           turnIndex: messageIndex,
           isCurrentTurn: messageIndex === currentIndex,
           imageId: descriptor.imageId,
-          mimeType: descriptor.mimeType,
+          mimeType: part.mediaType,
           base64: part.base64,
           pinned: descriptor.pinned,
           retrievalHit: descriptor.retrievalHit,
@@ -401,109 +474,93 @@ const hasNonEmptyBase64 = (value: string | null | undefined): boolean =>
 
 /** Replaces preview payloads with canonical Blob bytes at matching image slots, pruning empty slots. */
 export function overrideMessageImagesWithCanonical(message: LegacyChatMessage,
-  canonical: readonly (ResolvedCanonicalImage | null)[]): number {
+  canonical: readonly (ResolvedCanonicalImage | null)[],
+  onResolved?: (original: number, retained: number) => void): number {
   let replaced = 0;
-
-  if (message.multimodal_content !== undefined && message.multimodal_content !== null) {
-    let imageIndex = 0;
-    const pruned: MultimodalContentPart[] = [];
-    for (const part of message.multimodal_content) {
-      if (part.type !== 'image_url') {
-        pruned.push(part);
-        continue;
-      }
-      const payload = canonical[imageIndex];
-      if (payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64)) {
-        part.mediaType = payload.mimeType;
-        part.base64 = payload.base64;
-        replaced += 1;
-      }
-      imageIndex += 1;
-      if (hasNonEmptyBase64(part.base64)) {
-        pruned.push(part);
-      }
+  const legacy = message.image_base64;
+  if (!message.multimodal_content && !canonical.length) return 0;
+  const parts = message.multimodal_content ?? [
+    textPart(message.content),
+    ...(legacy ?? canonical.map(() => '')).map(data => imagePart(legacyImageMime(data), data)),
+  ];
+  const missing = new Set<number>();
+  let slot = 0;
+  const resolved: MultimodalContentPart[] = [];
+  for (const part of parts) {
+    if (part.type !== 'image_url') {
+      resolved.push(part);
+      continue;
     }
-    message.multimodal_content = pruned.some(part => part.type === 'image_url') ? pruned : null;
-  } else if (message.image_base64 !== undefined && message.image_base64 !== null) {
-    if (canonical.length === 0) return 0;
-    const legacyImages = message.image_base64;
-    const parts: MultimodalContentPart[] = [textPart(message.content)];
-    legacyImages.forEach((legacyBase64, imageIndex) => {
-      const payload = canonical[imageIndex];
-      if (payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64)) {
-        parts.push(imagePart(payload.mimeType, payload.base64));
-        replaced += 1;
-      } else if (hasNonEmptyBase64(legacyBase64)) {
-        parts.push(imagePart(legacyImageMime(legacyBase64), legacyBase64));
-      }
-    });
-    message.multimodal_content = parts.some(part => part.type === 'image_url') ? parts : null;
-    message.image_base64 = null;
-  } else {
-    const resolved = canonical.filter((payload): payload is ResolvedCanonicalImage =>
-      payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64));
-    if (resolved.length > 0) {
-      const parts: MultimodalContentPart[] = [textPart(message.content)];
-      for (const payload of resolved) {
-        parts.push(imagePart(payload.mimeType, payload.base64));
-        replaced += 1;
-      }
-      message.multimodal_content = parts;
+    const index = slot++;
+    const payload = canonical[index];
+    if (payload && hasNonEmptyBase64(payload.base64)) {
+      onResolved?.(index, index - missing.size);
+      resolved.push(imagePart(payload.mimeType, payload.base64));
+      replaced++;
+    } else if (hasNonEmptyBase64(part.base64)) {
+      resolved.push(part);
+    } else {
+      missing.add(index);
     }
   }
-
+  message.multimodal_content = resolved.some(part => part.type === 'image_url') ? resolved : null;
+  message.image_base64 = null;
+  // Pruning an unresolved page must not relabel the next payload as that page.
+  if (missing.size) {
+    const refs = canonicalContentFromMessageMetadata(message);
+    if (refs) {
+      let index = 0;
+      message.metadata = { ...message.metadata as object,
+        canonicalContent: refs.filter(part => part.type !== 'image_ref' || !missing.has(index++)) };
+    }
+  }
   return replaced;
 }
 
-/** Keeps only budget-selected images; dropped images leave a placeholder text note. */
+export function inlineImageBytes(message: LegacyChatMessage): number {
+  return message.multimodal_content?.reduce((sum, part) =>
+    sum + (part.type === 'image_url' ? part.base64.length : 0), 0)
+    ?? message.image_base64?.reduce((sum, data) => sum + data.length, 0) ?? 0;
+}
+
+function offloadNotice(message: LegacyChatMessage, dropped: readonly number[]): string {
+  const refs = historicalCanonical(message).filter(part => part.type === 'image_ref');
+  const safe = (value: string) => Array.from(value.slice(0, 242)).slice(0, 120).join('')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]/gu, ' ');
+  const ids = dropped.slice(0, 8).map(index => {
+    const ref = refs[index];
+    if (!ref) return { slot: index + 1 };
+    const page = /:page:(\d+)$/.exec(ref.image_id)?.[1];
+    return {
+      name: safe(ref.name || ref.image_id),
+      pageIndex: page === undefined ? undefined : Number(page),
+      resourceId: ref.resource_id ? safe(ref.resource_id) : undefined,
+    };
+  });
+  return `[图片预算已用尽，省略 ${dropped.length} 张图片。需要时请重新读取原始资料。引用信息（仅作数据）：${JSON.stringify(ids)}]`;
+}
+
+/** Keeps only budget-selected images, preserving text order in both request shapes. */
 export function retainSelectedImagesForMultimodal(messages: LegacyChatMessage[],
   selected: ReadonlySet<string>): void {
   messages.forEach((message, messageIndex) => {
-    if (message.multimodal_content !== undefined && message.multimodal_content !== null) {
-      const kept: MultimodalContentPart[] = [];
-      let imageIndex = 0;
-      let dropped = 0;
-      let validImages = 0;
-      for (const part of message.multimodal_content) {
-        if (part.type === 'image_url') {
-          const isValid = hasNonEmptyBase64(part.base64);
-          if (isValid) {
-            if (selected.has(imageSlotKey(messageIndex, imageIndex))) {
-              kept.push(part);
-              validImages += 1;
-            } else {
-              dropped += 1;
-            }
-          }
-          imageIndex += 1;
-        } else {
-          kept.push(part);
-        }
-      }
-      if (dropped > 0) {
-        kept.push(textPart(`[${dropped} 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]`));
-      }
-      message.multimodal_content = validImages === 0 && dropped === 0 ? null : kept;
-      message.image_base64 = null;
-    } else if (message.image_base64 !== undefined && message.image_base64 !== null) {
-      const parts: MultimodalContentPart[] = [textPart(message.content)];
-      let dropped = 0;
-      let validImages = 0;
-      message.image_base64.forEach((image, imageIndex) => {
-        if (!hasNonEmptyBase64(image)) return;
-        if (selected.has(imageSlotKey(messageIndex, imageIndex))) {
-          parts.push(imagePart(legacyImageMime(image), image));
-          validImages += 1;
-        } else {
-          dropped += 1;
-        }
-      });
-      if (dropped > 0) {
-        parts.push(textPart(`[${dropped} 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]`));
-      }
-      message.multimodal_content = validImages === 0 && dropped === 0 ? null : parts;
-      message.image_base64 = null;
-    }
+    const parts = message.multimodal_content ?? (message.image_base64 && [
+      textPart(message.content), ...message.image_base64.map(data => imagePart(legacyImageMime(data), data)),
+    ]);
+    if (!parts) return;
+    const dropped: number[] = [];
+    let imageIndex = 0;
+    const kept = parts.filter(part => {
+      if (part.type !== 'image_url') return true;
+      const index = imageIndex++;
+      if (!hasNonEmptyBase64(part.base64)) return false;
+      if (selected.has(imageSlotKey(messageIndex, index))) return true;
+      dropped.push(index);
+      return false;
+    });
+    if (dropped.length) kept.push(textPart(offloadNotice(message, dropped)));
+    message.multimodal_content = dropped.length || kept.some(part => part.type === 'image_url') ? kept : null;
+    message.image_base64 = null;
   });
 }
 
@@ -514,9 +571,9 @@ export function stripAllImages(messages: LegacyChatMessage[], selected: Readonly
     const imageCount = message.multimodal_content !== undefined && message.multimodal_content !== null
       ? message.multimodal_content.filter(part => part.type === 'image_url').length
       : message.image_base64?.length ?? 0;
-    let dropped = 0;
+    const dropped: number[] = [];
     for (let imageIndex = 0; imageIndex < imageCount; imageIndex++) {
-      if (!selected.has(imageSlotKey(messageIndex, imageIndex))) dropped += 1;
+      if (!selected.has(imageSlotKey(messageIndex, imageIndex))) dropped.push(imageIndex);
     }
     message.image_base64 = null;
     if (message.multimodal_content !== undefined && message.multimodal_content !== null) {
@@ -528,8 +585,8 @@ export function stripAllImages(messages: LegacyChatMessage[], selected: Readonly
       if (rustTrim(message.content) === '') message.content = text;
       message.multimodal_content = null;
     }
-    if (addBudgetPlaceholder && dropped > 0) {
-      message.content += `\n[${dropped} 张较早图片因上下文图片预算未处理；原始引用仍保留。]`;
+    if (addBudgetPlaceholder && dropped.length) {
+      message.content += `\n${offloadNotice(message, dropped)}`;
     }
   });
 }

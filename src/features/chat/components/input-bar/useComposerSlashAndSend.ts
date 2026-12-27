@@ -36,7 +36,6 @@ import {
 
 interface UseComposerSlashAndSendOptions {
   t: TFunction;
-  isZh: boolean;
   sessionId?: string;
   inputValue: string;
   onInputChange: (value: string) => void;
@@ -98,7 +97,6 @@ interface UseComposerSlashAndSendOptions {
 
 export function useComposerSlashAndSend({
   t,
-  isZh,
   sessionId,
   inputValue,
   onInputChange,
@@ -159,6 +157,9 @@ export function useComposerSlashAndSend({
 }: UseComposerSlashAndSendOptions) {
   const inputValueRef = useRef(inputValue);
   inputValueRef.current = inputValue;
+  // Loading a translation bundle replaces t. Only a draft change should trigger a write.
+  const translationRef = useRef(t);
+  translationRef.current = t;
   const lastSavedPills = useRef<PastedTextPill[] | null>(null);
   const prevDraftSessionIdRef = useRef<string | undefined>(undefined);
   const pendingRestoredTextRef = useRef<{ sessionId: string; text: string } | null>(null);
@@ -250,9 +251,7 @@ export function useComposerSlashAndSend({
     if (lastSavedPills.current !== pastedPills || (inputValue === '' && pastedPills.length > 0)) {
       lastSavedPills.current = pastedPills;
       if (!writePastedContents(sessionId, pastedPills.map((pill) => pill.content)) && pastedPills.length) {
-        showGlobalNotification('warning', isZh
-          ? '无法保存粘贴的材料，请在刷新前复制备份。'
-          : 'Could not save pasted material. Copy it before reloading.');
+        showGlobalNotification('warning', translationRef.current('chatV2:inputBar.pasteSaveFailed'));
       }
     }
 
@@ -295,7 +294,7 @@ export function useComposerSlashAndSend({
       attachments: [],
       pastedPills,
     });
-  }, [sessionId, inputValue, pastedPills, pastedPillsRef, setPastedPills, onInputChange, isStreaming, suppressDraftRestore, latestPersistedUserText, isZh]);
+  }, [sessionId, inputValue, pastedPills, pastedPillsRef, setPastedPills, onInputChange, isStreaming, suppressDraftRestore, latestPersistedUserText]);
 
   const effectiveSlashRuntimeStatus = useMemo<SlashCommandRuntimeStatus>(() => ({
     enableThinking,
@@ -675,12 +674,7 @@ export function useComposerSlashAndSend({
     if (missingApiKey && !bypassMissingKey) {
       setMissingApiKeyAttention(true);
       configureApiKeyBtnRef.current?.focus();
-      showGlobalNotification(
-        'info',
-        isZh
-          ? '请先配置一个 AI 模型服务，再发送问题。'
-          : 'Please configure an AI model before sending a question.',
-      );
+      showGlobalNotification('info', t('chatV2:inputBar.configureBeforeSending'));
       return;
     }
     if (disabledSend && !bypassStreamBlock && !bypassMissingKey && (sendBlockCode !== 'empty' || !currentRawText.trim())) {
@@ -708,7 +702,6 @@ export function useComposerSlashAndSend({
     queueFull,
     sessionId,
     t,
-    isZh,
     missingApiKey,
     onInputChange,
     onSend,

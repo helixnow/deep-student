@@ -124,8 +124,8 @@ export function useWorkbenchWindowPointer(
     },
     onMoveCancelled: () => {
       // tear-out 取消：撤壳层并通知 WindowShell 还原受管态，不落盘为 floating
-      argsRef.current.onDragStateChange?.(false);
       argsRef.current.onMoveCancelled?.();
+      argsRef.current.onDragStateChange?.(false);
     },
   });
 

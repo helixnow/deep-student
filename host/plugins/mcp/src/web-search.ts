@@ -289,9 +289,10 @@ export async function doSearch(
 
       for (const backend of ZERO_KEY_FALLBACK_ORDER) {
         throwIfAborted(signal);
-        attempted.push(backend);
         try {
           const candidate = await searchZeroKeyFallback(backend, effective, input, fetcher, log, signal);
+          throwIfAborted(signal);
+          if (candidate === null) continue;
           anyFallbackResponded = true;
           totalFallbackLatency += candidate.latencyMs;
           const allowed = candidate.items.filter(item => hostAllowed(config, item.url));
@@ -339,6 +340,7 @@ export async function doSearch(
           throwIfAborted(signal);
           log(`[web_search][bing_rss] fallback ${backend} failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+        attempted.push(backend);
       }
 
       const elapsed = Math.trunc(performance.now() - started);

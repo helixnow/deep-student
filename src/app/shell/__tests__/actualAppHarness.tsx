@@ -108,6 +108,7 @@ export function actualAppHarness(options: { revision?: string; small?: boolean; 
     if (id === 'src/command-palette/CommandPaletteProvider') return {
       CommandPaletteProvider: ({ children, navigate: fn }: any) => { navigate = fn; return children; },
       useCommandPalette: () => ({ open: noop }),
+      useCommandShortcut: (_id: string, fallback?: string) => fallback,
     };
     if (id === 'src/command-palette/hooks/useCommandEvents') return { useCommandEvents: noop, COMMAND_EVENTS: {} };
     if (id === 'src/debug-panel/debugMasterSwitch') return { debugLog: console };

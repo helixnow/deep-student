@@ -100,6 +100,7 @@ export { generateVariantId, newVariant, setVariantStreaming, setVariantSuccess, 
 export { canActivateVariant, canRetryVariant, getVariant } from './src/variant-actions.ts';
 export { tokenUsageFromApi, tokenUsageFromApiWithCache, tokenUsageFromEstimate, tokenUsageZero,
   tokenUsageHasTokens, tokenSourceDisplay, accumulateTokenUsage } from './src/types.ts';
+export { JobRegistry, type Job, type SessionJobs } from './src/job-registry.ts';
 export { ChatExecutionContext, emitToolProgressLine } from './src/execution-context.ts';
 export type { ExecutionContextInit } from './src/execution-context.ts';
 export { ToolExecutorRegistry, getToolTimeoutSecs, getExecutorTimeoutSecs,
@@ -205,6 +206,7 @@ export interface ChatV2EventEmitter {
 
 /** Backend-owned context; snake_case fields retain the Rust executor vocabulary. */
 export interface ExecutionContext {
+  readonly jobs?: import('./src/job-registry.ts').SessionJobs;
   session_id: string;
   message_id: string;
   block_id: string;

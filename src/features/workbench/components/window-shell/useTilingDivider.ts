@@ -64,10 +64,9 @@ const SETTLE_DURATION_MS = 180;
 /** 拖动态 class（与 SnapPreview.css / workbench.css 对齐） */
 export const TILING_DIVIDER_ACTIVE_CLASS = 'wb-tile-divider-active';
 
-interface DividerDrag {
+interface DividerDrag extends DividerPairSnapshot {
   pointerId: number;
   captureTarget: Element | null;
-  startRatio: number;
   startClientX: number;
   lastClientX: number;
   moved: boolean;
@@ -77,29 +76,15 @@ interface DividerDrag {
   lastRawRatio: number;
   /** 拖动中最近一次写入 DOM 的 soft ratio（松手 commit 用） */
   lastSoftRatio: number;
-  leftEl: HTMLElement | null;
-  rightEl: HTMLElement | null;
-  dividerEl: HTMLElement | null;
   releaseCursor: () => void;
   pointerLock: DomPointerLock;
-  key: string;
-  leftId: string;
-  rightId: string;
-  margin: number;
 }
 
-interface SettleAnim {
+interface SettleAnim extends DividerPairSnapshot {
   rafId: number;
   from: number;
   to: number;
   startMs: number;
-  key: string;
-  leftId: string;
-  rightId: string;
-  leftEl: HTMLElement | null;
-  rightEl: HTMLElement | null;
-  dividerEl: HTMLElement | null;
-  margin: number;
   pointerLock: DomPointerLock;
 }
 
@@ -115,6 +100,8 @@ interface LastClick {
 }
 
 interface DividerPairSnapshot {
+  spaceId: string;
+  ratios: Readonly<Record<string, number>>;
   key: string;
   leftId: string;
   rightId: string;
@@ -251,6 +238,7 @@ export function useTilingDivider(
   const key = tilingPairKey(leftId, rightId);
   const ratio = useWindowStore((s) => clampTilingRatio(s.tilingRatios[key] ?? 0.5));
   const desktop = useWindowStore((s) => s.desktopSize);
+  const spaceId = useWindowStore((s) => s.spaceId);
 
   const keyRef = useRef(key);
   keyRef.current = key;
@@ -315,13 +303,19 @@ export function useTilingDivider(
       if (restorePersisted) restoreGeometry(settle);
     };
 
-    const writeRatio = (targetKey: string, next: number) => {
+    const writeRatio = (pair: DividerPairSnapshot, next: number) => {
       const s = useWindowStore.getState();
-      const cur = s.tilingRatios[targetKey] ?? 0.5;
-      if (next !== cur) s.setTilingRatio(targetKey, next);
+      if (s.spaceId !== pair.spaceId || s.tilingRatios !== pair.ratios ||
+          getActiveTilingPair(s.windows)?.key !== pair.key) {
+        restoreGeometry(pair);
+        return;
+      }
+      if (next !== (s.tilingRatios[pair.key] ?? 0.5)) s.setTilingRatio(pair.key, next);
     };
 
     const currentPair = (): DividerPairSnapshot => ({
+      spaceId: useWindowStore.getState().spaceId,
+      ratios: useWindowStore.getState().tilingRatios,
       key: keyRef.current,
       leftId: leftIdRef.current,
       rightId: rightIdRef.current,
@@ -342,7 +336,7 @@ export function useTilingDivider(
       const { leftEl, rightEl, dividerEl, margin, leftId: pairLeftId, rightId: pairRightId } = pair;
       if (from === to || prefersReducedMotion()) {
         applyRatioToDom(leftEl, rightEl, to, margin, dividerEl, pairLeftId, pairRightId);
-        writeRatio(pair.key, to);
+        writeRatio(pair, to);
         return;
       }
       const pointerLock = lockDomPointerEvents(leftEl, rightEl);
@@ -351,6 +345,8 @@ export function useTilingDivider(
         from,
         to,
         startMs: performance.now(),
+        spaceId: pair.spaceId,
+        ratios: pair.ratios,
         key: pair.key,
         leftId: pairLeftId,
         rightId: pairRightId,
@@ -379,7 +375,7 @@ export function useTilingDivider(
         if (t >= 1) {
           settleRef.current = null;
           restoreDomPointerEvents(leftEl, rightEl, pointerLock);
-          writeRatio(pair.key, anim.to);
+          writeRatio(pair, anim.to);
           return;
         }
         anim.rafId = requestAnimationFrame(step);
@@ -460,20 +456,8 @@ export function useTilingDivider(
       restoreGeometry(drag);
     };
 
-    const cancelDrag = () => {
-      const drag = dragRef.current;
-      if (!drag) return;
-      const startRatio = drag.startRatio;
-      const { leftEl, rightEl, dividerEl, margin, leftId: dragLeftId, rightId: dragRightId } = drag;
-      teardown();
-      stopSettle();
-      // 回退：先 DOM 回起始，再写 store（store 会驱动 React 与 DOM 对齐）
-      applyRatioToDom(leftEl, rightEl, startRatio, margin, dividerEl, dragLeftId, dragRightId);
-      writeRatio(drag.key, startRatio);
-    };
-
     const onWindowBlur = () => {
-      if (dragRef.current) cancelDrag();
+      if (dragRef.current) abortDragToPersisted();
     };
 
     const onLostCapture = (e: Event) => {
@@ -481,7 +465,7 @@ export function useTilingDivider(
       if (!drag) return;
       const pid = (e as PointerEvent).pointerId;
       if (pid != null && pid !== drag.pointerId) return;
-      cancelDrag();
+      abortDragToPersisted();
     };
 
     const onMove = (e: PointerEvent) => {
@@ -505,15 +489,7 @@ export function useTilingDivider(
       const clientX = drag.lastClientX;
       const rawForSettle = drag.lastRawRatio;
       const softForCommit = drag.lastSoftRatio;
-      const pair: DividerPairSnapshot = {
-        key: drag.key,
-        leftId: drag.leftId,
-        rightId: drag.rightId,
-        leftEl: drag.leftEl,
-        rightEl: drag.rightEl,
-        dividerEl: drag.dividerEl,
-        margin: drag.margin,
-      };
+      const pair: DividerPairSnapshot = drag;
       teardown();
 
       if (wasClick) {
@@ -545,21 +521,21 @@ export function useTilingDivider(
     const onCancel = (e: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag || e.pointerId !== drag.pointerId) return;
-      cancelDrag();
+      abortDragToPersisted();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (!dragRef.current || e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
-      cancelDrag();
+      abortDragToPersisted();
     };
 
     const onPointerDown = (e: React.PointerEvent) => {
       if (dragRef.current) return;
       if (e.button != null && e.button > 0) return;
       stopSettle(true);
-      const s = useWindowStore.getState();
+      const pair = currentPair();
       const target = e.currentTarget as Element;
       const dividerEl = target instanceof HTMLElement ? target : null;
       if (target && typeof target.setPointerCapture === 'function') {
@@ -570,16 +546,13 @@ export function useTilingDivider(
         }
       }
       const startRaw = rawRatioFromClientX(e.clientX) ?? 0.5;
-      const startRatio = clampTilingRatio(s.tilingRatios[keyRef.current] ?? 0.5);
-      const margin = optionsRef.current?.margin ?? DEFAULT_TILE_MARGIN;
+      const startRatio = clampTilingRatio(pair.ratios[pair.key] ?? 0.5);
       setActiveClass(target, true);
-      const leftEl = queryWindowEl(leftIdRef.current);
-      const rightEl = queryWindowEl(rightIdRef.current);
       const releaseCursor = lockWorkbenchCursor('col-resize');
       dragRef.current = {
+        ...pair,
         pointerId: e.pointerId,
         captureTarget: target,
-        startRatio,
         startClientX: e.clientX,
         lastClientX: e.clientX,
         moved: false,
@@ -587,15 +560,9 @@ export function useTilingDivider(
         pendingClientX: null,
         lastRawRatio: startRaw,
         lastSoftRatio: startRatio,
-        leftEl,
-        rightEl,
         dividerEl,
         releaseCursor,
-        pointerLock: lockDomPointerEvents(leftEl, rightEl),
-        key: keyRef.current,
-        leftId: leftIdRef.current,
-        rightId: rightIdRef.current,
-        margin,
+        pointerLock: lockDomPointerEvents(pair.leftEl, pair.rightEl),
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
@@ -615,7 +582,7 @@ export function useTilingDivider(
       const cur = clampForPair(readRatio(pair.key), pair);
       const step = e.shiftKey ? 4 * KEYBOARD_RATIO_STEP : KEYBOARD_RATIO_STEP;
       const delta = e.key === 'ArrowLeft' ? -step : step;
-      writeRatio(pair.key, clampForPair(cur + delta, pair));
+      writeRatio(pair, clampForPair(cur + delta, pair));
     };
 
     const rebindPair = () => {
@@ -654,7 +621,7 @@ export function useTilingDivider(
 
   useLayoutEffect(() => {
     handlers.rebindPair();
-  }, [handlers, key, leftId, rightId, desktop.w, desktop.h, options?.margin]);
+  }, [handlers, key, leftId, rightId, spaceId, ratio, desktop.w, desktop.h, options?.margin]);
 
   useEffect(() => {
     return () => {

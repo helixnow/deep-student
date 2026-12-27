@@ -7,6 +7,9 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
  * SQLite failures retain VFS_STORAGE / `Database error: …` semantics.
  */
 export interface NoteOwnerWrites {
+  /** Reconcile only Markdown excerpt backlinks in the caller's note transaction. */
+  syncNoteExcerptsWithConn(conn: SqlExecutor, noteId: string,
+    excerpts: readonly { url: string; label: string; blockId?: string }[]): void;
   /** note_repo.rs:538: source_id only, no source_table/updated_at/ref_count change. */
   bindNoteSourceIdWithConn(conn: SqlExecutor, resourceId: string, noteId: string): void;
   /** :837/:1878: delete one resource row only; no reference scan or cleanup. */

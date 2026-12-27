@@ -34,6 +34,8 @@ export type WorkbenchShortcutId =
   | 'maximize'
   | 'restore-or-minimize'
   | 'center'
+  | 'undo-layout'
+  | 'redo-layout'
   | 'cycle-next'
   | 'cycle-prev'
   | 'expose'
@@ -334,6 +336,20 @@ export const WORKBENCH_SHORTCUT_DEFINITIONS: readonly WorkbenchShortcutDefinitio
     descriptionKey: 'workbench:shortcuts.exposeApp',
     defaultDescription: '应用窗口俯瞰（当前应用）',
     group: 'navigation',
+  },
+  {
+    id: 'undo-layout',
+    binding: { code: 'KeyZ', ctrl: true, alt: true, shift: false },
+    descriptionKey: 'workbench:shortcuts.undoLayout',
+    defaultDescription: '撤销窗口布局',
+    group: 'layout',
+  },
+  {
+    id: 'redo-layout',
+    binding: { code: 'KeyZ', ctrl: true, alt: true, shift: true },
+    descriptionKey: 'workbench:shortcuts.redoLayout',
+    defaultDescription: '重做窗口布局',
+    group: 'layout',
   },
 ];
 

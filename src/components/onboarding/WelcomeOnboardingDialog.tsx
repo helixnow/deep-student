@@ -14,7 +14,7 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Books, ChatCircleText, Cards, CaretDown, Check, CheckCircle } from '@phosphor-icons/react';
 
@@ -31,7 +31,7 @@ import './WelcomeOnboardingDialog.css';
 import { getTabbableElements } from '@/hooks/useFocusTrap';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { APP_EVENTS, dispatchAppEvent, dispatchTypedEvent } from '@/events';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { activateWorkbenchApp, isWorkbenchHostEnabled } from '@/shared/workbenchHost';
 import {
   readLegalConsentRecord,
   type LegalConsentRecord,
@@ -212,8 +212,8 @@ interface WelcomeOnboardingDialogProps {
 export function launchOnboardingStarterApp(focus: OnboardingStarterFocus): void {
   updateStarter(focus, 'select');
   const { typeId, action, view } = STARTER_TARGETS[focus];
-  if (workbenchBus.isEnabled()) {
-    void workbenchBus.activate({
+  if (isWorkbenchHostEnabled()) {
+    void activateWorkbenchApp({
       typeId,
       instanceKey: '',
       action,
@@ -224,22 +224,18 @@ export function launchOnboardingStarterApp(focus: OnboardingStarterFocus): void 
   }
 }
 
-interface FeatureRow {
-  id: OnboardingStarterFocus;
-  stepNumber: 1 | 2 | 3;
-  icon: React.ReactNode;
-  titleZh: string;
-  titleEn: string;
-  descZh: string;
-  descEn: string;
-}
+const FEATURES = [
+  { id: 'hub', Icon: Books },
+  { id: 'chat', Icon: ChatCircleText },
+  { id: 'anki', Icon: Cards },
+] as const;
 
 export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = ({
   onConfigure,
   onSkip,
   preconfiguredAi,
 }) => {
-  const { t, i18n } = useTranslation(['common', 'settings']);
+  const { t, i18n } = useTranslation(['common', 'settings', 'onboarding']);
 
   const check = preconfiguredAi === undefined ? welcomeChecks.get(onSkip) : undefined;
   const isAiReady = check?.status === 'ready' || Boolean(preconfiguredAi);
@@ -390,7 +386,6 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
   );
 
   const currentLanguage = normalizeSupportedLanguage(i18n.language || i18n.resolvedLanguage || 'zh-CN');
-  const isZh = currentLanguage === 'zh-CN';
   const [pendingLanguage, setPendingLanguage] = useState<SupportedLanguage | null>(null);
   const [languageError, setLanguageError] = useState(false);
   const languageRevision = useRef(0);
@@ -418,7 +413,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     }
   };
 
-  const legalLink = (tab: OnboardingLegalTab, label: string) => (
+  const documentTitle = (label: string) => t('onboarding:legal.document', { label });
+  const termsTitle = documentTitle(t('legal.userAgreement.agreementTitle'));
+  const privacyTitle = documentTitle(t('legal.privacyPolicy.title'));
+  const legalLink = (tab: OnboardingLegalTab, label?: string) => (
     <DsButton
       type="button"
       variant="ghost"
@@ -427,39 +425,9 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       onClick={() => setActiveLegalDoc(tab)}
       className="!h-auto [@media(pointer:fine)]:min-h-[24px] max-w-full !whitespace-normal border-0 bg-transparent !px-[2px] !text-xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
     >
-      {isZh ? `《${label}》` : label}
+      {label}
     </DsButton>
   );
-
-  const features: FeatureRow[] = [
-    {
-      id: 'hub',
-      stepNumber: 1,
-      icon: <Books size={18} weight="duotone" className="text-foreground/75" />,
-      titleZh: '1. 导入学习资料',
-      titleEn: '1. Import your study materials',
-      descZh: mobile ? '打开资料库，从手机选择 PDF 或课堂笔记。' : '拖入 PDF、教材或课堂笔记，整理到你本地私密的学习空间。',
-      descEn: mobile ? 'Choose a PDF or notes from your phone in Library.' : 'Add PDFs, textbooks, or class notes to your private local workspace.',
-    },
-    {
-      id: 'chat',
-      stepNumber: 2,
-      icon: <ChatCircleText size={18} weight="duotone" className="text-foreground/75" />,
-      titleZh: '2. 向 AI 提问与记笔记',
-      titleEn: '2. Ask AI & take notes',
-      descZh: '结合你的资料向 AI 提问、拆解难题，并随时沉淀学习笔记。',
-      descEn: 'Ask AI questions grounded in your materials, solve problems, and capture notes.',
-    },
-    {
-      id: 'anki',
-      stepNumber: 3,
-      icon: <Cards size={18} weight="duotone" className="text-foreground/75" />,
-      titleZh: '3. 制作闪卡与复习',
-      titleEn: '3. Make flashcards & review',
-      descZh: '把重点与错题一键生成记忆闪卡，按遗忘规律自动安排复习。',
-      descEn: 'Turn key points and mistakes into flashcards with automatic spaced review.',
-    },
-  ];
 
   const handleSelectFeature = useCallback((focus: OnboardingStarterFocus) => {
     setStarter({ focus, picked: true });
@@ -478,10 +446,8 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         role={check.status === 'error' ? 'alert' : 'status'}
       >
         {check.status === 'retrying'
-          ? (isZh ? '正在读取模型和学习记录…' : 'Checking models and study history…')
-          : (isZh
-            ? '无法读取模型或学习记录。可以重试，或先在本地学习。'
-            : 'Could not load your models or study history. Retry or start studying locally.')}
+          ? t('onboarding:welcome.checking')
+          : t('onboarding:welcome.checkFailed')}
       </p>
       <DsButton
         size="sm"
@@ -500,20 +466,12 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       <CheckCircle size={18} weight="duotone" className="mt-0.5 flex-shrink-0 text-success" />
       <div className="min-w-0">
         <p className="text-ui font-medium text-foreground/90 leading-snug">
-          {t('settings:vendor_panel.welcome_ai_ready_title', {
-            defaultValue: 'AI service is ready',
-          })}
+          {t('settings:vendor_panel.welcome_ai_ready_title')}
         </p>
         <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed [overflow-wrap:anywhere]">
           {readyModelLabel
-            ? t('settings:vendor_panel.welcome_ai_ready_desc', {
-                model: readyModelLabel,
-                defaultValue: `A configured model (${readyModelLabel}) is ready to use. You can start right away or manage providers anytime in Settings.`,
-              })
-            : t('settings:vendor_panel.welcome_ai_ready_desc_generic', {
-                defaultValue:
-                  'A configured AI service is ready to use. You can start right away or manage providers anytime in Settings.',
-              })}
+            ? t('settings:vendor_panel.welcome_ai_ready_desc', { model: readyModelLabel })
+            : t('settings:vendor_panel.welcome_ai_ready_desc_generic')}
         </p>
       </div>
     </div>
@@ -560,7 +518,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       </div>
       {languageError && (
         <p role="alert" className="mt-1 text-xs text-destructive">
-          {isZh ? '未能更新语言偏好，可稍后在设置中重试。' : 'Could not update your language preference. You can retry in Settings.'}
+          {t('onboarding:welcome.languageFailed')}
         </p>
       )}
     </div>
@@ -631,25 +589,25 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               className="px-0.5 text-xs font-medium text-foreground/65"
             >
               {effectiveAiReady
-                ? (isZh ? '选择学习起点' : 'Choose where to start')
-                : (isZh ? '可先在本地学习，稍后再配置 AI 模型' : 'Start studying locally. You can set up AI later.')}
+                ? t('onboarding:welcome.chooseStart')
+                : t('onboarding:welcome.localStart')}
             </p>
             <div
               role="group"
               aria-labelledby="welcome-steps-heading"
               className="welcome-steps grid grid-cols-1 gap-1.5 sm:[@media(min-height:30rem)]:grid-cols-3 sm:[@media(min-height:30rem)]:gap-2"
             >
-              {features.map((f) => {
-                const isSelected = selectedFeature === f.id;
+              {FEATURES.map(({ id, Icon }) => {
+                const isSelected = selectedFeature === id;
                 return (
                   <DsButton
-                    key={f.id}
+                    key={id}
                     type="button"
                     variant="ghost"
                     size="sm"
-                    data-testid={`welcome-feature-card-${f.id}`}
+                    data-testid={`welcome-feature-card-${id}`}
                     aria-pressed={isSelected}
-                    onClick={() => handleSelectFeature(f.id)}
+                    onClick={() => handleSelectFeature(id)}
                     className={cn(
                       'welcome-step !h-auto lg:!h-auto w-full min-w-0 overflow-hidden items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left !whitespace-normal transition-colors sm:[@media(min-height:30rem)]:flex-col sm:[@media(min-height:30rem)]:gap-1.5 sm:[@media(min-height:30rem)]:p-2.5',
                       '[&_span[data-step-check]_svg]:!h-[11px] [&_span[data-step-check]_svg]:!w-[11px]',
@@ -660,7 +618,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                   >
                     <div className="welcome-step-icons flex shrink-0 items-center justify-between gap-1.5 sm:[@media(min-height:30rem)]:w-full">
                       <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md bg-foreground/[0.05]">
-                        {f.icon}
+                        <Icon size={18} weight="duotone" className="text-foreground/75" />
                       </span>
                       {isSelected && (
                         <span
@@ -674,10 +632,12 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                     </div>
                     <div className="min-w-0 w-full flex-1">
                       <p className="break-words !whitespace-normal text-xs font-medium leading-snug text-foreground/90">
-                        {isZh ? f.titleZh : f.titleEn}
+                        {t(`onboarding:features.${id}.title`)}
                       </p>
                       <p className="mt-0.5 break-words !whitespace-normal text-2xs leading-snug text-foreground/55">
-                        {isZh ? f.descZh : f.descEn}
+                        {mobile && id === 'hub'
+                          ? t('onboarding:features.hub.mobileDescription')
+                          : t(`onboarding:features.${id}.description`)}
                       </p>
                     </div>
                     {isSelected && (
@@ -717,8 +677,8 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               onClick={onConfigure}
             >
               {effectiveAiReady
-                ? (isZh ? '管理 AI 模型' : 'Manage AI Models')
-                : (isZh ? '前往完整模型设置' : 'Open AI Settings')}
+                ? t('onboarding:welcome.manageModels')
+                : t('onboarding:openSettings')}
             </DsButton>
             <DsButton
               variant="ghost"
@@ -732,9 +692,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               onClick={handleCompleteOnboarding}
             >
               {showStart
-                ? t('settings:vendor_panel.welcome_ai_ready_cta_start', {
-                    defaultValue: isZh ? '开始使用' : 'Get started',
-                  })
+                ? t('settings:vendor_panel.welcome_ai_ready_cta_start')
                 : t('welcome_onboarding.cta_skip')}
             </DsButton>
           </div>
@@ -747,26 +705,25 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             )}
           >
             {legalConsent ? (
-              <span
-                data-testid="onboarding-legal-agreed-badge"
-                className="inline-flex items-center gap-0.5 font-medium text-success"
-              >
-                <Check size={11} weight="bold" aria-hidden="true" />
-                <span>{t('legal.userAgreement.agreedBadge')}</span>
-              </span>
-            ) : isZh ? '继续使用即表示同意' : 'By continuing, you agree to the '}
-            {legalLink('terms', t('legal.userAgreement.agreementTitle', {
-              defaultValue: isZh ? '用户协议' : 'User Agreement',
-            }))}
-            {!legalConsent && (isZh ? '与' : ' and ')}
-            {legalLink('privacy', t('legal.privacyPolicy.title', {
-              defaultValue: isZh ? '隐私政策' : 'Privacy Policy',
-            }))}
-            {legalConsent
-              ? legalLink('safety', t('legal.userAgreement.contentSafetyTitle', {
-                  defaultValue: isZh ? '内容使用规范' : 'Content Usage Guidelines',
-                }))
-              : !isZh && '.'}
+              <>
+                <span
+                  data-testid="onboarding-legal-agreed-badge"
+                  className="inline-flex items-center gap-0.5 font-medium text-success"
+                >
+                  <Check size={11} weight="bold" aria-hidden="true" />
+                  <span>{t('legal.userAgreement.agreedBadge')}</span>
+                </span>
+                {legalLink('terms', termsTitle)}
+                {legalLink('privacy', privacyTitle)}
+                {legalLink('safety', documentTitle(t('legal.userAgreement.contentSafetyTitle')))}
+              </>
+            ) : (
+              <Trans
+                i18nKey="onboarding:legal.notice"
+                components={{ terms: legalLink('terms'), privacy: legalLink('privacy') }}
+                values={{ termsTitle, privacyTitle }}
+              />
+            )}
           </p>
         </div>
       </div>

@@ -63,7 +63,7 @@ import type {
   GenerationModelConfig, OcrRuntimeCandidate, StrictModelResult,
 } from './src/model-selection.ts';
 import type {
-  CanonicalVfsImage, ImageBudgetCandidate, ReusedArtifactCoverage,
+  CanonicalVfsImage, ImageBudgetCandidate, ImageBudgetOptions, ReusedArtifactCoverage,
   ResolvedCanonicalImage, RuntimeImage,
 } from './src/images.ts';
 import type {
@@ -198,7 +198,7 @@ export type {
 } from './src/model-selection.ts';
 export type { MultimodalContentPart } from './src/microcompact.ts';
 export type {
-  CanonicalVfsImage, ImageBudgetCandidate, ReusedArtifactCoverage,
+  CanonicalVfsImage, ImageBudgetCandidate, ImageBudgetOptions, ReusedArtifactCoverage,
   ResolvedCanonicalImage, RuntimeImage,
 } from './src/images.ts';
 export type {
@@ -361,7 +361,7 @@ export interface ChatPipelineService extends ChatPipelineExecution {
   shouldCompactAfterTool(state: CompactionTriggerState, config: CompactionModelConfig | null,
     predictedToolOutputTokens: number): boolean;
   estimateMessageTokens(message: ChatMessage, blocksByMessage: ReadonlyMap<string, readonly MessageBlock[]>,
-    modelId?: string | null): number;
+    modelId?: import('./src/compaction-budget.ts').CompactionModel): number;
   splitIntoTurns(messages: readonly ChatMessage[]): TurnRange[];
   selectTail(messages: readonly ChatMessage[], turns: readonly TurnRange[], budgetTokens: number,
     blocksByMessage: ReadonlyMap<string, readonly MessageBlock[]>, modelId?: string | null): TailSelection | null;
@@ -420,7 +420,7 @@ export interface ChatPipelineService extends ChatPipelineExecution {
   canonicalContentForFreeze(existing: readonly CanonicalContentPart[],
     build: () => CanonicalContentPart[]): CanonicalContentPart[];
   selectImagesWithBudget(candidates: readonly ImageBudgetCandidate[], totalBudget: number,
-    historyBudget: number): Set<string>;
+    historyBudget: number, options?: ImageBudgetOptions): Set<string>;
   collectRuntimeImages(messages: readonly LegacyChatMessage[], currentIndex: number,
     currentCanonical: readonly CanonicalContentPart[]): RuntimeImage[];
   applyExistingDerivedArtifacts(messages: LegacyChatMessage[],

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +21,7 @@ beforeEach(async () => {
   db = storage.database('vfs');
 }, 120_000);
 afterEach(async () => {
+  vi.useRealTimers();
   await host?.dispose();
   storage?.dispose();
   if (root) rmSync(root, { recursive: true, force: true });
@@ -57,6 +58,75 @@ function completedPomodoros(itemId: string): number {
 }
 
 describe('pomodoro_repo.rs', { timeout: 120_000 }, () => {
+  it('credits a queued timer to its finish day while keeping the sync timestamp current', () => {
+    const written = new Date(2024, 2, 10, 12);
+    vi.useFakeTimers({ toFake: ['Date'], now: written });
+    const item = createItem();
+    const repo = pomodoros();
+    const midnight = new Date(2024, 2, 10).getTime();
+    const end = new Date(midnight - 100).toISOString();
+    const input = {
+      ...recordParams(item.id, 'work', 'completed'), requestId: 'late-phase-0123456789',
+      startTime: new Date(midnight - 1_500_100).toISOString(), endTime: end.replace('.900Z', '.9Z'),
+    };
+    const late = repo.createRecord(db, input);
+    expect(late).toMatchObject({ createdAt: end, endTime: input.endTime, updatedAt: written.toISOString() });
+    expect(repo.getRecord(db, late.id)).toEqual(late);
+    expect(repo.listRange(db, '2024-03-09', '2024-03-09')).toEqual([late]);
+    expect(repo.listTodayRecords(db)).toEqual([]);
+    expect(repo.getTodayStats(db)).toMatchObject({ completedCount: 0, totalFocusSeconds: 0 });
+    expect(repo.getStatsByTodo(db, '2024-03-09', '2024-03-09', 5)).toMatchObject([
+      { todoItemId: item.id, completedCount: 1, focusSeconds: 1500 },
+    ]);
+    expect(db.pluck('SELECT id FROM pomodoro_records WHERE updated_at >= ?1', [written.toISOString()])).toBe(late.id);
+
+    const next = repo.createRecord(db, {
+      ...input, requestId: 'next-phase-0123456789', endTime: new Date(midnight).toISOString().replace('.000Z', 'Z'),
+    });
+    expect(next.createdAt).toBe(new Date(midnight).toISOString());
+    expect(repo.listTodayRecords(db)).toEqual([next]);
+    expect(repo.getStatsOverview(db, 2)).toMatchObject({
+      today: { completedCount: 1, totalFocusSeconds: 1500 },
+      daily: [
+        { date: '2024-03-09', completedCount: 1, focusSeconds: 1500 },
+        { date: '2024-03-10', completedCount: 1, focusSeconds: 1500 },
+      ],
+      streak: { currentStreakDays: 2 },
+    });
+    vi.setSystemTime(new Date(2024, 2, 11, 12));
+    expect(repo.createRecord(db, input)).toEqual(late);
+    expect(completedPomodoros(item.id)).toBe(2);
+    repo.deleteRecord(db, late.id);
+    expect(repo.createRecord(db, input).deletedAt).toBeDefined();
+    expect(repo.listRange(db, '2024-03-09', '2024-03-09')).toEqual([]);
+    expect(completedPomodoros(item.id)).toBe(1);
+  });
+
+  it('compares instants across offset changes and truncates sub-millisecond timer precision', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2024, 10, 4, 12) });
+    const record = pomodoros().createRecord(db, {
+      ...recordParams(null, 'work', 'interrupted'), requestId: 'fall-phase-0123456789',
+      startTime: '2024-11-03T01:59:59-04:00', endTime: '2024-11-03T01:00:29.999999999-05:00', actualDuration: 30,
+    });
+    expect(record.createdAt).toBe('2024-11-03T06:00:29.999Z');
+    expect(pomodoros().getRecord(db, record.id)).toEqual(record);
+  });
+
+  it('keeps the write time for legacy records and timers without a usable finish instant', () => {
+    const written = new Date('2024-11-04T12:00:00Z');
+    vi.useFakeTimers({ toFake: ['Date'], now: written });
+    const startTime = '2024-11-02T05:00:00Z';
+    const input = { ...recordParams(null, 'work', 'completed'), startTime };
+    const legacy = pomodoros().createRecord(db, { ...input, endTime: '2024-11-02T05:25:00Z' });
+    expect(legacy.createdAt).toBe(written.toISOString());
+    const ends = [null, 'invalid', '2024-02-30T12:00:00Z', '2024-11-02T04:59:59Z', '2024-11-05T10:00:00Z'];
+    for (const [index, endTime] of ends.entries()) {
+      const record = pomodoros().createRecord(db, { ...input, endTime, requestId: `test-phase-012345678${index}` });
+      expect(record.createdAt).toBe(written.toISOString());
+      expect(pomodoros().getRecord(db, record.id)).toEqual(record);
+    }
+  });
+
   it('keeps tomorrow out of today and the last seven days after the clock moves back', () => {
     const current = pomodoros().createRecord(db, recordParams(null, 'work', 'completed'));
     for (const status of ['completed', 'interrupted']) {

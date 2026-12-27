@@ -4,7 +4,7 @@
  * 定义时间线相关的数据类型
  */
 
-import type { BlockType, BlockStatus } from '../../core/types/block';
+import type { Block, BlockType, BlockStatus } from '../../core/types/block';
 
 // ============================================================================
 // 时间线条目状态
@@ -85,6 +85,20 @@ export const RETRIEVAL_BLOCK_TYPES: BlockType[] = ['rag', 'memory', 'web_search'
  */
 export function isRetrievalBlockType(type: BlockType): boolean {
   return RETRIEVAL_BLOCK_TYPES.includes(type);
+}
+
+/** A start creates a pending block. Only its own live stream can keep an empty row. */
+export function isThinkingInProgress(block: Pick<Block, 'status' | 'aborted'>, active: boolean): boolean {
+  return active && !block.aborted && (block.status === 'pending' || block.status === 'running');
+}
+
+/** The segment selector already computes emptiness without subscribing to every token. */
+export function isVisibleTimelineBlock(
+  block: Pick<Block, 'type' | 'status' | 'content' | 'aborted'> & { isEmpty?: boolean },
+  active: boolean,
+): boolean {
+  if (block.type !== 'thinking' || isThinkingInProgress(block, active)) return true;
+  return block.isEmpty === undefined ? !!block.content?.trim() : !block.isEmpty;
 }
 
 /**

@@ -142,6 +142,87 @@ describe('cmd/notes.rs command layer', () => {
     expect((await host.invoke<NoteItem>('notes_get', { id: created.id })).title).toBe('新标题');
   });
 
+  it('invalidates a second window once per committed direct write without sharing note contents', async () => {
+    const db = storage.database('vfs');
+    const received: unknown[] = [];
+    const stop = host.ctx.backendEvents.listenWindow(
+      { window: 'reader', webview: 'reader' }, 'dstu:change',
+      payload => received.push({ payload, inTransaction: db.inTransaction }),
+    );
+    try {
+      const created = await create('Draft', 'First body', ['tag']);
+      const { id } = created;
+      const updated = await host.invoke<NoteItem>('notes_update', { note: {
+        id, content_md: 'Second body', expected_updated_at: created.updated_at,
+      } });
+      await host.invoke('notes_update', { note: {
+        id, content_md: 'Third body', capabilities: [], expected_updated_at: updated.updated_at,
+      } });
+      expect(await host.invoke('notes_delete', { id })).toBe(true);
+      expect(await host.invoke('notes_delete', { id })).toBe(true);
+      expect(await host.invoke('notes_restore', { id })).toBe(true);
+      expect(await host.invoke('notes_delete', { id })).toBe(true);
+      expect(await host.invoke('notes_hard_delete', { id })).toBe(true);
+      expect(await host.invoke('notes_hard_delete', { id })).toBe(false);
+      const expected = ['created', 'updated', 'updated', 'deleted', 'restored', 'deleted', 'purged']
+        .map(type => ({ type, path: `/${id}` }));
+      expect(received).toEqual(expected.map(payload => ({ payload, inTransaction: false })));
+      expect(host.eventsNamed('dstu:change')).toEqual(expected);
+    } finally {
+      stop();
+    }
+  });
+
+  it('does not announce rejected writes or empty purges', async () => {
+    const { id, updated_at } = await create();
+    host.events.length = 0;
+    await expect(host.invoke('notes_update', { note: { id, content_md: 'stale', expected_updated_at: 'stale' } }))
+      .rejects.toMatchObject({ error_type: 'Conflict' });
+    await expect(host.invoke('notes_update', {
+      note: { id, content_md: 'blocked', expected_updated_at: updated_at },
+      lease: { participant_id: 'not-registered', token: 'absent' },
+    })).rejects.toMatchObject({ error_type: 'Conflict' });
+    await expect(host.invoke('notes_delete', { id: 'note_missing' })).rejects.toMatchObject({ error_type: 'Database' });
+    await expect(host.invoke('notes_restore', { id })).rejects.toMatchObject({ error_type: 'Database' });
+    expect(await host.invoke('notes_get', { id })).toMatchObject({ updated_at, content_md: '正文' });
+    expect(host.eventsNamed('dstu:change')).toEqual([]);
+
+    await host.invoke('notes_delete', { id });
+    host.events.length = 0;
+    expect(await host.invoke('notes_empty_trash', {})).toBe(1);
+    expect(await host.invoke('notes_empty_trash', {})).toBe(0);
+    expect(host.eventsNamed('dstu:change')).toEqual([{ type: 'purged', path: '/note/_trash' }]);
+  });
+
+  it('keeps one window-targeted change and one complete path event per history write', async () => {
+    const source = await create('History', 'First paragraph\n\nSecond paragraph');
+    const noteId = source.id;
+    const versionId = host.ctx.notes.revisions.list(storage.database('vfs'), noteId, null, 1).items[0]!.version_id;
+    const live = await host.invoke<NoteItem>('notes_update', { note: { id: noteId, content_md: 'Live' } });
+    const caller = { window: 'editor', webview: 'editor' };
+    host.events.length = 0;
+    await expect(host.invoke('notes_history_restore_current', {
+      noteId, versionId, expectedUpdatedAt: source.updated_at,
+    }, caller)).rejects.toMatchObject({ error_type: 'Conflict' });
+    const restored = await host.invoke<{ id: string }>('notes_history_restore_current', {
+      noteId, versionId, expectedUpdatedAt: live.updated_at,
+    }, caller);
+    const copy = await host.invoke<{ id: string }>('notes_history_restore_copy', { noteId, versionId }, caller);
+    const selection = await host.invoke<{ id: string }>('notes_history_restore_selection_copy', {
+      noteId, versionId, selection: { start_line: 3, end_line: 3 },
+    }, caller);
+    expect(restored.id).toBe(noteId);
+    expect(new Set([noteId, copy.id, selection.id]).size).toBe(3);
+    const target = { kind: 'Window', label: caller.window };
+    const expected = [restored, copy, selection].flatMap(node => {
+      const path = `/${node.id}`;
+      const payload = { type: node.id === noteId ? 'updated' : 'created', path, node };
+      return [`dstu:change:${path}`, 'dstu:change'].map(event => ({ event, target, payload }));
+    });
+    expect(host.events.filter(e => e.event.startsWith('dstu:change'))
+      .map(({ event, target, payload }) => ({ event, target, payload }))).toEqual(expected);
+  });
+
   it('maps validation, missing-note and optimistic-lock errors to the Rust envelopes', async () => {
     await expect(host.invoke('notes_create', { note: { title: '   ', content_md: 'x' } })).rejects.toEqual({
       error_type: 'Database',

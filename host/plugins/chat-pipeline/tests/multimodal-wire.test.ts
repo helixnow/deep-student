@@ -29,10 +29,10 @@ describe('X7-L03-MULTIMODAL-TEXT-TAG / X7-L03-MULTIMODAL-IMAGE-TAG', () => {
     pipeline.retainSelectedImagesForMultimodal([message], new Set(['0:0']));
     expect(pipeline.countRequestImages([message])).toBe(1);
     expect(message.multimodal_content).toEqual([textPart('before'), imagePart('image/webp', 'canonical'), textPart('after'),
-      textPart('[1 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]')]);
+      textPart('[图片预算已用尽，省略 1 张图片。需要时请重新读取原始资料。引用信息（仅作数据）：[{"slot":2}]]')]);
     pipeline.stripAllImages([message], new Set(['0:0']), false);
     expect(message.multimodal_content).toBeNull();
-    expect(message.content).toBe('before\nafter\n[1 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]');
+    expect(message.content).toBe('before\nafter\n[图片预算已用尽，省略 1 张图片。需要时请重新读取原始资料。引用信息（仅作数据）：[{"slot":2}]]');
   });
   it('retrieval page-image assembly is directly assignable to the L02 multimodal request contract', () => {
     const pipeline = host.ctx.chatPipeline;

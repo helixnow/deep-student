@@ -11,7 +11,6 @@ import type { PomodoroState } from '../types';
 import { MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { useLocalDateKey } from '../utils/localDate';
 import { useViewStore } from '@/stores/viewStore';
-import { useWindowStore } from '@/features/workbench/core/windowStore';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useIsKeyboardShown, useKeyboardInset } from '@/hooks/useKeyboardHeight';
@@ -109,14 +108,6 @@ function broadcastCurrentPhase(): void {
 /** 拖拽偏移在组件卸载/重挂（切页）间保留（会话级，不持久化） */
 const pillOffset = { x: 0, y: 0 };
 
-/**
- * 已经把番茄钟画在屏幕上的 Workbench 窗口类型：
- * - `pomodoro`：PomodoroAppWindow（投射窗，自带完整计时盘与控制坞）
- * - `todo`：TodoAppWindow → TodoContentView → PomodoroPanel
- * 任一未最小化时，悬浮药丸就是第三份重复呈现，不再渲染。
- */
-const POMODORO_HOST_TYPE_IDS = new Set(['pomodoro', 'todo']);
-
 /** 视口边距（拖拽吸附/收回目标） */
 const PILL_MARGIN = 24;
 
@@ -202,11 +193,6 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     syncCalendarDay();
   }, [todayKey, syncCalendarDay]);
   const currentView = useViewStore((s) => s.currentView);
-  // Workbench 下 legacy currentView 不再切换，仅靠它判断会与 PomodoroAppWindow /
-  // Todo 窗口同时出现三份番茄钟；改为直接问窗口状态机有没有可见宿主。
-  const hasVisibleWindowHost = useWindowStore((s) => Object.values(s.windows).some(
-    (win) => !win.minimized && POMODORO_HOST_TYPE_IDS.has(win.typeId),
-  ));
   const coarsePointer = useMediaQuery('(pointer: coarse)');
   const isCompactViewport = useMediaQuery('(max-width: 1024px)');
   const docked = dockTarget != null && (coarsePointer || isCompactViewport);
@@ -491,11 +477,11 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   // 订阅键盘高度以确保持续向 :root 写入 --keyboard-inset，供触屏药丸避让软键盘
   useKeyboardInset();
 
-  const hasVisiblePomodoroHost = currentView === 'todo' || hasVisibleWindowHost;
+  // 切回经典壳后，工作台保留的窗口已不可见，不能继续遮住计时器。
   const showPill =
     !isImmersive &&
     mode !== 'idle' &&
-    !hasVisiblePomodoroHost &&
+    currentView !== 'todo' &&
     !workbenchActive &&
     !miniWindowOpen &&
     !mobileDrawerOpen &&

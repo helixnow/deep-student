@@ -50,8 +50,8 @@ export interface PdfAnnotationsPanelProps {
   onUpdateHighlightComment?: (id: string, comment: string) => void;
 }
 
-function RemovedCommentDraft({ text }: { text: string }) {
-  const { t } = useTranslation('pdf');
+function RemovedCommentDraft({ text, onDiscard }: { text: string; onDiscard: () => void }) {
+  const { t } = useTranslation(['pdf', 'common']);
   const [status, setStatus] = useState<'copying' | 'copied' | 'copy_failed' | null>(null);
   const copy = async () => {
     setStatus('copying');
@@ -72,6 +72,9 @@ function RemovedCommentDraft({ text }: { text: string }) {
           {status === 'copied' && t('pdf:selection.copied')}
           {status === 'copy_failed' && t('pdf:selection.copy_failed')}
         </span>
+        <DsButton size="sm" variant="ghost" onClick={onDiscard}>
+          {t('common:actions.discard')}
+        </DsButton>
         <DsButton size="sm" variant="outline" onClick={copy} disabled={status === 'copying'}>
           {t('pdf:selection.copy')}
         </DsButton>
@@ -138,7 +141,8 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
   const clearDraft = (id: string) => {
     drafts.delete(id);
     onDismissFailedComment?.(id);
-    setEditingId(null);
+    if (editingId === id) setEditingId(null);
+    else refreshDraft();
   };
   const cancelEditComment = () => {
     if (editingId) clearDraft(editingId);
@@ -259,7 +263,7 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
         viewportClassName="ds-highlights-list-viewport"
       >
         {Array.from(removedDrafts, ([id, text]) => (
-          <RemovedCommentDraft key={`${resourcePath}:${id}`} text={text} />
+          <RemovedCommentDraft key={`${resourcePath}:${id}`} text={text} onDiscard={() => clearDraft(id)} />
         ))}
         {!hasAnyHighlights ? removedDrafts.size ? null : (
           <div className="ds-bookmarks-empty">

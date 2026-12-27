@@ -207,6 +207,9 @@ describe('FE-B5 evidence: editor extensions', () => {
       // Exercise that transition before comparing the original collapsed toolbar.
       const toolbar = view.container.ownerDocument.querySelector('.milkdown-toolbar');
       expect(toolbar, 'selection toolbar mounted').not.toBeNull();
+      // keyMatrix() probes shortcuts that can open the block menu, whose deferred focus
+      // steals focus ~16ms later; flush pending frames before focusing the editor.
+      await new Promise((resolve) => setTimeout(resolve, 30));
       editorView.focus();
       editorView.dispatch(editorView.state.tr.setSelection(TextSelection.create(editorView.state.doc, 1, 3)));
       await waitFor(() => expect(toolbar!.querySelector('[data-toolbar-item="bold"]')).not.toBeNull());

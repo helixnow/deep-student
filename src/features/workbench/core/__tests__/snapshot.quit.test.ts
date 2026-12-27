@@ -139,7 +139,7 @@ it('waits for the outgoing space write alongside earlier quit tasks, without sav
       saved = value;
     }
   });
-  await spaces.bootInitialSpaceWorkbench('A');
+  (await spaces.bootInitialSpaceWorkbench('A')).complete();
   const capture = vi.fn(() => ['notes']);
   snapshot.registerDockPinnedProvider(capture);
   snapshot.saveSnapshot();

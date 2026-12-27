@@ -1,4 +1,7 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
+import { UiKernel } from '@/ui-kernel/kernel';
+import { UiKernelProvider } from '@/ui-kernel/react';
+import settingsPlugin from '@/ui-plugins/official/settings';
 import { SettingsShellSidebar } from '@/features/settings/components/SettingsShellSidebar';
 import { SettingsCategoryHeader } from '@/features/settings/components/SettingsCategoryHeader';
 import { SettingsMobileNavigation } from '@/features/settings/components/SettingsMobileNavigation';
@@ -10,6 +13,27 @@ import '@/features/settings/styles/settings.css';
 
 /** Real navigation and parameter controls; native calls use the shared CT mocks. */
 export function SettingsNavigationHarness({ mobile = false }: { mobile?: boolean }) {
+  const [kernel, setKernel] = useState<UiKernel | null>(null);
+  useEffect(() => {
+    const instance = new UiKernel();
+    let active = true;
+    void instance.install(settingsPlugin, { origin: 'builtin' }).then(() => {
+      if (active) setKernel(instance);
+    });
+    return () => {
+      active = false;
+      void instance.dispose();
+    };
+  }, []);
+
+  return kernel && (
+    <UiKernelProvider kernel={kernel}>
+      <SettingsRoute mobile={mobile} />
+    </UiKernelProvider>
+  );
+}
+
+function SettingsRoute({ mobile }: { mobile: boolean }) {
   const { sidebarCategories, sidebarNavItems, settingsSearchIndex } = useSettingsNavigation();
   const activeTab = useSettingsShellStore((state) => state.activeTab);
   const setActiveTab = useSettingsShellStore((state) => state.setActiveTab);

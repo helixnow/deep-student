@@ -364,6 +364,38 @@ export function inlineImageTokenBudget(value: unknown): [number, number] {
   return [0, 0];
 }
 
+function visionTokenCost(config: ApiConfig | null, payloads: unknown, count: number, missing = 0): number {
+  if (!config || !usesDeepseekV41ImageTokens(config)) return count * UNKNOWN_IMAGE_TOKEN_RESERVE;
+  const [known, unknown] = inlineImageTokenBudget(payloads);
+  return known + (unknown + missing) * MAX_IMAGE_TOKENS;
+}
+
+export function projectedImageSize(width: number, height: number, deepseek: boolean) {
+  const edge = deepseek ? 4096 : 2000;
+  const minimum = deepseek ? 544 ** 2 : 0;
+  const scale = Math.min(edge / Math.max(width, height), Math.max(1, Math.sqrt(minimum / (width * height))));
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  // A very narrow screenshot cannot reach the minimum area by scaling alone.
+  const paddedWidth = w > h ? w : Math.max(w, Math.ceil(minimum / h));
+  const paddedHeight = w > h ? Math.max(h, Math.ceil(minimum / w)) : h;
+  return { width: w, height: h, paddedWidth, paddedHeight };
+}
+
+/** A reference with no inline preview reserves the model's maximum projection. */
+export function estimateVisionTokens(config: ApiConfig | null, previews: readonly (string | null | undefined)[]): number {
+  if (!config || !usesDeepseekV41ImageTokens(config)) return previews.length * UNKNOWN_IMAGE_TOKEN_RESERVE;
+  return previews.reduce<number>((total, url) => {
+    if (!isInlineImageDataUrl(url)) return total + MAX_IMAGE_TOKENS;
+    const comma = url.indexOf(',');
+    if (comma < 0 || !url.slice(0, comma).includes(';base64')) return total + MAX_IMAGE_TOKENS;
+    const size = decodeImageDimensions(url.slice(comma + 1));
+    if (!size) return total + MAX_IMAGE_TOKENS;
+    const { paddedWidth, paddedHeight } = projectedImageSize(size[0], size[1], true);
+    return total + deepseekV41ImageTokens(paddedWidth, paddedHeight);
+  }, 0);
+}
+
 /** 请求输入 token 估算：文本启发式 + 图片投影/保守预留。 */
 export function estimateRequestInputTokens(body: unknown, config: ApiConfig): number {
   const textOnly = structuredClone(body);
@@ -373,13 +405,7 @@ export function estimateRequestInputTokens(body: unknown, config: ApiConfig): nu
   );
   const heuristic = estimateTokens(serialized);
   const textFloor = Math.floor(utf8ByteLength(serialized) / 4);
-  const imageTokens = usesDeepseekV41ImageTokens(config)
-    ? (() => {
-      const [known, unknown] = inlineImageTokenBudget(body);
-      return known + unknown * UNKNOWN_IMAGE_TOKEN_RESERVE;
-    })()
-    : imageCount * UNKNOWN_IMAGE_TOKEN_RESERVE;
-  return Math.max(heuristic, textFloor) + imageTokens;
+  return Math.max(heuristic, textFloor) + visionTokenCost(config, body, imageCount);
 }
 
 /** 只读预检；超限返回带 llm_error_code 的 AppError，不改写请求体。 */

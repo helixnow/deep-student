@@ -8,14 +8,12 @@
  * - observe / act / wait_for / undo 经 agentRuntime 的虚拟解析分支执行；
  * - probe / list_windows / query_state 的 desktop 分支见 agent/{probe,queryProviders}。
  */
+import * as desktop from '../../core/desktopRead';
 import { registerVirtualAgentTarget } from '../../core/agentRuntime';
 import { DESKTOP_TYPE_ID, desktopAgentManifest } from './agentManifest';
 
-let registered = false;
-
-/** 幂等注册 desktop 虚拟目标 */
-export function registerDesktopAgentTarget(): void {
-  if (registered) return;
-  registered = true;
-  registerVirtualAgentTarget(DESKTOP_TYPE_ID, desktopAgentManifest);
+// Each mount has a distinct identity. A late cleanup may retire its own
+// target only, even when the next mount uses the same manifest and windows.
+export function registerDesktopAgentTarget(): () => void {
+  return registerVirtualAgentTarget(DESKTOP_TYPE_ID, { ...desktopAgentManifest, desktop });
 }

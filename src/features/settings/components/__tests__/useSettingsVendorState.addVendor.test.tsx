@@ -8,7 +8,7 @@ import { SiliconFlowSection } from '../SiliconFlowSection';
 import { VendorDetailPanel } from '../VendorDetailPanel';
 import { VendorSettingsProvider } from '../VendorSettingsContext';
 import { getKnowledgeModelCapability } from '../knowledgeModelCapabilities';
-import type { ApiConfig, ModelAssignments, VendorConfig } from '@/types';
+import type { ApiConfig, ModelAssignments, ModelProfile, VendorConfig } from '@/types';
 
 const defaultAssignments: ModelAssignments = {
   model2_config_id: null,
@@ -981,5 +981,240 @@ describe('model edits across refreshes and partial writes', () => {
     expect(deps.upsertModelProfile).toHaveBeenCalledWith(expect.objectContaining({
       label: 'Renamed', enabled: false, status: 'disabled', isFavorite: true,
     }));
+  });
+});
+
+describe('provider model library', () => {
+  const vendor: VendorConfig = { id: 'account', name: 'Example', providerType: 'custom', baseUrl: 'https://example.test/v1', apiKey: '***' };
+  const buildProfile = (id: string, extra: Partial<ModelProfile> = {}): ModelProfile => ({
+    id, vendorId: vendor.id, label: id, model: id, modelAdapter: 'general', status: 'enabled',
+    enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false, ...extra,
+  });
+  const plain = buildProfile('plain', { temperature: 0.5, extraBody: { stream: true } });
+  const disabled = buildProfile('off', { enabled: false, status: 'disabled' });
+  const preset = buildProfile('preset', { isBuiltin: true });
+  const locked = buildProfile('locked', { isReadOnly: true });
+  const other = buildProfile('other', { vendorId: 'elsewhere' });
+  const depsForLibrary = () => createDeps({
+    vendors: [vendor], modelProfiles: [plain, disabled, preset, locked, other],
+    modelAssignments: { ...defaultAssignments, model2_config_id: plain.id, translation_model_config_id: other.id, translation_display_mode: 'aligned' },
+  });
+
+  it('requests selection without importing or reviving intentionally disabled models on key rotation', async () => {
+    const deps = depsForLibrary();
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    await act(async () => result.current.handleSaveVendorApiKey(vendor.id, 'replacement'));
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    expect(result.current.modelLibrary.importRequest).toBe(1);
+    await act(async () => result.current.handleSaveVendorModal({ ...vendor, authMode: 'none', apiKey: '' }));
+    expect(result.current.modelLibrary.importRequest).toBe(2);
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+  });
+
+  it('restores only models paused by clearing the last credential, even after reopening', async () => {
+    const deps = depsForLibrary();
+    const { result, unmount } = renderHook(() => useSettingsVendorState(deps));
+    await act(async () => result.current.handleClearVendorApiKey(vendor.id));
+    const paused = vi.mocked(deps.persistModelProfiles).mock.calls[0][0];
+    expect(paused.slice(0, 4).every(p => !p.enabled)).toBe(true);
+    expect(paused.at(-1)).toEqual(other);
+    unmount();
+    const reopened = createDeps({ vendors: [{ ...vendor, apiKey: '' }], modelProfiles: paused });
+    const next = renderHook(() => useSettingsVendorState(reopened));
+    await act(async () => next.result.current.handleSaveVendorApiKey(vendor.id, 'new'));
+    expect(vi.mocked(reopened.persistModelProfiles).mock.calls[0][0]).toEqual(deps.modelProfiles);
+    expect(next.result.current.modelLibrary.importRequest).toBe(1);
+  });
+
+  it('does not redirect a late save to another account', async () => {
+    const pending = Promise.withResolvers<VendorConfig>();
+    const second = { ...vendor, id: 'other' };
+    const deps = createDeps({ vendors: [vendor, second], upsertVendor: () => pending.promise });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const save = result.current.handleSaveVendorApiKey(vendor.id, 'replacement');
+    act(() => result.current.setSelectedVendorId(second.id));
+    await act(async () => { pending.resolve(vendor); await save; });
+    expect(result.current.modelLibrary.importRequest).toBe(0);
+    act(() => result.current.setSelectedVendorId(vendor.id));
+    expect(result.current.modelLibrary.importRequest).toBe(0);
+  });
+
+  it('merges selected additions and confirmed removals once while protecting presets, read-only rows and other accounts', async () => {
+    const deps = depsForLibrary();
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const library = result.current.modelLibrary;
+    const summary = library.prepareRemoval([plain.id, preset.id, locked.id, other.id, plain.id]);
+    expect(summary).toMatchObject({ profileIds: [plain.id], slots: ['model2_config_id'], skipped: 3 });
+    await act(async () => library.sync([
+      { modelId: ' item ', label: ' Added ', contextWindow: 65536, maxOutputTokens: 2048 },
+      { modelId: 'ITEM', label: 'Repeated' },
+      { modelId: 'off', label: 'Already imported' },
+    ], summary));
+    expect(deps.persistModelProfiles).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deps.persistModelProfiles).mock.calls[0][0]).toEqual([
+      disabled, preset, locked, other,
+      expect.objectContaining({ vendorId: vendor.id, model: 'item', label: 'Added', contextWindow: 65536, maxOutputTokens: 2048 }),
+    ]);
+    expect(deps.persistAssignments).toHaveBeenCalledWith({ ...deps.modelAssignments, model2_config_id: null });
+  });
+
+  it.each(['new-model', 'off'])('rejects a mixed import after a different profile starts using %s', async model => {
+    const deps = depsForLibrary();
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const confirmation = result.current.modelLibrary.prepareRemoval([plain.id]);
+    const added = buildProfile('concurrent', { model: model.toUpperCase(), enabled: false });
+    rerender({ ...deps, modelProfiles: [...deps.modelProfiles, added] });
+    await act(async () => {
+      await expect(result.current.modelLibrary.sync([{ modelId: model, label: 'Add' }], confirmation))
+        .rejects.toThrow('settings:api.config_conflict');
+    });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    expect(deps.persistAssignments).not.toHaveBeenCalled();
+  });
+
+  it('refuses an add-only request captured before another window added the same model', async () => {
+    const deps = depsForLibrary();
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const library = result.current.modelLibrary;
+    rerender({ ...deps, modelProfiles: [...deps.modelProfiles, buildProfile('concurrent', { model: ' shared ' })] });
+    await act(async () => {
+      await expect(library.sync([{ modelId: 'SHARED', label: 'Old' }])).rejects.toThrow('settings:api.config_conflict');
+    });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+  });
+
+  it('rejects an import captured before replacing a masked credential on the same account', async () => {
+    const deps = depsForLibrary();
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const previous = result.current.modelLibrary;
+    await act(async () => result.current.handleSaveVendorApiKey(vendor.id, 'replacement'));
+    await act(async () => {
+      await expect(previous.sync([{ modelId: 'outdated', label: 'Old' }])).rejects.toThrow();
+    });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+  });
+
+  it('preserves intervening changes and refuses to overwrite the same field from a stale selection', async () => {
+    const deps = depsForLibrary();
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const selected = result.current.modelLibrary;
+    const changed = { ...plain, temperature: 1 };
+    rerender({ ...deps, modelProfiles: [changed] });
+    await act(async () => { expect(await selected.update([plain.id], { temperature: 0 })).toBe(false); });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    await act(async () => { expect(await selected.update([plain.id], { isFavorite: true })).toBe(true); });
+    expect(deps.persistModelProfiles).toHaveBeenCalledWith([{ ...changed, isFavorite: true }]);
+  });
+
+  it('favorites one profile per model, prefers a selected preset and counts only actual changes', async () => {
+    const chat = buildProfile('chat', { model: ' shared ' });
+    const translation = buildProfile('translation', { model: 'SHARED', isBuiltin: true });
+    const elsewhere = { ...other, model: 'shared', isFavorite: true };
+    const t = vi.fn((key: string) => key);
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [chat, translation, plain, elsewhere],
+      t: t as unknown as Parameters<typeof useSettingsVendorState>[0]['t'] });
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const ids = [chat.id, translation.id, plain.id];
+    await act(async () => { expect(await result.current.modelLibrary.update(ids, { isFavorite: true })).toBe(true); });
+    const saved = vi.mocked(deps.persistModelProfiles).mock.calls[0][0];
+    expect(saved).toEqual([chat, { ...translation, isFavorite: true }, { ...plain, isFavorite: true }, elsewhere]);
+    expect(t).toHaveBeenCalledWith('settings:model_library.favorite_partial', { count: 2, skipped: 1 });
+    rerender({ ...deps, modelProfiles: saved });
+    await act(async () => { expect(await result.current.modelLibrary.update(ids, { isFavorite: true })).toBe(false); });
+    expect(deps.persistModelProfiles).toHaveBeenCalledTimes(1);
+    await act(async () => { expect(await result.current.modelLibrary.update(ids, { isFavorite: false })).toBe(true); });
+    expect(vi.mocked(deps.persistModelProfiles).mock.calls[1][0]).toEqual([
+      chat, { ...translation, isFavorite: false }, { ...plain, isFavorite: false }, elsewhere,
+    ]);
+  });
+
+  it('keeps an unselected favorite even when it appeared after selection and the selected alias is built in', async () => {
+    const alias = { ...preset, model: 'PLAIN' };
+    const t = vi.fn((key: string) => key);
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [alias, plain, disabled],
+      t: t as unknown as Parameters<typeof useSettingsVendorState>[0]['t'] });
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const library = result.current.modelLibrary;
+    const favorite = { ...plain, isFavorite: true };
+    rerender({ ...deps, modelProfiles: [alias, favorite, disabled] });
+    await act(async () => { expect(await library.update([alias.id], { isFavorite: true })).toBe(false); });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    expect(t).toHaveBeenCalledWith('settings:model_library.favorite_conflict');
+    await act(async () => { expect(await library.update([alias.id, disabled.id], { isFavorite: true })).toBe(true); });
+    expect(deps.persistModelProfiles).toHaveBeenCalledWith([alias, favorite, { ...disabled, isFavorite: true }]);
+    expect(t).toHaveBeenCalledWith('settings:model_library.favorite_partial', { count: 1, skipped: 1 });
+  });
+
+  it.each([
+    [{ ...vendor, apiKey: '' }, vendor],
+    [vendor, { ...vendor, apiKey: '' }],
+    [{ ...vendor, apiKey: '', apiKeys: ['***'] }, { ...vendor, apiKey: '', apiKeys: [] }],
+  ])('rejects a stale directory if a credential was added or removed', async (initial, current) => {
+    const deps = createDeps({ vendors: [initial] });
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const library = result.current.modelLibrary;
+    rerender({ ...deps, vendors: [current] });
+    await act(async () => {
+      await expect(library.sync([{ modelId: 'stale', label: 'Old' }])).rejects.toThrow();
+    });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+  });
+
+  it('requires fresh confirmation after an assignment or selected profile changes', async () => {
+    const deps = depsForLibrary();
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    const confirmation = result.current.modelLibrary.prepareRemoval([plain.id]);
+    rerender({ ...deps, modelAssignments: { ...deps.modelAssignments, memory_decision_model_config_id: plain.id } });
+    await act(async () => { expect(await result.current.modelLibrary.remove(confirmation)).toBe(false); });
+    rerender({ ...deps, modelProfiles: [{ ...plain, label: 'Changed' }] });
+    await act(async () => { expect(await result.current.modelLibrary.remove(confirmation)).toBe(false); });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    expect(deps.persistAssignments).not.toHaveBeenCalled();
+  });
+
+  it('blocks repeated submissions and restores affected slots on standalone profile failure', async () => {
+    const deps = depsForLibrary();
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(deps.persistModelProfiles).mockReturnValueOnce(pending.promise);
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const library = result.current.modelLibrary;
+    const summary = library.prepareRemoval([plain.id]);
+    let removal!: Promise<boolean>;
+    await act(async () => { removal = library.remove(summary); });
+    expect(result.current.vendorBusy).toBe(true);
+    expect(await library.remove(summary)).toBe(false);
+    await act(async () => { pending.reject(new Error('write failed')); expect(await removal).toBe(false); });
+    expect(deps.persistModelProfiles).toHaveBeenCalledTimes(1);
+    expect(deps.persistAssignments).toHaveBeenLastCalledWith(deps.modelAssignments);
+    expect(result.current.vendorBusy).toBe(false);
+  });
+
+  it('rejects the entire patch when one selected model requires image generation', async () => {
+    const image = buildProfile('image', { model: 'gpt-image-1', isImageGeneration: true });
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [plain, image] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    await act(async () => {
+      expect(await result.current.modelLibrary.update([plain.id, image.id], { isReasoning: true })).toBe(false);
+    });
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+  });
+
+  it('edits only eligible attributes and keeps custom data and identity intact', async () => {
+    const deps = depsForLibrary();
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const ids = deps.modelProfiles.map(p => p.id);
+    await act(async () => { expect(await result.current.modelLibrary.update(ids, { temperature: 0, isReasoning: true })).toBe(true); });
+    const saved = vi.mocked(deps.persistModelProfiles).mock.calls[0][0];
+    expect(saved[0]).toMatchObject({ ...plain, temperature: 0, isReasoning: true, supportsReasoning: true });
+    expect(saved[1]).toMatchObject({ ...disabled, temperature: 0, isReasoning: true });
+    expect(saved.slice(2)).toEqual([preset, locked, other]);
+    await act(async () => { await result.current.modelLibrary.update(ids, { isFavorite: true }); });
+    const favorites = vi.mocked(deps.persistModelProfiles).mock.calls[1][0];
+    expect(favorites.slice(0, 4).every(p => p.isFavorite)).toBe(true);
+    expect(favorites.at(-1)).toEqual(other);
+    await act(async () => { await result.current.modelLibrary.update(ids, { enabled: false }); });
+    const paused = vi.mocked(deps.persistModelProfiles).mock.calls[2][0];
+    expect(paused.slice(0, 4).every(p => !p.enabled && p.status === 'disabled')).toBe(true);
+    expect(deps.persistAssignments).toHaveBeenCalledTimes(1);
   });
 });

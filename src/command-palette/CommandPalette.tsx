@@ -1259,11 +1259,11 @@ export function CommandPalette() {
             <span>{t('command_palette:hint_execute')}</span>
           </div>
           <div className="command-palette-hint">
-            <span className="command-palette-hint-key">Tab</span>
+            <span className="command-palette-hint-key">{formatShortcut('tab')}</span>
             <span>{t('command_palette:hint_switch')}</span>
           </div>
           <div className="command-palette-hint">
-            <span className="command-palette-hint-key">Esc</span>
+            <span className="command-palette-hint-key">{formatShortcut('escape')}</span>
             <span>{t('command_palette:hint_close')}</span>
           </div>
           {showResultCount && (

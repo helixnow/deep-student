@@ -60,7 +60,7 @@
   --shell-navigation-foreground: var(--sidebar-foreground);
   --shell-navigation-muted: var(--sidebar-muted);
   --shell-navigation-row-foreground: var(--shell-navigation-muted);
-  --shell-navigation-section-label: color-mix(in oklch, var(--shell-navigation-row-foreground) 72%, transparent);
+  --shell-navigation-section-label: var(--shell-navigation-row-foreground);
   --shell-navigation-thread-foreground: var(--shell-navigation-row-foreground);
   --shell-navigation-border: var(--sidebar-border);
   --shell-navigation-depth-overlay: none;
@@ -422,6 +422,7 @@
   --shell-titlebar: hsl(var(--background));
   --shell-surface: hsl(var(--background));
   --shell-navigation-row-foreground: var(--shell-navigation-foreground);
+  --shell-navigation-section-label: color-mix(in oklch, var(--shell-navigation-row-foreground) 72%, transparent);
   --shell-navigation-depth-overlay: none;
   --composer-panel-surface: color-mix(in hsl, var(--shell-float) 86%, var(--surface-root) 14%);
   --composer-panel-border: color-mix(in hsl, var(--shell-inspector-border) 85%, transparent 15%);

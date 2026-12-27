@@ -427,6 +427,12 @@
     "diff_summary": "+{{added}} / −{{removed}} / ~{{changed}}"
   },
   "canvas": {
+    "feedback": {
+      "correct": "Correct",
+      "incorrect": "Incorrect",
+      "partial": "Partly correct",
+      "pending": "Awaiting review"
+    },
     "back": "Back",
     "undoEdit": "Undo edit",
     "localEdit": "Local edit",

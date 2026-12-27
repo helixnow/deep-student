@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { i18n as I18n } from 'i18next';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
 const { isWebUiShellMock, mobilePlatform } = vi.hoisted(() => ({
   mobilePlatform: vi.fn(() => false),
@@ -17,7 +18,7 @@ vi.mock('@/utils/platform', async (importOriginal) => {
   };
 });
 
-vi.mock('../workbench/load', () => ({
+vi.mock('../../workbench/load', () => ({
   loadWorkbenchHost: vi.fn(async () => {}),
 }));
 
@@ -34,7 +35,8 @@ vi.mock('@/features/settings/components/workbenchMode', () => ({
 }));
 
 import { handoffWorkbenchToLegacy, hasDirtyWorkbenchWindows } from '@/shared/workbenchHost';
-import { useWorkbenchMode } from '../useWorkbenchMode';
+import { useWorkbenchMode, WORKBENCH_MODE_CACHE_KEY } from '../useWorkbenchMode';
+import { loadWorkbenchHost } from '../../workbench/load';
 
 const fakeI18n = { t: (k: string) => k } as unknown as I18n;
 
@@ -76,6 +78,27 @@ describe('useWorkbenchMode small WebUI viewport cold start', () => {
       writable: true,
       value: originalInnerWidth,
     });
+  });
+
+  it('does not replay startup mode over a later switch or write the cache after unmount', async () => {
+    resize(1280);
+    const { result, unmount } = renderHook(() => useWorkbenchMode(fakeI18n));
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: false }));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(result.current.workbenchActive).toBe(false);
+    expect(localStorage.getItem(WORKBENCH_MODE_CACHE_KEY)).toBe('false');
+    unmount();
+    act(() => dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: true }));
+    expect(localStorage.getItem(WORKBENCH_MODE_CACHE_KEY)).toBe('false');
+  });
+
+  it('keeps the narrow shell available when the host chunk fails to load', async () => {
+    resize(390);
+    vi.mocked(loadWorkbenchHost).mockRejectedValueOnce(new Error('host chunk unavailable'));
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(loadWorkbenchHost).toHaveBeenCalled();
+    expect(result.current.workbenchActive).toBe(false);
   });
 
   it('starts in mobile WebUI (workbenchActive=false) on 390px WebUI viewport', async () => {

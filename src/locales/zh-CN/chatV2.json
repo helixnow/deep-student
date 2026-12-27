@@ -487,6 +487,10 @@
     "modesNotReady": "未就绪：{{modes}}",
     "useReadyModes": "仅用已就绪模式（{{modes}}）",
     "streamStopped": "已停止生成",
+    "configureModel": "配置 AI 模型",
+    "connectModelHint": "连接 AI 模型后即可开始对话",
+    "configureBeforeSending": "请先配置一个 AI 模型，再发送问题。",
+    "pasteSaveFailed": "无法保存粘贴的材料，请在刷新前复制备份。",
     "pastedSnippetSummary": "已粘贴 {{charCount}} 字符 · {{lineCount}} 行",
     "pastedSnippetExpand": "展开",
     "pastedSnippetRemove": "移除 {{summary}}",
@@ -1753,6 +1757,37 @@
       "invalidResponse": "返回结果异常",
       "internalError": "压缩任务发生内部错误",
       "unknown": "未知原因"
+    }
+  },
+  "projectKnowledge": {
+    "title": "学习计划与任务依赖",
+    "close": "关闭学习计划",
+    "progress": "步骤 {{done}}/{{total}}",
+    "ready": "现在可做",
+    "waiting": "等待前置步骤",
+    "noPlan": "尚未关联学习计划",
+    "missingSteps": "请在计划的 ## Steps 章节中添加任务复选框。",
+    "steps": "学习步骤",
+    "stepCount": "共 {{count}} 项",
+    "stepCount_one": "共 {{count}} 项",
+    "toggleTask": "勾选任务：{{title}}",
+    "readyBadge": "就绪可执行",
+    "dependencies": "等待前置：{{titles}}",
+    "notes": "关联课堂笔记",
+    "noteCount": "{{count}} 条",
+    "noteCount_one": "{{count}} 条",
+    "noNotes": "暂无关联课堂笔记",
+    "note": "笔记 #{{id}}",
+    "noteSaved": "笔记已保存",
+    "editNote": "编辑笔记",
+    "editNoteLabel": "编辑笔记 {{id}}",
+    "saveNote": "保存修改",
+    "reloadNote": "重新读取最新内容",
+    "errors": {
+      "empty": "笔记正文不能为空",
+      "conflict": "正文已变更，请重新读取后再保存。",
+      "tooLong": "笔记正文不能超过 {{limit}} 个字符。",
+      "failed": "无法保存笔记，请重试。"
     }
   },
   "agentPanel": {

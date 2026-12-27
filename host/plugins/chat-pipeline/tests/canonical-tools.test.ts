@@ -169,3 +169,15 @@ describe('chat_v2/pipeline/helpers.rs::tests', () => {
       [spoofedBuiltin.name])).toBe(false);
   });
 });
+
+it('advertises job controls only for the local shell and preserves the caller schema', () => {
+  const inputSchema = { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] };
+  const tool = mcpTool({ name: 'builtin-local_shell_execute', inputSchema });
+  expect(prepareExternalToolSchema(tool, true)?.schema).toMatchObject({ function: { parameters: {
+    required: [], properties: { command: { type: 'string' }, background: { type: 'boolean' },
+      job_id: { type: 'string' }, job_action: { enum: ['read', 'cancel'] } },
+  } } });
+  expect(prepareExternalToolSchema({ ...tool, serverId: 'remote' }, true)?.schema).toHaveProperty('function.parameters', inputSchema);
+  expect(inputSchema.required).toEqual(['command']);
+  expect(Object.keys(inputSchema.properties)).toEqual(['command']);
+});

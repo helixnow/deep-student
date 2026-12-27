@@ -34,7 +34,8 @@ import {
   isUnconfiguredModelError,
   type GeneratedQuestionDraft,
 } from '@/hooks/useQbankAiGeneration';
-import { formatLocalizedAuthoringAttribution } from '@/hooks/useQbankGenerationTasks';
+import { extractAuthoringDraftAttribution } from '@/types/qbankGeneration';
+import { formatAuthoringDraftSource } from '@/utils/qbankAttribution';
 import { useQbankGenerationStore } from '@/stores/qbankGenerationStore';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -303,12 +304,11 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
     : (task?.authoringResult?.document.materials ?? []);
   const activeAttribution = useMemo(
     () =>
-      formatLocalizedAuthoringAttribution(
+      extractAuthoringDraftAttribution(
         usingLoadedDraft ? loadedDraft?.metadata : task?.authoringResult?.model_route,
-        (key, opts) => t(key, opts),
         { defaultOrigin: 'ai_generation' },
       ),
-    [usingLoadedDraft, loadedDraft?.metadata, task?.authoringResult?.model_route, t],
+    [usingLoadedDraft, loadedDraft?.metadata, task?.authoringResult?.model_route],
   );
   const hasDrafts = drafts.length > 0;
   const taskFailed = task?.status === 'failed';
@@ -1145,7 +1145,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                 <span className="truncate">
                   {t('exam_sheet:aiGeneration.draftReadyAttribution', {
                     count: drafts.length,
-                    source: activeAttribution.sourceLabel,
+                    source: formatAuthoringDraftSource(t, activeAttribution),
                     defaultValue: 'Generated {{count}} draft question(s) ready to review (Source: {{source}})',
                   })}
                 </span>

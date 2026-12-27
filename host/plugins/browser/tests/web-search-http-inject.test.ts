@@ -4,6 +4,7 @@ import type { WebSearchFallback } from '../../llm/api.ts';
 import type { CancellableWebSearchPort } from '../../mcp/api.ts';
 import { resetProviderRuntime } from '../../mcp/src/web-search.ts';
 import browser from '../index.ts';
+import mobileSearch from '../mobile-search.ts';
 
 const hosts: TestHost[] = [];
 
@@ -22,6 +23,7 @@ afterEach(async () => {
 });
 
 async function setupWithHttp(options: {
+  mobile?: boolean;
   settings?: Record<string, string>;
   secrets?: Record<string, string>;
   httpFetch: (input: string | URL, init?: Record<string, unknown>) => Promise<Response>;
@@ -29,7 +31,7 @@ async function setupWithHttp(options: {
   const values = new Map(Object.entries(options.settings ?? {}));
   const secrets = new Map(Object.entries(options.secrets ?? {}));
   const host = await createTestHost({
-    plugins: [browser],
+    plugins: [options.mobile ? mobileSearch : browser],
     provide: {
       settings: {
         get: (key: string) => values.get(key) ?? null,
@@ -52,6 +54,20 @@ async function setupWithHttp(options: {
 }
 
 describe('dstu.browser optional http service routing & custom Google CSE endpoint', () => {
+  it.each(['mobile', 'desktop'])('reports refused primary and fallback requests on %s', async platform => {
+    const httpFetch = vi.fn(async () => new Response('private response', { status: 403 }));
+    const { host } = await setupWithHttp({ mobile: platform === 'mobile', httpFetch });
+    const args = { engine: 'bing_rss' };
+    const single = await host.invoke('test_search_engine', args);
+    const connectivity = await host.invoke('test_web_search_connectivity', args);
+    const all = await host.invoke('test_all_search_engines');
+    expect(single).toMatchObject({ ok: false });
+    expect(connectivity).toMatchObject({ success: false, detail: { ok: false } });
+    expect(all).toMatchObject({ results: { bing_rss: { status: 'failed' } }, summary: { success: 0 } });
+    expect(JSON.stringify([single, connectivity, all])).not.toContain('private response');
+    expect(httpFetch).toHaveBeenCalled();
+  });
+
   it('routes webSearch.doSearch, llmWebSearchFallback, and test_search_engine through ctx.http.fetch', async () => {
     const globalFetchSpy = vi.fn(async () => {
       throw new Error('global fetch should not be called when ctx.http is provided');

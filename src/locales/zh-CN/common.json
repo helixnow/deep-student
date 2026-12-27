@@ -3823,6 +3823,11 @@
     "navigation_title": "调试跳转",
     "navigation_description": "已切换到聊天页（目标会话: {{id}}）"
   },
+  "fileFormats": {
+    "markdown": "Markdown",
+    "json": "JSON"
+  },
+  "label_with_shortcut": "{{label}} ({{shortcut}})",
   "command_palette_label": "命令面板",
   "error_boundary": {
     "title": "应用遇到严重错误",

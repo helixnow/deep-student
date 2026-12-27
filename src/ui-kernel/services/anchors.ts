@@ -8,6 +8,7 @@
  */
 import {
   buildAnchorEdgeRecord,
+  fnv1a64Hex,
   normalizePersistedAnchorEdgeRecord,
   parseSemanticAnchor,
   sanitizeSemanticAnchor,
@@ -83,6 +84,31 @@ export interface AnchorEdgesAdapter {
     targetResourceIds: string[];
     targetKind?: string;
   }) => Promise<AnchorEdgeRecord[]>;
+  watchNoteChanges?: (notify: () => void) => UiDisposer;
+}
+
+interface CachedEdge {
+  record: AnchorEdgeRecord;
+  alias?: string;
+  persistedExcerpt?: boolean;
+}
+
+type EdgeFilter = (edge: CachedEdge) => boolean;
+
+function forTarget(ids: Set<string>, kind?: string): EdgeFilter {
+  return ({ record, alias }) =>
+    (!kind || record.targetKind === kind) &&
+    (ids.has(record.targetResourceId) || (alias !== undefined && ids.has(alias)));
+}
+
+/** Match the repository's ownership check. Plugins can supply arbitrary manual IDs. */
+function isNoteExcerpt(row: AnchorEdgeRecord): boolean {
+  return row.sourceKind === 'note' && row.studySpaceId === null &&
+    (row.targetKind === 'pdf' || row.targetKind === 'media') &&
+    row.edgeId.startsWith('edge_note_excerpt_') &&
+    row.edgeId === 'edge_note_excerpt_' + fnv1a64Hex(
+      `note:${row.sourceResourceId}:${row.sourceSubId}:${row.targetAnchorUri}`,
+    );
 }
 
 export type OpenAnchorAdapter = (
@@ -162,10 +188,11 @@ export class AnchorRegistry implements UiAnchorsHandle {
   private nextSeq = 0;
   private readonly handlersByKind = new Map<SemanticAnchorKind, Map<number, RegisteredHandlerEntry>>();
   private readonly pendingWaiters = new Set<PendingRevealWaiter>();
-  private readonly edgesById = new Map<string, AnchorEdgeRecord>();
-  private readonly targetAliasByEdgeId = new Map<string, string>();
+  private readonly edgesById = new Map<string, CachedEdge>();
+  private readonly pendingEdgeReads = new Set<EdgeFilter[]>();
   private readonly prunedEdgeIds = new Set<string>();
   private readonly edgeListeners = new Set<(detail: AnchorEdgesChangedDetail) => void>();
+  private stopWatchingNotes?: UiDisposer;
   private disposed = false;
 
   private readonly openAnchor?: OpenAnchorAdapter;
@@ -541,23 +568,18 @@ export class AnchorRegistry implements UiAnchorsHandle {
       if (!preliminary) continue;
       const existing = this.edgesById.get(preliminary.edgeId);
       if (existing) {
-        targetIds.add(existing.targetResourceId);
-        const oldAlias = this.targetAliasByEdgeId.get(existing.edgeId);
-        if (oldAlias) targetIds.add(oldAlias);
+        targetIds.add(existing.record.targetResourceId);
+        if (existing.alias) targetIds.add(existing.alias);
       }
       const record = existing
-        ? { ...preliminary, createdAt: existing.createdAt }
+        ? { ...preliminary, createdAt: existing.record.createdAt }
         : preliminary;
 
-      this.edgesById.set(record.edgeId, record);
+      const alias = sanitizedTarget?.aliasResourceId;
+      this.edgesById.set(record.edgeId, { record, alias });
       this.prunedEdgeIds.delete(record.edgeId);
       targetIds.add(record.targetResourceId);
-      if (sanitizedTarget?.aliasResourceId) {
-        this.targetAliasByEdgeId.set(record.edgeId, sanitizedTarget.aliasResourceId);
-        targetIds.add(sanitizedTarget.aliasResourceId);
-      } else {
-        this.targetAliasByEdgeId.delete(record.edgeId);
-      }
+      if (alias) targetIds.add(alias);
       lastSourceResourceId = record.sourceResourceId;
       records.push(record);
     }
@@ -589,15 +611,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
     const targetIds = new Set<string>();
     let deleted = 0;
 
-    for (const [edgeId, record] of [...this.edgesById.entries()]) {
+    for (const [edgeId, { record, alias }] of this.edgesById) {
       if (
         record.sourceKind === params.sourceKind &&
         record.sourceResourceId === params.sourceResourceId &&
         !keepSet.has(edgeId)
       ) {
         this.edgesById.delete(edgeId);
-        const alias = this.targetAliasByEdgeId.get(edgeId);
-        this.targetAliasByEdgeId.delete(edgeId);
         this.prunedEdgeIds.add(edgeId);
         targetIds.add(record.targetResourceId);
         if (alias) targetIds.add(alias);
@@ -643,38 +663,52 @@ export class AnchorRegistry implements UiAnchorsHandle {
         .map((id) => id.trim())
         .filter(Boolean),
     );
-    if (idSet.size === 0) return [];
+    if (!idSet.size || this.disposed) return [];
+    const matches = forTarget(idSet, params.targetKind);
 
     if (this.anchorEdgesAdapter) {
+      const superseded: EdgeFilter[] = [];
+      this.pendingEdgeReads.add(superseded);
       try {
         const persisted = await this.anchorEdgesAdapter.queryByTarget({
           targetResourceIds: [...idSet],
           ...(params.targetKind ? { targetKind: params.targetKind } : {}),
         });
-        for (const rawRow of persisted) {
-          const record = normalizePersistedAnchorEdgeRecord(rawRow);
+        if (this.disposed) return [];
+        if (!Array.isArray(persisted)) throw new TypeError('Invalid anchor edge response');
+        const rows = persisted.map(normalizePersistedAnchorEdgeRecord);
+        const accepts = (edge: CachedEdge) => matches(edge) && !superseded.some((test) => test(edge));
+        // A complete response replaces only derived rows in its scope. An earlier
+        // overlapping read can still contribute results for other targets.
+        if (!rows.includes(null)) {
+          for (const older of this.pendingEdgeReads) {
+            if (older === superseded) break;
+            older.push(matches);
+          }
+          for (const [id, edge] of this.edgesById) {
+            if (edge.persistedExcerpt && accepts(edge)) this.edgesById.delete(id);
+          }
+        }
+        for (const record of rows) {
           if (!record || this.prunedEdgeIds.has(record.edgeId)) continue;
+          const alias = parseSemanticAnchor(record.targetAnchorUri)?.aliasResourceId;
+          const edge = { record, alias, persistedExcerpt: isNoteExcerpt(record) };
+          if (!accepts(edge)) continue;
           const existing = this.edgesById.get(record.edgeId);
-          if (!existing || existing.updatedAt < record.updatedAt) {
-            this.edgesById.set(record.edgeId, record);
-            const parsedTarget = parseSemanticAnchor(record.targetAnchorUri);
-            if (parsedTarget?.aliasResourceId) {
-              this.targetAliasByEdgeId.set(record.edgeId, parsedTarget.aliasResourceId);
-            }
+          if (!existing || existing.record.updatedAt < record.updatedAt) {
+            this.edgesById.set(record.edgeId, edge);
           }
         }
       } catch (error) {
         this.onError?.(error);
+      } finally {
+        this.pendingEdgeReads.delete(superseded);
       }
     }
 
     const matched: AnchorEdgeRecord[] = [];
-    for (const [edgeId, record] of this.edgesById.entries()) {
-      if (params.targetKind && record.targetKind !== params.targetKind) continue;
-      const alias = this.targetAliasByEdgeId.get(edgeId);
-      if (idSet.has(record.targetResourceId) || (alias && idSet.has(alias))) {
-        matched.push(record);
-      }
+    for (const edge of this.edgesById.values()) {
+      if (matches(edge)) matched.push(edge.record);
     }
 
     matched.sort((a, b) => a.createdAt - b.createdAt);
@@ -682,9 +716,20 @@ export class AnchorRegistry implements UiAnchorsHandle {
   }
 
   subscribeAnchorEdgesChanged(listener: (detail: AnchorEdgesChangedDetail) => void): UiDisposer {
+    if (this.disposed) return () => {};
     this.edgeListeners.add(listener);
+    if (!this.stopWatchingNotes) {
+      this.stopWatchingNotes = this.anchorEdgesAdapter?.watchNoteChanges?.(() => {
+        // Note commits can add targets that have never appeared in this cache.
+        for (const read of this.pendingEdgeReads) read.push((edge) => !!edge.persistedExcerpt);
+        this.notifyEdgesChanged({ targetResourceIds: [] });
+      });
+    }
     return () => {
-      this.edgeListeners.delete(listener);
+      if (this.edgeListeners.delete(listener) && this.edgeListeners.size === 0) {
+        this.stopWatchingNotes?.();
+        this.stopWatchingNotes = undefined;
+      }
     };
   }
 
@@ -703,6 +748,9 @@ export class AnchorRegistry implements UiAnchorsHandle {
       waiter.cancel();
     }
     this.pendingWaiters.clear();
+    this.pendingEdgeReads.clear();
+    this.stopWatchingNotes?.();
+    this.stopWatchingNotes = undefined;
     this.edgeListeners.clear();
   }
 }

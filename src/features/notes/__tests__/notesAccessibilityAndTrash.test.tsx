@@ -187,14 +187,14 @@ describe('Notes locale parity for Stage 5 fixes', () => {
   });
 });
 
-it('exposes a reversible Notion input profile without advertising the conflicting focus shortcut', () => {
+it('exposes a reversible block editing profile without advertising the conflicting focus shortcut', () => {
   render(<NotesPageActionsMenu {...makePageMenuProps()} />);
   const button = screen.getByText('Markdown').closest('button')!;
   expect(button).toHaveAttribute('aria-pressed', 'false');
   fireEvent.click(button);
   try {
     expect(button).toHaveAttribute('aria-pressed', 'true');
-    expect(button).toHaveTextContent('Notion');
+    expect(button).toHaveTextContent('块编辑');
     expect(screen.queryByText(/^(Ctrl\+Shift\+U|⌘⇧U)$/)).toBeNull();
   } finally { fireEvent.click(button); }
   expect(button).toHaveTextContent('Markdown');

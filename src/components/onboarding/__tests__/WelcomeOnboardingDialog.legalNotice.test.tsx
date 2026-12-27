@@ -1,5 +1,6 @@
+import './onboardingI18n';
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import zhCommon from '@/locales/zh-CN/common.json';
 import { WelcomeOnboardingDialog } from '../WelcomeOnboardingDialog';
@@ -83,6 +84,27 @@ describe('WelcomeOnboardingDialog non-blocking Terms & Privacy footer (S4-01)', 
     // Starting works directly without being blocked
     fireEvent.click(startBtn);
     expect(onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches the whole notice to English and preserves focus on both document links', async () => {
+    const onSkip = vi.fn();
+    render(<WelcomeOnboardingDialog onConfigure={vi.fn()} onSkip={onSkip} preconfiguredAi />);
+    const notice = screen.getByTestId('onboarding-legal-notice');
+    expect(within(notice).getByRole('button', { name: '《用户协议》' })).toBeEnabled();
+    expect(within(notice).getByRole('button', { name: '《隐私政策》' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('radio', { name: 'English' }));
+    await within(notice).findByRole('button', { name: 'User Agreement' });
+    expect(notice.textContent).toBe('By continuing, you agree to the User Agreement and Privacy Policy.');
+    for (const name of ['User Agreement', 'Privacy Policy']) {
+      const link = within(notice).getByRole('button', { name });
+      link.focus();
+      fireEvent.click(link);
+      expect(screen.getByRole('tab', { name, selected: true })).toHaveFocus();
+      expect(screen.getByRole('tabpanel')).toHaveAccessibleName(name);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(link).toHaveFocus();
+    }
+    expect(onSkip).not.toHaveBeenCalled();
   });
 
   it('closes open legal viewer on Escape without dismissing WelcomeOnboardingDialog', () => {

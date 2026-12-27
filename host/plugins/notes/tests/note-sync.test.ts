@@ -320,6 +320,26 @@ describe('notes.sync history surface', () => {
     expect(noteRepository.outgoingLinksFor(source.id, db())).toHaveLength(0);
   });
 
+  it('reconciles remote PDF citations together with a rolled back change', () => {
+    const source = create('no links');
+    const write = (content: string) => {
+      db().run('UPDATE resources SET data=?1 WHERE id=?2', [content, source.resourceId]);
+      noteSyncRepository.updateInferredFormat(db(), source.id);
+    };
+    const read = () => host.ctx.vfsRepo.studySpaces.queryAnchorEdgesByTarget(db(), ['paper'])
+      .filter(edge => edge.sourceResourceId === source.id);
+    write('> — [Article](ds-anchor://v1/pdf/paper?page=320)');
+    expect(read()).toMatchObject([{ targetPage: 320 }]);
+    expect(() => storage.database('vfs').transaction(() => {
+      write('no links');
+      expect(read()).toEqual([]);
+      throw new Error('cancel');
+    })).toThrow('cancel');
+    expect(read()).toHaveLength(1);
+    write('no links');
+    expect(read()).toEqual([]);
+  });
+
   it('update_inferred_format persists body metadata and clears updated_at', () => {
     const note = create('legacy body');
     const before = db().get<NoteFormat & { updated_at: string }>(

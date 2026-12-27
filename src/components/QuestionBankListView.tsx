@@ -55,6 +55,8 @@ import {
   type PendingAuthoringDraftView,
   type QbankGenerationTask,
 } from '@/types/qbankGeneration';
+import { formatAuthoringDraftSource } from '@/utils/qbankAttribution';
+import { pendingDraftLabel } from '@/components/practice/pendingDraftLabel';
 import { QuestionInlineEditor } from './QuestionInlineEditor';
 import { getQuestionSourceRefs } from './question-bank/questionSourceRefs';
 import { isAnswerQuestionImage } from '@/api/questionBankApi';
@@ -1711,10 +1713,9 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                       })}
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      {activeGenAttribution?.sourceLabel
+                      {activeGenAttribution
                         ? t('exam_sheet:aiGeneration.backgroundRunningSource', {
-                            source: activeGenAttribution.sourceLabel,
-                            defaultValue: `来源：${activeGenAttribution.sourceLabel} · 完成后可直接在此确认并导入题库`,
+                            source: formatAuthoringDraftSource(t, activeGenAttribution),
                           })
                         : t('exam_sheet:aiGeneration.backgroundHint')}
                     </p>
@@ -1750,17 +1751,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   )}
                   <div className="min-w-0 flex-1 space-y-1">
                     <h3 className="text-base font-medium text-foreground tabular-nums">
-                      {primaryDraft.origin === 'ai_generation'
-                        ? t('exam_sheet:aiGeneration.pendingDraftAttributed', {
-                            count: primaryDraft.question_count,
-                            source: primaryDraft.sourceLabel,
-                            defaultValue: `有 ${primaryDraft.question_count} 道 AI 生成待确认题目（来源：${primaryDraft.sourceLabel}）`,
-                          })
-                        : t('exam_sheet:uploader.pendingDraftAttributed', {
-                            count: primaryDraft.question_count,
-                            source: primaryDraft.sourceLabel,
-                            defaultValue: `有 ${primaryDraft.question_count} 道待确认题目（来源：${primaryDraft.sourceLabel}）`,
-                          })}
+                      {pendingDraftLabel(t, primaryDraft)}
                     </h3>
                     <p className="text-xs leading-relaxed text-muted-foreground">
                       {primaryDraft.origin === 'ai_generation'
@@ -1821,9 +1812,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                         className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background/60 px-3 py-2 text-xs"
                       >
                         <span className="min-w-0 flex-1 truncate text-foreground/85 tabular-nums">
-                          {draft.origin === 'ai_generation'
-                            ? `有 ${draft.question_count} 道 AI 生成待确认题目（来源：${draft.sourceLabel}）`
-                            : `有 ${draft.question_count} 道待确认题目（来源：${draft.sourceLabel}）`}
+                          {pendingDraftLabel(t, draft)}
                         </span>
                         <div className="flex items-center gap-1.5">
                           {onConfirmPendingDraft && (

@@ -17,7 +17,7 @@ import {
   limitError,
 } from './apkg-import-types.ts';
 import type { AnkiLogger } from './logger.ts';
-import { collectCardMediaPaths } from './apkg-import-media.ts';
+import { collectCardMediaPaths, type MediaLookup } from './apkg-import-media.ts';
 import { isAnkiAnswerField, isAnkiPlaceholder, namedAnkiAnswer } from './card-field-text.ts';
 
 // ============================================================================
@@ -47,7 +47,7 @@ export function mapCard(
   cardOrd: number,
   deckId: number,
   modelId: number,
-  mediaPaths: ReadonlyMap<string, string>,
+  mediaPaths: MediaLookup,
   logger: AnkiLogger,
 ): ParsedCard {
   const values = rawFields.split('\u001f');

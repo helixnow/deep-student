@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowSquareOut, CaretDown, CaretUp, Check, DotsThree, DownloadSimple, Key, LinkSimple, MagnifyingGlass, NotePencil, PencilSimple, Plus, Prohibit, Pulse, Spinner, Star, Trash } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretDown, CaretUp, Check, Checks, DotsThree, DownloadSimple, Key, LinkSimple, MagnifyingGlass, NotePencil, PencilSimple, Plus, Prohibit, Pulse, Spinner, Star, Trash } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -40,6 +40,7 @@ import { OpenCodeGoUsageSection } from './OpenCodeGoUsageSection';
 import { OpenCodeGoPlanQuotaSection } from './OpenCodeGoPlanQuotaSection';
 import { isOpenCodeGoVendor } from '@/utils/opencodeGo';
 import { VendorModelFetcher, supportsModelFetching } from './VendorModelFetcher';
+import { ModelBatchManager } from './ModelBatchManager';
 import { ShadApiEditModal } from './ShadApiEditModal';
 import { OpenAICodexAccountSection } from './OpenAICodexAccountSection';
 import { useVendorSettings } from './VendorSettingsContext';
@@ -377,6 +378,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     handleBatchCreateConfigs,
     handleBatchConfigsCreated,
     onAddVendorModels,
+    modelLibrary,
     isSmallScreen,
     closeMobileVendorDetail,
   } = useVendorSettings();
@@ -416,6 +418,16 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   // 获取模型列表：桌面/移动端统一为模型列表上方的内联卡片（不使用弹层）
   const [isModelFetcherOpen, setIsModelFetcherOpen] = useState(false);
   const modelFetcherId = React.useId();
+  const importRequest = modelLibrary?.importRequest ?? 0;
+  const [managingModels, setManagingModels] = useState(false);
+  const manageTrigger = useRef<HTMLButtonElement>(null);
+  const addModelTrigger = useRef<HTMLButtonElement>(null);
+  const returnToManage = useRef(false);
+  useLayoutEffect(() => {
+    if (managingModels || !returnToManage.current) return;
+    returnToManage.current = false;
+    (manageTrigger.current ?? addModelTrigger.current)?.focus();
+  }, [managingModels]);
   // P0-5 移动端删除行内二次确认：记录当前处于「再点一次确认」态的目标（供应商 / 模型）
   const [confirmingDelete, setConfirmingDelete] = useState<
     { type: 'vendor'; vendor: VendorConfig } | { type: 'model'; profile: ModelProfile } | null
@@ -507,8 +519,16 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     // 切换供应商时折叠状态归零（默认全展开）
     setCollapsedFamilies(new Set());
     setIsModelFetcherOpen(false);
+    setManagingModels(false);
     setConfirmingDelete(null);
   }, [selectedVendor?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (importRequest > 0) {
+      setManagingModels(false);
+      setIsModelFetcherOpen(true);
+    }
+  }, [selectedVendor?.id, importRequest]);
 
   // baseUrl 变化时同步 draft（外部更新）
   useEffect(() => {
@@ -951,7 +971,21 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     );
   };
 
+  const manageButton = modelLibrary && modelLibrary.profiles.length > 0 && (
+    <DsButton
+      ref={manageTrigger}
+      variant="ghost"
+      size="sm"
+      className="[@media(pointer:coarse)]:!min-h-12"
+      disabled={vendorBusy || !!inlineEditState || isAddingNewModel}
+      onClick={() => setManagingModels(true)}
+    >
+      <Checks className="h-4 w-4" />
+      {t('settings:model_management.manage')}
+    </DsButton>
+  );
   const shouldVirtualizeModels = (
+    !managingModels &&
     selectedVendorModels.length > 8
     && Boolean(scrollElement)
     && !inlineEditState
@@ -1530,7 +1564,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
       {/* 模型管理区 */}
       <div className="w-full pt-4">
         <div className="space-y-6">
-          {!selectedVendorIsSiliconflow && (
+          {!selectedVendorIsSiliconflow && !managingModels && (
             <div
               className={cn(
                 // 小屏（移动 Sheet）不粘性，避免滑入 Sheet header；容器 >=520px 时贴顶吸顶防 16px 透底缝隙
@@ -1544,6 +1578,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 <h3 className="text-base font-semibold text-foreground">{t('settings:vendor_panel.model_list_title')}</h3>
                 <p className="text-xs leading-relaxed text-muted-foreground/70">{t('settings:vendor_panel.model_list_desc', { count: selectedVendorModels.length })}</p>
               </div>
+              {manageButton}
               <div className="flex w-full max-w-full flex-wrap items-center gap-2 @[520px]/apis:w-auto">
                 {!isCodexOAuthVendor && onAddVendorModels && supportsModelFetching(selectedVendor.providerType) && (
                   <DsButton
@@ -1559,7 +1594,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   </DsButton>
                 )}
                 {/* 移动端去纯色大按钮：描边+主色文字，桌面保持实心 primary */}
-                <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-[var(--touch-target-size)] flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]', isSmallScreen && 'text-primary')} onClick={(event) => {
+                <DsButton ref={addModelTrigger} size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-[var(--touch-target-size)] flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]', isSmallScreen && 'text-primary')} onClick={(event) => {
                   if (usePanelModelEditor) {
                     if (isAddingNewModel) handleCancelAddModel();
                     setInlineEditState(null);
@@ -1577,7 +1612,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
 
           <div>
             {selectedVendorIsSiliconflow && (
-              <div className="mb-6">
+              <div className="mb-6" hidden={managingModels}>
                 <SiliconFlowSection
                   variant="models"
                   vendor={selectedVendor}
@@ -1586,14 +1621,18 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   onBatchConfigsCreated={handleBatchConfigsCreated}
                   showMessage={showGlobalNotification}
                 />
+                {manageButton && <div className="mt-3 flex justify-end">{manageButton}</div>}
               </div>
             )}
             {/* 获取模型列表内联卡片（桌面/移动端统一内联展开，不使用 Dialog） */}
             {!isCodexOAuthVendor && isModelFetcherOpen && onAddVendorModels && supportsModelFetching(selectedVendor.providerType) && (
-              <div id={modelFetcherId} className="mb-4">
+              <div id={modelFetcherId} className="mb-4" hidden={managingModels}>
                 <VendorModelFetcher
-                  key={selectedVendor.id}
+                  key={JSON.stringify([selectedVendor.id, selectedVendor.baseUrl, importRequest])}
                   vendor={selectedVendor}
+                  autoFetch={importRequest}
+                  modelLibrary={modelLibrary}
+                  existingProfiles={modelLibrary?.profiles}
                   existingModelIds={selectedVendorModels.map(({ profile }) => profile.model)}
                   onAddModels={onAddVendorModels}
                 />
@@ -1649,7 +1688,19 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               className="space-y-3"
               data-wb-settings-model-count={selectedVendorModels.length}
             >
-              {selectedVendorModels.length === 0 && !isAddingNewModel && !isModelFetcherOpen ? (
+              {managingModels && modelLibrary ? (
+                <ModelBatchManager
+                  key={selectedVendor.id}
+                  vendor={selectedVendor}
+                  library={modelLibrary}
+                  scrollElement={scrollElement}
+                  busy={vendorBusy}
+                  onDone={() => {
+                    returnToManage.current = true;
+                    setManagingModels(false);
+                  }}
+                />
+              ) : selectedVendorModels.length === 0 && !isAddingNewModel && !isModelFetcherOpen ? (
                 <div className="rounded-2xl bg-muted p-8 text-sm text-muted-foreground">{t('settings:vendor_panel.model_empty')}</div>
               ) : shouldVirtualizeModels ? (
                 <SettingsVirtualList

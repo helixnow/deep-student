@@ -45,7 +45,7 @@ import type { Block } from '../../core/types/block';
 import type { BlockingInteraction, ChatStore } from '../../core/types/store';
 import { StreamingMarkdownRenderer } from '../renderers';
 import { blockRegistry } from '../../registry/blockRegistry';
-import { RETRIEVAL_BLOCK_TYPES } from './types';
+import { isThinkingInProgress, isVisibleTimelineBlock, RETRIEVAL_BLOCK_TYPES } from './types';
 import { isBrowserTimelineTool, sameToolGroupProps, type ToolGroupProps } from './toolGroup';
 import { TodoListPanel, type TodoStep, type TodoListOutput } from '../../plugins/blocks/todoList';
 import { NoteToolPreview, isNoteTool, type NoteToolPreviewProps } from './NoteToolPreview';
@@ -138,6 +138,8 @@ export interface ActivityTimelineProps {
   blocks: Block[];
   /** 是否正在流式生成 */
   isStreaming?: boolean;
+  /** Only these blocks can be live when rendering a store-backed group. */
+  activeBlockIds?: ReadonlySet<string>;
   /** 自定义类名 */
   className?: string;
   /** 🔧 继续执行回调（工具限制节点使用） */
@@ -484,31 +486,24 @@ function hiddenShellPreflightIds(blocks: Block[]): Set<string> {
  * 将 blocks 转换为时间线节点数据
  * 按块顺序保持，每个块对应一个节点
  * 🔧 P6修复：每个 TODO 工具调用都完整显示其当时的状态
- * 🔧 P7修复：isThinking 需要同时检查 block.status 和 isStreaming，
- *           避免数据恢复后（activeBlockIds 为空）错误显示加载状态
  */
 function blocksToTimelineNodes(
   blocks: Block[],
   t: (key: string, options?: Record<string, unknown>) => string,
-  isStreaming: boolean = false
+  isActive: (id: string) => boolean,
 ): TimelineNodeData[] {
   const nodes: TimelineNodeData[] = [];
   const hiddenPreflightIds = hiddenShellPreflightIds(blocks);
-  const effectiveBlockCount = blocks.filter(
-    (b) =>
-      !(b.type === 'mcp_tool' && hiddenPreflightIds.has(b.id)) &&
-      !(b.type === 'tool_limit' && b.status === 'running'),
-  ).length;
+  // Count only visible steps when deciding whether to show a pending question.
+  const visible = blocks.filter(block => {
+    if (block.type === 'mcp_tool') return !hiddenPreflightIds.has(block.id);
+    if (block.type === 'tool_limit') return block.status !== 'running';
+    return isVisibleTimelineBlock(block, isActive(block.id));
+  });
 
-  for (const block of blocks) {
-    
+  for (const block of visible) {
     if (block.type === 'thinking') {
-      // 🔧 P7修复：isThinking 需要同时满足：
-      // 1. block.status === 'running'（块级状态）
-      // 2. isStreaming === true（会话级流式状态，基于 activeBlockIds）
-      // 这样当数据从后端恢复时，即使 block.status 仍是 'running'，
-      // 只要 activeBlockIds 为空（isStreaming=false），也不会错误显示加载状态
-      const isThinking = block.status === 'running' && isStreaming;
+      const isThinking = isThinkingInProgress(block, isActive(block.id));
       let durationSeconds = 0;
       if (block.startedAt) {
         const endTime = block.endedAt || Date.now();
@@ -524,7 +519,6 @@ function blocksToTimelineNodes(
         isAborted: block.aborted === true,
       });
     } else if (block.type === 'mcp_tool') {
-      if (hiddenPreflightIds.has(block.id)) continue;
       // 🆕 检测是否为 TODO 工具
       if (isTodoTool(block.toolName)) {
         // 🔧 P6修复：每个 TODO 工具调用都完整显示其当时的状态
@@ -598,7 +592,7 @@ function blocksToTimelineNodes(
     } else if (block.type === 'ask_user') {
       const hasInteractiveFlag = (block as Block & { requiresUserAction?: boolean }).requiresUserAction === true;
       // 🆕 活跃的 ask_user 在输入栏渲染，时间线中跳过（长流式滑动窗或显式交互标记时保留以支持 Hoisting）
-      if (block.status === 'running' && !hasInteractiveFlag && effectiveBlockCount <= LIVE_ACTIVITY_VISIBLE_ROWS) continue;
+      if (block.status === 'running' && !hasInteractiveFlag && visible.length <= LIVE_ACTIVITY_VISIBLE_ROWS) continue;
       // 已完成或被提升的 ask_user 作为 askUser 节点渲染完整卡片
       nodes.push({
         id: block.id,
@@ -606,8 +600,6 @@ function blocksToTimelineNodes(
         block,
       });
     } else if (block.type === 'tool_limit') {
-      // 🆕 活跃的 tool_limit 在输入栏渲染，时间线中跳过
-      if (block.status === 'running') continue;
       // 🔧 P2修复：工具递归限制块
       nodes.push({
         id: block.id,
@@ -793,7 +785,15 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
     setIsExpanded((prev) => !prev);
   }, []);
 
-  const hasContent = !!(node.content || node.isThinking);
+  const paragraphs = useMemo(
+    () => (node.content ?? '')
+      .split('\n\n')
+      .map(p => p.trim())
+      .filter(Boolean),
+    [node.content],
+  );
+  const hasContent = paragraphs.length > 0;
+  const showDetails = hasContent && isExpanded;
   /** 中间态：仍在思考、且用户没有手动接管 → 固定预览窗 + 上下渐隐 */
   const isPeeking = node.isThinking && !isUserToggled;
   const disclosureIconKey = !hasContent ? null : node.isThinking ? 'thinking' : isExpanded ? 'expanded' : 'collapsed';
@@ -802,14 +802,6 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
     : disclosureIconKey === 'expanded'
       ? <CaretDown size={12} weight="bold" />
       : <CaretRight size={12} weight="bold" />;
-
-  const paragraphs = useMemo(
-    () => (node.content ?? '')
-      .split('\n\n')
-      .map(p => p.trim())
-      .filter(Boolean),
-    [node.content],
-  );
 
   /**
    * 中间态的固定预览窗跟随最新推理：内容追加就把窗口滚到底。
@@ -873,10 +865,6 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
       isFirst={isFirst}
       isLast={isLast}
       isActive={node.isThinking}
-      isClickable={hasContent}
-      isExpanded={isExpanded}
-      onToggle={toggleExpanded}
-      contentId={contentId}
       icon={
         <Brain
           size={15}
@@ -888,7 +876,7 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
       <div
         className={cn(
           'thinking-summary-row flex w-full max-w-full items-center pb-0.5',
-          isExpanded && 'thinking-summary-row--pinned'
+          hasContent && isExpanded && 'thinking-summary-row--pinned'
         )}
       >
         <DsButton
@@ -897,7 +885,7 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
           onClick={hasContent ? toggleExpanded : undefined}
           disabled={!hasContent}
           aria-expanded={hasContent ? isExpanded : undefined}
-          aria-controls={hasContent ? contentId : undefined}
+          aria-controls={showDetails ? contentId : undefined}
           className={cn(
             'thinking-summary-trigger activity-timeline-thinking-trigger activity-timeline-summary w-full !h-7 !min-h-0 !justify-start !gap-1.5 !px-0 !py-0 !leading-7 rounded-[var(--radius-shell-control)] transition-colors group',
             // coarse 指针：视觉保持 28px 行高，伪元素纵向扩到 44px 命中区
@@ -905,7 +893,7 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
             'text-muted-foreground hover:text-foreground',
             'focus-visible:text-foreground',
             hasContent && 'hover:text-foreground cursor-pointer',
-            'disabled:cursor-default disabled:hover:!bg-transparent'
+            'disabled:!opacity-100 disabled:cursor-default disabled:hover:!bg-transparent'
           )}
         >
           {node.isThinking ? (
@@ -943,7 +931,7 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
       </div>
 
       <AnimatePresence initial={false}>
-        {isExpanded && node.content && (
+        {showDetails && (
           <motion.div
             {...disclosureMotion}
             id={contentId}
@@ -2234,6 +2222,7 @@ const ToolLimitNodeContent = React.memo(
 export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
   blocks,
   isStreaming = false,
+  activeBlockIds,
   className,
   onContinue,
   onOpenNote,
@@ -2247,17 +2236,16 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
   const turnAnchorId = blocks[0]?.messageId || blocks[0]?.id;
   const prevTurnAnchorIdRef = useRef<string | undefined>(turnAnchorId);
 
-  const hasTimelineError = useMemo(
-    () => blocks.some((block) => !desktopDecisionLabel(block.toolName, block.toolOutput) && (block.status === 'error' || Boolean(block.error))),
-    [blocks]
-  );
-
-  // 将 blocks 转换为时间线节点
-  // 🔧 P7修复：传入 isStreaming 参数，确保恢复数据后不会错误显示加载状态
-  const nodes = useMemo(
-    () => blocksToTimelineNodes(blocks, t, isStreaming),
-    [blocks, t, isStreaming]
-  );
+  const { nodes, hasTimelineError } = useMemo(() => {
+    const isActive = (id: string) => isStreaming && (!activeBlockIds || activeBlockIds.has(id));
+    return {
+      nodes: blocksToTimelineNodes(blocks, t, isActive),
+      hasTimelineError: blocks.some(block =>
+        (block.status === 'error' || Boolean(block.error)) &&
+        isVisibleTimelineBlock(block, isActive(block.id)) &&
+        !desktopDecisionLabel(block.toolName, block.toolOutput)),
+    };
+  }, [blocks, t, isStreaming, activeBlockIds]);
 
   const hasWaitingUserHandoff = useMemo(
     () => nodes.some((node) => isBrowserWaitingUserNode(node)),
@@ -2576,12 +2564,14 @@ export const ActivityTimelineWithStore: React.FC<ActivityTimelineWithStoreProps>
   // 替换原先每次 flush 都 map/filter 重建数组的内联 selector（参考 useMessageBlocks 模式）
   const blocks = useBlocksByIds(store, blockIds);
 
-  // 🔧 P0修复：使用稳定的选择器订阅 isStreaming 状态
-  const isStreamingSelector = useCallback(
-    (s: ChatStore) => blockIds.some((id) => s.activeBlockIds.has(id)),
-    [blockIds]
+  // An unrelated active tool must not revive a restored thinking placeholder.
+  const activeBlockIds = useStore(
+    store,
+    useCallback(
+      (s: ChatStore) => blockIds.some(id => s.activeBlockIds.has(id)) ? s.activeBlockIds : undefined,
+      [blockIds],
+    ),
   );
-  const isStreaming = useStore(store, isStreamingSelector);
   const pendingBlockingInteraction = useStore(
     store,
     useCallback((s: ChatStore) => s.pendingBlockingInteraction ?? null, [])
@@ -2599,7 +2589,8 @@ export const ActivityTimelineWithStore: React.FC<ActivityTimelineWithStoreProps>
   return (
     <ActivityTimeline
       blocks={blocks}
-      isStreaming={isStreaming}
+      isStreaming={!!activeBlockIds}
+      activeBlockIds={activeBlockIds}
       className={className}
       onContinue={onContinue}
       onOpenNote={onOpenNote}

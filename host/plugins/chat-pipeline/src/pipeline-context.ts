@@ -43,6 +43,7 @@ export class PipelineContext {
   checkHistory?: () => void;
   compiledCurrentUserMessage: LegacyChatMessage | null = null;
   canonicalContent: CanonicalContentPart[] = [];
+  imageProjection?: import('./images.ts').ImageProjection;
   executionSnapshot: ModelExecutionSnapshot | null = null;
   retrievedSources: MessageSources = {};
   attachedCanonicalBlobHashes = new Set<string>();

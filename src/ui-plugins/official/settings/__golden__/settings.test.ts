@@ -124,6 +124,13 @@ describe('settings extension-point golden (UiKernel slot after F1)', () => {
       const expectedShapes = golden.content.map(({ tab, jsx }) => {
         const shape = legacyShape(jsx);
         // These post-F1 bindings keep save/retry state alive when a tab unmounts.
+        if (tab === 'apis') {
+          shape.props = Object.fromEntries(
+            Object.entries(shape.props).map(([k, v]) =>
+              k === 'triggerPostSaveAutoFlow' ? ['modelLibrary', 'modelLibrary'] : [k, v],
+            ),
+          );
+        }
         if (tab === 'general') {
           shape.props.topbarMarginStatus = 'topbarMarginStatus';
           shape.props.rawRequestStatus = 'rawRequestStatus';

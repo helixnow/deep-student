@@ -449,6 +449,71 @@ function rowToAnchorEdge(row: Row): AnchorEdgeRecord {
   };
 }
 
+const NOTE_EXCERPT_PREFIX = 'edge_note_excerpt_';
+
+function noteExcerptId(noteId: string, block: string, uri: string): string {
+  return NOTE_EXCERPT_PREFIX + fnv1a64Hex('note:' + noteId + ':' + block + ':' + uri);
+}
+
+function managedExcerpt(row: AnchorEdgeRecord): boolean {
+  return row.sourceKind === 'note' && row.studySpaceId === null &&
+    (row.targetKind === 'pdf' || row.targetKind === 'media') &&
+    row.edgeId.startsWith(NOTE_EXCERPT_PREFIX) &&
+    row.edgeId === noteExcerptId(row.sourceResourceId, row.sourceSubId, row.targetAnchorUri);
+}
+
+function handoutSection(row: AnchorEdgeRecord): boolean {
+  return row.sourceKind === 'note' && row.studySpaceId === null &&
+    (row.targetKind === 'pdf' || row.targetKind === 'media') &&
+    /^sec_\d+$/.test(row.sourceSubId) && /[?&]heading=/.test(row.sourceAnchorUri);
+}
+
+// A handout registers a more specific section link after creating its Markdown.
+// Supersede only our own unscoped citation for the very same destination.
+function preferHandoutSection(conn: SqlExecutor, section: AnchorEdgeRecord): void {
+  const id = noteExcerptId(section.sourceResourceId, '', section.targetAnchorUri);
+  conn.run(`DELETE FROM vfs_anchor_edges WHERE edge_id=?1 AND source_kind='note'
+    AND source_resource_id=?2 AND source_sub_id='' AND target_kind=?3
+    AND target_anchor_uri=?4 AND study_space_id IS NULL`,
+  [id, section.sourceResourceId, section.targetKind, section.targetAnchorUri]);
+}
+
+/** Reconcile this note's derived rows within the active document transaction. */
+export function reconcileNoteExcerpts(conn: SqlExecutor, noteId: string, links: AnchorEdgeWireInput[]): void {
+  const pending = new Map<string, AnchorEdgeRecord>();
+  const now = Date.now();
+  for (const link of links) {
+    const { record } = normalizeEdgeInput(link, now);
+    record.edgeId = noteExcerptId(noteId, record.sourceSubId, record.targetAnchorUri);
+    pending.set(record.edgeId, record);
+  }
+  const saved = conn.all<Row>(`SELECT ${EDGE_COLUMNS} FROM vfs_anchor_edges
+    WHERE source_kind='note' AND source_resource_id=?1 AND target_kind IN ('pdf','media')
+      AND study_space_id IS NULL`, [noteId]).map(rowToAnchorEdge);
+  for (const row of saved) {
+    if (managedExcerpt(row)) {
+      const current = pending.get(row.edgeId);
+      if (!current) {
+        conn.run('DELETE FROM vfs_anchor_edges WHERE edge_id=?1 AND source_resource_id=?2', [row.edgeId, noteId]);
+      } else if (row.sourceLabel !== current.sourceLabel) {
+        conn.run('UPDATE vfs_anchor_edges SET source_label=?1, updated_at=?2 WHERE edge_id=?3',
+          [current.sourceLabel, now, row.edgeId]);
+      }
+      pending.delete(row.edgeId);
+    } else if (handoutSection(row)) {
+      pending.delete(noteExcerptId(noteId, '', row.targetAnchorUri));
+    } else {
+      // Keep existing unmarked links. Only deduplicate an exact legacy identity.
+      const id = noteExcerptId(noteId, row.sourceSubId, row.targetAnchorUri);
+      if (row.edgeId === 'edge_' + id.slice(NOTE_EXCERPT_PREFIX.length)) pending.delete(id);
+    }
+  }
+  // An explicit edge ID belonging to another source must never be retargeted.
+  const inserts = [...pending.values()].filter(edge =>
+    !conn.get('SELECT 1 FROM vfs_anchor_edges WHERE edge_id=?1', [edge.edgeId]));
+  if (inserts.length) new StudySpaceRepo().upsertAnchorEdges(conn, inserts);
+}
+
 function isMissingTableError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return /\bno such table\b/i.test(msg);
@@ -1157,6 +1222,7 @@ export class StudySpaceRepo implements StudySpaceRepository {
               record.updatedAt,
             ],
           );
+          if (handoutSection(record)) preferHandoutSection(conn, record);
           upserted += 1;
         }
         return { upserted };
@@ -1210,16 +1276,37 @@ export class StudySpaceRepo implements StudySpaceRepository {
     const tk = (targetKind ?? '').trim();
 
     return databaseResult(() => {
-      const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(', ');
-      const params: SqlValue[] = [...ids];
-      let sql = `SELECT ${EDGE_COLUMNS} FROM vfs_anchor_edges
-                 WHERE target_resource_id IN (${placeholders})`;
+      const requested = new Set(ids);
+      const params: SqlValue[] = [...requested];
+      const values = params.map((_, idx) => `(?${idx + 1})`).join(', ');
+      // Resolve both VFS names via the file indexes, then check the URI alias.
+      // Searching the text of every edge would scan the entire graph.
+      let sql = `WITH targets(id) AS (VALUES ${values})
+                 SELECT ${EDGE_COLUMNS},
+                   CASE WHEN source_kind='note' AND edge_id GLOB 'edge_note_excerpt_*'
+                     THEN EXISTS (SELECT 1 FROM notes WHERE id=source_resource_id AND deleted_at IS NULL)
+                     ELSE 1 END AS source_active
+                 FROM vfs_anchor_edges
+                 WHERE target_resource_id IN (
+                   SELECT id FROM targets
+                   UNION ALL SELECT id FROM files WHERE resource_id IN (SELECT id FROM targets)
+                   UNION ALL SELECT resource_id FROM files WHERE id IN (SELECT id FROM targets)
+                 )`;
       if (tk !== '') {
         params.push(tk);
         sql += ` AND target_kind = ?${params.length}`;
       }
       sql += ' ORDER BY created_at ASC';
-      return conn.all<Row>(sql, params).map(rowToAnchorEdge);
+      // Keep the index while the source is in Trash. A hand-written ID sharing
+      // the prefix is not sufficient proof of ownership.
+      const rows = conn.all<Row>(sql, params);
+      return rows.map(rowToAnchorEdge).filter((edge, index) => {
+        if (Number(rows[index]!['source_active']) === 0 && managedExcerpt(edge)) return false;
+        if (requested.has(edge.targetResourceId)) return true;
+        if (edge.targetKind !== 'pdf' && edge.targetKind !== 'media') return false;
+        const query = edge.targetAnchorUri.split('?')[1];
+        return !!query && requested.has(new URLSearchParams(query).get('alias') ?? '');
+      });
     });
   }
 }

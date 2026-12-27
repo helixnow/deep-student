@@ -1,7 +1,8 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { fireEvent, render } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { shortcutManager } from '@/command-palette/registry/shortcutManager';
 import { AppShellChrome, type AppShellChromeProps } from '../AppShellChrome';
 import { useDesktopShellChatPanePortal } from '../DesktopShellHeaderPortal';
 
@@ -33,7 +34,8 @@ vi.mock('@/components/exam-sprint', () => ({
 vi.mock('@/features/learning-hub', () => ({
   LearningHubNavigationProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
-vi.mock('@/command-palette/CommandPaletteProvider', () => ({
+vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/command-palette/CommandPaletteProvider')>(),
   CommandPaletteProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useCommandPalette: () => ({ isOpen: false, open: vi.fn() }),
 }));
@@ -131,6 +133,24 @@ function createProps(overrides: Partial<AppShellChromeProps> = {}): AppShellChro
 }
 
 describe('AppShellChrome desktop header breadcrumb', () => {
+  it('tracks a rebound, disabled or restored palette shortcut while the tooltip is open', async () => {
+    const id = 'global.command-palette';
+    render(<AppShellChrome {...createProps()} />);
+    const button = screen.getByRole('button', { name: '命令面板' });
+    act(() => button.focus());
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent('命令面板 (Ctrl+K)');
+    try {
+      act(() => { shortcutManager.setShortcut(id, 'mod+shift+j'); });
+      expect(tooltip).toHaveTextContent('命令面板 (Ctrl+Shift+J)');
+      act(() => shortcutManager.disableShortcut(id));
+      expect(tooltip.textContent).toBe('命令面板');
+    } finally {
+      act(() => shortcutManager.resetShortcut(id));
+    }
+    expect(tooltip).toHaveTextContent('命令面板 (Ctrl+K)');
+  });
+
   it('mounts the right pane control separately from chat search only on desktop chat', () => {
     function ChatPaneProbe() {
       const target = useDesktopShellChatPanePortal();

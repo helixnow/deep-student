@@ -1,4 +1,6 @@
 import React from 'react';
+import type { Locator, Page } from '@playwright/test';
+import { ModelRemovalDialog } from '@/features/settings/components/ModelRemovalDialog';
 import { PNG } from 'pngjs';
 import { expect, test } from '@playwright/experimental-ct-react';
 import { VendorApiKeyStatus } from '@/features/settings/components/VendorApiKeyField';
@@ -181,21 +183,43 @@ for (const dark of [false, true]) {
       for (const label of ['清除', '确认清除']) {
         await expect(button).toHaveText(label);
         await expect(button).toBeEnabled();
-        for (const hovered of [false, true]) {
-          if (hovered) await button.hover();
-          else await page.mouse.move(0, 0);
-          // Sample only the label, excluding the trash icon, border and focus ring.
-          const clip = await button.evaluate(element => {
-            const text = [...element.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim());
-            if (!text) throw new Error('Expected a clear button label');
-            const range = document.createRange();
-            range.selectNodeContents(text);
-            return range.getBoundingClientRect().toJSON();
-          });
-          expectTextContrast(await page.screenshot({ clip, animations: 'disabled' }));
-        }
+        await expectButtonContrast(page, button);
         if (label === '清除') await button.press('Enter');
       }
     }
   });
 }
+
+async function expectButtonContrast(page: Page, button: Locator) {
+  for (const hovered of [false, true]) {
+    if (hovered) await button.hover();
+    else await page.mouse.move(0, 0);
+    // Sample only the label, excluding the trash icon, border and focus ring.
+    const clip = await button.evaluate(element => {
+      const text = [...element.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim());
+      if (!text) throw new Error('Expected a button label');
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      return range.getBoundingClientRect().toJSON();
+    });
+    expectTextContrast(await page.screenshot({ clip, animations: 'disabled' }));
+  }
+}
+
+test('keeps model removal confirmation legible in both themes', async ({ mount, page }) => {
+  await mount(
+    <ModelRemovalDialog
+      summary={{ profileIds: ['model'], slots: [], skipped: 0, originals: [] }}
+      busy={false}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+    />
+  );
+  const confirm = page.getByRole('alertdialog').getByRole('button', { name: '确认删除' });
+  await expect(confirm).toBeEnabled();
+  await confirm.scrollIntoViewIfNeeded();
+  for (const dark of [false, true]) {
+    await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark);
+    await expectButtonContrast(page, confirm);
+  }
+});

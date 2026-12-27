@@ -355,7 +355,6 @@ export const SessionRow = React.memo(function SessionRow({
             hideLeadingSlot
             className={cn(
               '!pl-3 !pr-2.5 [@media(pointer:fine)]:min-h-[2.125rem] [@media(pointer:fine)]:h-[2.125rem]',
-              '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
               !isSuper && '[@media(pointer:coarse)]:!pr-11 [@media(pointer:coarse)]:@[240px]/session-row:!pr-[5.75rem]',
             )}
             rightSlot={isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply ? (
@@ -511,7 +510,7 @@ export const SessionRow = React.memo(function SessionRow({
             data-testid="recent-session-pin-icon"
             aria-label={pinned ? t('sidebar:aria.unpin_session') : t('sidebar:aria.pin_session')}
             className={cn(
-              'h-6 w-6 shrink-0 rounded-md p-0 text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)]',
+              'max-h-full shrink-0 rounded-md p-0 text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)]',
               pinned && 'text-[color:var(--shell-navigation-foreground)]',
             )}
             onClick={(event) => {
@@ -533,7 +532,7 @@ export const SessionRow = React.memo(function SessionRow({
                   type="button"
                   aria-label={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}
                   className={cn(
-                    'h-6 w-6 shrink-0 rounded-md p-0',
+                    'max-h-full shrink-0 rounded-md p-0',
                     isConfirmingArchive
                       ? 'bg-destructive/15 text-destructive hover:bg-destructive/20 hover:text-destructive'
                       : 'bg-transparent text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-destructive',

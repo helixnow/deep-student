@@ -289,7 +289,7 @@ import {
   shouldSuppressScrollPageSync,
 } from '../components/EnhancedPdfViewer';
 
-function highlightFirstLine(container: HTMLElement) {
+function highlightFirstLine(container: HTMLElement, key: '1' | 'n' = '1') {
   const page = container.querySelector<HTMLElement>('.ds-pdf__page-wrapper')!;
   const text = page.querySelector('.react-pdf__Page__textContent')!.firstChild!;
   page.getBoundingClientRect = () => new DOMRect(0, 0, 600, 800);
@@ -302,7 +302,7 @@ function highlightFirstLine(container: HTMLElement) {
   selection.removeAllRanges();
   selection.addRange(range);
   fireEvent.mouseUp(page);
-  fireEvent.keyDown(page, { key: '1' });
+  fireEvent.keyDown(page, { key });
   expect(page.querySelector('.ds-pdf__highlight-rect')).not.toBeNull();
 }
 
@@ -516,6 +516,201 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       await act(async () => {});
       expect(reopened.container.querySelector('[data-page-number="2"] [data-highlight-id="hl-agent-1"] .ds-pdf__highlight-rect'))
         .toHaveAttribute('title', 'Same line\n— 第二页');
+    });
+
+    const canLeave = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+
+    const noted = (id: string): Highlight => ({
+      id, pageIndex: 1, text: id, comment: 'Original', color: 'yellow',
+      createdAt: 1, rects: [{ x: 10, y: 10, width: 80, height: 15 }],
+    });
+    const submitNote = (container: HTMLElement, text: string, id?: string) => {
+      if (id) {
+        fireEvent.click(container.querySelector(`[data-highlight-id="${id}"] .ds-pdf__highlight-rect`)!);
+        fireEvent.click(within(container).getByLabelText(enPdfLocale.annotations.edit_note));
+      }
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: text } });
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+    };
+
+    it('persists a submitted comment without waiting for the highlight timer or unmount', async () => {
+      const { container } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container, 'n');
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: 'Compare the final result' } });
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+      await act(async () => {});
+      expect(saved).toMatchObject([{ pageIndex: 1, comment: 'Compare the final result' }]);
+      expect(canLeave()).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+    });
+
+    it('protects a submitted comment behind an earlier write, then uses the new revision', async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.mocked(dstu.setMetadata).mockImplementationOnce(async (...args) => {
+        await pending;
+        return write(...args);
+      });
+      const { container } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container, 'n');
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: 'Recheck the scale' } });
+      fireEvent.click(within(container).getByRole('button', { name: enPdfLocale.annotations.save_note }));
+      await act(async () => {});
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+      expect(canLeave()).toBe(false);
+      await act(async () => { finish(); });
+      expect(saved).toMatchObject([{ comment: 'Recheck the scale' }]);
+      expect(vi.mocked(dstu.setMetadata).mock.calls.map(call => call[2])).toEqual(['1', '2']);
+      expect(canLeave()).toBe(true);
+    });
+
+    it('guards an explicitly cleared comment until a failed save is retried', async () => {
+      saved = [noted('clear')];
+      vi.mocked(dstu.setMetadata).mockRejectedValueOnce(new Error('offline'));
+      const { container } = render(view);
+      await act(async () => {});
+      submitNote(container, '', 'clear');
+      await act(async () => {});
+      expect(saved[0].comment).toBe('Original');
+      expect(canLeave()).toBe(false);
+      const alert = within(container).getByRole('alert');
+      await act(async () => { fireEvent.click(within(alert).getByRole('button')); });
+      expect(saved[0].comment).toBeUndefined();
+      expect(canLeave()).toBe(true);
+      expect(dstu.setMetadata).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([false, true])('releases a clear when its mark disappears (after conflict %s)', async later => {
+      saved = [noted('mark')];
+      const { container } = render(view);
+      await act(async () => {});
+      submitNote(container, '', 'mark');
+      saved = later ? [{ ...saved[0], comment: 'Remote' }] : [];
+      version++;
+      await act(async () => {});
+      if (later) {
+        expect(canLeave()).toBe(false);
+        saved = [];
+        version++;
+        await act(async () => {
+          mockState.eventHandlers.get('pdf-annotations:changed')!({ payload: { resource_path: path } });
+        });
+      }
+      expect(container.querySelector('.ds-pdf__highlight-rect')).toBeNull();
+      expect(canLeave()).toBe(true);
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+    });
+
+    it('keeps a submitted note after remote removal until explicitly discarded', async () => {
+      saved = [noted('mark')];
+      const { container } = render(view);
+      await act(async () => {});
+      submitNote(container, 'Unmerged note', 'mark');
+      saved = [];
+      version++;
+      await act(async () => {});
+      expect(canLeave()).toBe(false);
+      fireEvent.click(within(container).getByLabelText(enPdfLocale.toolbar.document_panel));
+      await act(async () => {
+        fireEvent.click(within(container).getByRole('tab', { name: enPdfLocale.toolbar.highlights }));
+        await import('../components/PdfAnnotationsPanel');
+      });
+      expect(within(container).getByDisplayValue('Unmerged note')).toHaveAttribute('readonly');
+      fireEvent.click(within(container).getByRole('button', { name: 'common:actions.discard' }));
+      expect(within(container).queryByDisplayValue('Unmerged note')).toBeNull();
+      expect(canLeave()).toBe(true);
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('flushes removal of a submitted note (write in flight %s)', async blocked => {
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      if (blocked) vi.mocked(dstu.setMetadata).mockImplementationOnce(async (...args) => {
+        await pending;
+        return write(...args);
+      });
+      const { container } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container, 'n');
+      submitNote(container, 'New note');
+      await act(async () => {});
+      fireEvent.click(within(container).getByTitle(enPdfLocale.toolbar.delete_highlight));
+      expect(container.querySelector('.ds-pdf__highlight-rect')).toBeNull();
+      expect(canLeave()).toBe(false);
+      await act(async () => { finish(); });
+      expect(saved).toEqual([]);
+      expect(vi.mocked(dstu.setMetadata).mock.calls.map(call => call[2])).toEqual(['1', '2']);
+      expect(canLeave()).toBe(true);
+    });
+
+    it('protects a failed removal until retry succeeds', async () => {
+      saved = [noted('mark')];
+      vi.mocked(dstu.setMetadata).mockRejectedValueOnce(new Error('offline'));
+      const { container } = render(view);
+      await act(async () => {});
+      removeFirstHighlight(container);
+      await act(async () => {});
+      expect(saved).toHaveLength(1);
+      expect(canLeave()).toBe(false);
+      const alert = within(container).getByRole('alert');
+      await act(async () => { fireEvent.click(within(alert).getByRole('button')); });
+      expect(saved).toEqual([]);
+      expect(canLeave()).toBe(true);
+    });
+
+    it('lets a same-turn removal cancel the write without accelerating later highlights', async () => {
+      const { container } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container, 'n');
+      submitNote(container, 'Reverted');
+      fireEvent.click(within(container).getByTitle(enPdfLocale.toolbar.delete_highlight));
+      await act(async () => {});
+      expect(canLeave()).toBe(true);
+      highlightFirstLine(container);
+      await act(async () => {});
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+    });
+
+    it.each(['independent', 'conflict', 'revised'])('reconciles queued notes with the actual merge (%s)', async kind => {
+      saved = [noted('claim'), noted('scale')];
+      const { container } = render(view);
+      await act(async () => {});
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.mocked(dstu.get).mockImplementationOnce(async () => { await pending; return read(); });
+      submitNote(container, 'First edit', 'claim');
+      await act(async () => {});
+      if (kind === 'revised') fireEvent.click(within(container).getByText('First edit'));
+      submitNote(container, 'Second edit', kind === 'revised' ? undefined : 'scale');
+      await act(async () => {});
+      if (kind !== 'independent') {
+        saved = [{ ...saved[0], comment: 'Remote' }, saved[1]];
+        version++;
+      }
+      await act(async () => { finish(); });
+      if (kind === 'independent') {
+        expect(saved.map(row => row.comment)).toEqual(['First edit', 'Second edit']);
+        expect(canLeave()).toBe(true);
+        return;
+      }
+      expect(saved.map(row => row.comment)).toEqual(['Remote', kind === 'revised' ? 'Original' : 'Second edit']);
+      expect(canLeave()).toBe(false);
+      if (kind === 'conflict') fireEvent.click(container.querySelector('[data-highlight-id="claim"] .ds-pdf__highlight-rect')!);
+      fireEvent.click(within(container).getByText('Remote'));
+      const draft = within(container).getByDisplayValue(kind === 'revised' ? 'Second edit' : 'First edit');
+      fireEvent.keyDown(draft, { key: 'Escape' });
+      expect(canLeave()).toBe(true);
     });
 
     it('does not flush a reverted highlight on close during the debounce', async () => {

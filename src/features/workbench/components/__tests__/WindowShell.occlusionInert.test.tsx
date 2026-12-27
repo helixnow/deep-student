@@ -130,19 +130,22 @@ describe('WindowShell Stage occlusion inert/aria-hidden (G12)', () => {
     expect(bgSection.getAttribute('aria-hidden')).toBeNull();
     expect(bgSection.dataset.occluded).toBeUndefined();
 
-    // Focus a control inside the background window before maximizing the foreground window
-    bgButton.focus();
+    // Focusing a control raises its window, even above a restored high z-index.
+    act(() => { bgButton.focus(); });
     expect(document.activeElement).toBe(bgButton);
+    const raised = useWindowStore.getState();
+    expect(raised.focusStack.at(-1)).toBe(bgWin.id);
+    expect(raised.windows[bgWin.id].zIndex).toBeGreaterThan(fgWin.zIndex);
 
-    // Maximizing the foreground window above win_bg must prune win_bg from the a11y tree & Tab order
+    // Raise the other window before maximizing it. The trapped control has
+    // focus until the shell applies the new occlusion and keyboard order.
     act(() => {
-      useWindowStore.setState((s) => ({
-        windows: {
-          ...s.windows,
-          [fgWin.id]: { ...s.windows[fgWin.id]!, displayMode: 'maximized' },
-        },
-      }));
+      raised.focusWindow(fgWin.id);
+      raised.setDisplayMode(fgWin.id, 'maximized');
     });
+    const covered = useWindowStore.getState();
+    expect(covered.focusStack.at(-1)).toBe(fgWin.id);
+    expect(covered.windows[fgWin.id].zIndex).toBeGreaterThan(covered.windows[bgWin.id].zIndex);
 
     expect(bgSection.inert).toBe(true);
     expect(bgSection.hasAttribute('inert')).toBe(true);
@@ -156,15 +159,7 @@ describe('WindowShell Stage occlusion inert/aria-hidden (G12)', () => {
     expect(fgSection.getAttribute('aria-hidden')).toBeNull();
 
     // Minimizing the foreground window restores background window interactivity
-    act(() => {
-      useWindowStore.setState((s) => ({
-        windows: {
-          ...s.windows,
-          [fgWin.id]: { ...s.windows[fgWin.id]!, minimized: true },
-        },
-        focusStack: [bgWin.id],
-      }));
-    });
+    act(() => { covered.minimizeWindow(fgWin.id); });
 
     expect(bgSection.inert).toBe(false);
     expect(bgSection.hasAttribute('inert')).toBe(false);

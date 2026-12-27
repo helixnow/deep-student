@@ -487,6 +487,10 @@
     "modesNotReady": "Not ready: {{modes}}",
     "useReadyModes": "Use ready mode ({{modes}})",
     "streamStopped": "Generation stopped",
+    "configureModel": "Configure AI Model",
+    "connectModelHint": "Connect an AI model to start chatting.",
+    "configureBeforeSending": "Please configure an AI model before sending a question.",
+    "pasteSaveFailed": "Could not save pasted material. Copy it before reloading.",
     "pastedSnippetSummary": "Pasted {{charCount}} chars · {{lineCount}} lines",
     "pastedSnippetExpand": "Expand",
     "pastedSnippetRemove": "Remove {{summary}}",
@@ -1753,6 +1757,37 @@
       "invalidResponse": "Unexpected backend response",
       "internalError": "An internal error interrupted compaction",
       "unknown": "Unknown reason"
+    }
+  },
+  "projectKnowledge": {
+    "title": "Study plan and dependencies",
+    "close": "Close study plan",
+    "progress": "Steps {{done}}/{{total}}",
+    "ready": "Ready",
+    "waiting": "Waiting",
+    "noPlan": "No study plan linked",
+    "missingSteps": "Add a task checklist under ## Steps in the plan.",
+    "steps": "Study steps",
+    "stepCount": "{{count}} steps",
+    "stepCount_one": "{{count}} step",
+    "toggleTask": "Toggle task: {{title}}",
+    "readyBadge": "Ready to start",
+    "dependencies": "Waiting for: {{titles}}",
+    "notes": "Linked class notes",
+    "noteCount": "{{count}} notes",
+    "noteCount_one": "{{count}} note",
+    "noNotes": "No class notes linked",
+    "note": "Note #{{id}}",
+    "noteSaved": "Note saved",
+    "editNote": "Edit note",
+    "editNoteLabel": "Edit note {{id}}",
+    "saveNote": "Save changes",
+    "reloadNote": "Reload latest version",
+    "errors": {
+      "empty": "Enter some text before saving.",
+      "conflict": "This note has changed. Reload it before saving.",
+      "tooLong": "Keep the note within {{limit}} characters.",
+      "failed": "Could not save this note. Try again."
     }
   },
   "agentPanel": {

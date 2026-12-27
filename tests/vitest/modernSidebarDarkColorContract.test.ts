@@ -10,7 +10,8 @@ describe('modern sidebar dark color contract', () => {
     expect(themeColorsSource).toMatch(/--shell-navigation-row-foreground:\s*var\(--shell-navigation-muted\);/);
     expect(themeColorsSource).toMatch(/--shell-navigation-thread-foreground:\s*var\(--shell-navigation-row-foreground\);/);
     expect(themeColorsSource).toMatch(/:root\.dark\s*\{[\s\S]*--shell-navigation-row-foreground:\s*var\(--shell-navigation-foreground\);/);
-    expect(themeColorsSource).toMatch(/--shell-navigation-section-label:\s*color-mix\(in oklch,\s*var\(--shell-navigation-row-foreground\)\s*72%,\s*transparent\);/);
+    expect(themeColorsSource).toMatch(/:where\(:root\)\s*\{[^}]*--shell-navigation-section-label:\s*var\(--shell-navigation-row-foreground\);/);
+    expect(themeColorsSource).toMatch(/:root\.dark\s*\{[^}]*--shell-navigation-section-label:\s*color-mix\(in oklch,\s*var\(--shell-navigation-row-foreground\)\s*72%,\s*transparent\);/);
     expect(appCssSource).toMatch(/\.desktop-shell-sidebar-row,\s*\.desktop-shell-nav-row,\s*\.desktop-shell-thread-row\s*\{[^}]*color:\s*var\(--shell-navigation-row-foreground\) !important;/);
     expect(appCssSource).toMatch(/\.desktop-shell-thread-row\s*\{[^}]*color:\s*var\(--shell-navigation-thread-foreground\) !important;/);
     expect(appCssSource).toMatch(/\.desktop-shell-nav-row:hover:not\(\.desktop-shell-nav-row--active\),[\s\S]*color:\s*var\(--shell-navigation-foreground\) !important;/);

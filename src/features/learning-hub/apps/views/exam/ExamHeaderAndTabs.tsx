@@ -25,6 +25,7 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { AppSelect, AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem, AppMenuSeparator } from '@/components/ui/app-menu';
+import { pendingDraftLabel } from '@/components/practice/pendingDraftLabel';
 import { QBankAgentDiffBar } from '@/components/practice/QBankAgentDiffBar';
 import { cn } from '@/utils/cn';
 import { formatTime } from '@/utils/formatUtils';
@@ -402,19 +403,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             <Scan size={14} className="shrink-0 text-primary" aria-hidden="true" />
           )}
           <span className="min-w-0 flex-1 text-xs text-foreground tabular-nums">
-            {isAiDraft
-              ? t('exam_sheet:aiGeneration.pendingDraftAttributed', {
-                  count: primaryDraft.question_count,
-                  source: primaryDraft.sourceLabel,
-                  defaultValue: `有 ${primaryDraft.question_count} 道 AI 生成待确认题目（来源：${primaryDraft.sourceLabel}）`,
-                })
-              : t('exam_sheet:uploader.pendingDraftAttributed', {
-                  count: primaryDraft.question_count,
-                  source: primaryDraft.sourceLabel,
-                  defaultValue: `有 ${primaryDraft.question_count} 道待确认题目（来源：${primaryDraft.sourceLabel}）`,
-                })}
+            {pendingDraftLabel(t, primaryDraft)}
             {pendingAuthoringDrafts.length > 1
-              ? ` · 共 ${pendingAuthoringDrafts.length} 批待确认`
+              ? ` · ${t('exam_sheet:aiGeneration.pendingBatchCount', { count: pendingAuthoringDrafts.length })}`
               : ''}
           </span>
           <div className="flex items-center gap-1.5">

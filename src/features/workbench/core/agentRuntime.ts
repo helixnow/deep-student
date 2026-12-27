@@ -36,10 +36,12 @@ import {
 } from '../apps/content/typeMap';
 import { appRegistry } from './appRegistry';
 import { useWindowStore } from './windowStore';
+import type { LayoutStep } from './workbenchOps';
 import {
   consumeAgentUndo,
   getAgentUndo,
   hasAgentUndoFlight,
+  hasLiveLayoutUndo,
   recordAgentUndo,
   runAgentUndoExclusive,
   updateAgentUndo,
@@ -164,14 +166,28 @@ interface ResolvedAgentWindow {
 // 稳定伪 windowId（nanoid(10) 不会与之碰撞）。
 // ---------------------------------------------------------------------------
 
-const virtualAgentManifests = new Map<string, AppAgentManifest>();
+// The desktop installs its synchronous readers with the lazy virtual target.
+// Loading the general agent runtime must not initialize Dock or gesture state.
+type VirtualManifest = AppAgentManifest & { desktop?: typeof import('./desktopRead') };
+const virtualAgentManifests = new Map<string, VirtualManifest>();
 
 /** 注册无窗虚拟目标的 agentManifest（幂等，同 typeId 覆盖）。 */
 export function registerVirtualAgentTarget(
   typeId: string,
-  manifest: AppAgentManifest,
-): void {
+  manifest: VirtualManifest,
+): () => void {
+  if (typeId === 'desktop' && !manifest.desktop) throw new Error('Desktop reader required');
   virtualAgentManifests.set(typeId, manifest);
+  return () => {
+    if (virtualAgentManifests.get(typeId) === manifest) virtualAgentManifests.delete(typeId);
+  };
+}
+
+function desktopReader(target: ResolvedAgentWindow) {
+  if (target.win.typeId !== 'desktop') return;
+  const reader = target.virtual && virtualAgentManifests.get('desktop')?.desktop;
+  if (!reader) runtimeError('APP_AGENT_UNAVAILABLE', '桌面未就绪', '桌面就绪后重试');
+  return reader;
 }
 
 /** 虚拟目标 manifest 查询（probe/queryProviders 复用）。 */
@@ -600,7 +616,14 @@ export async function observeAgentWindow(
   target: AgentWindowTarget = {},
   options: AgentRuntimeOptions = {},
 ): Promise<AgentObservation> {
-  const { win, manifest, virtual } = resolveAgentWindow(target);
+  return projectAgentWindow(resolveAgentWindow(target), options);
+}
+
+async function projectAgentWindow(
+  { win, manifest, virtual }: ResolvedAgentWindow,
+  options: AgentRuntimeOptions,
+  desktop?: AgentAppContext['desktop'],
+): Promise<AgentObservation> {
   const state = useWindowStore.getState();
   // 虚拟目标（desktop）始终可交互，视为 focused，避免 requiresFocus 类校验误伤
   const focused = virtual === true
@@ -609,6 +632,7 @@ export async function observeAgentWindow(
   const declaredActions = new Set(capabilities.map((capability) => capability.name));
   let patch: AgentObservationPatch = {};
   const appContext: AgentAppContext = {
+    desktop,
     windowId: win.id,
     typeId: win.typeId,
     instanceKey: win.instanceKey,
@@ -618,7 +642,9 @@ export async function observeAgentWindow(
   };
   if (manifest?.observe) {
     try {
-      patch = (await manifest.observe(appContext)) ?? {};
+      // Keep a synchronous projection and its legacy fields in the same turn.
+      const projection = manifest.observe(appContext) ?? {};
+      patch = 'then' in projection ? (await projection) ?? {} : projection;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       runtimeError(
@@ -1054,8 +1080,11 @@ function validateActionAgainstObservation(
   action: AgentActionCall,
   capability: AgentCapability,
   observation: AgentObservation,
+  availability: 'current' | 'recorded' = 'current',
 ): AgentRuntimeError | null {
-  if (!observation.availableActions.includes(action.name)) {
+  // Only actual dispatch requires an available action. A recorded step of
+  // atomic undo or an already satisfied inverse still needs a valid target.
+  if (availability === 'current' && !observation.availableActions.includes(action.name)) {
     return new AgentRuntimeError(
       'ACTION_UNAVAILABLE',
       `动作 ${action.name} 当前不可用`,
@@ -1090,7 +1119,7 @@ function validateActionAgainstObservation(
       true,
     );
   }
-  if (descriptor.disabled || !descriptor.actions.has(action.name)) {
+  if (descriptor.disabled || (availability === 'current' && !descriptor.actions.has(action.name))) {
     return new AgentRuntimeError(
       'ACTION_UNAVAILABLE',
       `${action.targetRef} 当前不可执行 ${action.name}`,
@@ -1306,8 +1335,16 @@ export async function actOnAgentWindow(
     }
   }
 
+  // Space ownership belongs to the desktop request, including Dock actions
+  // and persisted descriptors without a process-local layout inverse.
+  const reader = desktopReader(resolved);
+  let desktop = reader?.readDesktop();
+  const layoutSpace = desktop?.spaceId;
+  const validDesktop = () => !desktop || reader?.isDesktopCurrent(desktop) === true;
+  if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面空间正在切换', '完成切换后重新观察桌面', true);
   let current = await observeAgentWindow(request, options);
   throwIfAgentOperationAborted(options);
+  if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面状态已变化', '重新观察桌面后再操作', true);
   const before = current;
   let rebasedFromRevision: string | undefined;
   if (current.revision !== request.observationRevision) {
@@ -1342,7 +1379,10 @@ export async function actOnAgentWindow(
     inverse: AgentActionCall[];
     label?: string;
     sourceRisk: AgentCapabilityRisk;
+    layout?: LayoutStep;
   }> = [];
+  let layoutValidated = true;
+  let spansLaunch = false;
   let sessionUndoRegistrations = 0;
   let currentActionRisk: AgentCapabilityRisk = 'read';
   const registerUndo = options.registerSessionUndo
@@ -1357,6 +1397,12 @@ export async function actOnAgentWindow(
     const action = request.actions[index];
     const capability = capabilities.get(action.name)!;
     currentActionRisk = capability.risk;
+    if (!validDesktop()) {
+      outcomes.push(failedOutcome(action, index, new AgentRuntimeError(
+        'STALE_OBSERVATION', '桌面空间已变化', '重新观察当前空间后再操作', true,
+      )));
+      break;
+    }
     const validationError = validateActionAgainstObservation(action, capability, current);
     if (validationError) {
       outcomes.push(failedOutcome(action, index, validationError));
@@ -1368,7 +1414,9 @@ export async function actOnAgentWindow(
     const sessionUndoBeforeAction = sessionUndoRegistrations;
     try {
       throwIfAgentOperationAborted(options);
-      const result = await executeManifestAction(
+      const prior = desktop?.windows;
+      const capture = desktop && reader?.captureDesktopAction(desktop, capability);
+      const pending = executeManifestAction(
         manifest,
         {
           windowId: resolved.win.id,
@@ -1383,6 +1431,11 @@ export async function actOnAgentWindow(
         action,
         options,
       );
+      const published = capability.reversible ? capture?.() : undefined;
+      const result = await pending;
+      if (result.handled && result.changed) desktop = published ?? capture?.(result);
+      const after = desktop?.windows;
+      const receiptIndex = persistentUndos.length;
       if (result.handled
         && result.undo?.inverse
         && sessionUndoRegistrations === sessionUndoBeforeAction) {
@@ -1393,9 +1446,21 @@ export async function actOnAgentWindow(
           inverse,
           label: result.undo.label,
           sourceRisk: capability.risk,
+          layout: options.sessionId && prior && after && after !== prior ? { before: prior, after } : undefined,
         });
       }
+      // A renamed window keeps its placement and its latest live title.
+      if (desktop && desktop.windows !== useWindowStore.getState().windows && reader?.isDesktopCurrent(desktop, true)) {
+        desktop = { ...desktop, windows: useWindowStore.getState().windows };
+      }
       current = await observeAgentWindow(request, options);
+      const recorded = persistentUndos[receiptIndex];
+      if (recorded?.layout) {
+        layoutValidated &&= recorded.inverse.every(inverse => {
+          const contract = capabilities.get(inverse.name);
+          return contract && !validateActionAgainstObservation(inverse, contract, current);
+        });
+      }
       const verification = verifyExecutedAction(
         action,
         capability,
@@ -1403,6 +1468,12 @@ export async function actOnAgentWindow(
         actionBefore,
         current,
       );
+      // Opening a window starts a new history. Only a verified launch
+      // publication can separate a batch's reversible layout descriptors.
+      if (prior && after && prior !== after && !capability.reversible && persistentUndos.some(step => step.layout)) {
+        spansLaunch = true;
+        layoutValidated &&= result.acknowledged === true && verification.verified && validDesktop();
+      }
       outcomes.push({
         id: action.id,
         index,
@@ -1463,8 +1534,14 @@ export async function actOnAgentWindow(
   for (let i = persistentUndos.length - 1; i >= 0; i -= 1) {
     inverse.push(...persistentUndos[i].inverse);
   }
+  const sessionId = options.sessionId;
+  const layoutSteps = persistentUndos.flatMap(step => step.layout ?? []);
+  const bindLayout = sessionId && !spansLaunch && layoutSteps.length > 0 && layoutSteps.length === persistentUndos.length
+    ? (token: string) => layoutValidated &&
+      useWindowStore.getState().bindAgentLayout(layoutSteps, { sessionId, token })
+    : undefined;
   const inverseCapabilities = inverse.map((action) => capabilities.get(action.name));
-  const validInverse = inverse.length > 0
+  const validInverse = inverse.length > 0 && validDesktop() && (!spansLaunch || layoutValidated)
     && inverseCapabilities.every(Boolean)
     && inverse.every((action, index) => {
       const capability = inverseCapabilities[index]!;
@@ -1493,6 +1570,8 @@ export async function actOnAgentWindow(
         expectedRevision: current.revision,
         expectedState: current.state,
         requiredRisk: requiredUndoRisk,
+        layoutSpace,
+        bindLayout,
         label: undoLabel,
         persist: false,
       });
@@ -1520,6 +1599,8 @@ export async function actOnAgentWindow(
       expectedRevision: current.revision,
       expectedState: current.state,
       requiredRisk: requiredUndoRisk,
+      layoutSpace,
+      bindLayout,
       label: undoLabel,
       persist: inverseCapabilities.every((capability) => capability?.idempotent === true),
     });
@@ -1671,13 +1752,28 @@ async function revertAgentUndoLocked(
   }
   const remaining = [...entry.inverse];
   let durability = entry.durability;
-  let observation = await observeAgentWindow({ windowId: resolved.win.id }, options);
+  const reader = desktopReader(resolved);
+  let desktop = reader?.readDesktop();
+  const conflict = (): AgentUndoResult => ({
+    reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false,
+    message: '桌面空间或布局已变化；撤销令牌已保留',
+  });
+  if (desktop && (!reader?.isDesktopCurrent(desktop) || desktop.spaceId !== entry.layoutSpace)) return conflict();
+  // Complete an already executed step using the original manifest even if a
+  // listener retired it. Only a still-current registration may begin a write.
+  const observe = () => desktop
+    ? projectAgentWindow(resolved, options, desktop)
+    : observeAgentWindow({ windowId: resolved.win.id }, options);
+  let observation = await observe();
+  if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
   const revisionMismatch = storedWindowStillMatches
     && observation.revision !== entry.expectedRevision;
-  if (
-    revisionMismatch
-    || stableSerialize(observation.state) !== stableSerialize(entry.expectedState)
-  ) {
+  const liveLayout = hasLiveLayoutUndo(entry);
+  const observedState = stableSerialize(observation.state);
+  const stateMatches = observedState === stableSerialize(entry.expectedState)
+    || (desktop && !liveLayout &&
+        observedState === stableSerialize(reader?.compactHydratedState(desktop, entry.expectedState)));
+  if (revisionMismatch || !stateMatches) {
     return {
       reverted: false,
       undoToken,
@@ -1688,8 +1784,27 @@ async function revertAgentUndoLocked(
       message: `撤销前状态已变化（期望 revision ${entry.expectedRevision}，当前 ${observation.revision}）；为避免覆盖用户新编辑，令牌已保留`,
     };
   }
+  const checkpoint = (): AgentUndoResult | null => {
+    remaining.shift();
+    const updated = updateAgentUndo(undoToken, remaining, {
+      revision: observation.revision,
+      state: observation.state,
+    });
+    if (!updated) {
+      return {
+        reverted: false,
+        undoToken,
+        durability: 'session',
+        observation,
+        message: 'inverse 已执行，但撤销进度日志更新失败；请先重新 observe 再决定是否重试',
+      };
+    }
+    durability = updated.durability;
+    return null;
+  };
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
+    if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
     const action = remaining[0];
     const capability = resolved.manifest.capabilities.find(
       (candidate) => candidate.name === action.name,
@@ -1723,10 +1838,13 @@ async function revertAgentUndoLocked(
         message: `inverse ${action.name} 参数已不兼容: ${schemaErrors.join('; ')}`,
       };
     }
+    const satisfied = !liveLayout && desktop && reader?.hasRestoredWindow(desktop, action, capability)
+      && evaluateAgentConditions(observation, action.expect).length === 0;
     const validationError = validateActionAgainstObservation(
       action,
       capability,
       observation,
+      satisfied || (liveLayout && remaining.length < entry.inverse.length) ? 'recorded' : 'current',
     );
     if (validationError) {
       return {
@@ -1737,10 +1855,20 @@ async function revertAgentUndoLocked(
         message: `${validationError.message}；令牌已保留，可在状态恢复后重试`,
       };
     }
+    if (liveLayout) {
+      remaining.shift();
+      continue;
+    }
+    if (satisfied) {
+      const failure = checkpoint();
+      if (failure) return failure;
+      continue;
+    }
     const before = observation;
     let result: AgentActionResult;
     try {
-      result = await executeManifestAction(
+      const capture = desktop && reader?.captureDesktopAction(desktop, capability);
+      const pending = executeManifestAction(
         resolved.manifest,
         {
           windowId: resolved.win.id,
@@ -1754,7 +1882,12 @@ async function revertAgentUndoLocked(
         action,
         options,
       );
-      observation = await observeAgentWindow({ windowId: resolved.win.id }, options);
+      // Journal only the owning command's publication, even if a listener
+      // has already selected another space or moved a different window.
+      const published = capability.reversible ? capture?.() : undefined;
+      result = await pending;
+      if (result.handled && result.changed) desktop = published ?? capture?.(result);
+      observation = await observe();
     } catch (error) {
       return {
         reverted: false,
@@ -1772,6 +1905,7 @@ async function revertAgentUndoLocked(
       observation,
     );
     if (!verification.verified) {
+      if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
       return {
         reverted: false,
         undoToken,
@@ -1783,23 +1917,23 @@ async function revertAgentUndoLocked(
           ?? `inverse ${action.name} 未通过验证`,
       };
     }
-    remaining.shift();
-    const updated = updateAgentUndo(undoToken, remaining, {
-      revision: observation.revision,
-      state: observation.state,
-    });
-    if (!updated) {
+    const failure = checkpoint();
+    if (failure) return failure;
+  }
+  if (liveLayout) {
+    throwIfAgentOperationAborted(options);
+    if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
+    const publication = desktop && useWindowStore.getState().captureLayoutPublication(desktop);
+    if (!useWindowStore.getState().undoLayout({ sessionId: entry.sessionId, token: undoToken })) {
       return {
-        reverted: false,
-        undoToken,
-        durability: 'session',
-        observation,
-        message: 'inverse 已执行，但撤销进度日志更新失败；请先重新 observe 再决定是否重试',
+        reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false, observation,
+        message: '窗口布局已变化，无法安全撤销',
       };
     }
-    durability = updated.durability;
+    if (desktop) desktop = { ...desktop, ...publication?.()?.next };
   }
   consumeAgentUndo(undoToken);
+  if (liveLayout) observation = await observe();
   return {
     reverted: true,
     undoToken,

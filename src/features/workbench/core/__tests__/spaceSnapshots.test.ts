@@ -195,19 +195,20 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
       makeWin({ id: 'hub', typeId: 'notes', displayMode: 'tiled-right' }),
     ], dockPinned: [], tilingRatios: { v: 0.52, 'h-left': 0.5 } }));
     const result = await bootInitialSpaceWorkbench('space-dual');
+    result.complete();
     expect(result).toMatchObject({ activeStagePreset: 'deep-reading-map', sidecarMode: 'dual_reader', migratedFromLegacy: true });
     expect(getStagePresetState().sidecarMode).toBe('dual_reader');
     expect((await loadSpaceWorkbenchEntry('space-dual'))?.sidecarMode).toBe('dual_reader');
   });
   it('does not save an empty outgoing desktop when switching before startup hydration', async () => {
-    await bootInitialSpaceWorkbench('space_a');
+    (await bootInitialSpaceWorkbench('space_a')).complete();
     await saveSpaceWorkbenchEntry({ spaceKey: 'space_a', snapshot: { version: 1, windows: [makeWin({ id: 'saved-a' })], dockPinned: [], tilingRatios: {} }, activeStagePreset: 'freeform-desktop' });
     await handleStudySpaceChanged(makeSpaceEventDetail({ spaceId: 'space_b' }), { captureOutgoing: false });
     expect((await loadSpaceWorkbenchEntry('space_a'))?.snapshot.windows.map((w) => w.id)).toEqual(['saved-a']);
   });
 
   it('binds a snapshot mirror to its capture-time space while native persistence is still pending', async () => {
-    await bootInitialSpaceWorkbench('space_a');
+    (await bootInitialSpaceWorkbench('space_a')).complete();
     const a = useWindowStore.getState().openWindow({ typeId: 'chat', title: 'A' });
     const dispose = installSpaceSnapshotMirror();
     let releaseWrite!: () => void;
@@ -240,7 +241,7 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
   });
 
   it('does not overwrite an unhydrated intermediate space during rapid A -> B -> C switches or cleanup flush', async () => {
-    await bootInitialSpaceWorkbench('space_a');
+    (await bootInitialSpaceWorkbench('space_a')).complete();
     const a = useWindowStore.getState().openWindow({ typeId: 'chat', title: 'A' });
     const b = makeWin({ id: 'b', typeId: 'notes', title: 'B' });
     await saveSpaceWorkbenchEntry({ spaceKey: 'space_b', snapshot: { version: 1, windows: [b], dockPinned: [], tilingRatios: {} }, activeStagePreset: 'note-cocreation' });
@@ -264,7 +265,7 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
   });
 
   it('restores a deliberately empty saved space instead of opening its default preset', async () => {
-    await bootInitialSpaceWorkbench('space_a');
+    (await bootInitialSpaceWorkbench('space_a')).complete();
     await saveSpaceWorkbenchEntry({ spaceKey: 'space_b', snapshot: { version: 1, windows: [], dockPinned: [], tilingRatios: {} }, activeStagePreset: 'freeform-desktop' });
     const setDockPinned = vi.fn();
     await handleStudySpaceChanged(makeSpaceEventDetail({ spaceId: 'space_b', workbenchLayoutPreset: 'split_reader_chat' }), { setDockPinned });
@@ -275,7 +276,7 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
 
   it('isolates window layouts and tilingRatios across Space A (space_math), Space B (space_physics), and Inbox', async () => {
     localStorage.setItem(ACTIVE_STUDY_SPACE_STORAGE_KEY, 'space_math');
-    await bootInitialSpaceWorkbench();
+    (await bootInitialSpaceWorkbench()).complete();
 
     // Space A (space_math): PDF + Notes tiled at 0.62
     const store = useWindowStore.getState();
@@ -391,7 +392,7 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
 
   it('synchronously captures outgoing Space A layout before concurrent microtask preset mutations', async () => {
     localStorage.setItem(ACTIVE_STUDY_SPACE_STORAGE_KEY, 'space_math');
-    await bootInitialSpaceWorkbench();
+    (await bootInitialSpaceWorkbench()).complete();
 
     const winLeft = useWindowStore.getState().openWindow({
       typeId: 'file-preview',
@@ -546,6 +547,7 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
       useWindowStore
         .getState()
         .hydrate(boot.snapshot!.windows, boot.snapshot!.tilingRatios);
+      boot.complete();
       useWindowStore.getState().setTilingRatio('leg_left:leg_right', 0.56);
       await flushSnapshot();
 
@@ -600,7 +602,7 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
     });
 
     localStorage.setItem(ACTIVE_STUDY_SPACE_STORAGE_KEY, 'space_a');
-    await bootInitialSpaceWorkbench();
+    (await bootInitialSpaceWorkbench()).complete();
 
     const dirtyWinId = useWindowStore.getState().openWindow({
       typeId: 'dirty-note-app',
@@ -608,7 +610,9 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
       title: '未保存草稿',
     });
 
-    await handleStudySpaceChanged(
+    expect(useWindowStore.getState().spaceId).toBe('space_a');
+    useWindowStore.getState().setDisplayMode(dirtyWinId, 'tiled-left');
+    const switching = handleStudySpaceChanged(
       makeSpaceEventDetail({
         spaceId: 'space_b',
         rootFolderId: 'fld_b',
@@ -616,6 +620,10 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
       }),
     );
 
+    expect(useWindowStore.getState().spaceId).toBe('space_b');
+    expect(useWindowStore.getState().undoLayout()).toBe(false);
+    await switching;
+    expect(useWindowStore.getState().redoLayout()).toBe(false);
     const survivor = useWindowStore.getState().windows[dirtyWinId];
     expect(survivor).toBeDefined();
     expect(survivor.minimized).toBe(true);
@@ -623,7 +631,7 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
 
   it('preserves live singleton window ids and remaps tilingRatios and focusStack across space transitions without remounting', async () => {
     localStorage.setItem(ACTIVE_STUDY_SPACE_STORAGE_KEY, 'space_alpha');
-    await bootInitialSpaceWorkbench('space_alpha');
+    (await bootInitialSpaceWorkbench('space_alpha')).complete();
 
     const liveChatId = useWindowStore.getState().openWindow({
       typeId: 'chat',

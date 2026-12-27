@@ -14,6 +14,7 @@
   --shell-panel-radius: var(--radius-shell-panel);
   --shell-toolbar-radius: var(--radius-shell-toolbar);
   --shell-nav-row-radius: var(--radius-shell-row);
+  --shell-nav-row-height: var(--control-height-compact);
   --shell-control-size: var(--size-shell-control);
   --shell-titlebar-control-height: 28px;
   --shell-window-control-size: var(--size-shell-window-control);
@@ -23,6 +24,13 @@
 
   /* 主题亮暗切换的全局颜色过渡时长（useTheme.ts 会读取该值来定时移除临时 class） */
   --theme-transition-dur: 220ms;
+}
+
+/* Landscape tablets need the touch target even at desktop widths. */
+@media (pointer: coarse) {
+  :where(:root) {
+    --shell-nav-row-height: var(--touch-target-size);
+  }
 }
 
 [data-shell-role="app-shell"] {
@@ -205,10 +213,7 @@
 .desktop-shell-sidebar-row,
 .desktop-shell-nav-row,
 .desktop-shell-thread-row {
-  /* ⚠️ 32px 是桌面密度。移动统一抽屉内由 responsive-utilities.css 的
-     [data-mobile-unified-drawer] 前缀选择器（特异性更高）豁免为 ≥44px
-     触控高度，勿在此处直接加大数值或删除该豁免。 */
-  min-height: 32px !important;
+  min-height: var(--shell-nav-row-height) !important;
   justify-content: flex-start !important;
   border-radius: var(--shell-nav-row-radius) !important;
   border: 1px solid transparent !important;
@@ -222,6 +227,19 @@
   transition:
     background-color var(--dropdown-close-dur, 150ms) var(--ease-standard),
     color var(--dropdown-close-dur, 150ms) var(--ease-standard);
+}
+
+/* The row suppresses button shadows, including the usual focus ring. */
+:is(.desktop-shell-sidebar-row, .desktop-shell-nav-row, .desktop-shell-thread-row):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+  outline-color: color-mix(in srgb, hsl(var(--ring)) 85%, var(--shell-navigation-foreground));
+}
+
+@media (forced-colors: active) {
+  :is(.desktop-shell-sidebar-row, .desktop-shell-nav-row, .desktop-shell-thread-row):focus-visible {
+    outline-color: Highlight;
+  }
 }
 
 .desktop-shell-thread-row {

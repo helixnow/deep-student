@@ -7,11 +7,12 @@
  * - 乐观更新，持久化失败回滚；
  * - 监听 workbench:mode-changed，与设置页/其他入口保持同步。
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Desktop } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
+import { addAppEventListener, APP_EVENTS } from '@/events';
 import {
   persistWorkbenchModeEnabled,
   readWorkbenchModeEnabled,
@@ -22,31 +23,38 @@ export const WorkbenchModeSwitchRow: React.FC = () => {
   const [loaded, setLoaded] = useState(false);
   const [mode, setMode] = useState(true);
 
+  const pending = useRef<symbol | null>(null);
+  const committed = useRef(true);
   useEffect(() => {
-    let cancelled = false;
-    void readWorkbenchModeEnabled().then((enabled) => {
-      if (cancelled) return;
+    const initial = Symbol();
+    pending.current = initial;
+    const update = (enabled: boolean) => {
+      committed.current = enabled;
       setMode(enabled);
       setLoaded(true);
-    });
-    // 同壳内其他入口（设置页等）切换时同步
-    const onModeChanged = (e: Event) => {
-      const enabled = (e as CustomEvent<{ enabled?: boolean }>).detail?.enabled;
-      if (typeof enabled === 'boolean') setMode(enabled);
     };
-    window.addEventListener('workbench:mode-changed', onModeChanged);
+    void readWorkbenchModeEnabled().then(enabled => {
+      if (pending.current === initial) update(enabled);
+    });
+    const stop = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, detail => {
+      if (typeof detail?.enabled !== 'boolean') return;
+      pending.current = null;
+      update(detail.enabled);
+    });
     return () => {
-      cancelled = true;
-      window.removeEventListener('workbench:mode-changed', onModeChanged);
+      pending.current = null;
+      stop();
     };
   }, []);
 
   const handleToggle = useCallback(() => {
     if (!loaded) return;
     const next = !mode;
-    setMode(next); // 乐观更新
-    void persistWorkbenchModeEnabled(next).then((ok) => {
-      if (!ok) setMode(!next);
+    const request = Symbol();
+    pending.current = request;
+    setMode(next);
+    void persistWorkbenchModeEnabled(next).then(ok => {
+      if (!ok && pending.current === request) setMode(committed.current);
     });
   }, [loaded, mode]);
 

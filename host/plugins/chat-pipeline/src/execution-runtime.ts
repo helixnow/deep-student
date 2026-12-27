@@ -31,6 +31,7 @@ import { PipelineFinalPersistence } from './final-persistence.ts';
 import { evidenceAuthority, filteredSummary, hasProtectedTool, needsToolEvidence } from './tool-evidence.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import type { MicrocompactAnchor } from './microcompact.ts';
+import { webImage } from '../../../platform/native/image/web.ts';
 import type { ContextCompilationPorts } from './context-compiler.ts';
 import { bindContextCompilationPorts } from './context-compiler-owner.ts';
 import { prepareDeepseekDocuments } from './deepseek-documents.ts';
@@ -726,13 +727,14 @@ export function composeCompaction(ctx: Context, missing: MissingCapabilityLog,
   return {
     llm, owner, log: ctx.logger,
     connection: () => ctx.chatSession.database.getConnSafe(),
-    summarize: (modelConfigId, prompt, sessionId): Promise<StandardModel2Output> => {
+    summarize: (modelConfigId, prompt, sessionId, effort): Promise<StandardModel2Output> => {
       const raw = ctx.get('llmRawPrompt');
       if (!raw) {
         missing.note('llmRawPrompt.callAgentCompactionRawPrompt', 'compaction summaries use the deterministic static fallback (manual compaction fails)');
         return Promise.reject(new Error('L02 llmRawPrompt service is not available'));
       }
-      return raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId);
+      return effort === undefined ? raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId)
+        : raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId, effort);
     },
     flushPendingMemorySegments: sessionId => memoryFlushRecovery.flushPendingSegments(sessionId),
     resolveFlushScope: (sessionId): CompactionFlushScopeSnapshot => {
@@ -889,6 +891,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
         throw new Error('dedicated OCR owner operation is not available');
       },
     };
+  compilePorts.imageCodec = (ctx.reflect?.get('nativeImage', false) as typeof webImage | undefined)
+    ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
   compilePorts.prepareDeepseekDocuments = turn => prepareDeepseekDocuments(ctx, turn,
     () => owner.getMessageWithConn(chatDb(), turn.userMessageId));
   const rawPrompt = ctx.get('llmRawPrompt');

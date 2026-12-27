@@ -1,10 +1,17 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Editor, defaultValueCtx, editorViewCtx, rootCtx } from '@milkdown/core';
+import { commonmark } from '@milkdown/preset-commonmark';
+import { TextSelection } from '@milkdown/prose/state';
 import { Schema } from '@milkdown/prose/model';
+import { addTypedEventListener } from '@/events/registry';
 
 import { handleMediaRefClick, MEDIA_REF_ANCHOR_ATTR, MEDIA_REF_SECONDS_ATTR } from '../click';
 import { buildMediaRefHref, findMediaRefMarkers, parseMediaRefHref } from '../protocol';
-import { buildMediaRefDecorations } from '..';
+import { buildMediaRefDecorations, mediaRefPlugin } from '..';
+import { setupMilkdownTimers } from '../../../__tests__/milkdownTimers';
 import { isInternalLinkHref } from '../../internalLinkSchemes';
+
+setupMilkdownTimers();
 
 describe('mediaref:// protocol', () => {
   it('round-trips resource id and seconds', () => {
@@ -79,10 +86,14 @@ describe('handleMediaRefClick', () => {
   const makeView = (root: HTMLElement) =>
     ({ dom: root }) as unknown as import('@milkdown/prose/view').EditorView;
   const received: CustomEvent[] = [];
-  const onOpen = (e: Event) => received.push(e as CustomEvent);
+  let unsubscribe: () => void;
+
+  beforeEach(() => {
+    unsubscribe = addTypedEventListener('media-ref:open', (_, event) => received.push(event), undefined, 'document');
+  });
 
   afterEach(() => {
-    document.removeEventListener('media-ref:open', onOpen);
+    unsubscribe();
     received.length = 0;
   });
 
@@ -93,7 +104,6 @@ describe('handleMediaRefClick', () => {
   }
 
   it('dispatches media-ref:open for decorated text markers', () => {
-    document.addEventListener('media-ref:open', onOpen);
     const root = document.createElement('div');
     const span = document.createElement('span');
     span.setAttribute(MEDIA_REF_ANCHOR_ATTR, 'file_7');
@@ -106,7 +116,6 @@ describe('handleMediaRefClick', () => {
   });
 
   it('dispatches for mediaref:// anchors and ignores other links', () => {
-    document.addEventListener('media-ref:open', onOpen);
     const root = document.createElement('div');
     const a = document.createElement('a');
     a.setAttribute('href', 'mediaref://file_8?t=5');
@@ -117,6 +126,74 @@ describe('handleMediaRefClick', () => {
     expect(handleMediaRefClick(makeView(root), click(other))).toBe(false);
     expect(received).toHaveLength(1);
     expect(received[0].detail).toEqual({ resourceId: 'file_8', seconds: 5 });
+  });
+
+  it('opens a marker at the very start before the note has ever had focus', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const editor = Editor.make().config(ctx => {
+      ctx.set(rootCtx, root);
+      ctx.set(defaultValueCtx, '[媒体@file_1:00:28]');
+    }).use(commonmark).use(mediaRefPlugin());
+    try {
+      await editor.create();
+      const badge = root.querySelector<HTMLButtonElement>('button[data-media-ref-id]');
+      expect(badge?.textContent).toBe('00:28');
+      badge!.click();
+      expect(received.map(event => event.detail)).toEqual([{ resourceId: 'file_1', seconds: 28 }]);
+    } finally {
+      await editor.destroy();
+      root.remove();
+    }
+  });
+
+  it('keeps the badge through mouse down, opens once on click and allows keyboard editing', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const editor = Editor.make().config(ctx => {
+      ctx.set(rootCtx, root);
+      ctx.set(defaultValueCtx, 'Lecture\n\n[媒体@file_1:00:28]');
+    }).use(commonmark).use(mediaRefPlugin());
+    try {
+      await editor.create();
+      const view = editor.ctx.get(editorViewCtx);
+      // jsdom has no layout engine for the editor's pointer hit test.
+      vi.spyOn(view, 'posAtCoords').mockReturnValue(null);
+      const badge = root.querySelector<HTMLElement>('[data-media-ref-id]')!;
+      const icon = badge.querySelector('svg')!;
+      const mouse = (type: string, init: MouseEventInit = {}) =>
+        icon.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
+
+      for (const init of [
+        { button: 1 }, { button: 2 }, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true },
+      ]) {
+        expect(mouse('mousedown', init)).toBe(true);
+        expect(mouse('click', init)).toBe(true);
+      }
+      expect(mouse('mousedown')).toBe(false);
+      expect(received).toHaveLength(0);
+      expect(badge.isConnected).toBe(true);
+      expect(badge).toBeInstanceOf(HTMLButtonElement);
+      mouse('mouseup');
+      mouse('click');
+      expect(received).toHaveLength(1);
+      expect(received[0].detail).toEqual({ resourceId: 'file_1', seconds: 28 });
+
+      view.focus();
+      const pos = view.state.doc.content.size - 2;
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)));
+      expect(root.querySelector('[data-media-ref-id]')?.textContent).toBe('[媒体@file_1:00:28]');
+      view.dispatch(view.state.tr.insertText('9', pos - 1, pos));
+      expect(view.state.doc.textContent).toContain('[媒体@file_1:00:29]');
+      const edited = view.state.doc;
+      view.dom.blur();
+      expect(root.querySelector('button[data-media-ref-id]')?.textContent).toBe('00:29');
+      expect(view.state.doc).toBe(edited);
+      expect(received).toHaveLength(1);
+    } finally {
+      await editor.destroy();
+      root.remove();
+    }
   });
 });
 

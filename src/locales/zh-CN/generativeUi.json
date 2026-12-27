@@ -427,6 +427,12 @@
     "diff_summary": "新增 {{added}} · 删除 {{removed}} · 变更 {{changed}}"
   },
   "canvas": {
+    "feedback": {
+      "correct": "回答正确",
+      "incorrect": "回答错误",
+      "partial": "部分正确",
+      "pending": "待核验"
+    },
     "back": "返回",
     "undoEdit": "撤销修改",
     "localEdit": "局部修改",

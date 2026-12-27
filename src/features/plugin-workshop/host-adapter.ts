@@ -67,8 +67,14 @@ export interface WorkshopRemote {
   reduce?(id: string, revision: number): Promise<WorkshopCard>;
 }
 
+interface WorkshopPlugin {
+  id: string; enabled: boolean; version?: string; source?: string;
+  runtime?: string; state?: string; reason?: string;
+  agentTools?: readonly { title: string }[];
+}
+
 export interface WorkshopManagerPort {
-  list(): Promise<{ plugins: readonly { id: string; enabled: boolean; state?: string; reason?: string }[] }>;
+  list(): Promise<{ plugins: readonly WorkshopPlugin[] }>;
   setEnabled(id: string, enabled: boolean): Promise<{ ok: true } | { ok: false; code: string; detail?: string }>;
 }
 
@@ -251,9 +257,11 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** Concurrent list() calls (every subscriber refreshing on the same tick) share one Host read. */
   private inflight: Promise<WorkshopItem[]> | undefined;
+  // A delayed status must not override a newer installation already seen by a poll.
+  private readonly revisions = new Map<string, number>();
 
-  private item(card: WorkshopCard, inventory: Awaited<ReturnType<WorkshopManagerPort['list']>>): WorkshopItem {
-    const plugin = inventory.plugins.find(entry => entry.id === card.pluginId);
+  private item(card: WorkshopCard, plugin: WorkshopPlugin | undefined): WorkshopItem {
+    this.revisions.set(card.id, Math.max(card.revision, this.revisions.get(card.id) ?? 0));
     return workshopItem(card, plugin?.enabled, plugin?.state === 'degraded' ? plugin.reason : undefined, plugin !== undefined);
   }
 
@@ -267,7 +275,7 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
           if (card.execution && !['complete', 'blocked'].includes(card.execution.stage)) this.watch(card.id);
         }
       }
-      return cards.map(card => this.item(card, inventory));
+      return cards.map(card => this.item(card, inventory.plugins.find(entry => entry.id === card.pluginId)));
     });
     this.inflight = read;
     const clear = () => { if (this.inflight === read) this.inflight = undefined; };
@@ -277,7 +285,33 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
 
   async get(id: string): Promise<WorkshopItem> {
     const [card, inventory] = await Promise.all([this.remote.status(id), this.manager.list()]);
-    return this.item(card, inventory);
+    return this.item(card, inventory.plugins.find(entry => entry.id === card.pluginId));
+  }
+
+  private installation(displayed: WorkshopItem, card: WorkshopCard, plugin: WorkshopPlugin | undefined) {
+    const item = this.item(card, plugin);
+    // The verifier can update the installed card once while the user is opening it.
+    const validation = card.validation;
+    const verificationUpdate = card.state === 'installed' && displayed.revision !== undefined && card.revision === displayed.revision + 1
+      && displayed.validation?.status === 'pending' && validation?.revision === displayed.validation.revision
+      && validation.version === displayed.validation.version && validation.version === item.installed?.version
+      && (validation.status === 'passed' || validation.status === 'pending' && validation.detail !== displayed.validation.detail);
+    if (!plugin || card.id !== displayed.proposalId || card.pluginId !== displayed.id
+      || this.revisions.get(card.id) !== card.revision || (card.revision !== displayed.revision && !verificationUpdate)
+      || (plugin.source !== undefined && plugin.source !== 'workshop')
+      || !item.installed || (item.installed.phase !== 'installed' && item.installed.phase !== 'disabled')
+      || item.installed.version !== (displayed.installed?.version ?? displayed.version)
+      || (plugin.version !== undefined && plugin.version !== item.installed.version)) {
+      throw new Error('WORKSHOP_CONFLICT: installation changed; refresh status');
+    }
+    // A proposal may describe a different version. UI slots are discoverable, but tools have no view.
+    const primary = primaryPlace(item);
+    let place = card.version === item.installed.version ? primary : undefined;
+    if (!primary || primary.kind === 'agentTool') {
+      const tool = plugin.agentTools?.find(entry => entry.title.trim());
+      place = tool ? { kind: 'agentTool', title: tool.title } : undefined;
+    }
+    return { item, phase: item.installed.phase, place, runtime: plugin.runtime ?? plugin.state };
   }
 
   subscribe(listener: () => void): () => void {
@@ -317,12 +351,15 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
   }
 
   async act(action: WorkshopAction, item: WorkshopItem, input?: Record<string, string>): Promise<WorkshopActionResult> {
+    let refresh = action !== 'export';
     try {
-      return await this.perform(action, item, input);
+      const result = await this.perform(action, item, input);
+      if (action === 'try' && (item.installed?.phase ?? item.phase) === 'installed') refresh = false;
+      return result;
     } finally {
       // A poll started before a change cannot serve a newly opened card. Refresh other mounted
       // views against one shared read, including when the outcome of a request was uncertain.
-      if (action !== 'export' && !(action === 'try' && (item.installed?.phase ?? item.phase) === 'installed')) {
+      if (refresh) {
         this.inflight = undefined;
         for (const listener of [...this.listeners]) listener();
       }
@@ -349,19 +386,32 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
       return { item, exportPath, exportName };
     }
     if (action === 'try' || action === 'disable') {
-      // Trying a running work only opens it; an off one is turned on first.
-      if (action === 'disable' || (item.installed?.phase ?? item.phase) !== 'installed') {
-        let result = await this.manager.setEnabled(item.id, action === 'try');
-        // The profile revision is a CAS token the manager port caches from its last read; the manager panel (or the
-        // Host finishing a toggle: it stops the plugin before writing the profile) may have written since. Turning one
-        // plugin on/off is idempotent and touches only its own entry, so after the port's refresh it is sent once more
-        // instead of failing the user's click with 「出了点问题」.
-        if (result.ok === false && result.code === 'PROFILE_CONFLICT') result = await this.manager.setEnabled(item.id, action === 'try');
-        if (result.ok === false) throw new Error(result.detail ?? result.code);
+      const displayed = item.installed?.phase ?? item.phase;
+      if (displayed !== 'installed' && displayed !== 'disabled') throw new Error('WORKSHOP_CONFLICT: refresh status');
+      const enable = action === 'try';
+      const desired = enable ? 'installed' : 'disabled';
+      // Open never authorizes enabling a plugin stopped elsewhere. Only an explicit toggle can write.
+      let toggle = !enable || displayed === 'disabled';
+      for (let attempt = 0; ; attempt++) {
+        // The manager caches the profile revision for setEnabled. Read it last and use it without another await.
+        const card = await this.remote.status(id);
+        const { plugins } = await this.manager.list();
+        const current = this.installation(item, card, plugins.find(entry => entry.id === item.id));
+        if (toggle && current.phase !== desired) {
+          const result = await this.manager.setEnabled(item.id, enable);
+          if (result.ok === false && (result.code !== 'PROFILE_CONFLICT' || attempt > 0)) {
+            throw new Error(result.detail ?? result.code);
+          }
+          // Recheck after a write. Only a profile conflict permits a second attempt.
+          toggle = !result.ok;
+          continue;
+        }
+        if (current.phase !== desired || (enable && current.runtime !== undefined && current.runtime !== 'running')) {
+          throw new Error('WORKSHOP_CONFLICT: plugin state changed; refresh status');
+        }
+        if (enable) await this.onOpenPlugin?.(current.item.id, current.place);
+        return { item: current.item };
       }
-      const updated = await this.get(id);
-      if (action === 'try') await this.onOpenPlugin?.(item.id, primaryPlace(updated) ?? primaryPlace(item));
-      return { item: updated };
     }
     if (item.revision === undefined) throw new Error('WORKSHOP_CONFLICT: card has no revision; refresh it');
     // Installation and generation consent belongs to the exact proposal displayed to the user.
@@ -378,6 +428,7 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
       case 'discard':
         if (!this.remote.discard) throw new Error('WORKSHOP_UNAVAILABLE: this Host cannot delete works');
         await this.remote.discard(id, item.revision);
+        this.revisions.delete(id);
         return { removed: true };
       case 'redo':
         if (!this.remote.redo) throw new Error('WORKSHOP_UNAVAILABLE: this Host cannot redo works');

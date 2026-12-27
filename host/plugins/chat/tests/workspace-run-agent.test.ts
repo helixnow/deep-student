@@ -22,7 +22,7 @@ import type { BackendSendRequest } from '../src/send-message.ts';
 import {
   agentCompletionEnvelope, resolveProfileSkillSnapshot, workerRuntimeSurfaces,
 } from '../src/workspace-run-agent.ts';
-import { AgentProfileResolver, BROWSER_PROFILE_ID, EXPLORER_PROFILE_ID } from '../../agent-workspace/api.ts';
+import { AgentProfileResolver, BROWSER_PROFILE_ID, EXPLORER_PROFILE_ID, newSubagentTask } from '../../agent-workspace/api.ts';
 import { BROWSER_WORKER_TOOL_NAMES } from '../../browser/api.ts';
 
 const stand = vi.hoisted(() => ({
@@ -227,6 +227,101 @@ describe('worker runtime commands (production entry)', () => {
     expect(tasks.getTask(envelopes[1]!.task_id as string)).toMatchObject({ status: 'cancelled', resultSummary: 'execution cancelled' });
   });
 
+  it.each(['completed', 'failed', 'cancelled'] as const)('settles a %s foreground job without touching a full parent inbox', async status => {
+    const ws = await newWorkspace();
+    const agent = 'worker_awaited';
+    const coordinator = host.ctx.agentWorkspace;
+    const session = newSession(agent, 'agent');
+    session.metadata = { parent_session_id: 'owner' };
+    host.ctx.chatSession.createSession(session);
+    coordinator.registerAgent(ws, agent, 'worker', null, null);
+    const task = newSubagentTask(ws, agent, null, 'do it');
+    coordinator.getTaskManager(ws).createTask(task);
+    const sent = coordinator.sendMessage(ws, 'owner', agent, 'task', 'do it');
+    const prior = Array.from({ length: 100 }, (_, i) => coordinator.sendMessage(ws, agent, 'owner', 'result',
+      JSON.stringify({ type: 'agent_completion', agent_session_id: agent, correlation_id: 'old-' + i })).id);
+    expect(coordinator.pendingInboxCount(ws, 'owner')).toBe(100);
+    if (status !== 'completed') behavior = async () => { throw status === 'cancelled' ? new ChatV2Error('Cancelled') : new Error('failed run'); };
+    const jobs = host.ctx.chatState.jobs.forSession('owner');
+    const job = jobs.start('subagent', { awaited: true });
+    const run = await host.ctx.chatWorkerRuntime.runWorkspaceAgentBackend({
+      workspace_id: ws, agent_session_id: agent, requester_session_id: 'owner',
+    }, { window: 'main', webview: 'main' }, {
+      taskId: task.id, taskMessageId: sent.id, signal: job.signal, start: () => job,
+    });
+    await waitFor(() => job.finished.aborted);
+    expect(coordinator.getTaskManager(ws).getTask(task.id)).toMatchObject({ status, resultSummary: job.read().output });
+    const delivery = () => host.ctx.agentCompletionOutbox.getByRunId(run.message_id);
+    expect(delivery()).toMatchObject({ state: 'pending', taskId: task.id, targetGeneration: sent.id });
+    job.finishWait(true);
+    expect(delivery()?.state).toBe('delivered');
+    expect(coordinator.peekInbox(ws, 'owner').map(m => m.id)).toEqual(prior);
+    expect(coordinator.pendingInboxCount(ws, 'owner')).toBe(100);
+    expect(coordinator.listMessages(ws, 200).filter(m => m.messageType === 'result')).toHaveLength(100);
+    expect(events('workspace_agent_completion')).toEqual([]);
+  });
+
+  it('cancels the owned pipeline without changing a newer follow-up task', async () => {
+    const ws = await newWorkspace();
+    const agent = 'worker_scoped';
+    const coordinator = host.ctx.agentWorkspace;
+    const session = newSession(agent, 'agent');
+    session.metadata = { parent_session_id: 'owner' };
+    host.ctx.chatSession.createSession(session);
+    coordinator.registerAgent(ws, agent, 'worker', null, null);
+    const tasks = coordinator.getTaskManager(ws);
+    const task = newSubagentTask(ws, agent, null, 'first');
+    tasks.createTask(task);
+    const sent = coordinator.sendMessage(ws, 'owner', agent, 'task', 'first');
+    const job = host.ctx.chatState.jobs.forSession('owner').start('subagent', { awaited: true });
+    behavior = async (_request, signal) => new Promise<string>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new ChatV2Error('Cancelled')), { once: true });
+    });
+    await host.ctx.chatWorkerRuntime.runWorkspaceAgentBackend({
+      workspace_id: ws, agent_session_id: agent, requester_session_id: 'owner',
+    }, { window: 'main', webview: 'main' }, {
+      taskId: task.id, taskMessageId: sent.id, signal: null, start: () => job,
+    });
+    const next = newSubagentTask(ws, agent, null, 'next');
+    tasks.createTask(next);
+    job.cancel();
+    await waitFor(() => job.finished.aborted);
+    job.finishWait(false);
+    expect(job.status).toBe('cancelled');
+    expect(tasks.getTask(task.id)?.status).toBe('cancelled');
+    expect(tasks.getTask(next.id)?.status).toBe('pending');
+    expect(events('workspace_agent_completion')).toEqual([expect.objectContaining({ task_id: task.id, status: 'cancelled' })]);
+  });
+
+  it('delivers exactly once if a parent backgrounds an already settled worker', async () => {
+    const ws = await newWorkspace();
+    const agent = 'worker_detached';
+    const coordinator = host.ctx.agentWorkspace;
+    const session = newSession(agent, 'agent');
+    session.metadata = { parent_session_id: 'owner' };
+    host.ctx.chatSession.createSession(session);
+    coordinator.registerAgent(ws, agent, 'worker', null, null);
+    const task = newSubagentTask(ws, agent, null, 'follow up');
+    coordinator.getTaskManager(ws).createTask(task);
+    coordinator.sendMessage(ws, 'owner', agent, 'task', 'earlier message');
+    const sent = coordinator.sendMessage(ws, 'owner', agent, 'task', 'follow up');
+    const job = host.ctx.chatState.jobs.forSession('owner').start('subagent', { awaited: true });
+    const run = await host.ctx.chatWorkerRuntime.runWorkspaceAgentBackend({
+      workspace_id: ws, agent_session_id: agent, requester_session_id: 'owner',
+    }, { window: 'main', webview: 'main' }, {
+      taskId: task.id, taskMessageId: sent.id, signal: null, start: () => job,
+    });
+    await waitFor(() => job.finished.aborted);
+    expect(coordinator.pendingInboxCount(ws, 'owner')).toBe(0);
+    job.finishWait(false);
+    job.finishWait(false);
+    expect(coordinator.peekInbox(ws, 'owner')).toHaveLength(1);
+    expect(events('workspace_agent_completion')).toEqual([expect.objectContaining({
+      correlation_id: sent.id, task_id: task.id, run_id: run.message_id, status: 'completed',
+    })]);
+    expect(host.ctx.agentCompletionOutbox.getByRunId(run.message_id)?.state).toBe('delivered');
+  });
+
   it('workspace_run_agent: rejects unknown agents, coordinators and outsiders; empty inbox is idempotent idle', async () => {
     const ws = await newWorkspace();
     const run = (agent: string, requester = 'owner') => host.invoke('workspace_run_agent', { request: {
@@ -321,7 +416,6 @@ describe('worker runtime commands (production entry)', () => {
       host.ctx.chatSession.createSession(Object.assign(newSession(id, 'agent'), { metadata: { parent_session_id: 'owner' } }));
       host.ctx.agentWorkspace.registerAgent(ws, id, 'worker', null, null);
     }
-    const { newSubagentTask } = await import('../../agent-workspace/api.ts');
     const pending = newSubagentTask(ws, 'worker_r', null, 'resume me');
     tasks.createTask(pending);
     host.ctx.agentWorkspace.sendMessage(ws, 'owner', 'worker_r', 'task', 'resume me');

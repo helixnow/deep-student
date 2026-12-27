@@ -1,6 +1,7 @@
 /** L11 table-owner handoff for note_repo.rs; L10 retains the surrounding transaction/order/logs. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import type { NoteOwnerWrites } from '../api.ts';
+import { reconcileNoteExcerpts } from './study-spaces.ts';
+import type { AnchorEdgeAnchorObject, AnchorEdgeWireInput, NoteOwnerWrites } from '../api.ts';
 import { databaseResult } from './errors.ts';
 
 const repairKeys = {
@@ -8,7 +9,66 @@ const repairKeys = {
   blocks: 'maintenance.note_block_links_backfill_done',
 } as const;
 
+type QuotedLink = { url: string; label: string; blockId?: string };
+
+// Only the two document-backed excerpt kinds written by the note editor.
+// Retain the original destination (including alias, quote and geometry).
+function excerptEdge(noteId: string, link: QuotedLink): AnchorEdgeWireInput | null {
+  // Markdown escapes parentheses that the canonical semantic URI leaves literal.
+  const url = link.url.replaceAll('%28', '(').replaceAll('%29', ')');
+  const blockId = link.blockId ?? '';
+  if (url.length > 2048 || new TextEncoder().encode(url).length > 2048 || url.includes('#')) return null;
+  const match = /^ds-anchor:\/\/v1\/(pdf|media)\/([^/?]+)\?(.+)$/.exec(url);
+  if (!match || match[2]!.includes('..')) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(match[2]!);
+    if (/\p{Cc}/u.test(decodeURIComponent(url))) return null;
+  } catch {
+    return null;
+  }
+  const args = new URLSearchParams(match[3]);
+  const validId = (value: string) => value.trim() && value.length <= 256 &&
+    !value.split(/[\\/]/).some(part => part === '.' || part === '..');
+  if (!validId(id) || !validId(args.get('alias') ?? id)) return null;
+  const integer = (key: string, max: number) => {
+    const raw = args.get(key);
+    return raw && /^\d+$/.test(raw) && Number(raw) <= max ? Number(raw) : null;
+  };
+  const target: AnchorEdgeAnchorObject = { kind: match[1]!, resourceId: id };
+  if (target.kind === 'pdf') {
+    target.page = integer('page', 100_000);
+    if (!target.page) return null;
+    if (args.has('rect')) {
+      const parts = args.get('rect')!.split(',');
+      if (parts.length !== 4 || parts.some(part => !part.trim() || !Number.isFinite(Number(part)))) return null;
+      const [x, y, w, h] = parts.map(Number) as [number, number, number, number];
+      if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return null;
+      target.rect = { x, y, w, h };
+    }
+  } else {
+    target.startMs = integer('t', 7 * 86_400_000);
+    if (target.startMs === null) return null;
+    if (args.has('end')) {
+      const end = integer('end', 7 * 86_400_000);
+      if (end === null) return null;
+      target.endMs = Math.max(target.startMs, end);
+    }
+  }
+  return {
+    sourceKind: 'note', sourceResourceId: noteId, sourceSubId: blockId,
+    sourceAnchor: { kind: 'note', resourceId: noteId, blockId },
+    sourceLabel: args.get('quote') || link.label,
+    targetAnchor: target, targetAnchorUri: url,
+  };
+}
+
 export class NoteOwnerWritesRepo implements NoteOwnerWrites {
+  syncNoteExcerptsWithConn(conn: SqlExecutor, noteId: string, excerpts: readonly QuotedLink[]): void {
+    const links = excerpts.map(link => excerptEdge(noteId, link)).filter(edge => edge !== null);
+    databaseResult(() => reconcileNoteExcerpts(conn, noteId, links));
+  }
+
   bindNoteSourceIdWithConn(conn: SqlExecutor, resourceId: string, noteId: string): void {
     databaseResult(() => {
       conn.run('UPDATE resources SET source_id = ?1 WHERE id = ?2', [noteId, resourceId]);

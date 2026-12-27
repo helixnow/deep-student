@@ -157,6 +157,11 @@ describe('TranscriptPanel', () => {
     });
     const input = screen.getByRole('searchbox');
     fireEvent.change(input, { target: { value: '例' } });
+    for (const [name, shortcut] of [['上一条匹配', 'Shift+Enter'], ['下一条匹配', 'Enter']]) {
+      const button = screen.getByRole('button', { name });
+      expect(button).toHaveAttribute('aria-keyshortcuts', shortcut);
+      expect(button).toHaveAttribute('title', `${name} (${shortcut})`);
+    }
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
     expect(onSeek).toHaveBeenLastCalledWith(expect.objectContaining({ idx: 4 }));
     fireEvent.keyDown(input, { key: 'Enter' });

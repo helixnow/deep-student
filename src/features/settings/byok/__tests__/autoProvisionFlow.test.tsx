@@ -1,3 +1,4 @@
+import { onboardingI18n } from '@/components/onboarding/__tests__/onboardingI18n';
 import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
@@ -275,6 +276,12 @@ describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)',
       act(() => result.current.handlePasteApiKey(key));
       await act(async () => { await result.current.submitProvision(); });
       expect(result.current.state).toBe('error');
+      const providerOnly = failCommand === 'save_model_profiles';
+      expect(result.current.error?.message).toContain(providerOnly ? '服务商已保存' : '模型已保存');
+      const calls = ipcState.invokeCalls.length;
+      await act(async () => { await onboardingI18n.changeLanguage('en-US'); });
+      expect(result.current.error?.message).toContain(providerOnly ? 'Provider saved' : 'Models saved');
+      expect(ipcState.invokeCalls).toHaveLength(calls);
       const ids = ipcState.vendors.map(vendor => vendor.id);
       ipcState.maskReads = true;
       ipcState.failCommand = '';
@@ -303,13 +310,38 @@ describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)',
     ipcState.failCommand = '';
     await act(async () => { await result.current.submitProvision(); });
 
-    expect(result.current.error?.message).toMatch(/重新输入|re-enter/);
+    expect(result.current.error?.message).toContain('重新输入');
+    await act(async () => { await onboardingI18n.changeLanguage('en-US'); });
+    expect(result.current.error?.message).toContain('re-enter');
     expect(result.current.error?.message).not.toContain(key);
     expect(result.current.error?.message).not.toContain(vendor.apiKey);
     expect(result.current.rawApiKey).toBe('');
     expect(ipcState.profiles).toHaveLength(0);
     expect(ipcState.invokeCalls.some(c => c.cmd === 'save_model_assignments')).toBe(false);
     expect(ipcState.invokeCalls.filter(c => c.cmd === 'save_vendor_configs')).toHaveLength(1);
+  });
+
+  it('uses the latest language for an in-flight failure without replacing the submit callback', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const fetcher = vi.fn(() => pending);
+    const { result } = renderHook(() => useByokAutoProvisioner({ fetcher, mode: 'onboarding' }));
+    act(() => result.current.setRawApiKey('sk-ant-offline-fictional-fixture'));
+    const submit = result.current.submitProvision;
+    let request!: Promise<unknown>;
+    act(() => { request = submit(); });
+    await act(async () => { await onboardingI18n.changeLanguage('en-US'); });
+    expect(result.current.submitProvision).toBe(submit);
+    expect(result.current.state).toBe('probing');
+    await act(async () => {
+      finish(jsonResponse({}, 401));
+      await request;
+    });
+    expect(result.current.error).toMatchObject({ code: 'auth_failed', httpStatus: 401 });
+    expect(result.current.error?.message).toContain('Could not verify');
+    expect(result.current.error?.message).not.toMatch(/401|HTTP/);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(ipcState.invokeCalls).toHaveLength(0);
   });
 
   it('cancels a slow probe as soon as the pasted key changes, before the next submission', async () => {

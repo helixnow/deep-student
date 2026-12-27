@@ -88,10 +88,10 @@ export function extractMediaFilenames(text: string): string[] {
  * a download URL or another field containing the filename is not a reference. */
 export function replaceApkgMedia(
   text: string,
-  names: ReadonlyMap<string, string>,
+  names: MediaLookup,
   exactSources?: ReadonlyMap<string, string>,
 ): string {
-  const resolve = mediaResolver(names);
+  const resolve = typeof names === 'function' ? names : mediaResolver(names);
   const replace = (tag: string, token: string, attribute: boolean): string => {
     const raw = attribute ? decodeMediaAttribute(token.trim()) : token.trim();
     const replacement = exactSources?.get(raw) ?? resolve(raw);
@@ -110,9 +110,13 @@ export function replaceApkgMedia(
     .replace(soundPattern, (tag, token) => replace(tag, token, false));
 }
 
-function mediaResolver(mediaPaths: ReadonlyMap<string, string>) {
+export type MediaLookup = ReadonlyMap<string, string> | ((raw: string) => string | undefined);
+
+/** Resolve the original key against the full manifest even when projecting just the
+ * renamed files. An exact match without a rename must stop the search as well. */
+export function mediaResolver(mediaPaths: ReadonlyMap<string, string>) {
   let lowerIndex: Map<string, string> | null = null;
-  return (raw: string): string | undefined => {
+  return (raw: string, values = mediaPaths): string | undefined => {
     if (/^(?!anki-media:)[a-z][a-z+.-]*:|^\/\//i.test(raw)) return undefined;
     const stripped = raw.replace(/^anki-media:\/\/\/?/i, '');
     const candidates = [raw, stripped];
@@ -121,32 +125,28 @@ function mediaResolver(mediaPaths: ReadonlyMap<string, string>) {
       if (decoded !== stripped) candidates.push(decoded);
     } catch { /* boundary-allow empty-catch: Malformed URI escapes remain literal filenames. */ }
     for (const candidate of candidates) {
-      const direct = mediaPaths.get(candidate);
-      if (direct !== undefined) return direct;
+      if (mediaPaths.has(candidate)) return values.get(candidate);
       const sanitized = sanitizeMediaFilename(candidate);
-      if (sanitized !== null) {
-        const byBase = mediaPaths.get(sanitized);
-        if (byBase !== undefined) return byBase;
-      }
+      if (sanitized !== null && mediaPaths.has(sanitized)) return values.get(sanitized);
     }
     if (lowerIndex === null) {
       lowerIndex = new Map<string, string>();
-      for (const [key, value] of mediaPaths.entries()) {
+      for (const [key] of mediaPaths.entries()) {
         const lowerKey = key.toLowerCase();
-        if (!lowerIndex.has(lowerKey)) lowerIndex.set(lowerKey, value);
+        if (!lowerIndex.has(lowerKey)) lowerIndex.set(lowerKey, key);
         const sanitized = sanitizeMediaFilename(key);
         if (sanitized !== null && !lowerIndex.has(sanitized.toLowerCase())) {
-          lowerIndex.set(sanitized.toLowerCase(), value);
+          lowerIndex.set(sanitized.toLowerCase(), key);
         }
       }
     }
     for (const candidate of candidates) {
       const hit = lowerIndex.get(candidate.toLowerCase());
-      if (hit !== undefined) return hit;
+      if (hit !== undefined) return values.get(hit);
       const sanitized = sanitizeMediaFilename(candidate);
       if (sanitized !== null) {
         const baseHit = lowerIndex.get(sanitized.toLowerCase());
-        if (baseHit !== undefined) return baseHit;
+        if (baseHit !== undefined) return values.get(baseHit);
       }
     }
     return undefined;
@@ -156,12 +156,12 @@ function mediaResolver(mediaPaths: ReadonlyMap<string, string>) {
 /** 收集卡片字段引用且已成功落盘的媒体绝对路径（去重、保持首次出现顺序）。 */
 export function collectCardMediaPaths(
   fieldValues: readonly string[],
-  mediaPaths: ReadonlyMap<string, string>,
+  mediaPaths: MediaLookup,
 ): string[] {
-  if (mediaPaths.size === 0) return [];
+  if (typeof mediaPaths !== 'function' && mediaPaths.size === 0) return [];
   const images: string[] = [];
   const seen = new Set<string>();
-  const resolveTarget = mediaResolver(mediaPaths);
+  const resolveTarget = typeof mediaPaths === 'function' ? mediaPaths : mediaResolver(mediaPaths);
   for (const value of fieldValues) {
     for (const name of extractMediaFilenames(value)) {
       const target = resolveTarget(name);

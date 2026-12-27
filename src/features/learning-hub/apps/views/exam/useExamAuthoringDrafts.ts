@@ -22,6 +22,30 @@ import {
 import type { ImportDraftResponse } from '@/components/ExamSheetUploader';
 import type { ViewMode } from './ExamViewPrimitives';
 
+interface AuthoringDraftDetail {
+  job_id: string;
+  version: number;
+  metadata?: ImportDraftResponse['model_route'];
+  document: NonNullable<ImportDraftResponse['draft_document']>;
+}
+
+function readAuthoringDraft(jobId: string) {
+  return invoke<AuthoringDraftDetail>('qbank_get_authoring_draft', { jobId });
+}
+
+// 一键确认只适用于用户看到的那一版完整批次，不能从其他修订推断要提交的 ID。
+function matchingQuestionIds(
+  draft: Pick<PendingAuthoringDraftView, 'job_id' | 'version' | 'question_count'>,
+  source: Pick<AuthoringDraftDetail, 'job_id' | 'version'> | undefined,
+  questions?: ReadonlyArray<{ local_id?: string }>,
+): string[] | undefined {
+  if (source?.job_id !== draft.job_id || source.version !== draft.version) return;
+  if (!Array.isArray(questions) || questions.length !== draft.question_count) return;
+  const ids = questions.map(question => question.local_id);
+  if (ids.some(id => typeof id !== 'string' || !id.trim()) || new Set(ids).size !== ids.length) return;
+  return ids;
+}
+
 export interface UseExamAuthoringDraftsOptions {
   sessionId: string;
   sessionDetail: ExamSheetSessionDetail | null;
@@ -115,52 +139,28 @@ export function useExamAuthoringDrafts({
             drafts.map(async (draft, index): Promise<PendingAuthoringDraftView> => {
               const matchedTask = taskByJobId.get(draft.job_id);
               if (matchedTask?.authoringResult) {
-                const { origin, sourceLabel } = extractAuthoringDraftAttribution(
-                  matchedTask.authoringResult.model_route,
-                  { defaultOrigin: 'ai_generation' },
-                );
-                const docQuestions = matchedTask.authoringResult.document?.questions;
-                const localIds = Array.isArray(docQuestions)
-                  ? docQuestions.map((q) => q.local_id).filter((id): id is string => typeof id === 'string' && id.length > 0)
-                  : matchedTask.drafts.map((d) => d.local_id).filter((id): id is string => typeof id === 'string' && id.length > 0);
+                const result = matchedTask.authoringResult;
                 return {
                   ...draft,
-                  origin,
-                  sourceLabel,
+                  ...extractAuthoringDraftAttribution(result.model_route, { defaultOrigin: 'ai_generation' }),
                   taskId: matchedTask.id,
-                  ...(localIds.length > 0 ? { localIds } : {}),
+                  localIds: matchingQuestionIds(draft, result, result.document?.questions ?? matchedTask.drafts),
                 };
               }
               if (index < 5) {
                 try {
-                  const full = await invoke<{
-                    metadata?: unknown;
-                    document?: { questions?: Array<{ local_id?: string }> };
-                  }>('qbank_get_authoring_draft', { jobId: draft.job_id });
-                  const { origin, sourceLabel } = extractAuthoringDraftAttribution(full?.metadata);
-                  const localIds = Array.isArray(full?.document?.questions)
-                    ? full.document.questions
-                        .map((q) => q.local_id)
-                        .filter((id): id is string => typeof id === 'string' && id.length > 0)
-                    : [];
+                  const full = await readAuthoringDraft(draft.job_id);
                   return {
                     ...draft,
-                    origin,
-                    sourceLabel,
+                    ...extractAuthoringDraftAttribution(full?.metadata),
                     taskId: null,
-                    ...(localIds.length > 0 ? { localIds } : {}),
+                    localIds: matchingQuestionIds(draft, full, full?.document?.questions),
                   };
                 } catch {
                   // 详情读取失败时保留基础草稿项与默认归属
                 }
               }
-              const fallback = extractAuthoringDraftAttribution(null);
-              return {
-                ...draft,
-                origin: fallback.origin,
-                sourceLabel: fallback.sourceLabel,
-                taskId: null,
-              };
+              return { ...draft, ...extractAuthoringDraftAttribution(null), taskId: null };
             }),
           );
           if (!cancelled) setPendingAuthoringDrafts(enriched);
@@ -196,17 +196,22 @@ export function useExamAuthoringDrafts({
     setResumedImportDraft(null);
   }, [sessionId]);
 
-  const handleOpenAuthoringDraft = useCallback(async (jobId: string) => {
+  const handleReviewPendingDraft = useCallback(async (pending: PendingAuthoringDraftView, loaded?: AuthoringDraftDetail) => {
+    if (latestSessionIdRef.current !== sessionId) return;
+    if (pending.origin === 'ai_generation') {
+      setAiGenerationTarget({ taskId: pending.taskId ?? null, jobId: pending.job_id });
+      setShowAiGenerationPanel(true);
+      return 'ai';
+    }
     try {
-      const draft = await invoke<{
-        job_id: string;
-        version: number;
-        metadata: ImportDraftResponse['model_route'];
-        document: NonNullable<ImportDraftResponse['draft_document']>;
-      }>('qbank_get_authoring_draft', { jobId });
+      const draft = loaded ?? await readAuthoringDraft(pending.job_id);
       if (latestSessionIdRef.current !== sessionId) return;
+      if (draft?.job_id !== pending.job_id || !Array.isArray(draft.document?.questions)) {
+        throw new Error(t('exam_sheet:uploader.draft_unavailable'));
+      }
       const detail = sessionDetail ?? await TauriAPI.getExamSheetSessionDetail(sessionId);
       if (latestSessionIdRef.current !== sessionId) return;
+      if (!detail) throw new Error(t('exam_sheet:uploader.draft_unavailable'));
       setResumedImportDraft({
         ...detail,
         draft_job_id: draft.job_id,
@@ -216,56 +221,37 @@ export function useExamAuthoringDrafts({
         committed: false,
       });
       switchViewMode('upload');
+      return 'upload';
     } catch (error) {
-      showGlobalNotification('error', getErrorMessage(error));
+      if (latestSessionIdRef.current === sessionId) showGlobalNotification('error', getErrorMessage(error));
     }
-  }, [latestSessionIdRef, sessionId, sessionDetail, switchViewMode]);
-
-  const handleReviewPendingDraft = useCallback((draft: PendingAuthoringDraftView) => {
-    if (draft.origin === 'ai_generation') {
-      setAiGenerationTarget({
-        taskId: draft.taskId ?? null,
-        jobId: draft.job_id,
-      });
-      setShowAiGenerationPanel(true);
-      return;
-    }
-    void handleOpenAuthoringDraft(draft.job_id);
-  }, [handleOpenAuthoringDraft]);
+  }, [latestSessionIdRef, sessionId, sessionDetail, switchViewMode, t]);
 
   const handleConfirmPendingDraft = useCallback(async (draft: PendingAuthoringDraftView) => {
     if (confirmingDraftJobId !== null) return;
     setConfirmingDraftJobId(draft.job_id);
+    let committing = false;
     try {
-      let localIds = draft.localIds ?? [];
-      let expectedVersion = draft.version;
-      if (localIds.length === 0) {
-        const full = await invoke<{
-          version: number;
-          document?: { questions?: Array<{ local_id?: string }> };
-        }>('qbank_get_authoring_draft', { jobId: draft.job_id });
-        expectedVersion = typeof full?.version === 'number' ? full.version : draft.version;
-        localIds = Array.isArray(full?.document?.questions)
-          ? full.document.questions
-              .map((q) => q.local_id)
-              .filter((id): id is string => typeof id === 'string' && id.length > 0)
-          : [];
-      }
-      if (localIds.length === 0) {
-        handleReviewPendingDraft(draft);
+      const full = draft.localIds === undefined ? await readAuthoringDraft(draft.job_id) : undefined;
+      if (latestSessionIdRef.current !== sessionId) return;
+      const localIds = draft.localIds ?? matchingQuestionIds(draft, full, full?.document?.questions);
+      if (!localIds?.length) {
+        await handleReviewPendingDraft(draft, full);
         return;
       }
+      committing = true;
       const created = await invoke<{ committed: boolean; imported_count: number }>(
         'qbank_commit_authoring_draft',
         {
           jobId: draft.job_id,
-          expectedVersion,
+          expectedVersion: draft.version,
           selectedLocalIds: localIds,
         },
       );
       if (!created?.committed) {
         throw new Error(t('exam_sheet:uploader.commit_not_confirmed'));
       }
+      committing = false;
       if (draft.taskId) {
         useQbankGenerationStore.getState().removeTask(draft.taskId);
       }
@@ -280,18 +266,25 @@ export function useExamAuthoringDrafts({
         }),
       );
     } catch (error) {
+      if (latestSessionIdRef.current !== sessionId) return;
+      if (!committing) {
+        showGlobalNotification('error', getErrorMessage(error));
+        return;
+      }
       debugLog.warn('[ExamContentView] Direct confirm pending draft failed, falling back to review:', error);
+      const target = await handleReviewPendingDraft(draft);
+      if (!target || latestSessionIdRef.current !== sessionId) return;
+      const reason = getErrorMessage(error);
       showGlobalNotification(
         'warning',
-        error instanceof Error
-          ? `${error.message}，已打开审阅面板`
-          : t('exam_sheet:aiGeneration.importFailed'),
+        target === 'upload'
+          ? t('exam_sheet:aiGeneration.reviewOpenedAfterError', { error: reason })
+          : t('exam_sheet:uploader.import_failed_prefix', { error: reason }),
       );
-      handleReviewPendingDraft(draft);
     } finally {
       setConfirmingDraftJobId(null);
     }
-  }, [confirmingDraftJobId, handleReviewPendingDraft, refreshQuestionsAndStats, sessionId, t]);
+  }, [confirmingDraftJobId, handleReviewPendingDraft, latestSessionIdRef, refreshQuestionsAndStats, sessionId, t]);
 
   const handleResumeImport = useCallback(async () => {
     if (!sessionId || isResuming) return;

@@ -12,7 +12,12 @@ const MAX_INVERSE_BYTES = 64 * 1024;
 const MAX_EXPECTED_STATE_BYTES = 64 * 1024;
 const MAX_JOURNAL_BYTES = 256 * 1024;
 
+// This marker never enters a persisted receipt. After restart the manifest's
+// serializable descriptors remain the only way to undo the action.
+const liveLayout = Symbol('live layout');
+
 export interface AgentUndoJournalEntry {
+  [liveLayout]?: true;
   version: 3;
   token: string;
   createdAt: number;
@@ -20,6 +25,7 @@ export interface AgentUndoJournalEntry {
   sessionId: string;
   typeId: string;
   windowId?: string;
+  layoutSpace?: string;
   instanceKey: string | null;
   inverse: AgentActionCall[];
   /** Forward post-state. Revert is allowed only while this OCC snapshot still matches. */
@@ -28,6 +34,10 @@ export interface AgentUndoJournalEntry {
   requiredRisk: AgentCapabilityRisk;
   label?: string;
   durability: AgentUndoDurability;
+}
+
+export function hasLiveLayoutUndo(entry: AgentUndoJournalEntry): boolean {
+  return entry[liveLayout] === true;
 }
 
 const entries = new Map<string, AgentUndoJournalEntry>();
@@ -141,6 +151,9 @@ export function recordAgentUndo(input: {
   label?: string;
   /** Non-idempotent inverse sequences remain session-only to avoid crash/replay ambiguity. */
   persist?: boolean;
+  /** Desktop receipts stay in their source space, even for mixed or persisted actions. */
+  layoutSpace?: string;
+  bindLayout?: (token: string) => boolean;
 }): { token: string; durability: AgentUndoDurability } | null {
   const inverse = jsonCloneInverse(input.inverse);
   const expectedState = jsonCloneExpectedState(input.expectedState);
@@ -154,6 +167,7 @@ export function recordAgentUndo(input: {
     sessionId: input.sessionId,
     typeId: input.typeId,
     windowId: input.windowId,
+    layoutSpace: input.layoutSpace,
     instanceKey: input.instanceKey,
     inverse,
     expectedRevision: input.expectedRevision,
@@ -162,6 +176,10 @@ export function recordAgentUndo(input: {
     label: input.label,
     durability: input.persist === false ? 'session' : 'persistent',
   };
+  if (input.bindLayout) {
+    if (!input.layoutSpace || !input.bindLayout(token)) return null;
+    entry[liveLayout] = true;
+  }
   entries.set(token, entry);
   evictOverflow();
 

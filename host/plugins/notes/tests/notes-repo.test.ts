@@ -43,6 +43,7 @@ afterAll(async () => {
 beforeEach(() => {
   const database = storage.database('vfs');
   database.exec(`PRAGMA foreign_keys=OFF;
+    DELETE FROM vfs_anchor_edges;
     DELETE FROM note_document_revisions;
     DELETE FROM note_document_formats;
     DELETE FROM note_state;
@@ -556,6 +557,153 @@ describe('note_repo', () => {
     await check(false);
     folders.moveItemByItemId(conn, 'note', target.id, 'fld_A');
     await check(true);
+  });
+
+  it('keeps excerpt backlinks with the accepted document through conflicts, copies and history', async () => {
+    const conn = db(storage);
+    const target = createSimple(storage, 'Review', 'Definitions');
+    const source = createSimple(storage, 'Week 1', '[[Review]]');
+    const pdf = 'ds-anchor://v1/pdf/optics?page=7&rect=0.1,0.2,0.3,0.4&quote=Bright%20bands';
+    const media = 'ds-anchor://v1/media/lesson?t=3598000&end=3599800&quote=Variance';
+    const cite = (uri: string) => '> — [Source](' + uri.replaceAll('&', '\\&') + ')';
+    const body = ['[[Review]]', cite(pdf), cite(media), cite(media)].join('\n\n');
+    const bySource = (id: string) => host.ctx.vfsRepo.studySpaces
+      .queryAnchorEdgesByTarget(conn, ['optics', 'lesson']).filter(edge => edge.sourceResourceId === id)
+      .sort((a, b) => b.targetKind.localeCompare(a.targetKind));
+    const [original] = (await host.invoke<{ items: { version_id: string }[] }>(
+      'notes_history_list', { noteId: source.id })).items;
+    const saved = noteRepository.updateNote(source.id, { content: body, expectedUpdatedAt: source.updatedAt }, conn);
+    expect(bySource(source.id)).toMatchObject([
+      { targetPage: 7, targetAnchorUri: pdf, targetRect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } },
+      { targetStartMs: 3598000, targetEndMs: 3599800, targetAnchorUri: media, sourceLabel: 'Variance' },
+    ]);
+    expect(noteRepository.backlinksFor(target.id, conn)).toHaveLength(1);
+    const before = bySource(source.id);
+    expect(() => noteRepository.updateNote(source.id, {
+      content: 'Stale', expectedUpdatedAt: source.updatedAt,
+    }, conn)).toThrow();
+    expect(bySource(source.id)).toEqual(before);
+    const copy = createSimple(storage, 'Copy', body);
+    await host.invoke('notes_history_restore_current', {
+      noteId: source.id, versionId: original!.version_id, expectedUpdatedAt: saved.updatedAt,
+    });
+    expect(bySource(source.id)).toEqual([]);
+    expect(bySource(copy.id)).toHaveLength(2);
+    noteRepository.deleteNoteWithFolderItem(copy.id, conn);
+    expect(bySource(copy.id)).toEqual([]);
+    noteRepository.restoreNote(copy.id, conn);
+    expect(bySource(copy.id)).toHaveLength(2);
+    noteRepository.deleteNote(copy.id, conn);
+    noteRepository.purgeNote(copy.id, conn);
+    expect(conn.pluck('SELECT count(*) FROM vfs_anchor_edges WHERE source_resource_id=?1', [copy.id])).toBe(0);
+  });
+
+  it('updates only quoted excerpt edges and rolls them back with the body', () => {
+    const conn = db(storage);
+    const spaces = host.ctx.vfsRepo.studySpaces;
+    const media = 'ds-anchor://v1/media/recording?t=1000';
+    const quote = '> — [Listen](' + media + ')';
+    const examples = [
+      '~~~md', quote, '~~~', '', '`' + quote + '`', '', '[Unrelated](' + media + ')',
+      '', '> — [Invalid](ds-anchor://v1/media/recording?t=-1)',
+    ].join('\n');
+    const source = createSimple(storage, 'Examples', examples);
+    const find = () => spaces.queryAnchorEdgesByTarget(conn, ['recording'])
+      .filter(edge => edge.sourceResourceId === source.id);
+    expect(find()).toEqual([]);
+    spaces.upsertAnchorEdges(conn, [{
+      sourceKind: 'note', sourceResourceId: source.id, sourceSubId: 'manual',
+      targetAnchor: { kind: 'media', resourceId: 'recording', startMs: 1000 },
+    }]);
+    const manual = find();
+    const active = examples + '\n\n' + quote;
+    noteRepository.updateNote(source.id, { content: active }, conn);
+    expect(find()).toHaveLength(2);
+    const both = find();
+    noteRepository.updateNote(source.id, { content: active + '\n\nSummary.' }, conn);
+    expect(find()).toEqual(both);
+    conn.exec(`CREATE TEMP TRIGGER reject_cleanup BEFORE DELETE ON vfs_anchor_edges
+      BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END`);
+    try {
+      expect(() => noteRepository.updateNote(source.id, { content: examples }, conn)).toThrow();
+    } finally {
+      conn.exec('DROP TRIGGER reject_cleanup');
+    }
+    expect(noteRepository.getNoteContent(source.id, conn)).toBe(active + '\n\nSummary.');
+    expect(find()).toEqual(both);
+    noteRepository.updateNote(source.id, { content: examples }, conn);
+    expect(find()).toEqual(manual);
+  });
+
+  it('preserves handout sections, legacy parenthesized links and explicit IDs sharing the prefix', () => {
+    const conn = db(storage);
+    const spaces = host.ctx.vfsRepo.studySpaces;
+    const url = 'ds-anchor://v1/media/talk?t=42&quote=Part(1)';
+    const quote = '> — [Part](ds-anchor://v1/media/talk?t=42&quote=Part%281%29)';
+    const rows = (id: string) => spaces.queryAnchorEdgesByTarget(conn, ['talk'])
+      .filter(edge => edge.sourceResourceId === id);
+    const legacy = createSimple(storage, 'Previous', 'Body');
+    spaces.upsertAnchorEdges(conn, [{
+      sourceKind: 'note', sourceResourceId: legacy.id, targetAnchorUri: url,
+      targetKind: 'media', targetResourceId: 'talk', targetStartMs: 42,
+    }]);
+    const old = rows(legacy.id);
+    noteRepository.updateNote(legacy.id, { content: quote }, conn);
+    expect(rows(legacy.id)).toEqual(old);
+    noteRepository.updateNote(legacy.id, { content: 'Body' }, conn);
+    expect(rows(legacy.id)).toEqual(old);
+    const handout = createSimple(storage, 'Handout', '## Intro\n\n' + quote);
+    expect(rows(handout.id)).toHaveLength(1);
+    spaces.upsertAnchorEdges(conn, [{
+      sourceKind: 'note', sourceResourceId: handout.id, sourceSubId: 'sec_3',
+      sourceAnchor: { kind: 'note', resourceId: handout.id, heading: 'Intro' },
+      targetKind: 'media', targetResourceId: 'talk', targetStartMs: 42, targetAnchorUri: url,
+    }]);
+    expect(rows(handout.id).map(edge => edge.sourceSubId)).toEqual(['sec_3']);
+    noteRepository.updateNote(handout.id, { content: '## Intro\n\n' + quote + '\n\nEnd' }, conn);
+    expect(rows(handout.id).map(edge => edge.sourceSubId)).toEqual(['sec_3']);
+    const manual = createSimple(storage, 'Record', quote);
+    spaces.upsertAnchorEdges(conn, [{
+      edgeId: 'edge_note_excerpt_manual', sourceKind: 'note', sourceResourceId: manual.id,
+      targetAnchor: { kind: 'media', resourceId: 'talk', startMs: 1000 },
+    }]);
+    noteRepository.deleteNote(manual.id, conn);
+    expect(rows(manual.id).map(edge => edge.edgeId)).toEqual(['edge_note_excerpt_manual']);
+    noteRepository.restoreNote(manual.id, conn);
+    expect(rows(manual.id)).toHaveLength(2);
+  });
+
+  it('finds file and resource aliases without priming a reader or duplicating target rows', () => {
+    const conn = db(storage);
+    conn.exec('SAVEPOINT excerpt_alias');
+    try {
+      const file = host.ctx.vfsRepo.files.createFile(conn, 'a'.repeat(64), 'Plot.pdf', 128, 'pdf');
+      const link = (id: string, alias: string) => '> — [Plot](ds-anchor://v1/pdf/' + id + '?page=1&alias=' + alias + ')';
+      const forward = createSimple(storage, 'By file', link(file.id, file.resourceId!));
+      const reverse = createSimple(storage, 'By resource', link(file.resourceId!, file.id));
+      const other = createSimple(storage, 'Other', link(file.id, 'other'));
+      const read = (...ids: string[]) => host.ctx.vfsRepo.studySpaces.queryAnchorEdgesByTarget(conn, ids, 'pdf')
+        .map(edge => edge.sourceResourceId).sort();
+      expect(read(file.resourceId!)).toEqual([forward.id, reverse.id].sort());
+      expect(read(file.id)).toEqual([forward.id, reverse.id, other.id].sort());
+      expect(read(file.id, file.resourceId!)).toEqual([forward.id, reverse.id, other.id].sort());
+      noteRepository.deleteNote(forward.id, conn);
+      expect(read(file.resourceId!)).toEqual([reverse.id]);
+    } finally {
+      conn.exec('ROLLBACK TO excerpt_alias; RELEASE excerpt_alias');
+    }
+  });
+
+  it('refreshes a changed citation label, even when its destination is unchanged', () => {
+    const conn = db(storage);
+    const quote = '> — [Listen](ds-anchor://v1/media/course?t=0)';
+    const source = createSimple(storage, 'Labels', quote);
+    const read = () => host.ctx.vfsRepo.studySpaces.queryAnchorEdgesByTarget(conn, ['course'])
+      .find(edge => edge.sourceResourceId === source.id)!;
+    const initial = read();
+    expect(initial.sourceLabel).toBe('Listen');
+    noteRepository.updateNote(source.id, { content: quote.replace('Listen', 'Lecture') }, conn);
+    expect(read()).toMatchObject({ sourceLabel: 'Lecture', edgeId: initial.edgeId, createdAt: initial.createdAt });
   });
 
   it('test_rebuild_note_links_and_unlinked_mentions', async () => {

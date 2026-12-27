@@ -6,7 +6,6 @@ import {
   flushWorkbenchSnapshot,
   handoffWorkbenchToLegacy,
   hasDirtyWorkbenchWindows,
-  installLegacyWorkbenchNavigation,
   runWorkbenchDeactivationTransaction,
 } from '@/shared/workbenchHost';
 import { loadWorkbenchHost } from '../workbench/load';
@@ -46,8 +45,7 @@ export function useWorkbenchMode(i18n: I18n) {
     }
   });
   useEffect(() => {
-    // 桌面端宿主桥：先加载再安装 legacy 导航兜底（移动端 load 立即 resolve、桥为空）。
-    void loadWorkbenchHost().then(() => installLegacyWorkbenchNavigation());
+    void loadWorkbenchHost().catch(() => { /* 桌面提供局部重试，经典壳仍可用 */ });
     let cancelled = false;
     const cacheMode = (enabled: boolean) => {
       try {
@@ -70,6 +68,8 @@ export function useWorkbenchMode(i18n: I18n) {
       }
     })();
     const dispose = addAppEventListener(APP_EVENTS.WORKBENCH_MODE_CHANGED, (detail) => {
+      // 后到的启动读取不能覆盖已经提交的切换。
+      cancelled = true;
       const enabled = Boolean(detail?.enabled);
       setWorkbenchMode(enabled);
       cacheMode(enabled);

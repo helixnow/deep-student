@@ -49,15 +49,6 @@ export function buildProfileSkillSnapshot(skillIds: readonly string[], available
   if (missing.length) throw new Error(`Profile skills are unavailable in the current runtime: [${missing.join(', ')}]. Refusing to create a worker that would silently ignore them.`);
   return snapshot;
 }
-export function isOwnAgentCompletion(content: string, agentSessionId: string): boolean {
-  let value: Json;
-  try { value = JSON.parse(content) as Json; }
-  catch { return false; }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const kind = Object.hasOwn(value, 'kind') ? value.kind : value.type;
-  return kind === 'agent_completion' && value.agent_session_id === agentSessionId;
-}
-
 /** subagent_executor.rs:1084–1097. */
 export function canHandleSubagentTool(toolName: string): boolean {
   const bare = toolName.startsWith('builtin-') ? toolName.slice('builtin-'.length) : toolName;
