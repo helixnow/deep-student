@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import './local-runtime-fixture.ts';
+import { AsyncSemaphore } from '../../../platform/concurrency/api.ts';
+import { fs as runtime } from '../src/local-runtime.ts';
 import {
   FILE_STREAM_MAX_RESPONSE_BYTES,
   FILE_STREAM_MEDIA_CHUNK_BYTES,
@@ -11,13 +13,13 @@ import {
   extensionPermitted,
   fileStreamMimeType,
   filestreamCheckAccess,
+  handleAssetProtocol,
   handleFileStream,
   handlePdfStream,
   hasHiddenSegmentWithin,
   isAllowedMediaExtension,
   isAllowedOrigin,
   mimeOverrideFromQuery,
-  makeBudget,
   openedFileMatchesAuthorizedPath,
   parseRangeHeader,
   pathIsWithin,
@@ -34,6 +36,7 @@ function tempDir(): string {
   return dir;
 }
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -66,6 +69,18 @@ function bytesOf(reply: { body: Uint8Array | AsyncIterable<Uint8Array> }): Uint8
   return reply.body;
 }
 
+function iterator(reply: ReturnType<typeof handleAssetProtocol>) {
+  if (reply.body instanceof Uint8Array) throw new Error('Expected a streaming response');
+  return reply.body[Symbol.asyncIterator]();
+}
+
+async function collect(reply: ReturnType<typeof handleAssetProtocol>) {
+  if (reply.body instanceof Uint8Array) throw new Error('Expected a streaming response');
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of reply.body) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
 function sparseFile(dir: string, name: string, length: number): string {
   const filePath = path.join(dir, name);
   const fd = fs.openSync(filePath, 'w');
@@ -75,19 +90,6 @@ function sparseFile(dir: string, name: string, length: number): string {
 }
 
 describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
-  it('returns failed-read reservations to the response budget exactly once', () => {
-    const budget = makeBudget(8);
-    const first = budget.reserve(8)!;
-    expect(budget.reserve(1)).toBeUndefined();
-    first.release();
-    first.release();
-    const next = budget.reserve(8)!;
-    expect(next).toBeDefined();
-    expect(budget.reserve(1)).toBeUndefined();
-    next.attach(new Uint8Array(8));
-    next.release();
-    expect(budget.reserve(8)).toBeDefined();
-  });
   it('allowed_origins_match_pdf_protocol_rule', () => {
     expect(isAllowedOrigin('tauri://localhost')).toBe(true);
     expect(isAllowedOrigin('http://tauri.localhost')).toBe(true);
@@ -209,7 +211,7 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     expect(handleFileStream(request(`filestream://localhost/${uriFor(missing)}`), allowed, blobDirs).status).toBe(404);
   });
 
-  it('test_protocol_serves_chinese_path_and_rejects_outside_whitelist', () => {
+  it('test_protocol_serves_chinese_path_and_rejects_outside_whitelist', async () => {
     const root = tempDir();
     const allowed = [canonical(root)];
     const nested = path.join(root, '学习软件', '学习');
@@ -219,7 +221,7 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     const response = handleFileStream(request(`filestream://localhost/${uriFor(mediaPath)}`), allowed, []);
     expect(response.status).toBe(200);
     expect(header(response, 'Content-Type')).toBe('audio/mpeg');
-    expect(bodyText(bytesOf(response))).toBe('ID3-test-body');
+    expect(bodyText(await collect(response))).toBe('ID3-test-body');
 
     const outside = tempDir();
     const outsidePath = path.join(outside, '明朝那些事儿.pdf');
@@ -227,8 +229,8 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     expect(handleFileStream(request(`filestream://localhost/${uriFor(outsidePath)}`), allowed, []).status).toBe(403);
   });
 
-  it.skipIf(process.platform !== 'win32')('test_hidden_segment_check_with_mixed_verbatim_forms_on_windows', () => {
-    const root = tempDir();
+  it('checks hidden segments across canonical and native directory forms', () => {
+    const root = process.platform === 'win32' ? tempDir() : canonical(tempDir());
     const mediaDir = path.join(root, '媒体');
     fs.mkdirSync(mediaDir, { recursive: true });
     const mediaPath = path.join(mediaDir, 'a.mp4');
@@ -242,7 +244,7 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     expect(hasHiddenSegmentWithin(canonical(hiddenPath), allowed)).toBe(true);
   });
 
-  it('test_protocol_serves_media_with_range_and_mime_override', () => {
+  it('test_protocol_serves_media_with_range_and_mime_override', async () => {
     const root = tempDir();
     const allowed = [canonical(root)];
     const mediaPath = path.join(root, 'clip.mp4');
@@ -251,12 +253,12 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     const full = handleFileStream(request(`filestream://localhost/${uriFor(mediaPath)}`), allowed, []);
     expect(full.status).toBe(200);
     expect(header(full, 'Content-Type')).toBe('video/mp4');
-    expect(bytesOf(full).length).toBe(4096);
+    expect(await collect(full)).toHaveLength(4096);
 
     const ranged = handleFileStream(request(`filestream://localhost/${uriFor(mediaPath)}`, 'GET', { Range: 'bytes=0-1023' }), allowed, []);
     expect(ranged.status).toBe(206);
     expect(header(ranged, 'Content-Range')).toBe('bytes 0-1023/4096');
-    expect(bytesOf(ranged).length).toBe(1024);
+    expect(await collect(ranged)).toHaveLength(1024);
 
     const head = handleFileStream(request(`filestream://localhost/${uriFor(mediaPath)}`, 'HEAD'), allowed, []);
     expect(head.status).toBe(200);
@@ -284,31 +286,63 @@ describe('dstu-vfs/file_stream_protocol.rs', { timeout: 120_000 }, () => {
     expect(header(invalid, 'Content-Type')).toBe('application/octet-stream');
   });
 
-  it('test_oversized_get_is_rejected_and_media_ranges_are_served_in_chunks', () => {
-    const root = tempDir();
-    const size = 2 * 1024 * 1024 * 1024;
-    const mediaPath = sparseFile(root, 'lecture-2g.mp4', size);
-    const allowed = [canonical(root)];
-    const blobDirs: string[] = [];
-
-    const full = handleFileStream(request(`filestream://localhost/${uriFor(mediaPath)}`), allowed, blobDirs);
-    expect(full.status).toBe(413);
-    expect(bytesOf(full).length).toBe(0);
-
-    const range = handleFileStream(request(
-      `filestream://localhost/${uriFor(mediaPath)}`, 'GET', { Range: 'bytes=0-' },
-    ), allowed, blobDirs);
+  it('streams the exact requested interval, including open and suffix ranges on a 4 GiB video', async () => {
+    const root = canonical(tempDir());
+    const size = 4 * 1024 ** 3;
+    const file = sparseFile(root, 'lecture.mp4', size);
+    const end = Buffer.from('moov');
+    const fd = fs.openSync(file, 'r+');
+    try { fs.writeSync(fd, end, 0, end.length, size - end.length); }
+    finally { fs.closeSync(fd); }
+    const url = 'filestream://localhost/' + uriFor(file);
+    const open = vi.spyOn(runtime, 'open');
+    const readSync = vi.spyOn(runtime, 'readSync');
+    const full = handleFileStream(request(url), [root], []);
+    const range = handleFileStream(request(url, 'GET', { Range: 'bytes=0-' }), [root], []);
+    expect(full.status).toBe(200);
     expect(range.status).toBe(206);
-    expect(header(range, 'Content-Range')).toBe(`bytes 0-${FILE_STREAM_MEDIA_CHUNK_BYTES - 1}/${size}`);
-    expect(bytesOf(range).length).toBe(FILE_STREAM_MEDIA_CHUNK_BYTES);
-
-    const tailStart = size - 1024;
-    const tail = handleFileStream(request(
-      `filestream://localhost/${uriFor(mediaPath)}`, 'GET', { Range: `bytes=${tailStart}-` },
-    ), allowed, blobDirs);
+    expect(header(range, 'Content-Range')).toBe(`bytes 0-${size - 1}/${size}`);
+    expect(open).not.toHaveBeenCalled();
+    for (const response of [full, range]) {
+      expect(header(response, 'Content-Length')).toBe(String(size));
+      const stream = iterator(response);
+      expect((await stream.next()).value).toHaveLength(256 * 1024);
+      await stream.return!();
+    }
+    const tail = handleFileStream(request(url, 'GET', { Range: 'bytes=-4' }), [root], []);
     expect(tail.status).toBe(206);
-    expect(header(tail, 'Content-Range')).toBe(`bytes ${tailStart}-${size - 1}/${size}`);
-    expect(bytesOf(tail).length).toBe(1024);
+    expect(header(tail, 'Content-Range')).toBe(`bytes ${size - 4}-${size - 1}/${size}`);
+    expect(await collect(tail)).toEqual(end);
+    expect(readSync).not.toHaveBeenCalled();
+  });
+
+  it('closes all readers after concurrent seeks without reading ahead or relying on garbage collection', async () => {
+    const root = canonical(tempDir());
+    const file = sparseFile(root, 'clip.bin', 240 * 1024 ** 2);
+    const url = 'filestream://localhost/' + uriFor(file) + '?mime=video%2Fmp4';
+    const open = runtime.open.bind(runtime);
+    let reads = 0;
+    let closes = 0;
+    vi.spyOn(runtime, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      return {
+        stat: () => handle.stat(),
+        read: (...params) => { reads++; return handle.read(...params); },
+        close: async () => { await handle.close(); closes++; },
+      };
+    });
+    const streams = Array.from({ length: 50 }, (_, i) => {
+      const reply = handleFileStream(request(url, 'GET', { Range: 'bytes=' + i * 1024 + '-' }), [root], [root]);
+      expect(reply.status).toBe(206);
+      return iterator(reply);
+    });
+    await Promise.all(streams.map(async stream => {
+      expect((await stream.next()).value).toHaveLength(FILE_STREAM_MEDIA_CHUNK_BYTES);
+    }));
+    expect(reads).toBe(50);
+    await Promise.all(streams.map(stream => stream.return!()));
+    expect(closes).toBe(50);
+    expect(reads).toBe(50);
   });
 
   it('test_oversized_non_media_range_is_still_rejected_without_truncation', () => {
@@ -460,7 +494,7 @@ describe('dstu-vfs/pdf_protocol.rs', { timeout: 120_000 }, () => {
     expect(pathIsWithin('/a/c.pdf', '/a/b')).toBe(false);
   });
 
-  it('test_pdfstream_serves_chinese_path_via_encoded_url', () => {
+  it('test_pdfstream_serves_chinese_path_via_encoded_url', async () => {
     const root = tempDir();
     const nested = path.join(root, '学习软件', '学习');
     fs.mkdirSync(nested, { recursive: true });
@@ -470,16 +504,16 @@ describe('dstu-vfs/pdf_protocol.rs', { timeout: 120_000 }, () => {
 
     const get = handlePdfStream(request(`pdfstream://localhost/${uriFor(pdfPath)}`), allowed);
     expect(get.status).toBe(200);
-    expect(bodyText(bytesOf(get))).toBe('%PDF-1.4 test-body');
+    expect(bodyText(await collect(get))).toBe('%PDF-1.4 test-body');
 
     const range = handlePdfStream(request(
       `pdfstream://localhost/${uriFor(pdfPath)}`, 'GET', { Range: 'bytes=0-7' },
     ), allowed);
     expect(range.status).toBe(206);
-    expect(bodyText(bytesOf(range))).toBe('%PDF-1.4');
+    expect(bodyText(await collect(range))).toBe('%PDF-1.4');
   });
 
-  it('test_pdfstream_serves_content_addressed_bin_blob_with_pdf_magic', () => {
+  it('test_pdfstream_serves_content_addressed_bin_blob_with_pdf_magic', async () => {
     const root = tempDir();
     const allowed = [canonical(root)];
     const blobDirs = [canonical(root)];
@@ -488,7 +522,7 @@ describe('dstu-vfs/pdf_protocol.rs', { timeout: 120_000 }, () => {
     const response = handlePdfStream(request(`pdfstream://localhost/${uriFor(pdfBlob)}`), allowed, blobDirs);
     expect(response.status).toBe(200);
     expect(header(response, 'Content-Type')).toBe('application/pdf');
-    expect(bodyText(bytesOf(response))).toBe('%PDF-1.7 blob body');
+    expect(bodyText(await collect(response))).toBe('%PDF-1.7 blob body');
 
     // A blob without the magic header is not a PDF and stays rejected.
     const notPdf = path.join(root, 'fedcba9876543210.bin');
@@ -531,8 +565,8 @@ describe('dstu-vfs/pdf_protocol.rs', { timeout: 120_000 }, () => {
     expect(bytesOf(response).length).toBe(0);
   });
 
-  it.skipIf(process.platform !== 'win32')('test_path_is_within_mixed_verbatim_forms_on_windows', () => {
-    const root = tempDir();
+  it('confines canonical and native paths to the same root', () => {
+    const root = process.platform === 'win32' ? tempDir() : canonical(tempDir());
     const nested = path.join(root, '学习软件');
     fs.mkdirSync(nested, { recursive: true });
     const pdfPath = path.join(nested, '明朝那些事儿.pdf');
@@ -562,5 +596,116 @@ describe('filestream_check_access', () => {
     fs.writeFileSync(outsidePath, 'data');
     expect(filestreamCheckAccess(outsidePath, allowed, [])).toBe(false);
     expect(filestreamCheckAccess(path.join(root, 'missing.mp4'), allowed, [])).toBe(false);
+  });
+});
+
+describe('large PDF response bodies', () => {
+  const size = 3 * 1024 * 1024 + 191;
+
+  function fixture() {
+    const dir = canonical(tempDir());
+    const file = path.join(dir, 'paper.pdf');
+    const bytes = Buffer.allocUnsafe(size);
+    for (let i = 0; i < size; i++) bytes[i] = i % 251;
+    bytes.write('%PDF-1.7');
+    fs.writeFileSync(file, bytes);
+    const readers = new AsyncSemaphore(1);
+    const get = (headers: Record<string, string> = {}, signal?: AbortSignal) => handleAssetProtocol(
+      { ...request('pdfstream://localhost/' + uriFor(file), 'GET', headers), signal }, {
+        pdfOnly: true, allowedDirs: [dir], blobDirs: [], readers,
+        maxResponseBytes: PDF_PROTOCOL_MAX_RESPONSE_BYTES, mime: pdfMimeType,
+      });
+    return { file, get, bytes, readers };
+  }
+
+  it.each([false, true])('reads only the requested bytes in separate chunks (range = %s)', async partial => {
+    const { bytes, get, readers } = fixture();
+    const first = partial ? 711 : 0;
+    const last = partial ? size - 771 : size - 1;
+    const reply = get(partial ? { Range: `bytes=${first}-${last}` } : {});
+    expect(reply.status).toBe(partial ? 206 : 200);
+    expect(header(reply, 'Content-Length')).toBe(String(last - first + 1));
+    if (partial) expect(header(reply, 'Content-Range')).toBe(`bytes ${first}-${last}/${size}`);
+    const chunks: Uint8Array[] = [];
+    if (reply.body instanceof Uint8Array) throw new Error('Expected a streaming response');
+    for await (const chunk of reply.body) {
+      expect(chunk.byteLength).toBeLessThanOrEqual(FILE_STREAM_MEDIA_CHUNK_BYTES);
+      chunks.push(chunk);
+    }
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(Buffer.concat(chunks).equals(bytes.subarray(first, last + 1))).toBe(true);
+    expect(readers.available()).toBe(1);
+  });
+
+  it('releases the reader before delivering the final bytes even without another pull', async () => {
+    const { get, readers, bytes } = fixture();
+    const stream = iterator(get({ Range: 'bytes=-8' }));
+    const result = await stream.next();
+    expect(result.done).toBe(false);
+    expect(Buffer.from(result.value)).toEqual(bytes.subarray(-8));
+    expect(readers.available()).toBe(1);
+    await stream.return!();
+  });
+
+  it('closes the lazy handle and returns the complete reservation on cancellation', async () => {
+    const { get, readers } = fixture();
+    const open = vi.spyOn(runtime, 'open');
+    const stream = iterator(get());
+    expect(open).not.toHaveBeenCalled();
+    expect(readers.available()).toBe(1);
+    await stream.next();
+    expect(readers.available()).toBe(0);
+    const controller = new AbortController();
+    const waiting = iterator(get({}, controller.signal)).next();
+    expect(readers.pending()).toBe(1);
+    controller.abort();
+    await expect(waiting).rejects.toThrow();
+    expect(readers.pending()).toBe(0);
+    expect(open).toHaveBeenCalledTimes(1);
+    const handle = await open.mock.results[0]!.value;
+    const close = vi.spyOn(handle, 'close');
+    await stream.return!();
+    expect(close).toHaveBeenCalledOnce();
+    expect(readers.available()).toBe(1);
+  });
+
+  it('drops a read cancelled in flight and releases the handle and permit', async () => {
+    const { get, readers } = fixture();
+    const controller = new AbortController();
+    const open = runtime.open.bind(runtime);
+    const closed = vi.fn();
+    vi.spyOn(runtime, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      return {
+        stat: () => handle.stat(),
+        read: async (...params) => {
+          const data = await handle.read(...params);
+          controller.abort();
+          return data;
+        },
+        close: async () => { await handle.close(); closed(); },
+      };
+    });
+    await expect(iterator(get({}, controller.signal)).next()).rejects.toThrow();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(readers.available()).toBe(1);
+  });
+
+  it('rejects a different file between response headers and the first pull', async () => {
+    const { get, file, bytes, readers } = fixture();
+    const stream = iterator(get());
+    fs.renameSync(file, file + '.old');
+    fs.writeFileSync(file, bytes);
+    await expect(stream.next()).rejects.toThrow('replaced');
+    expect(readers.available()).toBe(1);
+  });
+
+  it('stops after an intervening truncation without keeping the reservation', async () => {
+    const { get, file, readers } = fixture();
+    const stream = iterator(get());
+    await stream.next();
+    fs.truncateSync(file, 511);
+    await expect(stream.next()).rejects.toThrow('Unexpected end');
+    expect(readers.available()).toBe(1);
   });
 });
