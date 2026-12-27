@@ -68,10 +68,11 @@ export function base64ToUint8Array(base64: string) {
 }
 
 /**
- * 将 Uint8Array 转换为 base64 字符串（分块，避免大数组展开导致栈溢出）
+ * 优先使用原生编码，旧版浏览器分块转换以避免大数组展开导致栈溢出。
  */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (!bytes.length) return '';
+  if ('toBase64' in bytes && typeof bytes.toBase64 === 'function') return bytes.toBase64();
 
   let binary = '';
   for (let i = 0; i < bytes.length; i += BYTE_CHUNK_SIZE) {

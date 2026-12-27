@@ -4,7 +4,7 @@ import { concatBytes } from '../../../platform/zip/core/format.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { qbankLocalRuntime } from '../src/local-runtime.ts';
 import type { Question, QuestionImage, SourceRef } from '../api.ts';
-import { listQuestions } from './questions.ts';
+import { iterateExportQuestionRows, rowToQuestion } from './questions.ts';
 import { valueFromStr } from '../src/raw-json-number.ts';
 import { collectPortableAssets } from './portable-assets.ts';
 
@@ -31,21 +31,7 @@ function parse<T>(raw: string): T {
   }
 }
 
-
-function loadAllQuestions(db: SqlExecutor, examId: string): Question[] {
-  const questions: Question[] = [];
-  let page = 1;
-  for (;;) {
-    const result = listQuestions(db, examId, {}, page, 100);
-    questions.push(...result.questions);
-    if (!result.has_more) break;
-    page += 1;
-  }
-  return questions;
-}
-
 export function exportDocument(db: SqlExecutor, examId: string): ExportDocument {
-  const questions = loadAllQuestions(db, examId);
   const materials = db.all<{ id: string; content: string; images_json: string; source_refs_json: string }>(
     `SELECT id, content, images_json, source_refs_json FROM qbank_materials
      WHERE exam_id = ?1 AND deleted_at IS NULL ORDER BY created_at, id`, [examId])
@@ -84,11 +70,11 @@ export function exportDocument(db: SqlExecutor, examId: string): ExportDocument 
     }
     sources.push(descriptor);
   }
-  const items = questions.map(question => {
-    const provenance = db.pluck<string>('SELECT provenance_json FROM questions WHERE id = ?1', [question.id]);
+  const items = Array.from(iterateExportQuestionRows(db, examId), row => {
+    const question = rowToQuestion(row);
     let data: Record<string, unknown> | null = null;
-    if (provenance !== undefined && provenance !== null) {
-      try { data = valueFromStr(provenance) as Record<string, unknown> | null; } catch { data = null; }
+    if (typeof row.provenance_json === 'string') {
+      try { data = valueFromStr(row.provenance_json) as Record<string, unknown> | null; } catch { data = null; }
     }
     const array = (key: string): unknown[] => Array.isArray(data?.[key]) ? data[key] as unknown[] : [];
     return {
