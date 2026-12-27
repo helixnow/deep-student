@@ -19,9 +19,10 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import {
   NOTES_WORKSPACE_COMMAND_EVENT,
-  type NotesWorkspaceCommandAction,
+  NOTE_EDITOR_COMMAND_EVENTS,
   type NotesWorkspaceCommandDetail,
 } from '@/command-palette/modules/notes.commands';
+import { dispatchTypedEvent, toTypedEventListener } from '@/events/registry';
 import { publishNotesFindQuery, type NotesFindMatch, type NotesFindQuery } from '@/events/notesFindQuery';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useIsMobile } from '@/hooks/useBreakpoint';
@@ -311,7 +312,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const [backlinksRequestedTab, setBacklinksRequestedTab] = useState<NotesBacklinksTabRequest | null>(null);
   const [inspectorTab, setInspectorTab] = useState<PanelTab>('links');
   const [graphScopeRequest, setGraphScopeRequest] = useState<NotesGraphScopeRequest | null>(null);
-  // 命令处理器不随面板状态重建：经 ref 跟踪面板开关与真实激活页签（由面板通过 onActiveTabChange 回传）
+  // 同一批命令可在下一次渲染前连续到达，手动切换则由面板回传真实页签。
   const backlinksStateRef = useRef<{ open: boolean; tab: PanelTab }>({
     open: backlinksOpen,
     tab: 'links',
@@ -450,15 +451,6 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const createResourceRef = useRef<(type: ResourceType, folderId?: string | null) => Promise<void>>(async () => undefined);
   const mindmapHandles = useRef(new Map<string, MindMapContentViewHandle>());
   const closeTabRef = useRef<(key: string, options?: CloseTabOptions) => Promise<boolean>>(async () => false);
-  const workspaceCommandHandlersRef = useRef<{
-    openDaily: () => Promise<void>;
-    openCourseBase: () => void;
-    openGlobalGraph: () => void;
-  }>({
-    openDaily: async () => undefined,
-    openCourseBase: () => undefined,
-    openGlobalGraph: () => undefined,
-  });
   const pendingTabCloseKeysRef = useRef(new Set<string>());
   const pendingConfirmedDeletionKeysRef = useRef(new Set<string>());
   const activeTabRef = useRef<WorkspaceTab | null>(null);
@@ -848,6 +840,11 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     await openResource({ type: entry.type, id: entry.id });
   }, [openResource, pruneNavHistory]);
 
+  // 窄窗（compact）下「文件」以全屏内联子屏呈现：选中打开资源后自动收起，回到编辑器
+  const closeExplorerIfCompact = useCallback(() => {
+    if (sizeClassRef.current === 'compact') setExplorerOpen(false);
+  }, []);
+
   const openResourceInRightSplit = useCallback((rawRef: NotesWorkspaceResourceRef, title?: string) => {
     const ref = normalizeWorkspaceResourceRef(rawRef);
     if (!ref) return Promise.resolve();
@@ -910,9 +907,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       ));
     }
     pushNavHistory({ key: canonicalKey, type: ref.type, id: ref.id });
-    if (sizeClassRef.current === 'compact') setExplorerOpen(false);
+    closeExplorerIfCompact();
     return new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-  }, [pushNavHistory, t]);
+  }, [closeExplorerIfCompact, pushNavHistory, t]);
 
   const openTabInRightSplit = useCallback((key: string) => {
     const currentTabs = tabsRef.current;
@@ -1735,17 +1732,74 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     await openResource({ type, id: node.id }, node.name, background);
     if (background) return;
     // 搜索可能从「文件」子屏进入：打开结果后一并收起子屏，直达编辑器
-    if (sizeClassRef.current === 'compact') setExplorerOpen(false);
+    closeExplorerIfCompact();
     if (request) publishNotesFindQuery(request);
-  }, [openResource]);
+  }, [closeExplorerIfCompact, openResource]);
 
   const openLinkedNote = useCallback(async (node: DstuNode) => {
     await openWorkspaceSearchResult(node);
     if (backlinksOverlay) closeBacklinks();
   }, [backlinksOverlay, closeBacklinks, openWorkspaceSearchResult]);
 
-  const onWorkspaceCommand = useCallback((event: Event) => {
-    const action = (event as CustomEvent<NotesWorkspaceCommandDetail>).detail?.action as NotesWorkspaceCommandAction | undefined;
+  const handleOpenDailyNote = useCallback(async () => {
+    try {
+      const resolution = await openOrCreateDailyNoteWithMeta({
+        folderId: contextualFolderId,
+        existingNotes: resourcesRef.current,
+      });
+      const { node, created } = resolution;
+      resourceUpdatedAtRef.current.set(node.id, node.updatedAt ?? Date.now());
+      setResources((current) => {
+        const exists = current.some((item) => item.id === node.id);
+        return exists ? mergeUpdatedResourceNode(current, node) : [...current, node];
+      });
+      if (created) {
+        void loadResources({ blocking: false });
+      }
+      setCourseBaseOpen(false);
+      await openResource({ type: 'note', id: node.id }, node.name);
+      closeExplorerIfCompact();
+    } catch (error) {
+      const hasRawMessage = !(error instanceof Error && !error.message.trim());
+      const message = error && hasRawMessage
+        ? getErrorMessage(error)
+        : t('notes:dailyNote.openFailed', { defaultValue: '无法打开今日学习日记' });
+      setStatus(message);
+      showGlobalNotification('error', message);
+    }
+  }, [closeExplorerIfCompact, contextualFolderId, loadResources, openResource, t]);
+
+  const openCourseBaseFromEvent = useCallback(() => {
+    setCourseBaseOpen(true);
+    closeExplorerIfCompact();
+  }, [closeExplorerIfCompact]);
+
+  const openDailyNoteFromEvent = useCallback((event: Event) => {
+    event.preventDefault();
+    void handleOpenDailyNote();
+  }, [handleOpenDailyNote]);
+
+  const openInspectorTab = useCallback((tab: PanelTab) => {
+    userToggledBacklinksRef.current = true;
+    backlinksStateRef.current = { open: true, tab };
+    setBacklinksRequestedTab((request) => ({
+      tab,
+      requestId: (request?.requestId ?? 0) + 1,
+    }));
+    setBacklinksOpen(true);
+  }, []);
+
+  const openGlobalGraphFromEvent = useCallback(() => {
+    openInspectorTab('graph');
+    setInspectorTab('graph');
+    setGraphScopeRequest((prev) => ({
+      mode: 'global',
+      requestId: (prev?.requestId ?? 0) + 1,
+    }));
+  }, [openInspectorTab]);
+
+  const onWorkspaceCommand = useCallback((detail: NotesWorkspaceCommandDetail) => {
+    const action = detail?.action;
     switch (action) {
       case 'create-note':
         void createResource('note');
@@ -1765,40 +1819,20 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       case 'search-content':
         openSearchOverlay('full-text');
         break;
-      case 'force-save':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_FORCE_SAVE));
-        break;
       case 'toggle-sidebar':
         setExplorerOpen((open) => !open);
         break;
       case 'toggle-backlinks':
-        userToggledBacklinksRef.current = true;
-        if (backlinksStateRef.current.open && backlinksStateRef.current.tab === 'links') {
+      case 'toggle-outline': {
+        const tab = action === 'toggle-backlinks' ? 'links' : 'outline';
+        if (backlinksStateRef.current.open && backlinksStateRef.current.tab === tab) {
           backlinksStateRef.current.open = false;
-          setBacklinksOpen(false);
-          break;
+          closeBacklinks();
+        } else {
+          openInspectorTab(tab);
         }
-        backlinksStateRef.current = { open: true, tab: 'links' };
-        setBacklinksRequestedTab((request) => ({
-          tab: 'links',
-          requestId: (request?.requestId ?? 0) + 1,
-        }));
-        setBacklinksOpen(true);
         break;
-      case 'toggle-outline':
-        userToggledBacklinksRef.current = true;
-        if (backlinksStateRef.current.open && backlinksStateRef.current.tab === 'outline') {
-          backlinksStateRef.current.open = false;
-          setBacklinksOpen(false);
-          break;
-        }
-        backlinksStateRef.current = { open: true, tab: 'outline' };
-        setBacklinksRequestedTab((request) => ({
-          tab: 'outline',
-          requestId: (request?.requestId ?? 0) + 1,
-        }));
-        setBacklinksOpen(true);
-        break;
+      }
       case 'export-current':
         if (activeTabRef.current) {
           void exportResourceById(
@@ -1814,29 +1848,22 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       case 'import-library':
         setLibraryDialog({ open: true, tab: 'import' });
         break;
+      case 'force-save':
       case 'insert-math':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_MATH));
-        break;
       case 'insert-table':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_TABLE));
-        break;
       case 'insert-codeblock':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_CODEBLOCK));
-        break;
       case 'insert-link':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_LINK));
-        break;
       case 'insert-image':
-        window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_IMAGE));
+        dispatchTypedEvent(NOTE_EDITOR_COMMAND_EVENTS[action]);
         break;
       case 'open-daily':
-        void workspaceCommandHandlersRef.current.openDaily();
+        void handleOpenDailyNote();
         break;
       case 'open-course-base':
-        workspaceCommandHandlersRef.current.openCourseBase();
+        openCourseBaseFromEvent();
         break;
       case 'open-global-graph':
-        workspaceCommandHandlersRef.current.openGlobalGraph();
+        openGlobalGraphFromEvent();
         break;
       case 'toggle-split-pane':
         if (rightTabKeyRef.current) {
@@ -1850,40 +1877,26 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         }
         break;
       case 'toggle-active-recall':
-        if (activeTabRef.current?.type === 'note') {
-          setCourseBaseOpen(false);
-          window.dispatchEvent(
-            new CustomEvent('notes:toggle-active-recall', {
-              detail: {
-                windowId,
-                noteId: activeTabRef.current.id,
-                paneId: focusedPaneRef.current,
-              },
-            }),
-          );
-        }
-        break;
       case 'open-inline-copilot':
         if (activeTabRef.current?.type === 'note') {
           setCourseBaseOpen(false);
-          window.dispatchEvent(
-            new CustomEvent('notes:open-inline-copilot', {
-              detail: {
-                windowId,
-                noteId: activeTabRef.current.id,
-                paneId: focusedPaneRef.current,
-              },
-            }),
-          );
+          const type = action === 'toggle-active-recall' ? 'notes:toggle-active-recall' : 'notes:open-inline-copilot';
+          dispatchTypedEvent(type, {
+            windowId,
+            noteId: activeTabRef.current.id,
+            paneId: focusedPaneRef.current,
+          });
         }
         break;
-      default:
-        break;
     }
-  }, [closeRightSplit, createResource, focusExplorerSearch, openResourceInRightSplit, openSearchOverlay, selectedFolderId, windowId]);
+  }, [
+    closeBacklinks, closeRightSplit, createResource, focusExplorerSearch, handleOpenDailyNote,
+    openCourseBaseFromEvent, openGlobalGraphFromEvent, openInspectorTab, openResourceInRightSplit,
+    openSearchOverlay, selectedFolderId, windowId,
+  ]);
   useEventRegistry(
     isActive
-      ? [{ target: 'window', type: NOTES_WORKSPACE_COMMAND_EVENT, listener: onWorkspaceCommand }]
+      ? [{ target: 'window', type: NOTES_WORKSPACE_COMMAND_EVENT, listener: toTypedEventListener(onWorkspaceCommand) }]
       : [],
     [isActive, onWorkspaceCommand],
   );
@@ -2023,11 +2036,6 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setSelectedFolderId(item.id);
     }
   }, [treeItems]);
-
-  // 窄窗（compact）下「文件」以全屏内联子屏呈现：选中打开资源后自动收起，回到编辑器
-  const closeExplorerIfCompact = useCallback(() => {
-    if (sizeClassRef.current === 'compact') setExplorerOpen(false);
-  }, []);
 
   // 布局抽屉回调仅在 compact 档代理「文件」子屏开关；离开 compact 时布局会
   // 强制回传 false（收抽屉残留），不能让它冲掉宽/中窗的侧栏折叠偏好
@@ -2239,34 +2247,6 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     [isActive, onWindowKeyDown],
   );
 
-  const handleOpenDailyNote = useCallback(async () => {
-    try {
-      const resolution = await openOrCreateDailyNoteWithMeta({
-        folderId: contextualFolderId,
-        existingNotes: resourcesRef.current,
-      });
-      const { node, created } = resolution;
-      resourceUpdatedAtRef.current.set(node.id, node.updatedAt ?? Date.now());
-      setResources((current) => {
-        const exists = current.some((item) => item.id === node.id);
-        return exists ? mergeUpdatedResourceNode(current, node) : [...current, node];
-      });
-      if (created) {
-        void loadResources({ blocking: false });
-      }
-      setCourseBaseOpen(false);
-      await openResource({ type: 'note', id: node.id }, node.name);
-      closeExplorerIfCompact();
-    } catch (error) {
-      const hasRawMessage = !(error instanceof Error && !error.message.trim());
-      const message = error && hasRawMessage
-        ? getErrorMessage(error)
-        : t('notes:dailyNote.openFailed', { defaultValue: '无法打开今日学习日记' });
-      setStatus(message);
-      showGlobalNotification('error', message);
-    }
-  }, [closeExplorerIfCompact, contextualFolderId, loadResources, openResource, t]);
-
   const toggleCourseBase = useCallback(() => {
     setCourseBaseOpen((prev) => !prev);
     closeExplorerIfCompact();
@@ -2278,37 +2258,6 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     setResources((current) => mergeUpdatedResourceNode(current, updated));
     return true;
   }, []);
-
-  const openCourseBaseFromEvent = useCallback(() => {
-    setCourseBaseOpen(true);
-    closeExplorerIfCompact();
-  }, [closeExplorerIfCompact]);
-
-  const openDailyNoteFromEvent = useCallback((event?: Event) => {
-    event?.preventDefault();
-    void handleOpenDailyNote();
-  }, [handleOpenDailyNote]);
-
-  const openGlobalGraphFromEvent = useCallback(() => {
-    userToggledBacklinksRef.current = true;
-    backlinksStateRef.current = { open: true, tab: 'graph' };
-    setInspectorTab('graph');
-    setBacklinksRequestedTab((request) => ({
-      tab: 'graph',
-      requestId: (request?.requestId ?? 0) + 1,
-    }));
-    setGraphScopeRequest((prev) => ({
-      mode: 'global',
-      requestId: (prev?.requestId ?? 0) + 1,
-    }));
-    setBacklinksOpen(true);
-  }, []);
-
-  workspaceCommandHandlersRef.current = {
-    openDaily: handleOpenDailyNote,
-    openCourseBase: openCourseBaseFromEvent,
-    openGlobalGraph: openGlobalGraphFromEvent,
-  };
 
   const onSplitRightEvent = useCallback((event: Event) => {
     const detail = (

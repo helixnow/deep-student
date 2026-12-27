@@ -1,9 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupMigratedStorage } from './support/migrated-storage.ts';
 import type { EmbeddingRuntime, LanceEngineService, VfsLanceRow } from '../api.ts';
 import { KbMutationLock } from '../src/kb-mutation-lock.ts';
 import { VfsEmbeddingPipeline } from '../src/embedding.ts';
@@ -12,50 +9,17 @@ import { runStartupLanceMaintenance } from '../src/startup-maintenance.ts';
 import { VfsLanceStore } from '../src/lance-store.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  mistakesDb: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
+const migratedStorage = setupMigratedStorage('vfs-pr19-');
+
+function freshDb() {
+  const storage = migratedStorage();
+  const db = storage.database('vfs');
+  const mistakesDb = storage.database('mistakes');
+  bindRealOwner(db);
+  return { db, mistakesDb, base: storage.locations.baseDir };
 }
 
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-pr19-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-pr19-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = {
-    db: storage.database('vfs'),
-    mistakesDb: storage.database('mistakes'),
-    base,
-    storage,
-  };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-});
+afterEach(() => { vi.restoreAllMocks(); });
 
 describe('PR-19-1: KbMutationLock reader-starvation deadlock fix', () => {
   it('wakes ALL consecutive readers waiting behind a writer with zero deadlock', async () => {

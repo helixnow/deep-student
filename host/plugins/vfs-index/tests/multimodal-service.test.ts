@@ -1,51 +1,11 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { describe, expect, it } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { bindRealOwner } from './support/real-owner.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { FusedRetrievalHit, UnifiedRetrievalRequest, UnifiedRetrievalResponse, VfsLanceStore } from '../api.ts';
 import { VfsMultimodalService } from '../src/multimodal-service.ts';
 import { MultimodalInput } from '../src/multimodal.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
-
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mm-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mm-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = { db: storage.database('vfs'), base, storage };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-});
+const freshDb = setupVfsDatabase('vfs-mm-', bindRealOwner);
 
 function response(hits: FusedRetrievalHit[]): UnifiedRetrievalResponse {
   return {

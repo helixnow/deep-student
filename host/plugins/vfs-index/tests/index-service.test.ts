@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { testFiles } from './support/files.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import vectorPlugin from '../../../platform/vector/index.ts';
@@ -29,44 +27,9 @@ import { updateResourceOcrTextIfEmpty } from '../repository/index-content.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 import { invalidState, other } from '../src/lance-types.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
+const freshDb = setupVfsDatabase('vfs-index-', bindRealOwner);
 
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-index-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-index-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = { db: storage.database('vfs'), base, storage };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-});
+afterEach(() => { vi.restoreAllMocks(); });
 
 function insertResource(
   db: DatabaseHandle,

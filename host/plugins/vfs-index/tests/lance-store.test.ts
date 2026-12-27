@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { testFiles } from './support/files.ts';
 import { bindRealOwner, realOwner } from './support/real-owner.ts';
 import { defineQuery, type DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -234,57 +232,17 @@ function cosine(left: readonly number[], right: readonly number[]): number {
   return dot / Math.sqrt(leftNorm * rightNorm);
 }
 
-interface Harness {
-  db: DatabaseHandle;
-  storage: ReturnType<typeof createStorageService>;
-  connection: MemoryConnection;
-  store: VfsLanceStore;
-  dispose(): void;
-}
+const freshDb = setupVfsDatabase('vfs-lance-store-', bindRealOwner);
 
-const harnesses: Harness[] = [];
-
-let templateDir: string;
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-lance-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-async function migratedDb(): Promise<Harness> {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-lance-store-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const db = storage.database('vfs');
-  bindRealOwner(db);
+async function migratedDb() {
+  const { db, base, storage } = freshDb();
   const connection = new MemoryConnection();
   const store = new VfsLanceStore(db, {
     basePath: path.join(base, 'lance', 'vfs'),
     adapter: { connect: async () => connection },
   });
-  const harness: Harness = {
-    db,
-    storage,
-    connection,
-    store,
-    dispose: () => {
-      storage.dispose();
-      fs.rmSync(base, { recursive: true, force: true });
-    },
-  };
-  harnesses.push(harness);
-  return harness;
+  return { db, storage, connection, store };
 }
-
-afterEach(() => {
-  while (harnesses.length > 0) harnesses.pop()!.dispose();
-});
 
 it('Rust maybe_optimize_all uses Instant elapsed time rather than wall-clock changes', async () => {
   const { store } = await migratedDb();

@@ -483,6 +483,33 @@ it('render progress follows the Rust f32/u8 arithmetic', () => {
   expect(renderProgressPercent(0, 0)).toBe(15); // NaN as u8 = 0
 });
 
+it.each([false, true])('does not retain a rejected staged document or acquire a shared blob reference (shared=%s)', async shared => {
+  const stage = path.join(root, 'staging');
+  const bytes = zipOf([['mimetype', 'application/epub+zip']]);
+  const id = beginStagedUpload(stage, 'incomplete.epub', bytes.length, STAGED_UPLOAD_MAX_BYTES);
+  appendStagedUpload(id, 0, bytes);
+  const blobs = new BlobRepo();
+  const dir = database.blobsDir();
+  const hash = sha(bytes);
+  if (shared) blobs.storeBlob(conn, dir, bytes, null, 'epub');
+  const before = blobs.getBlob(conn, hash);
+
+  expect(await host.invoke('textbooks_add', { sources: [`dstu-staged:${id}`] })).toEqual([]);
+  expect(progressEvents()).toContainEqual(expect.objectContaining({
+    stage: 'error', file_name: 'incomplete.epub', error: expect.stringContaining('META-INF/container.xml'),
+  }));
+  expect(fs.existsSync(path.join(stage, `${id}.part`))).toBe(false);
+  expect(conn.pluck('SELECT COUNT(*) FROM files')).toBe(0);
+  const disk = blobs.getBlobPath(conn, dir, hash);
+  expect(blobs.getBlob(conn, hash)).toEqual(before);
+  if (shared) expect(fs.readFileSync(disk!)).toEqual(bytes);
+  else {
+    expect(disk).toBeNull();
+    const files = fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }) : [];
+    expect(files.filter(entry => entry.isFile())).toEqual([]);
+  }
+});
+
 it('imports WebUI dstu-staged:<uploadId> PDF and TXT files via staged upload and cleans up staging (U06/U09 regression)', async () => {
   const stagingDir = path.join(root, 'staged-cache');
   const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n', 'utf8');

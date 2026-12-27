@@ -33,29 +33,36 @@ import {
 } from '@/shared/workbenchHost';
 import { openOrCreateDailyNoteWithMeta } from '@/shared/notes';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { dispatchTypedEvent } from '@/events/registry';
+import { COMMAND_EVENTS, type CommandEventName } from '../hooks/useCommandEvents';
 import { openFileFromPalette } from '../hooks/useResourceSearch';
 import type { Command, CommandView, DependencyResolver } from '../registry/types';
 
 export const NOTES_WORKSPACE_COMMAND_EVENT = 'notes:workspace-command' as const;
 
+// Learning Hub sends these directly. Workbench forwards them from the active Notes window.
+export const NOTE_EDITOR_COMMAND_EVENTS = {
+  'force-save': COMMAND_EVENTS.NOTES_FORCE_SAVE,
+  'insert-math': COMMAND_EVENTS.NOTES_INSERT_MATH,
+  'insert-table': COMMAND_EVENTS.NOTES_INSERT_TABLE,
+  'insert-codeblock': COMMAND_EVENTS.NOTES_INSERT_CODEBLOCK,
+  'insert-link': COMMAND_EVENTS.NOTES_INSERT_LINK,
+  'insert-image': COMMAND_EVENTS.NOTES_INSERT_IMAGE,
+} as const;
+
 export type NotesWorkspaceCommandAction =
+  | keyof typeof NOTE_EDITOR_COMMAND_EVENTS
   | 'create-note'
   | 'create-folder'
   | 'quick-switch'
   | 'search-content'
   | 'focus-search'
-  | 'force-save'
   | 'toggle-sidebar'
   | 'toggle-backlinks'
   | 'toggle-outline'
   | 'export-current'
   | 'export-library'
   | 'import-library'
-  | 'insert-math'
-  | 'insert-table'
-  | 'insert-codeblock'
-  | 'insert-link'
-  | 'insert-image'
   | 'open-daily'
   | 'open-course-base'
   | 'open-global-graph'
@@ -135,51 +142,51 @@ function isMindMapCommandEnabled(deps: DependencyResolver): boolean {
     || (appType === 'notes' && getWorkspaceActiveResourceType() === 'mindmap');
 }
 
-function dispatchNotesCommand(
-  deps: DependencyResolver,
-  legacyEvent: string,
-  action: NotesWorkspaceCommandAction,
-): void {
-  const view = deps.getCurrentView();
-  if (view === 'workbench') {
+const learningHubEvents: Partial<Record<NotesWorkspaceCommandAction, CommandEventName>> = {
+  ...NOTE_EDITOR_COMMAND_EVENTS,
+  'create-note': COMMAND_EVENTS.NOTES_CREATE_NEW,
+  'create-folder': COMMAND_EVENTS.NOTES_CREATE_FOLDER,
+  'search-content': COMMAND_EVENTS.NOTES_FOCUS_SEARCH,
+  'toggle-sidebar': COMMAND_EVENTS.NOTES_TOGGLE_SIDEBAR,
+  'toggle-outline': COMMAND_EVENTS.NOTES_TOGGLE_OUTLINE,
+  'toggle-active-recall': COMMAND_EVENTS.NOTES_TOGGLE_ACTIVE_RECALL,
+  'open-inline-copilot': COMMAND_EVENTS.NOTES_OPEN_INLINE_COPILOT,
+  'export-current': COMMAND_EVENTS.NOTES_EXPORT_CURRENT,
+};
+
+function dispatchWorkspaceCommand(action: NotesWorkspaceCommandAction): void {
+  dispatchTypedEvent(NOTES_WORKSPACE_COMMAND_EVENT, { action } satisfies NotesWorkspaceCommandDetail);
+}
+
+function notesCommand(action: Exclude<NotesWorkspaceCommandAction, 'open-daily'>): Command['execute'] {
+  return (deps) => {
+    const view = deps.getCurrentView();
+    if (view === 'learning-hub') {
+      const event = learningHubEvents[action];
+      if (event) dispatchTypedEvent(event);
+      return;
+    }
+    if (view !== 'workbench') return;
     const app = deps.getFocusedWorkbenchAppTypeId();
     if (app === 'notes') {
-      window.dispatchEvent(
-        new CustomEvent<NotesWorkspaceCommandDetail>(NOTES_WORKSPACE_COMMAND_EVENT, {
-          detail: { action },
-        }),
-      );
-      return;
+      dispatchWorkspaceCommand(action);
+    } else if (app === 'files') {
+      // Files reuses the Learning Hub sidebar, which listens to Finder events.
+      if (action === 'create-folder') dispatchTypedEvent('learningHub:create-folder');
+      else if (action === 'search-content' || action === 'focus-search') dispatchTypedEvent('learningHub:focus-search');
     }
-    if (app === 'files') {
-      // Files reuses LearningHubSidebar; dispatch learningHub:* directly (not NOTES_*).
-      if (action === 'create-folder') {
-        window.dispatchEvent(new CustomEvent('learningHub:create-folder'));
-      } else if (action === 'search-content' || action === 'focus-search') {
-        window.dispatchEvent(new CustomEvent('learningHub:focus-search'));
-      }
-      return;
-    }
-    return;
-  }
-
-  if (view === 'learning-hub' && legacyEvent) {
-    window.dispatchEvent(new CustomEvent(legacyEvent));
-  }
+  };
 }
 
 async function executeOpenDailyNoteCommand(deps: DependencyResolver): Promise<void> {
   const view = deps.getCurrentView();
   if (view === 'workbench' && deps.getFocusedWorkbenchAppTypeId() === 'notes') {
-    window.dispatchEvent(
-      new CustomEvent<NotesWorkspaceCommandDetail>(NOTES_WORKSPACE_COMMAND_EVENT, {
-        detail: { action: 'open-daily' },
-      }),
-    );
+    dispatchWorkspaceCommand('open-daily');
     return;
   }
 
-  const claimableEvent = new CustomEvent('NOTES_OPEN_DAILY', { cancelable: true });
+  // A mounted host can claim the request synchronously before the palette opens a note.
+  const claimableEvent = new CustomEvent(COMMAND_EVENTS.NOTES_OPEN_DAILY, { cancelable: true });
   const unclaimed = window.dispatchEvent(claimableEvent);
   if (!unclaimed || claimableEvent.defaultPrevented) {
     return;
@@ -187,13 +194,8 @@ async function executeOpenDailyNoteCommand(deps: DependencyResolver): Promise<vo
 
   try {
     const { node } = await openOrCreateDailyNoteWithMeta();
-    if (view === 'workbench' || isWorkbenchHostEnabled()) {
-      const launched = launchWorkbenchNote(node.id, node.name);
-      if (!launched) {
-        await openFileFromPalette(deps, node);
-      }
-      return;
-    }
+    const useWorkbench = view === 'workbench' || isWorkbenchHostEnabled();
+    if (useWorkbench && launchWorkbenchNote(node.id, node.name)) return;
     await openFileFromPalette(deps, node);
   } catch (error) {
     const hasRawMessage = !(error instanceof Error && !error.message.trim());
@@ -245,7 +247,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.new'); },
     priority: 100,
     ...notesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_CREATE_NEW', 'create-note'),
+    execute: notesCommand('create-note'),
   },
   {
     id: 'notes.new-folder',
@@ -257,7 +259,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.new-folder'); },
     priority: 99,
     ...finderShellCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_CREATE_FOLDER', 'create-folder'),
+    execute: notesCommand('create-folder'),
   },
   {
     id: 'notes.quick-switch',
@@ -271,7 +273,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.quick-switch'); },
     priority: 120,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'quick-switch'),
+    execute: notesCommand('quick-switch'),
   },
   {
     id: 'notes.search',
@@ -283,7 +285,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.search'); },
     priority: 98,
     ...finderShellCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_FOCUS_SEARCH', 'search-content'),
+    execute: notesCommand('search-content'),
   },
   {
     id: 'notes.save',
@@ -295,7 +297,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.save'); },
     priority: 97,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_FORCE_SAVE', 'force-save'),
+    execute: notesCommand('force-save'),
   },
   {
     id: 'notes.open-daily',
@@ -323,7 +325,7 @@ export const notesCommands: Command[] = [
       );
     },
     priority: 96,
-    execute: (deps) => executeOpenDailyNoteCommand(deps),
+    execute: executeOpenDailyNoteCommand,
   },
   {
     id: 'notes.open-course-base',
@@ -352,7 +354,7 @@ export const notesCommands: Command[] = [
     },
     priority: 95,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'open-course-base'),
+    execute: notesCommand('open-course-base'),
   },
   {
     id: 'notes.open-global-graph',
@@ -381,7 +383,7 @@ export const notesCommands: Command[] = [
     },
     priority: 94,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'open-global-graph'),
+    execute: notesCommand('open-global-graph'),
   },
   {
     id: 'notes.toggle-split-pane',
@@ -410,7 +412,7 @@ export const notesCommands: Command[] = [
     },
     priority: 91,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'toggle-split-pane'),
+    execute: notesCommand('toggle-split-pane'),
   },
   {
     id: 'notes.toggle-sidebar',
@@ -422,7 +424,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.toggle-sidebar'); },
     priority: 90,
     ...notesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_TOGGLE_SIDEBAR', 'toggle-sidebar'),
+    execute: notesCommand('toggle-sidebar'),
   },
   {
     id: 'notes.toggle-backlinks',
@@ -433,7 +435,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.toggle-backlinks'); },
     priority: 89,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'toggle-backlinks'),
+    execute: notesCommand('toggle-backlinks'),
   },
   {
     id: 'notes.toggle-outline',
@@ -445,7 +447,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.toggle-outline'); },
     priority: 89,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_TOGGLE_OUTLINE', 'toggle-outline'),
+    execute: notesCommand('toggle-outline'),
   },
   {
     id: 'mindmap.toggle-view',
@@ -459,9 +461,7 @@ export const notesCommands: Command[] = [
     visibleInViews: ['workbench'],
     workbenchApps: ['mindmap', 'notes'],
     isEnabled: isMindMapCommandEnabled,
-    execute: () => {
-      window.dispatchEvent(new CustomEvent('mindmap:toggle-view'));
-    },
+    execute: () => dispatchTypedEvent('mindmap:toggle-view'),
   },
   {
     id: 'notes.toggle-active-recall',
@@ -490,7 +490,7 @@ export const notesCommands: Command[] = [
     },
     priority: 87,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_TOGGLE_ACTIVE_RECALL', 'toggle-active-recall'),
+    execute: notesCommand('toggle-active-recall'),
   },
   {
     id: 'notes.open-inline-copilot',
@@ -520,7 +520,7 @@ export const notesCommands: Command[] = [
     },
     priority: 86,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_OPEN_INLINE_COPILOT', 'open-inline-copilot'),
+    execute: notesCommand('open-inline-copilot'),
   },
   {
     id: 'notes.export-current',
@@ -531,7 +531,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.export-current'); },
     priority: 80,
     ...notesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_EXPORT_CURRENT', 'export-current'),
+    execute: notesCommand('export-current'),
   },
   {
     id: 'notes.export-all',
@@ -541,7 +541,7 @@ export const notesCommands: Command[] = [
     icon: FileArchive,
     priority: 79,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'export-library'),
+    execute: notesCommand('export-library'),
   },
   {
     id: 'notes.import-library',
@@ -551,7 +551,7 @@ export const notesCommands: Command[] = [
     icon: Package,
     priority: 78,
     ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, '', 'import-library'),
+    execute: notesCommand('import-library'),
   },
   {
     id: 'notes.insert-math',
@@ -563,7 +563,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.insert-math'); },
     priority: 70,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_INSERT_MATH', 'insert-math'),
+    execute: notesCommand('insert-math'),
   },
   {
     id: 'notes.insert-table',
@@ -575,7 +575,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.insert-table'); },
     priority: 69,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_INSERT_TABLE', 'insert-table'),
+    execute: notesCommand('insert-table'),
   },
   {
     id: 'notes.insert-codeblock',
@@ -587,7 +587,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.insert-codeblock'); },
     priority: 68,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_INSERT_CODEBLOCK', 'insert-codeblock'),
+    execute: notesCommand('insert-codeblock'),
   },
   {
     id: 'notes.insert-link',
@@ -598,7 +598,7 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.insert-link'); },
     priority: 67,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_INSERT_LINK', 'insert-link'),
+    execute: notesCommand('insert-link'),
   },
   {
     id: 'notes.insert-image',
@@ -609,6 +609,6 @@ export const notesCommands: Command[] = [
     get keywords() { return kw('notes.insert-image'); },
     priority: 66,
     ...noteEditorCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_INSERT_IMAGE', 'insert-image'),
+    execute: notesCommand('insert-image'),
   },
 ];

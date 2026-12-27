@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { describe, expect, it } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { EmbeddingRuntime, VfsLanceRow } from '../api.ts';
@@ -16,44 +14,7 @@ import { listPdfIdsMissingPreview } from '../repository/pdf.ts';
 import { getIndexState } from '../repository/index-state.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
-
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-full-pdf-629-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-full-pdf-629-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const db = storage.database('vfs');
-  bindRealOwner(db);
-  const harness = { db, base, storage };
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const h = harnesses.pop()!;
-    h.storage.dispose();
-    fs.rmSync(h.base, { recursive: true, force: true });
-  }
-});
+const freshDb = setupVfsDatabase('vfs-full-pdf-629-', bindRealOwner);
 
 function createEmbeddingTracker() {
   const embeddedTexts: string[] = [];

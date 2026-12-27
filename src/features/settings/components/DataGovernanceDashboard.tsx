@@ -10,8 +10,7 @@
  * - AuditTab: 审计日志标签页
  */
 
-import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
-import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
+import { useGovernanceWorkspace } from './data-governance/useGovernanceWorkspace';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -59,7 +58,6 @@ import {
   formatFriendlySyncError,
   localizeBackendErrorText,
   localizeCloudStorageError,
-  notifyErrorDeduped,
   shouldNotifyDeduped,
 } from './data-governance/localizeCloudError';
 
@@ -70,36 +68,24 @@ import {
   type DiskSpaceCheckResponse,
 } from '@/api/dataGovernance';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { MediaCacheSection } from './MediaCacheSection';
 import { LanceOptimizationPanel } from './IndexMaintenanceSection';
 import { GroupTitle } from './settingsTabPrimitives';
 import { useShallow } from 'zustand/react/shallow';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
-import { readQuarantineCount } from './cloud-sync/syncOutcome';
-import { useManualSyncPreflight, confirmManualSync, getFailedSyncRequest, readSyncDestination } from './cloud-sync/syncRetry';
-import {
-  createFailedSyncProgress,
-  pauseAutoSyncAfterRestore,
-  refreshSyncConflictCount,
-  useGlobalSyncStore,
-} from '@/stores/syncStatusStore';
-import { useBackupJobListener } from '@/hooks/useBackupJobListener';
+import { pauseAutoSyncAfterRestore, useGlobalSyncStore } from '@/stores/syncStatusStore';
+import { useGovernanceSync } from './data-governance/useGovernanceSync';
+import { BACKUP_JOB_NOTIFICATION_KEY, useBackupSession, type BackupJobOutcome } from './data-governance/useBackupSession';
 import type {
   DashboardTab,
   HealthCheckResponse,
   MigrationStatusResponse,
   BackupInfoResponse,
+  BackupTier,
+  AssetType,
   BackupVerifyResponse,
   AutoVerifyResponse,
   SyncStatusResponse,
-  SyncProgressDirection,
-  ConflictDetectionResponse,
-  SyncProgress,
-  AuditLogResponse,
-  AuditOperationType,
-  AuditStatus,
-  MergeStrategy,
 } from '@/types/dataGovernance';
 import {
   INCREMENTAL_BACKUP_REMOVED_MESSAGE,
@@ -107,11 +93,8 @@ import {
   formatBytes,
   formatTimestamp,
   getDatabaseDisplayName,
-  hasCompleteSyncStatus,
 } from '@/types/dataGovernance';
-import { APP_EVENTS, addTypedEventListener, useAppEvent } from '@/events';
-import { DATA_GOVERNANCE_EVENTS, notifyLocalDataChange } from '@/events/dataGovernance';
-import { QuickSyncNowButton, probeStoredCloudConfigured } from './QuickSyncNowButton';
+import { QuickSyncNowButton } from './QuickSyncNowButton';
 import {
   BackupImportDialog,
   backupStorageError,
@@ -135,7 +118,6 @@ import {
   isRestorableBackup,
   pruneImportedBackupNames,
   readImportedBackupNames,
-  readPendingRestoreRestart,
   sameBackup,
   sanitizeImportedSourceName,
   writeImportedBackupNames,
@@ -146,7 +128,7 @@ import { TauriAPI } from '@/utils/tauriApi';
 
 // 拆分后的子组件
 import { OverviewTab } from './data-governance/OverviewTab';
-import { BackupProgressPanel, BackupTab, type BackupTabProps, type BackupJobOperation, type BackupVerificationStatus } from './data-governance/BackupTab';
+import { BackupProgressPanel, BackupTab, type BackupJobOperation, type BackupVerificationStatus } from './data-governance/BackupTab';
 import { SyncTab } from './data-governance/SyncTab';
 import { AuditTab } from './data-governance/AuditTab';
 import { ChatSessionArchiveTab } from './data-governance/ChatSessionArchiveTab';
@@ -160,15 +142,19 @@ import {
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
-/** 备份/恢复/导出/导入任务生命周期通知复用键：新状态原子替换在途 info，避免「已完成」与「进行中」同屏叠放 */
-const BACKUP_JOB_NOTIFICATION_KEY = 'data-governance:backup-job';
-
 const notifyBackupJobError = (message: string) => {
-  if (!shouldNotifyDeduped('error', message)) return;
-  showGlobalNotification('error', message, undefined, {
-    replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-  });
+  if (shouldNotifyDeduped('error', message)) {
+    showGlobalNotification('error', message, undefined, {
+      replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
+    });
+  }
+  return message;
 };
+
+function notifySyncFailure(errorMessage: string) {
+  if (shouldNotifyDeduped('error', errorMessage)) showGlobalNotification('error', errorMessage);
+  return errorMessage;
+}
 
 /**
  * Debug 页签是否可见。
@@ -672,6 +658,12 @@ function formatLocalDateYmd(date: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+function isRestoreGuardError(raw?: string) {
+  return typeof raw === 'string' && (isManagedRestoreReviewRequiredError(raw)
+    || raw.includes('E_SYNC_UPLOAD_UNCONFIRMED')
+    || raw.includes('E_MANAGED_SYNC_PENDING'));
+}
+
 /** Map Rust English backup rejection strings to i18n (identity for en-US). */
 function localizeBackupJobError(
   message: string | undefined,
@@ -742,12 +734,6 @@ function localizeBackupJobError(
 
 // ==================== 主 Dashboard 组件 ====================
 
-// The entry-point retry cache is filled after onRunSync resolves. Publish
-// the same public request with the error for the synchronous store render.
-type DashboardSyncProgress = SyncProgress & {
-  dashboardRequest?: ReturnType<typeof getFailedSyncRequest>;
-};
-
 export interface DataGovernanceTabTarget {
   tab: DashboardTab;
   requestId: number;
@@ -806,62 +792,20 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
    */
   const tRef = useRef(t);
   tRef.current = t;
-  const {
-    maintenanceMode,
-    maintenanceReason,
-    maintenanceRequiresRestart,
-    enterMaintenanceMode,
-    requireMaintenanceRestart,
-    exitMaintenanceMode,
-  } = useSystemStatusStore(
-    useShallow((state) => ({
-      maintenanceMode: state.maintenanceMode,
-      maintenanceReason: state.maintenanceReason,
-      maintenanceRequiresRestart: state.maintenanceRequiresRestart,
-      enterMaintenanceMode: state.enterMaintenanceMode,
-      requireMaintenanceRestart: state.requireMaintenanceRestart,
-      exitMaintenanceMode: state.exitMaintenanceMode,
-    }))
-  );
-  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
-  const [syncTabVisited, setSyncTabVisited] = useState(false);
-  const debugTabEnabled = isDebugTabEnabled();
-  const lastAppliedTabRequestIdRef = useRef<number | null>(null);
-
-  const handleSelectTab = useCallback((next: DashboardTab) => {
-    if (next === 'sync') {
-      setSyncTabVisited(true);
-    }
-    setActiveTab(next);
-  }, []);
-
-  useEffect(() => {
-    if (!tabTarget) return;
-    if (lastAppliedTabRequestIdRef.current === tabTarget.requestId) return;
-    lastAppliedTabRequestIdRef.current = tabTarget.requestId;
-    // 生产构建没有 debug 页签，外部深链不能把面板切到一个不存在的页签
-    if (tabTarget.tab === 'debug' && !debugTabEnabled) return;
-    if (tabTarget.tab === 'sync') {
-      setSyncTabVisited(true);
-    }
-    setActiveTab(tabTarget.tab);
-  }, [tabTarget, debugTabEnabled]);
-
+  const requireMaintenanceRestart = useSystemStatusStore(state => state.requireMaintenanceRestart);
   const [loadingState, setLoadingState] = useState({
     overview: 0,
     backup: 0,
-    sync: 0,
-    audit: 0,
   });
 
-  const startTabLoading = useCallback((tab: 'overview' | 'backup' | 'sync' | 'audit') => {
+  const startTabLoading = useCallback((tab: 'overview' | 'backup') => {
     setLoadingState((prev) => ({
       ...prev,
       [tab]: prev[tab] + 1,
     }));
   }, []);
 
-  const stopTabLoading = useCallback((tab: 'overview' | 'backup' | 'sync' | 'audit') => {
+  const stopTabLoading = useCallback((tab: 'overview' | 'backup') => {
     setLoadingState((prev) => ({
       ...prev,
       [tab]: Math.max(0, prev[tab] - 1),
@@ -870,11 +814,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   const overviewLoading = loadingState.overview > 0;
   const backupLoading = loadingState.backup > 0;
-  // A newer status read supersedes the previous one. Transfers and conflict
-  // checks keep their own loading count until they actually finish.
-  const [syncStatusLoading, setSyncStatusLoading] = useState(false);
-  const syncLoading = loadingState.sync > 0 || syncStatusLoading;
-  const auditLoading = loadingState.audit > 0;
 
   // 数据状态
   const [migrationStatus, setMigrationStatus] = useState<MigrationStatusResponse | null>(null);
@@ -885,65 +824,49 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [hasLoadedBackups, setHasLoadedBackups] = useState(false);
   const latestBackups = useRef<BackupInfoResponse[] | null>(null);
   const [backupListError, setBackupListError] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
-  const syncStatusGeneration = useRef(0);
-  const [verificationIssue, setVerificationIssue] = useState<'quarantine' | 'status' | null>(null);
-  const [conflicts, setConflicts] = useState<ConflictDetectionResponse | null>(null);
-  const [auditLogs, setAuditLogs] = useState<AuditLogResponse[]>([]);
-  const [auditTotal, setAuditTotal] = useState<number>(0);
-  const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
-
-  // 审计日志分页
-  const AUDIT_PAGE_SIZE = 50;
-  const auditFilterRef = useRef<{ operationType?: AuditOperationType; status?: AuditStatus }>({});
-  const auditRequestGeneration = useRef(0);
-
-  // 云端同步状态：进度与「正在同步」都在全局 store（#447）——本面板是 lazy
-  // 渲染的设置栏目，切栏目会被卸载；进度由应用级事件监听写入，重挂载后
-  // 立即恢复显示。其他入口（设置页同步区块、自动同步）同步时本面板同样可见。
-  const syncProgress: DashboardSyncProgress | null = useGlobalSyncStore((s) => s.progress);
+  const sync = useGovernanceSync({
+    logError: console.error,
+    checkGap: gap => {
+      // A missing or invalid sequence check blocks downloads as well.
+      if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
+      if (gap.has_gap) {
+        const since = gap.since_version;
+        const minAvail = gap.min_available_version ?? 0;
+        throw new Error(gap.gap_details ?? t('data:governance.sync_prune_gap_warning', {
+          since,
+          minAvail,
+        }));
+      }
+    },
+    reportFailure: result => {
+      const errorMessage = result.error_message ?? t('data:governance.sync_failed');
+      if (isSyncCancelledMessage(errorMessage)) {
+        showGlobalNotification('info', t('data:governance.sync_cancelled'));
+        return null;
+      }
+      return notifySyncFailure(sanitizeAclErrorMessage(errorMessage, t, i18n?.language));
+    },
+  });
+  const {
+    syncProgress, isSyncRunning, globalSyncing, unresolvedConflictCount, cloudSyncConfigured,
+    verificationIssue, retryVerification, syncLoading,
+  } = sync;
   const managedSyncPendingNotice = hasLiveManagedSyncPending(syncProgress)
     ? t('data:governance.restore_blocked_managed_sync_pending')
     : null;
-  const [isSyncRunning, setIsSyncRunning] = useState(false);
-  const globalSyncing = useGlobalSyncStore((s) => s.isSyncing);
-  const syncCancelRequested = useGlobalSyncStore((s) => s.cancelRequested);
-  const canCancelSync = useGlobalSyncStore((s) => s.cancelTarget !== null);
-  const unresolvedConflictCount = useGlobalSyncStore((s) => s.unresolvedConflictCount ?? 0);
-  const handleCancelSync = useCallback(async () => {
-    const { cancelTarget, cancelRequested, requestCancel } = useGlobalSyncStore.getState();
-    if (!cancelTarget || cancelRequested) return;
-    await requestCancel();
-    const current = useGlobalSyncStore.getState();
-    if (current.cancelTarget === cancelTarget && !current.cancelRequested) {
-      showGlobalNotification('warning', t('data:governance.backup_cancel_failed'));
-    }
-  }, [t]);
-  const syncStrategy = useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest');
-  const setSyncStrategy = useGlobalSyncStore((s) => s.setSyncStrategy);
-  useEffect(() => {
-    void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
-  }, []);
-  const syncInFlightRef = useRef(false);
-  const detectInFlightRef = useRef(false);
 
   // 后台备份任务状态
-  const [backupJobId, setBackupJobId] = useState<string | null>(null);
   const [backupProgress, setBackupProgress] = useState<BackupJobEvent | null>(null);
   const [isBackupRunning, setIsBackupRunning] = useState(false);
   const currentJobOperationRef = useRef<BackupJobOperation | null>(null);
   const [currentJobOperation, setCurrentJobOperation] = useState<BackupJobOperation | null>(null);
   const pendingPreflight = useRef<AbortController | null>(null);
-  const cancellingJob = useRef<string | null>(null);
-  const [cancelState, setCancelState] = useState<BackupTabProps['cancelState']>(null);
 
   const setJobOperation = useCallback((op: BackupJobOperation | null) => {
     if (op) {
       pendingPreflight.current?.abort();
       pendingPreflight.current = null;
     }
-    cancellingJob.current = null;
-    setCancelState(null);
     currentJobOperationRef.current = op;
     setCurrentJobOperation(op);
   }, []);
@@ -978,7 +901,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   useEffect(() => () => {
     pendingPreflight.current?.abort();
     pendingPreflight.current = null;
-    cancellingJob.current = null;
     backupListGeneration.current++;
     resumableListGeneration.current++;
   }, []);
@@ -1156,7 +1078,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 导入完成后提示恢复对话框状态与导入文件名映射（仅保留安全 basename，不含目录路径）
   const [restorePrompt, setRestorePrompt] = useState<{ id: string; legacyPartialEncryption: boolean } | null>(null);
   const [importedBackupNames, setImportedBackupNames] = useState<Record<string, string>>(readImportedBackupNames);
-  const pendingImportSourcesRef = useRef<Map<string, string>>(new Map());
   const recordImportedBackupName = useCallback((backupId: string, sourceName: string | null | undefined) => {
     const safe = sanitizeImportedSourceName(sourceName);
     if (!backupId || !safe) return;
@@ -1230,83 +1151,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [lastAutoVerifyResult, setLastAutoVerifyResult] = useState<AutoVerifyResponse | null>(null);
   const [isAutoVerifying, setIsAutoVerifying] = useState(false);
 
-  // 云存储配置（由 CloudStorageSection 维护：localStorage + 安全存储）
-  const readCloudSyncSummary = useCallback(() => {
-    const destination = readSyncDestination();
-    if (!destination) return null;
-    return { provider: destination.provider, root: destination.root, destination };
-  }, []);
-
-  const [cloudSyncSummary, setCloudSyncSummary] = useState(readCloudSyncSummary);
-  const [cloudSyncConfigured, setCloudSyncConfigured] = useState(Boolean(cloudSyncSummary));
-  const beginManualSync = useManualSyncPreflight('data-governance');
-  const cloudConfigRequest = useRef(0);
-  // The only safe retry is the request attached to this exact failed progress
-  // object. A newly mounted dashboard has no direction of its own to replay.
-  const failedRequest = getFailedSyncRequest(syncProgress);
-  const otherDestination = failedRequest?.target && cloudSyncSummary?.destination &&
-    JSON.stringify(failedRequest.target) !== JSON.stringify(cloudSyncSummary.destination);
-  const [showCloudSettingsEditor, setShowCloudSettingsEditor] = useState(false);
-
-  const toggleCloudStorageSettingsEditor = useCallback(() => {
-    setShowCloudSettingsEditor((prev) => !prev);
-  }, []);
-
-  const loadCloudSyncConfig = useCallback(async (): Promise<cloudApi.CloudStorageConfig | null> => {
-    return await cloudApi.loadStoredCloudStorageConfigWithCredentials();
-  }, []);
-
-  const refreshCloudSyncConfigured = useCallback(async () => {
-    const request = ++cloudConfigRequest.current;
-    try {
-      const resolved = await cloudApi.resolveCloudStorageConfig().catch(() => undefined);
-      const config = resolved !== undefined ? resolved : (await loadCloudSyncConfig().catch(() => null));
-      if (request !== cloudConfigRequest.current) return;
-      if (config) {
-        const destination = cloudApi.toSafeCloudStorageConfig(config);
-        setCloudSyncConfigured(true);
-        setCloudSyncSummary({ provider: config.provider, root: destination.root, destination });
-        return destination;
-      } else if (resolved === null) {
-        const fallbackConfigured = await probeStoredCloudConfigured();
-        if (request !== cloudConfigRequest.current) return;
-        if (fallbackConfigured) {
-          setCloudSyncConfigured(true);
-          const cached = readCloudSyncSummary();
-          if (cached) setCloudSyncSummary(cached);
-        } else {
-          setCloudSyncConfigured(false);
-          setCloudSyncSummary(null);
-        }
-        return null;
-      } else {
-        const cached = readCloudSyncSummary();
-        setCloudSyncConfigured(Boolean(cached));
-        setCloudSyncSummary(cached);
-      }
-    } catch (error: unknown) {
-      if (request !== cloudConfigRequest.current) return;
-      console.error('读取云存储配置失败:', error);
-      const cached = readCloudSyncSummary();
-      setCloudSyncConfigured(Boolean(cached));
-    }
-  }, [loadCloudSyncConfig, readCloudSyncSummary]);
-
-  const handleCloudConfigChanged = useCallback(() => {
-    setVerificationIssue(null);
-    setCloudSyncSummary(readCloudSyncSummary());
-    void refreshCloudSyncConfigured();
-  }, [readCloudSyncSummary, refreshCloudSyncConfigured]);
-
-  useEffect(() => {
-    void refreshCloudSyncConfigured();
-  }, [refreshCloudSyncConfigured]);
-
-  useEffect(
-    () => addTypedEventListener(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED, handleCloudConfigChanged),
-    [handleCloudConfigChanged],
-  );
-
   // 加载概览数据
   const loadOverviewData = useCallback(async () => {
     startTabLoading('overview');
@@ -1370,77 +1214,38 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
   }, []);
 
-  type BackupJobOutcome = {
-    success: boolean;
-    cancelled?: boolean;
-    error?: string;
-    requiresRestart?: boolean;
-  };
-  const jobOutcomeWaitersRef = useRef<Map<string, (outcome: BackupJobOutcome) => void>>(new Map());
+  const {
+    activeTab, setActiveTab, syncTabVisited, audit, jumpToRecordConflicts, externalConflictJumpSignal,
+    maintenanceMode, maintenanceReason, revealActiveMaintenanceDetail, showCloudSettingsEditor,
+    setShowCloudSettingsEditor, toggleCloudStorageSettingsEditor,
+  } = useGovernanceWorkspace({
+    embedded, isSyncRunning: isSyncRunning || globalSyncing, isBackupRunning, cloudSyncConfigured,
+    loadOverviewData, loadBackups, loadResumableJobs,
+    loadSyncStatus: sync.loadSyncStatus, refreshSyncTab: sync.refreshSyncTab,
+  });
+  const debugTabEnabled = isDebugTabEnabled();
+  const lastAppliedTabRequestIdRef = useRef<number | null>(null);
 
-  const resolveJobOutcome = useCallback((jobId: string | undefined | null, outcome: BackupJobOutcome) => {
-    if (jobId) {
-      const waiter = jobOutcomeWaitersRef.current.get(jobId);
-      if (waiter) {
-        jobOutcomeWaitersRef.current.delete(jobId);
-        waiter(outcome);
-      }
-      return;
-    }
-    if (jobOutcomeWaitersRef.current.size > 0) {
-      const entries = Array.from(jobOutcomeWaitersRef.current.entries());
-      jobOutcomeWaitersRef.current.clear();
-      for (const [, waiter] of entries) {
-        waiter(outcome);
-      }
-    }
-  }, []);
+  useEffect(() => {
+    if (!tabTarget) return;
+    if (lastAppliedTabRequestIdRef.current === tabTarget.requestId) return;
+    lastAppliedTabRequestIdRef.current = tabTarget.requestId;
+    // 生产构建没有 debug 页签，外部深链不能把面板切到一个不存在的页签
+    if (tabTarget.tab === 'debug' && !debugTabEnabled) return;
+    setActiveTab(tabTarget.tab);
+  }, [tabTarget, debugTabEnabled, setActiveTab]);
 
-  const waitForBackupJobOutcome = useCallback((jobId: string): Promise<BackupJobOutcome> => {
-    return new Promise((resolve) => {
-      jobOutcomeWaitersRef.current.set(jobId, resolve);
-    });
-  }, []);
-
-  /**
-   * 以后端聚合状态为真相收敛前端维护横幅。
-   *
-   * 仅当后端处于恢复切槽、启动降级或无活跃非恢复操作却仍被屏障锁住时，
-   * 才进入不可撤销的重启恢复态；瞬时查询失败不再误锁整个桌面 UI。
-   */
-  const reconcileMaintenanceMode = useCallback(async () => {
-    const generation = useSystemStatusStore.getState().maintenanceGeneration;
-    try {
-      const status = await DataGovernanceApi.getMaintenanceStatus();
-      // 查询期间若有新任务进入/退出维护模式，旧结果不得覆盖新状态。
-      if (useSystemStatusStore.getState().maintenanceGeneration !== generation) return;
-      if (status?.is_in_maintenance_mode) {
-        const opKind = status.current_operation?.kind;
-        const hasComponentIssues = (status.component_issues?.length ?? 0) > 0;
-        if (!opKind || opKind === 'restore' || hasComponentIssues) {
-          requireMaintenanceRestart(t('common:maintenance.recovery_required'));
-        } else {
-          enterMaintenanceMode(t('data:governance.maintenance_backup'));
-        }
-      } else {
-        exitMaintenanceMode();
-      }
-    } catch (error: unknown) {
-      console.error('查询维护屏障聚合状态失败:', error);
-      if (useSystemStatusStore.getState().maintenanceGeneration !== generation) return;
-      if (!useSystemStatusStore.getState().maintenanceRequiresRestart) {
-        exitMaintenanceMode();
-      }
-    }
-  }, [enterMaintenanceMode, exitMaintenanceMode, requireMaintenanceRestart, t]);
+  const warnBusy = useCallback(() => {
+    const error = t('data:governance.backup_already_running');
+    showGlobalNotification('warning', error);
+    return { success: false, error };
+  }, [t]);
 
   // Starting a job can fail before there is a progress event. Apply the same
   // storage, archive and restore diagnostics on both sides of that boundary.
   const describeBackupError = useCallback((error: unknown, importing = false) => {
     const raw = getErrorMessage(error);
-    const isPendingSyncGuard = isManagedRestoreReviewRequiredError(raw)
-      || raw.includes('E_MANAGED_SYNC_PENDING')
-      || raw.includes('E_SYNC_UPLOAD_UNCONFIRMED')
+    const isPendingSyncGuard = isRestoreGuardError(raw)
       || /上传期间受管数据已有新修改|本机仍有未确认的上传分片|无法核实本机上传回执/.test(raw);
     return backupStorageError(raw, t) ?? (
       importing && classifyBackupImportError(raw) !== 'generic'
@@ -1451,34 +1256,45 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     );
   }, [t, i18n?.language]);
 
-  // 使用统一的备份任务监听 Hook
-  const { startListening, stopListening } = useBackupJobListener({
-    onProgress: (event) => {
-      setBackupProgress(event);
+  const recordAutoVerification = (event: BackupJobEvent, completed: boolean) => {
+    const stats = event.result?.stats;
+    const valid = (stats?.auto_verify as { is_valid?: unknown } | undefined)?.is_valid;
+    const backupId = stats?.backup_id ?? event.result?.output_path;
+    if (typeof valid === 'boolean' && typeof backupId === 'string' && backupId && (completed || !valid)) {
+      setBackupVerification(backupId, valid ? 'verified' : 'failed');
+    }
+    return valid === false;
+  };
+
+  const { startJob, cancelBackup, cancelState } = useBackupSession({
+    onResumableJobs: loadResumableJobs,
+    logError: console.error,
+    onStart: (op, progress) => {
+      // Restore preflight already reserved the tab before dispatch.
+      if (op !== 'restore' || progress) startTabLoading('backup');
+      setJobOperation(op);
+      setIsBackupRunning(true);
+      setBackupProgress(progress ?? null);
     },
-    onComplete: (event) => {
+    onIdle: () => {
+      setJobOperation(null);
       setIsBackupRunning(false);
       stopTabLoading('backup');
-      setBackupJobId(null);
+    },
+    onProgress: setBackupProgress,
+    onRestart: notices => {
+      pauseAutoSyncAfterRestore();
+      setRestoreRestartNotices(notices);
+      setShowRestartDialog(true);
+    },
+    onComplete: (event, submitted, importedSourceName) => {
       // Only restore requests restart. It can finish while the dashboard is
       // reattaching, after the active operation has already been released.
       const op = event.result?.requires_restart === true ? 'restore' : currentJobOperationRef.current;
-      setJobOperation(null);
 
       const stats = event.result?.stats;
-      const autoVerify = stats && typeof stats === 'object'
-        ? (stats as Record<string, unknown>).auto_verify
-        : null;
-      const autoVerifyValid = autoVerify && typeof autoVerify === 'object'
-        ? (autoVerify as Record<string, unknown>).is_valid
-        : undefined;
-      const autoVerifyFailed = autoVerifyValid === false;
+      const autoVerifyFailed = recordAutoVerification(event, true);
       const resultSuccess = event.result?.success === true && !autoVerifyFailed;
-
-      const checkedBackupId = stats?.backup_id ?? event.result?.output_path;
-      if (typeof autoVerifyValid === 'boolean' && typeof checkedBackupId === 'string' && checkedBackupId) {
-        setBackupVerification(checkedBackupId, autoVerifyValid ? 'verified' : 'failed');
-      }
       if (op === 'restore') {
         if (resultSuccess) {
           const notices = extractRestoreRestartNotices(stats as Record<string, unknown> | undefined);
@@ -1523,8 +1339,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       } else if (op === 'zip_import') {
         const legacyPartialEncryption = resultSuccess && stats?.legacy_partial_encryption === true;
         const backupId = typeof stats?.backup_id === 'string' ? stats.backup_id.trim() : '';
-        const importedSourceName = pendingImportSourcesRef.current.get(event.job_id);
-        pendingImportSourcesRef.current.delete(event.job_id);
         if (backupId && resultSuccess && importedSourceName) {
           recordImportedBackupName(backupId, importedSourceName);
         }
@@ -1548,7 +1362,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         // Only the window submitting a confirmed full import can offer restore.
         const importedArchiveIsRestorable = !partial &&
           (stats?.restorable === true || stats?.recovery_kind === 'disaster_recovery');
-        if (jobOutcomeWaitersRef.current.has(event.job_id)) {
+        if (submitted) {
           if (backupId && resultSuccess && importedArchiveIsRestorable) {
             setRestorePrompt({ id: backupId, legacyPartialEncryption });
           } else {
@@ -1575,19 +1389,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         );
         void loadBackups();
         void loadOverviewData(); // 恢复后刷新概览数据
-      } else if (op === 'tiered_backup') {
-        showGlobalNotification(
-          resultSuccess ? 'success' : 'warning',
-          resultSuccess ? t('data:governance.tiered_backup_success') : t('data:governance.backup_completed_with_issues'),
-          undefined,
-          { replaceKey: BACKUP_JOB_NOTIFICATION_KEY },
-        );
-        void loadBackups();
       } else {
-        // 普通备份完成
+        const successKey = op === 'tiered_backup' ? 'data:governance.tiered_backup_success' : 'data:governance.backup_success';
         showGlobalNotification(
           resultSuccess ? 'success' : 'warning',
-          resultSuccess ? t('data:governance.backup_success') : t('data:governance.backup_completed_with_issues'),
+          resultSuccess ? t(successKey) : t('data:governance.backup_completed_with_issues'),
           undefined,
           { replaceKey: BACKUP_JOB_NOTIFICATION_KEY },
         );
@@ -1599,221 +1405,62 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         // 恢复切槽在重启前有意保持后端屏障；横幅与不可关闭对话框必须一致。
         requireMaintenanceRestart(t('common:maintenance.recovery_required'));
         setShowRestartDialog(true);
-      } else {
-        void reconcileMaintenanceMode();
       }
 
-      resolveJobOutcome(event.job_id, {
+      void loadResumableJobs();
+      return {
         success: resultSuccess,
         error: resultSuccess
           ? undefined
           : localizeBackupJobError(event.result?.error || event.message, t),
         requiresRestart: event.result?.requires_restart,
-      });
-
-      // 刷新可恢复任务列表
-      void loadResumableJobs();
+      };
     },
     onError: (event) => {
-      pendingImportSourcesRef.current.delete(event.job_id);
-      setIsBackupRunning(false);
-      stopTabLoading('backup');
-      setBackupJobId(null);
       const op = currentJobOperationRef.current;
-      setJobOperation(null);
-      void reconcileMaintenanceMode();
       const rawErr = event.result?.error || event.message;
       const isImportOp = op === 'zip_import' || (!op && event.kind === 'import');
       const savedLocal = event.result?.stats?.add_to_backup_list === true;
       // completed + success=false is delivered here by useBackupJobListener.
       // The snapshot still exists and must not be offered for restoration.
-      const autoCheck = event.result?.stats?.auto_verify as { is_valid?: boolean } | undefined;
-      const failedId = event.result?.stats?.backup_id ?? event.result?.output_path;
-      if (autoCheck?.is_valid === false && typeof failedId === 'string' && failedId) {
-        setBackupVerification(failedId, 'failed');
-      }
+      const autoVerifyFailed = recordAutoVerification(event, false);
       // Desktop can publish an intermediate or safety snapshot before ZIP
       // delivery or restore fails, even without add_to_backup_list in stats.
       void loadBackups();
       void loadResumableJobs();
-      const localizedError = autoCheck?.is_valid === false
+      const localizedError = autoVerifyFailed
         ? t('data:governance.auto_verify_failed_action')
         : describeBackupError(rawErr, isImportOp);
-      if (
-        !isImportOp &&
-        typeof rawErr === 'string' &&
-        (isManagedRestoreReviewRequiredError(rawErr)
-          || rawErr.includes('E_SYNC_UPLOAD_UNCONFIRMED')
-          || rawErr.includes('E_MANAGED_SYNC_PENDING'))
-      ) {
-        showRestoreBlockedNotice(localizedError);
-      }
+      if (!isImportOp && isRestoreGuardError(rawErr)) showRestoreBlockedNotice(localizedError);
       notifyBackupJobError(savedLocal
         ? t('data:governance.backup_saved_export_failed', { error: localizedError })
         : localizedError);
-      resolveJobOutcome(event.job_id, {
-        success: false,
-        error: localizedError,
-      });
+      return { success: false, error: localizedError };
     },
-    onCancelled: (event?: BackupJobEvent) => {
-      if (event?.job_id) pendingImportSourcesRef.current.delete(event.job_id);
-      setIsBackupRunning(false);
-      stopTabLoading('backup');
-      setBackupJobId(null);
-      setJobOperation(null);
-      void reconcileMaintenanceMode();
+    onCancelled: (event) => {
       const savedLocal = event?.result?.stats?.add_to_backup_list === true;
       void loadBackups();
       const message = savedLocal ? 'data:governance.backup_saved_export_cancelled' : 'data:governance.backup_cancelled';
       showGlobalNotification('info', t(message), undefined, {
         replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
       });
-      resolveJobOutcome(event?.job_id, {
-        success: false,
-        cancelled: true,
-      });
       void loadResumableJobs();
+      return { success: false, cancelled: true };
     },
   });
 
-  // 组件卸载时停止监听并清理未决等待器
-  useEffect(() => {
-    const waiters = jobOutcomeWaitersRef.current;
-    return () => {
-      stopListening();
-      if (waiters.size > 0) {
-        for (const [, waiter] of Array.from(waiters.entries())) {
-          waiter({ success: false, cancelled: true });
-        }
-        waiters.clear();
-      }
-    };
-  }, [stopListening]);
-
-  // 恢复任务
   const resumeJob = useCallback(async (jobId: string, password?: string): Promise<BackupJobOutcome> => {
-    if (isBackupRunning) {
-      const msg = t('data:governance.backup_already_running');
-      showGlobalNotification('warning', msg);
-      return { success: false, error: msg };
-    }
-    setIsBackupRunning(true);
-    setBackupProgress(null);
-    const resumable = resumableJobs.find((j) => j.job_id === jobId);
-    setJobOperation(resumable?.kind === 'import' ? 'zip_import' : 'backup');
-    enterMaintenanceMode(t('data:governance.maintenance_backup'));
-    
-    try {
-      const response = await DataGovernanceApi.resumeBackupJob(jobId, password);
-      setBackupJobId(response.job_id);
-      showGlobalNotification('info', t('data:governance.job_resumed'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-      
-      // 使用统一的监听 Hook
-      const outcomePromise = waitForBackupJobOutcome(response.job_id);
-      await startListening(response.job_id);
-      return await outcomePromise;
-    } catch (error: unknown) {
-      const msg = describeBackupError(error, resumable?.kind === 'import');
-      notifyBackupJobError(msg);
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      return { success: false, error: msg };
-    }
-  }, [isBackupRunning, resumableJobs, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, describeBackupError]);
-
-  // 加载同步状态（silent=true 用于后台轮询和本地变更事件刷新，避免闪烁 loading 或重复报错）
-  const loadSyncStatus = useCallback(async (options?: { silent?: boolean }) => {
-    const generation = ++syncStatusGeneration.current;
-    const silent = options?.silent === true;
-    if (!silent) setSyncStatusLoading(true);
-    // 每次加载同步状态时重新读取云存储配置，保证配置变更后及时反映
-    const cachedSummary = readCloudSyncSummary();
-    if (cachedSummary) {
-      setCloudSyncSummary(cachedSummary);
-    }
-    const destination = refreshCloudSyncConfigured();
-    try {
-      const status = await DataGovernanceApi.getSyncStatus();
-      if (generation !== syncStatusGeneration.current) return;
-      setSyncStatus(status);
-      return { status, destination };
-    } catch (error: unknown) {
-      if (generation !== syncStatusGeneration.current) return;
-      setSyncStatus(null);
-      console.error('加载同步状态失败:', error);
-      if (!silent) {
-        notifyErrorDeduped('error', formatGovernanceError(error, tRef.current, i18n?.language));
-      }
-    } finally {
-      if (generation === syncStatusGeneration.current) setSyncStatusLoading(false);
-    }
-  }, [readCloudSyncSummary, refreshCloudSyncConfigured, i18n?.language]);
-
-  // A manual sync performs its own final status read. Its local-change
-  // event still refreshes other mounted panels, including a reopened dashboard.
-  const refreshSyncTab = useCallback(() => {
-    if (!syncInFlightRef.current) void loadSyncStatus();
-  }, [loadSyncStatus]);
-
-  // 加载审计日志
-  const loadAuditLogs = useCallback(async (
-    operationType?: AuditOperationType,
-    status?: AuditStatus,
-    limit = AUDIT_PAGE_SIZE,
-  ) => {
-    const generation = ++auditRequestGeneration.current;
-    auditFilterRef.current = { operationType, status };
-    startTabLoading('audit');
-    try {
-      const result = await DataGovernanceApi.getAuditLogs(operationType, status, limit, 0);
-      const logs = Array.isArray(result) ? result : Array.isArray(result?.logs) ? result.logs : [];
-      if (auditRequestGeneration.current === generation) {
-        setAuditLogs(logs);
-        setAuditTotal(typeof result?.total === 'number' ? result.total : logs.length);
-        setAuditLoadError(null);
-      }
-    } catch (error: unknown) {
-      if (auditRequestGeneration.current === generation) {
-        console.error('加载审计日志失败:', error);
-        setAuditLoadError(getErrorMessage(error));
-        showGlobalNotification('error', getErrorMessage(error));
-      }
-    } finally {
-      stopTabLoading('audit');
-    }
-  }, [startTabLoading, stopTabLoading]);
-
-  const reloadAuditLogs = useCallback(() => {
-    const { operationType, status } = auditFilterRef.current;
-    return loadAuditLogs(operationType, status, Math.max(AUDIT_PAGE_SIZE, auditLogs.length));
-  }, [auditLogs.length, loadAuditLogs]);
-
-  // 加载更多审计日志（追加）
-  const loadMoreAuditLogs = useCallback(async () => {
-    const { operationType, status } = auditFilterRef.current;
-    const generation = ++auditRequestGeneration.current;
-    startTabLoading('audit');
-    try {
-      const offset = auditLogs.length;
-      const result = await DataGovernanceApi.getAuditLogs(operationType, status, AUDIT_PAGE_SIZE, offset);
-      const moreLogs = Array.isArray(result) ? result : Array.isArray(result?.logs) ? result.logs : [];
-      if (auditRequestGeneration.current === generation) {
-        setAuditLogs((prev) => [...prev, ...moreLogs]);
-        if (typeof result?.total === 'number') {
-          setAuditTotal(result.total);
-        }
-      }
-    } catch (error: unknown) {
-      console.error('加载更多审计日志失败:', error);
-      showGlobalNotification('error', getErrorMessage(error));
-    } finally {
-      stopTabLoading('audit');
-    }
-  }, [startTabLoading, stopTabLoading, auditLogs.length]);
+    if (isBackupRunning) return warnBusy();
+    const importing = resumableJobs.find(j => j.job_id === jobId)?.kind === 'import';
+    return startJob({
+      operation: importing ? 'zip_import' : 'backup',
+      maintenance: t('data:governance.maintenance_backup'),
+      started: t('data:governance.job_resumed'),
+      request: () => DataGovernanceApi.resumeBackupJob(jobId, password),
+      onRejected: error => notifyBackupJobError(describeBackupError(error, importing)),
+      waitForCompletion: true,
+    });
+  }, [isBackupRunning, warnBusy, resumableJobs, startJob, t, describeBackupError]);
 
   // 运行健康检查
   const runHealthCheck = useCallback(async () => {
@@ -1865,143 +1512,82 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 立即创建完整本地恢复点（直接写入备份列表，支持整槽恢复）
   const createLocalBackup = useCallback(async () => {
     if (isBackupRunning) {
-      showGlobalNotification('warning', t('data:governance.backup_already_running'));
+      warnBusy();
       return;
     }
+    await startJob({
+      operation: 'backup',
+      maintenance: t('data:governance.maintenance_backup'),
+      started: t('data:governance.create_restore_point_started'),
+      onRejected: error => notifyBackupJobError(describeBackupError(error)),
+      request: () => DataGovernanceApi.runBackup('full', true),
+    });
+  }, [isBackupRunning, warnBusy, startJob, t, describeBackupError]);
 
-    startTabLoading('backup');
-    setIsBackupRunning(true);
-    setBackupProgress(null);
-    setJobOperation('backup');
-    enterMaintenanceMode(t('data:governance.maintenance_backup'));
-
-    try {
-      const response = await DataGovernanceApi.runBackup('full', true);
-      setBackupJobId(response.job_id);
-      showGlobalNotification('info', t('data:governance.create_restore_point_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-      await startListening(response.job_id);
-    } catch (error: unknown) {
-      console.error('创建本地恢复点失败:', error);
-      notifyBackupJobError(describeBackupError(error));
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      stopTabLoading('backup');
+  const chooseExportPath = useCallback(async () => {
+    if (isBackupRunning) {
+      warnBusy();
+      return null;
     }
-  }, [isBackupRunning, startTabLoading, setJobOperation, enterMaintenanceMode, t, startListening, describeBackupError, reconcileMaintenanceMode, stopTabLoading]);
+    if (isNativeMobile) return '';
+    try {
+      return await runBackupPreflight(() => save({
+        title: t('data:governance.save_zip'),
+        defaultPath: `backup-${formatLocalDateYmd()}.zip`,
+        filters: [{ name: 'ZIP', extensions: ['zip'] }],
+      }));
+    } catch (error) {
+      notifyBackupJobError(describeBackupError(error));
+      return null;
+    }
+  }, [isBackupRunning, warnBusy, isNativeMobile, runBackupPreflight, describeBackupError, t]);
 
   // 一步导出备份（备份 + ZIP）
   const backupAndExportZip = useCallback(async (options: {
     compressionLevel: number;
     addToBackupList: boolean;
     useTiered: boolean;
-    tiers?: string[];
+    tiers?: BackupTier[];
     includeAssets?: boolean;
-    assetTypes?: string[];
+    assetTypes?: (AssetType | 'anki_media')[];
     /** 可选 E2EE 备份密码：提供后导出加密全保真换机包 */
     encryptionPassword?: string;
     /** 未加密便携 ZIP 默认排除回收站软删除内容 */
     excludeTrash?: boolean;
   }) => {
-    if (isBackupRunning) {
-      showGlobalNotification('warning', t('data:governance.backup_already_running'));
-      return;
-    }
+    const savePath = await chooseExportPath();
+    if (savePath === null) return;
+    await startJob({
+      operation: options.addToBackupList ? (options.useTiered ? 'tiered_backup' : 'backup') : 'zip_export',
+      maintenance: t('data:governance.maintenance_backup'),
+      started: t('data:governance.backup_and_export_started'),
+      onRejected: error => notifyBackupJobError(describeBackupError(error)),
+      request: () => !options.encryptionPassword && options.excludeTrash === false
+        ? invoke<{ job_id: string }>('data_governance_backup_and_export_zip', {
+            outputPath: savePath,
+            compressionLevel: options.compressionLevel,
+            addToBackupList: options.addToBackupList,
+            useTiered: options.useTiered,
+            tiers: options.tiers ?? null,
+            includeAssets: options.includeAssets ?? null,
+            assetTypes: options.assetTypes ?? null,
+            encryptionPassword: null,
+            excludeTrash: false,
+          })
+        : DataGovernanceApi.backupAndExportZip(
+            savePath,
+            options.compressionLevel,
+            options.addToBackupList,
+            options.useTiered,
+            options.tiers,
+            options.includeAssets,
+            options.assetTypes as AssetType[],
+            options.encryptionPassword,
+          ),
+    });
+  }, [chooseExportPath, startJob, t, describeBackupError]);
 
-    try {
-      const savePath = isNativeMobile ? '' : await runBackupPreflight(() => save({
-        title: t('data:governance.save_zip'),
-        defaultPath: `backup-${formatLocalDateYmd()}.zip`,
-        filters: [{ name: 'ZIP', extensions: ['zip'] }],
-      }));
-
-      if (savePath === null) {
-        return;
-      }
-
-      startTabLoading('backup');
-      setIsBackupRunning(true);
-      setBackupProgress(null);
-      setJobOperation(
-        options.addToBackupList
-          ? (options.useTiered ? 'tiered_backup' : 'backup')
-          : 'zip_export',
-      );
-      enterMaintenanceMode(t('data:governance.maintenance_backup'));
-
-      const response =
-        !options.encryptionPassword && options.excludeTrash === false
-          ? await invoke<{ job_id: string }>('data_governance_backup_and_export_zip', {
-              outputPath: savePath,
-              compressionLevel: options.compressionLevel,
-              addToBackupList: options.addToBackupList,
-              useTiered: options.useTiered,
-              tiers: options.tiers ?? null,
-              includeAssets: options.includeAssets ?? null,
-              assetTypes: options.assetTypes ?? null,
-              encryptionPassword: null,
-              excludeTrash: false,
-            })
-          : await DataGovernanceApi.backupAndExportZip(
-              savePath,
-              options.compressionLevel,
-              options.addToBackupList,
-              options.useTiered,
-              options.tiers as any,
-              options.includeAssets,
-              options.assetTypes as any,
-              options.encryptionPassword,
-            );
-
-      setBackupJobId(response.job_id);
-      showGlobalNotification('info', t('data:governance.backup_and_export_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-      await startListening(response.job_id);
-    } catch (error: unknown) {
-      console.error('备份并导出 ZIP 失败:', error);
-      notifyBackupJobError(describeBackupError(error));
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      stopTabLoading('backup');
-    }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
-
-  // 取消备份
-  const cancelBackup = useCallback(async () => {
-    if (!backupJobId || cancellingJob.current || !currentJobOperationRef.current) return;
-    cancellingJob.current = backupJobId;
-    setCancelState('requesting');
-    try {
-      const cancelled = await DataGovernanceApi.cancelBackup(backupJobId);
-      // The terminal event can arrive before the command reply.
-      if (cancellingJob.current !== backupJobId) return;
-      if (cancelled) {
-        setCancelState('requested');
-        showGlobalNotification('info', t('data:governance.backup_cancel_requested'), undefined, {
-          replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-        });
-      } else {
-        cancellingJob.current = null;
-        setCancelState('failed');
-        showGlobalNotification('warning', t('data:governance.backup_cancel_failed'), undefined, {
-          replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-        });
-      }
-    } catch (error: unknown) {
-      if (cancellingJob.current !== backupJobId) return;
-      cancellingJob.current = null;
-      setCancelState('failed');
-      console.error('取消备份失败:', error);
-      showGlobalNotification('error', getErrorMessage(error), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-    }
-  }, [backupJobId, t]);
-
+  // 取消备份由 useBackupSession 处理，导出时也复用同一个任务。
   // 导出为 ZIP（异步）；encryptionPassword 非空时执行加密全保真导出
   const exportZip = useCallback(async (
     backupId: string,
@@ -2009,139 +1595,58 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     encryptionPassword?: string,
     excludeTrash?: boolean,
   ) => {
-    // 如果已有任务在运行，不允许再次启动
-    if (isBackupRunning) {
-      showGlobalNotification('warning', t('data:governance.backup_already_running'));
-      return;
-    }
-
-    try {
-      // 让用户选择保存路径（独立移动壳跳过桌面保存对话框，手机 WebUI 仍走浏览器保存导出）
-      const savePath = isNativeMobile ? '' : await runBackupPreflight(() => save({
-        title: t('data:governance.save_zip'),
-        defaultPath: `backup-${formatLocalDateYmd()}.zip`,
-        filters: [{ name: 'ZIP', extensions: ['zip'] }],
-      }));
-      
-      if (savePath === null) {
-        return;
-      }
-
-      startTabLoading('backup');
-      setIsBackupRunning(true);
-      setBackupProgress(null);
-      setJobOperation('zip_export');
-      enterMaintenanceMode(t('data:governance.maintenance_export'));
-
-      // 启动后台 ZIP 导出任务
-      const response =
-        !encryptionPassword && excludeTrash === false
-          ? await invoke<{ job_id: string }>('data_governance_export_zip', {
-              backupId,
-              outputPath: savePath ?? null,
-              compressionLevel,
-              includeChecksums: true,
-              encryptionPassword: null,
-              excludeTrash: false,
-            })
-          : await DataGovernanceApi.exportZip(
-              backupId,
-              savePath,
-              compressionLevel,
-              true, // includeChecksums
-              encryptionPassword,
-            );
-      setBackupJobId(response.job_id);
-
-      showGlobalNotification('info', t('data:governance.export_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-
-      // 使用统一的监听 Hook
-      await startListening(response.job_id);
-    } catch (error: unknown) {
-      console.error('ZIP 导出失败:', error);
-      notifyBackupJobError(describeBackupError(error));
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      stopTabLoading('backup');
-    }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+    const savePath = await chooseExportPath();
+    if (savePath === null) return;
+    await startJob({
+      operation: 'zip_export',
+      maintenance: t('data:governance.maintenance_export'),
+      started: t('data:governance.export_started'),
+      onRejected: error => notifyBackupJobError(describeBackupError(error)),
+      request: () => !encryptionPassword && excludeTrash === false
+        ? invoke<{ job_id: string }>('data_governance_export_zip', {
+            backupId,
+            outputPath: savePath ?? null,
+            compressionLevel,
+            includeChecksums: true,
+            encryptionPassword: null,
+            excludeTrash: false,
+          })
+        : DataGovernanceApi.exportZip(
+            backupId,
+            savePath,
+            compressionLevel,
+            true, // includeChecksums
+            encryptionPassword,
+          ),
+    });
+  }, [chooseExportPath, startJob, t, describeBackupError]);
 
   // 从 ZIP 导入（异步）；WebUI/显式路径优先直接提交，否则走系统文件选择器；password 为加密备份密码
   const importZip = useCallback(async (password?: string, explicitPath?: string): Promise<BackupJobOutcome> => {
-    // 如果已有任务在运行，不允许再次启动
-    if (isBackupRunning) {
-      const msg = t('data:governance.backup_already_running');
-      showGlobalNotification('warning', msg);
-      return { success: false, error: msg };
-    }
-
+    if (isBackupRunning) return warnBusy();
     try {
-      const trimmedExplicit = explicitPath?.trim();
-      let selected: string | string[] | null = trimmedExplicit || null;
-      if (!selected) {
-        // 让用户选择 ZIP 文件（独立移动壳使用 'mobile-picker:'，手机 WebUI 走浏览器文件选择与上传暂存）
-        selected = isNativeMobile ? 'mobile-picker:' : await runBackupPreflight(() => open({
-          title: t('data:governance.select_zip'),
-          multiple: false,
-          filters: [{ name: 'ZIP', extensions: ['zip'] }],
-        }));
-      }
-
-      // 完整的空值检查
-      if (!selected) {
-        return { success: false, cancelled: true };
-      }
-
-      // 处理数组情况（用户取消时可能返回空数组）
-      let zipPath: string;
-      if (Array.isArray(selected)) {
-        if (selected.length === 0) {
-          return { success: false, cancelled: true }; // 空数组，用户取消
-        }
-        zipPath = selected[0];
-      } else {
-        zipPath = selected;
-      }
-
-      // 确保 zipPath 有效
-      if (!zipPath) {
-        return { success: false, cancelled: true };
-      }
-
-      startTabLoading('backup');
-      setIsBackupRunning(true);
-      setBackupProgress(null);
-      setJobOperation('zip_import');
-      enterMaintenanceMode(t('data:governance.maintenance_import'));
-
-      // 启动后台 ZIP 导入任务（password 非空时用于解封加密全保真包）
-      const response = await DataGovernanceApi.importZip(zipPath, undefined, password);
-      const safeSourceName = sanitizeImportedSourceName(zipPath);
-      if (safeSourceName) pendingImportSourcesRef.current.set(response.job_id, safeSourceName);
-      setBackupJobId(response.job_id);
-
-      showGlobalNotification('info', t('data:governance.import_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
+      const selected = explicitPath?.trim() || (isNativeMobile ? 'mobile-picker:' : await runBackupPreflight(() => open({
+        title: t('data:governance.select_zip'),
+        multiple: false,
+        filters: [{ name: 'ZIP', extensions: ['zip'] }],
+      })));
+      const zipPath = Array.isArray(selected) ? selected[0] : selected;
+      if (!zipPath) return { success: false, cancelled: true };
+      return startJob({
+        operation: 'zip_import',
+        maintenance: t('data:governance.maintenance_import'),
+        started: t('data:governance.import_started'),
+        request: () => DataGovernanceApi.importZip(zipPath, undefined, password),
+        onRejected: error => notifyBackupJobError(describeBackupError(error, true)),
+        sourceName: sanitizeImportedSourceName(zipPath) ?? undefined,
+        waitForCompletion: true,
       });
-
-      // 使用统一的监听 Hook 并等待任务终态（供口令错弹窗保留错误反馈）
-      const outcomePromise = waitForBackupJobOutcome(response.job_id);
-      await startListening(response.job_id);
-      return await outcomePromise;
-    } catch (error: unknown) {
-      console.error('ZIP 导入失败:', error);
-      const msg = describeBackupError(error, true);
-      notifyBackupJobError(msg);
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      stopTabLoading('backup');
-      return { success: false, error: msg };
+    } catch (error) {
+      const message = describeBackupError(error, true);
+      notifyBackupJobError(message);
+      return { success: false, error: message };
     }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, describeBackupError, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, startJob, warnBusy, t, describeBackupError, isBackupRunning, isNativeMobile]);
 
   // 删除备份
   const deleteBackup = useCallback(async (backupId: string) => {
@@ -2189,46 +1694,22 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     backupId: string,
     managedReviewId?: string,
   ): Promise<boolean> => {
-    setIsBackupRunning(true);
-    setBackupProgress(null);
-    setJobOperation('restore');
-    enterMaintenanceMode(t('data:governance.maintenance_restore'));
-
-    try {
-      // 启动后台恢复任务；仅在桌面明确二次同意时通过第四参数传递当次 managed_review_id
-      const response = managedReviewId
-        ? await DataGovernanceApi.restoreBackup(backupId, undefined, undefined, managedReviewId)
-        : await DataGovernanceApi.restoreBackup(backupId);
-      setBackupJobId(response.job_id);
-
-      showGlobalNotification('info', t('data:governance.restore_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-
-      // 使用统一的监听 Hook
-      await startListening(response.job_id);
-      return true;
-    } catch (error: unknown) {
-      console.error('恢复备份失败:', error);
-      const rawMsg = getErrorMessage(error);
-      const localized = describeBackupError(error);
-      if (
-        isManagedRestoreReviewRequiredError(rawMsg)
-        || rawMsg.includes('E_SYNC_UPLOAD_UNCONFIRMED')
-        || rawMsg.includes('E_MANAGED_SYNC_PENDING')
-      ) {
-        showRestoreBlockedNotice(localized);
-      }
-      showGlobalNotification('error', localized, undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
-      stopTabLoading('backup');
-      return false;
-    }
-  }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, stopTabLoading]);
+    const outcome = await startJob({
+      operation: 'restore',
+      maintenance: t('data:governance.maintenance_restore'),
+      started: t('data:governance.restore_started'),
+      onRejected: error => {
+        const message = describeBackupError(error);
+        if (isRestoreGuardError(getErrorMessage(error))) showRestoreBlockedNotice(message);
+        showGlobalNotification('error', message, undefined, { replaceKey: BACKUP_JOB_NOTIFICATION_KEY });
+        return message;
+      },
+      request: () => managedReviewId
+        ? DataGovernanceApi.restoreBackup(backupId, undefined, undefined, managedReviewId)
+        : DataGovernanceApi.restoreBackup(backupId),
+    });
+    return outcome.success;
+  }, [startJob, t, describeBackupError, showRestoreBlockedNotice]);
 
   const confirmRestoreSync = useCallback(async (generation: number, allowPendingOverwrite: boolean) => {
     const preStore = useGlobalSyncStore.getState();
@@ -2527,627 +2008,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
   }, [pendingManagedReview, backups, backupListError, verificationStatusMap, cancelManagedReview, t]);
 
-  const verifySyncCompletion = useCallback(async (detected = 0) => {
-    const quarantine = await readQuarantineCount();
-    const conflicts = await refreshSyncConflictCount(detected);
-    const snapshot = await loadSyncStatus({ silent: true });
-    // The local counters often finish before the host configuration read.
-    // Wait for both before accepting a pairing or reporting full completion.
-    const destination = await snapshot?.destination;
-    const issue = quarantine === null ? 'quarantine'
-      : conflicts === null || !snapshot?.status || !hasCompleteSyncStatus(snapshot.status) || destination === undefined
-        ? 'status' : null;
-    setVerificationIssue(issue);
-    return { quarantine, conflicts, issue, destination };
-  }, [loadSyncStatus]);
-
-  const retryVerification = useCallback(async (event: React.MouseEvent<HTMLButtonElement>) => {
-    if (syncLoading || useGlobalSyncStore.getState().isSyncing) return;
-    const trigger = event.currentTarget;
-    // Keep the panel reference: a successful check unmounts its button.
-    const panel = trigger.closest<HTMLElement>('[role="tabpanel"]');
-    const wasFocused = document.activeElement === trigger;
-    startTabLoading('sync');
-    try {
-      // A committed transfer must never be replayed just to refresh its checks.
-      const { quarantine, issue } = await verifySyncCompletion();
-      if (quarantine) notifyLocalDataChange();
-      if (!issue && wasFocused && (document.activeElement === trigger || document.activeElement === document.body)) {
-        panel?.focus({ preventScroll: true });
-      }
-    } finally {
-      stopTabLoading('sync');
-    }
-  }, [syncLoading, startTabLoading, stopTabLoading, verifySyncCompletion]);
-
-  // 执行云端同步（带进度事件）
-  const runCloudSync = useCallback(async (
-    direction: SyncProgressDirection,
-    _strategy: MergeStrategy,
-    confirmedTarget?: cloudApi.SafeCloudStorageConfig,
-    previewId?: string
-  ): Promise<boolean> => {
-    if (isSyncRunning || syncInFlightRef.current) {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.sync_already_running')
-      );
-      return false;
-    }
-    // 全局占用：拦截来自其他入口（如设置页同步区块）的并发触发
-    if (useSystemStatusStore.getState().maintenanceMode) {
-      showGlobalNotification('warning', t('common:maintenance.banner_description'));
-      return false;
-    }
-    const preflight = beginManualSync();
-    if (!preflight) {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.sync_already_running')
-      );
-      return false;
-    }
-    syncInFlightRef.current = true;
-
-    startTabLoading('sync');
-    setIsSyncRunning(true);
-    // 结束时保留展示的进度：失败时带 error，供面板继续显示错误结论
-    let target = confirmedTarget ?? readSyncDestination();
-    let finalProgress: DashboardSyncProgress | null = null;
-    const failWith = (errorMessage: string) => {
-      finalProgress = {
-        ...createFailedSyncProgress(useGlobalSyncStore.getState().progress, errorMessage),
-        dashboardRequest: { direction, target },
-      };
-    };
-    let succeeded = false;
-    let syncMaintenanceGeneration: number | null = null;
-
-    try {
-      // Header and retry actions can capture a choice that is still being saved.
-      const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
-      const cloudConfig = await preflight.wait(loadCloudSyncConfig());
-      if (!cloudConfig) {
-        setCloudSyncConfigured(false);
-        showGlobalNotification(
-          'warning',
-          t('data:governance.cloud_sync_not_configured'),
-          t('data:governance.cloud_sync_configure_now')
-        );
-        return false;
-      }
-      const showDestination = (destination: cloudApi.SafeCloudStorageConfig | null) => {
-        // Publish only the public fields to this view. An older background
-        // refresh must not overwrite the destination the user is reviewing.
-        cloudConfigRequest.current += 1;
-        setCloudSyncConfigured(Boolean(destination));
-        setCloudSyncSummary(destination && { provider: destination.provider, root: destination.root, destination });
-      };
-      showDestination(cloudApi.toSafeCloudStorageConfig(cloudConfig));
-      // A cold cache has no target at click time. Bind retry to this read,
-      // without ever replacing the user's original confirmed destination.
-      target ??= cloudApi.toSafeCloudStorageConfig(cloudConfig);
-
-      // The account or root may have changed in another window since confirmation.
-      if (((direction === 'initialize_empty' || direction === 'upload_missing') && !confirmedTarget)
-        || useGlobalSyncStore.getState().hasUnsavedCloudDraft
-        || (target && !cloudApi.matchesCloudDestination(cloudConfig, target))) {
-        throw new Error(t('data:governance.initialize_target_changed'));
-      }
-      if (direction === 'upload_missing' && !previewId) {
-        throw new Error(t('data:governance.missing_preview_stale'));
-      }
-
-      // 同步断层预检必须 fail-close。检测本身失败也不能继续，因为此时无法
-      // 证明本地游标仍被云端历史覆盖。
-      if (direction === 'download' || direction === 'bidirectional') {
-        const gap = await preflight.wait(DataGovernanceApi.detectPruneGap(cloudConfig));
-        if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
-        if (gap.has_gap) {
-          const since = gap.since_version;
-          const minAvail = gap.min_available_version ?? 0;
-          throw new Error(gap.gap_details ?? t('data:governance.sync_prune_gap_warning', {
-            since,
-            minAvail,
-          }));
-        }
-      }
-
-      if (useSystemStatusStore.getState().maintenanceMode) {
-        showGlobalNotification('warning', t('common:maintenance.banner_description'));
-        return false;
-      }
-      enterMaintenanceMode(t('data:governance.maintenance_sync'));
-      syncMaintenanceGeneration = useSystemStatusStore.getState().maintenanceGeneration;
-
-      // 进度由应用级监听写入全局 store（不绑定本组件实例）；成功与否以命令
-      // 返回结果为准
-      // Keep cancellation local until listener setup and the final checks finish.
-      const result = await preflight.wait(DataGovernanceApi.runSyncWithProgress(
-        direction, cloudConfig, strategy, direction === 'upload_missing' ? previewId : undefined,
-        confirmManualSync(cloudConfig, t('data:governance.sync_settings_changed'),
-          () => syncMaintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration,
-          preflight, showDestination),
-      ));
-
-      if (result.success === true) {
-        const { quarantine: unresolvedQuarantine, conflicts: effectiveConflictCount, issue, destination } =
-          await verifySyncCompletion(result.conflicts_detected);
-        notifyLocalDataChange();
-        if (destination === null || (destination && !cloudApi.matchesCloudDestination(cloudConfig, destination))) {
-          showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
-        } else if (result.error_message) {
-          showGlobalNotification('warning', sanitizeAclErrorMessage(result.error_message, t, i18n?.language));
-        } else if (unresolvedQuarantine === null) {
-          showGlobalNotification('warning', t('data:governance.quarantine_read_error'));
-        } else if (unresolvedQuarantine > 0) {
-          showGlobalNotification('warning', t('data:governance.sync_partial_with_quarantine', {
-            count: unresolvedQuarantine,
-          }));
-        } else if (result.skipped_changes) {
-          showGlobalNotification('warning', t('data:governance.sync_partial_with_skipped', {
-            skipped: result.skipped_changes,
-          }));
-        } else if (effectiveConflictCount !== null && effectiveConflictCount > 0) {
-          showGlobalNotification(
-            'warning',
-            t('data:governance.sync_completed_with_conflicts', {
-              count: effectiveConflictCount,
-            }),
-          );
-        } else if (issue) {
-          showGlobalNotification('warning', t('data:governance.presync_partial'));
-        } else {
-          succeeded = true;
-          showGlobalNotification('success', direction === 'upload_missing'
-            ? t('data:governance.missing_upload_complete', { count: result.changes_uploaded })
-            : t('data:governance.sync_success'));
-        }
-        setConflicts(null);
-      } else {
-        const errorMessage = result.error_message ?? t('data:governance.sync_failed');
-        if (isSyncCancelledMessage(errorMessage)) {
-          // The command has stopped. A background status read must not
-          // retain the cancel slot, maintenance mode or the running UI.
-          void loadSyncStatus({ silent: true });
-          showGlobalNotification('info', t('data:governance.sync_cancelled'));
-          return false;
-        } else {
-          const sanitized = sanitizeAclErrorMessage(errorMessage, t, i18n?.language);
-          failWith(sanitized);
-          notifyErrorDeduped('error', sanitized);
-        }
-        await loadSyncStatus();
-      }
-      return succeeded;
-    } catch (error: unknown) {
-      if (preflight.signal.aborted) {
-        showGlobalNotification('info', t('data:governance.sync_cancelled'));
-        return false;
-      }
-      const rawMessage = getErrorMessage(error);
-      if (isSyncCancelledMessage(rawMessage)) {
-        finalProgress = null;
-        showGlobalNotification('info', t('data:governance.sync_cancelled'));
-      } else {
-        const errorMessage = sanitizeAclErrorMessage(rawMessage, t, i18n?.language);
-        failWith(errorMessage);
-        if (shouldNotifyDeduped('error', errorMessage)) {
-          showGlobalNotification('error', errorMessage);
-        }
-      }
-      return false;
-    } finally {
-      stopTabLoading('sync');
-      setIsSyncRunning(false);
-      syncInFlightRef.current = false;
-      useGlobalSyncStore.getState().endSync(finalProgress);
-      if (syncMaintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration) {
-        exitMaintenanceMode();
-      }
-    }
-  }, [
-    beginManualSync,
-    isSyncRunning,
-    loadCloudSyncConfig,
-    loadSyncStatus,
-    verifySyncCompletion,
-    enterMaintenanceMode,
-    exitMaintenanceMode,
-    startTabLoading,
-    stopTabLoading,
-    i18n?.language,
-    t,
-  ]);
-
-  // 检测冲突
-  const detectConflicts = useCallback(async () => {
-    if (isSyncRunning || syncInFlightRef.current) {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.sync_already_running')
-      );
-      return;
-    }
-    if (detectInFlightRef.current) {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.detect_conflicts_running')
-      );
-      return;
-    }
-    detectInFlightRef.current = true;
-    startTabLoading('sync');
-    setConflicts(null);
-    try {
-      const cloudConfig = await loadCloudSyncConfig();
-
-      if (!cloudConfig) {
-        showGlobalNotification(
-          'warning',
-          t('data:governance.cloud_sync_not_configured'),
-          t('data:governance.cloud_sync_configure_now')
-        );
-        return;
-      }
-
-      const [result, recordGroups] = await Promise.all([
-        DataGovernanceApi.detectConflicts(undefined, cloudConfig),
-        refreshSyncConflictCount(),
-      ]);
-      const unresolved = Math.max(result.record_conflict_count ?? 0, recordGroups ?? 0);
-      const mergedResult: ConflictDetectionResponse = {
-        ...result,
-        record_conflict_count: unresolved,
-        has_conflicts: Boolean(result.has_conflicts || unresolved > 0 || result.needs_migration),
-      };
-      if (recordGroups === null && !mergedResult.has_conflicts) {
-        showGlobalNotification('warning', t('data:governance.presync_partial'));
-        return;
-      }
-      setConflicts(mergedResult);
-
-      showGlobalNotification(
-        mergedResult.has_conflicts ? 'warning' : 'success',
-        mergedResult.has_conflicts
-          ? t('data:governance.conflicts_found')
-          : t('data:governance.no_conflicts')
-      );
-    } catch (error: unknown) {
-      console.error('检测冲突失败:', error);
-      setConflicts(null);
-      notifyErrorDeduped('error', formatGovernanceError(error, t, i18n?.language));
-    } finally {
-      stopTabLoading('sync');
-      detectInFlightRef.current = false;
-    }
-  }, [isSyncRunning, loadCloudSyncConfig, startTabLoading, stopTabLoading, i18n?.language, t]);
-
-  const [externalConflictJumpSignal, setExternalConflictJumpSignal] = useState(0);
-
-  // 跳转到记录级冲突面板（旧版批量清单级覆盖接口 data_governance_resolve_conflicts 已停用）
-  const jumpToRecordConflicts = useCallback(() => {
-    setSyncTabVisited(true);
-    setActiveTab('sync');
-    setExternalConflictJumpSignal((n) => n + 1);
-  }, []);
-
-  // 预取审计日志：提升切换体验（并与单测期望对齐）
-  useEffect(() => {
-    let mounted = true;
-    const generation = ++auditRequestGeneration.current;
-    void (async () => {
-      try {
-        const result = await DataGovernanceApi.getAuditLogs(undefined, undefined, AUDIT_PAGE_SIZE);
-        if (mounted && auditRequestGeneration.current === generation) {
-          const logs = Array.isArray(result) ? result : Array.isArray(result?.logs) ? result.logs : [];
-          setAuditLogs(logs);
-          setAuditTotal(typeof result?.total === 'number' ? result.total : logs.length);
-          setAuditLoadError(null);
-        }
-      } catch (error: unknown) {
-        console.error('预加载审计日志失败:', error);
-        if (mounted && auditRequestGeneration.current === generation) {
-          setAuditLoadError(getErrorMessage(error));
-        }
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, []);
-
-  const loadActiveTab = useCallback(() => {
-    switch (activeTab) {
-      case 'overview':
-        void loadOverviewData();
-        break;
-      case 'recovery':
-        void loadBackups();
-        break;
-      case 'backup':
-        void loadBackups();
-        void loadResumableJobs();
-        break;
-      case 'sync':
-        setSyncTabVisited(true);
-        void loadSyncStatus();
-        break;
-      case 'audit':
-        void loadAuditLogs();
-        break;
-    }
-  }, [
-    activeTab,
-    loadOverviewData,
-    loadBackups,
-    loadResumableJobs,
-    loadSyncStatus,
-    loadAuditLogs,
-  ]);
-
-  useRefreshOnReturn(() => activeTab === 'audit' ? reloadAuditLogs() : loadActiveTab());
-
-  useEffect(loadActiveTab, [loadActiveTab]);
-
-  // 首屏冷启动即水合本地备份统计与同步/云存储配置，避免概览页与同步页在首次访问前显示 0 / 未配置
-  // embedded 模式下由当前激活 Tab 按需加载，保持原有按需请求契约
-  useEffect(() => {
-    if (embedded) return;
-    void loadBackups();
-    void loadSyncStatus({ silent: true });
-    void refreshCloudSyncConfigured();
-  }, [embedded, loadBackups, loadSyncStatus, refreshCloudSyncConfigured]);
-
-  // 停留在同步标签页时后台静默轮询 + 监听本地编辑/窗口获焦，离线也能及时更新待同步计数
-  useEffect(() => {
-    if (activeTab !== 'sync') return;
-    const refreshSilently = () => {
-      if (!syncInFlightRef.current) {
-        void loadSyncStatus({ silent: true });
-      }
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        refreshSilently();
-      }
-    };
-    const intervalId = window.setInterval(refreshSilently, 5000);
-    const unsubscribe = registerEventEntries([
-      { target: 'window', type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, listener: refreshSilently },
-      { target: 'window', type: 'focus', listener: refreshSilently },
-      { target: 'document', type: 'visibilitychange', listener: handleVisibility },
-    ]);
-    return () => {
-      window.clearInterval(intervalId);
-      unsubscribe();
-    };
-  }, [activeTab, loadSyncStatus]);
-
-  // 监听可恢复任务事件（应用启动时发送）
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let mounted = true;
-    
-    void (async () => {
-      try {
-        const maybeUnlisten = await listen<unknown[]>('backup-jobs-resumable', (event) => {
-          // 检查组件是否仍然挂载
-          if (!mounted) return;
-
-          // 启动事件只负责提示；重新走列表命令，以取得后端根据 ZIP 条目
-          // 实时计算的 requires_password，避免密封导入续传绕过口令对话框。
-          void loadResumableJobs();
-          const count = Array.isArray(event.payload) ? event.payload.length : 0;
-          if (count > 0) {
-            showGlobalNotification(
-              'info',
-              tRef.current('data:governance.resumable_jobs_found', {
-                count,
-              })
-            );
-          }
-        });
-
-        if (!mounted) {
-          // 组件已卸载，立即清理
-          if (typeof maybeUnlisten === 'function') {
-            maybeUnlisten();
-          }
-          return;
-        }
-
-        if (typeof maybeUnlisten === 'function') {
-          unlisten = maybeUnlisten;
-        }
-      } catch (error: unknown) {
-        // 测试环境或非 Tauri 环境下可能不可用；静默失败即可
-      }
-    })();
-    
-    return () => {
-      mounted = false;
-      unlisten?.();
-    };
-  }, [loadResumableJobs]);
-
-  // 组件挂载时自动重连到正在运行的备份任务
-  useEffect(() => {
-    let mounted = true;
-
-    const reconnectRunningJob = async () => {
-      // 如果已经在监听，不需要重连
-      if (isBackupRunning) return;
-
-      try {
-        const maintenanceGeneration =
-          useSystemStatusStore.getState().maintenanceGeneration;
-        const allJobs = await DataGovernanceApi.listBackupJobs();
-        if (!mounted || useSystemStatusStore.getState().maintenanceGeneration !== maintenanceGeneration) return;
-        const maintenance = await DataGovernanceApi.getMaintenanceStatus();
-        if (!mounted || useSystemStatusStore.getState().maintenanceGeneration !== maintenanceGeneration) return;
-
-        // A ZIP import and a full restore both have kind "import". Match the
-        // actual operation by id, even if another job was queued first.
-        const operation = maintenance?.current_operation;
-        const active = allJobs.filter(j => j.status === 'running' || j.status === 'queued');
-        const runningJob = active.find(j => j.job_id === operation?.operation_id)
-          ?? active.find(j => j.status === 'running') ?? active[0];
-        if (runningJob) {
-          const kind = operation?.operation_id === runningJob.job_id ? operation.kind : null;
-          const op: BackupJobOperation = kind === 'restore' || kind === 'zip_import' || kind === 'zip_export'
-            ? kind : runningJob.kind === 'import' ? 'zip_import' : 'backup';
-          setJobOperation(op);
-          setBackupJobId(runningJob.job_id);
-          setIsBackupRunning(true);
-          setBackupProgress({
-            ...runningJob,
-            processed_items: 0, total_items: 0,
-            cancellable: runningJob.cancellable ?? false,
-          });
-          enterMaintenanceMode(t(op === 'restore'
-            ? 'data:governance.maintenance_restore' : 'data:governance.maintenance_backup'));
-          await startListening(runningJob.job_id);
-          return;
-        }
-
-        // A finished restore keeps the cutover barrier until restart. Never
-        // let a navigation away and back turn it into a dismissible banner.
-        if (maintenance?.is_in_maintenance_mode) {
-          const hasBlockedWithoutOp = !operation && (maintenance.blocked_components?.length ?? 0) > 0;
-          const hasComponentIssues = (maintenance.component_issues?.length ?? 0) > 0;
-          if (operation?.kind === 'restore' || hasBlockedWithoutOp || hasComponentIssues) {
-            requireMaintenanceRestart(t('common:maintenance.recovery_required'));
-            const completedRestoreJob = [...allJobs]
-              .reverse()
-              .find(j => j.status === 'completed' && j.result?.success === true && j.result.requires_restart === true);
-            if (completedRestoreJob) {
-              const notices = extractRestoreRestartNotices(completedRestoreJob.result?.stats as Record<string, unknown> | undefined);
-              writePendingRestoreRestart(notices);
-              pauseAutoSyncAfterRestore();
-              setRestoreRestartNotices(notices);
-              setShowRestartDialog(true);
-            } else if (operation?.kind === 'restore' || hasBlockedWithoutOp) {
-              const cachedNotices = readPendingRestoreRestart();
-              if (cachedNotices) {
-                pauseAutoSyncAfterRestore();
-                setRestoreRestartNotices(cachedNotices);
-                setShowRestartDialog(true);
-              }
-            }
-          }
-        } else {
-          clearPendingRestoreRestart();
-          if (!useGlobalSyncStore.getState().isSyncing) {
-            // No backup job does not mean a still-running sync has released its barrier.
-            exitMaintenanceMode();
-          }
-        }
-      } catch (error: unknown) {
-        console.error('检查运行中的备份任务失败:', error);
-        showGlobalNotification(
-          'warning',
-          t('data:governance.reconnect_running_job_failed')
-        );
-      }
-    };
-
-    void reconnectRunningJob();
-
-    return () => {
-      mounted = false;
-    };
-  }, []); // 仅在挂载时执行一次
-
-  const revealActiveMaintenanceDetail = useCallback(() => {
-    const reasonText = maintenanceReason ?? '';
-    let nextTab: DashboardTab = activeTab;
-    if (isSyncRunning || globalSyncing || /同步|sync/i.test(reasonText)) {
-      nextTab = 'sync';
-      setSyncTabVisited(true);
-    } else if (isBackupRunning) {
-      nextTab = 'backup';
-    } else if (maintenanceRequiresRestart) {
-      nextTab = 'recovery';
-    } else if (/云|cloud/i.test(reasonText)) {
-      nextTab = 'sync';
-      setSyncTabVisited(true);
-      setShowCloudSettingsEditor(true);
-    } else if (/恢复|restore/i.test(reasonText)) {
-      nextTab = 'recovery';
-    } else if (maintenanceMode) {
-      nextTab = cloudSyncConfigured ? 'sync' : 'backup';
-      if (nextTab === 'sync') {
-        setSyncTabVisited(true);
-        setShowCloudSettingsEditor(true);
-      }
-    }
-    setActiveTab(nextTab);
-    const scrollDetailPanel = () => {
-      if (typeof document === 'undefined') return;
-      const target = document.querySelector<HTMLElement>(
-        '[data-testid="active-sync-progress-panel"], [data-testid="cloud-op-progress-panel"], [data-testid="active-backup-progress-panel"], [data-testid="sync-status-overview-card"], [data-testid="recovery-quick-actions"]',
-      );
-      target?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
-    };
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(() => scrollDetailPanel());
-    } else {
-      scrollDetailPanel();
-    }
-  }, [
-    activeTab,
-    cloudSyncConfigured,
-    globalSyncing,
-    isBackupRunning,
-    isSyncRunning,
-    maintenanceMode,
-    maintenanceReason,
-    maintenanceRequiresRestart,
-  ]);
-
-  useAppEvent(
-    APP_EVENTS.SETTINGS_NAVIGATE_TAB,
-    (detail) => {
-      if (
-        (detail.tab === 'data-governance' || (detail.tab as string) === 'data') &&
-        !detail.dataGovernanceTab &&
-        (maintenanceMode || isSyncRunning || globalSyncing || isBackupRunning)
-      ) {
-        revealActiveMaintenanceDetail();
-      }
-    },
-    [revealActiveMaintenanceDetail, maintenanceMode, isSyncRunning, globalSyncing, isBackupRunning],
-  );
-
-  // 启动/挂载即刷新持久化未解决冲突计数，并监听外部跳转冲突事件
-  const refreshUnresolvedConflicts = useCallback(() => {
-    const fn = useGlobalSyncStore?.getState?.()?.refreshUnresolvedConflictCount;
-    if (typeof fn === 'function') {
-      void fn();
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshUnresolvedConflicts();
-  }, [refreshUnresolvedConflicts]);
-
-  useEventRegistry(
-    [
-      {
-        target: 'window',
-        type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE,
-        listener: () => { refreshUnresolvedConflicts(); },
-      },
-      {
-        target: 'window',
-        type: DATA_GOVERNANCE_EVENTS.JUMP_TO_CONFLICTS,
-        listener: () => { jumpToRecordConflicts(); },
-      },
-    ],
-    [jumpToRecordConflicts, refreshUnresolvedConflicts],
-  );
-
   const tabTriggerClassName =
     'inline-flex shrink-0 max-w-full cursor-pointer min-h-[var(--touch-target-size)] lg:min-h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border-0 bg-transparent !px-2.5 sm:!px-3 !py-1 !text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground data-[state=active]:bg-muted data-[state=active]:font-medium data-[state=active]:text-foreground data-[state=active]:shadow-none sm:justify-start';
   const governanceTabsListRef = useRef<HTMLDivElement>(null);
@@ -3208,7 +2068,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   ) : null;
 
   const content = (
-    <Tabs value={activeTab} onValueChange={(v) => handleSelectTab(v as DashboardTab)} className="w-full min-w-0 max-w-full">
+    <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as DashboardTab)} className="w-full min-w-0 max-w-full">
       {maintenanceMode ? (
         <div
           role="status"
@@ -3347,7 +2207,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               dataTestId="governance-quick-sync-now-btn"
               cloudConfiguredOverride={cloudSyncConfigured}
               hideConflictBadge
-              onSyncTrigger={() => runCloudSync('bidirectional', syncStrategy)}
+              onSyncTrigger={sync.runQuickSync}
             />
           </div>
         )}
@@ -3365,7 +2225,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           isVerifying={isAutoVerifying}
           onVerifyLatestBackup={verifyLatestBackup}
           onOpenArchive={() => setActiveTab('archive')}
-          onOpenSync={() => handleSelectTab('sync')}
+          onOpenSync={() => setActiveTab('sync')}
         />
       </TabsContent>
 
@@ -3715,47 +2575,19 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         )}
         {syncTabVisited ? (
           <SyncTab
-            syncStatus={syncStatus}
-            conflicts={conflicts}
-            loading={syncLoading}
-            statusLoading={syncStatusLoading}
-            onRefresh={refreshSyncTab}
-            onDetectConflicts={detectConflicts}
-            unresolvedConflictCount={unresolvedConflictCount}
+            {...sync.tab}
             hideConflictBanner
             externalConflictFocusSignal={externalConflictJumpSignal}
-            cloudSyncConfigured={cloudSyncConfigured}
-            cloudSyncSummary={cloudSyncSummary}
-            syncRunning={isSyncRunning || globalSyncing}
-            syncProgress={otherDestination ? null : syncProgress}
-            syncCancelRequested={syncCancelRequested}
-            onCancelSync={canCancelSync ? handleCancelSync : undefined}
-            syncStrategy={syncStrategy}
-            onSyncStrategyChange={setSyncStrategy}
             showCloudSettingsEditor={showCloudSettingsEditor}
             onToggleCloudSettingsEditor={toggleCloudStorageSettingsEditor}
             onSetCloudSettingsEditorOpen={setShowCloudSettingsEditor}
-            onCloudConfigChanged={handleCloudConfigChanged}
-            onRunSync={runCloudSync}
-            onRetrySync={failedRequest?.target && !otherDestination &&
-              failedRequest.direction !== 'initialize_empty' && failedRequest.direction !== 'upload_missing'
-              ? () => runCloudSync(failedRequest.direction, syncStrategy, failedRequest.target) : undefined}
             onViewAuditLog={() => setActiveTab('audit')}
           />
         ) : null}
       </TabsContent>
 
       <TabsContent value="audit">
-        <AuditTab
-          logs={auditLogs}
-          loading={auditLoading}
-          loadError={auditLoadError}
-          onRefresh={reloadAuditLogs}
-          onFilterChange={loadAuditLogs}
-          total={auditTotal}
-          onLoadMore={loadMoreAuditLogs}
-          hasMore={auditLogs.length < auditTotal}
-        />
+        <AuditTab {...audit} />
       </TabsContent>
 
       <TabsContent value="cache">

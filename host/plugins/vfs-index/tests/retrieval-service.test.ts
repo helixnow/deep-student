@@ -1,8 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type {
@@ -15,50 +12,9 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import { resolveRetrievalMountScope, scopedVectorResourceIds } from '../repository/retrieval.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  blobsDir: string;
-  storage: ReturnType<typeof createStorageService>;
-}
+const freshDb = setupVfsDatabase('vfs-retrieval-', bindRealOwner);
 
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retrieval-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retrieval-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = {
-    db: storage.database('vfs'),
-    base,
-    blobsDir: path.join(base, 'vfs_blobs'),
-    storage,
-  };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-  resetProfileCircuitsForTest();
-});
+afterEach(() => { resetProfileCircuitsForTest(); });
 
 function textRequest(query: string, topK = 10): UnifiedRetrievalRequest {
   return {
