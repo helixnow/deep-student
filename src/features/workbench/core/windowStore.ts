@@ -227,6 +227,7 @@ interface WindowStore extends WorkbenchStoreState {
   layoutRestoring: boolean;
   setLayoutSpace: (key: string, restoring?: boolean) => void;
   commitGesture: (id: string, frame: Frame, mode: DisplayMode | null, focus: boolean) => void;
+  publishedLayoutAfter: (before: WorkbenchLayout) => WorkbenchLayout | undefined;
   bindAgentLayout: (steps: readonly LayoutStep[], source: LayoutOwner) => boolean;
   undoLayout: (source?: LayoutOwner) => boolean;
   redoLayout: () => boolean;
@@ -309,6 +310,7 @@ export const useWindowStore = create<WindowStore>((set, get) => {
         transientPhases: {}, tilingRatios: {}, desktopSize,
       });
     },
+    publishedLayoutAfter: before => history.publishedAfter(before),
     bindAgentLayout: (steps, source) => history.bindAgent(get(), steps, source),
     undoLayout: source => replay('undo', source),
     redoLayout: () => replay('redo'),

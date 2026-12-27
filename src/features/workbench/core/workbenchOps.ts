@@ -296,6 +296,16 @@ export class Sequencer {
     return next;
   }
 
+  /** The first publication from a known layout, before reentrant listeners ran. */
+  publishedAfter(before: WorkbenchLayout): WorkbenchLayout | undefined {
+    for (let i = this.past.length - 1; i >= 0; i--) {
+      const { source, inverse } = this.past[i];
+      if (source === 'user' && inverse.previous.windows === before.windows &&
+          matchesLayout(inverse.previous, before)) return inverse.expected;
+    }
+    return undefined;
+  }
+
   /** Only consecutive synchronous edits can be owned by the same action receipt.
    * A concurrent user edit, another batch or a hydration invalidates the claim. */
   bindAgent(state: WorkbenchLayout, steps: readonly LayoutStep[], source: LayoutOwner): boolean {

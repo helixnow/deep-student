@@ -267,6 +267,10 @@ export interface AgentAppContext {
   signal?: AbortSignal;
   /** Present for act only; records a session-memory closure in the existing run ledger. */
   registerUndo?: (invert: () => Promise<void> | void, label: string) => void;
+  /** Read-only projection for a desktop replay checkpoint. Never used to authorize actions. */
+  desktop?: Readonly<Pick<WorkbenchStoreState, 'windows' | 'focusStack' | 'tilingRatios' | 'desktopSize'> & {
+    dockPinned: readonly string[];
+  }>;
   /** The fresh observation against which an action was validated. */
   observation?: AgentObservation;
 }

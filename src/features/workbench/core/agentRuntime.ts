@@ -34,10 +34,9 @@ import {
   isNotesWorkspaceResourceType,
   resolveWorkbenchAppTypeId,
 } from '../apps/content/typeMap';
-import { getDockPinned } from '../components/DockPinnedStore';
 import { appRegistry } from './appRegistry';
 import { useWindowStore } from './windowStore';
-import { matchesLayout, type LayoutStep } from './workbenchOps';
+import type { LayoutStep } from './workbenchOps';
 import {
   consumeAgentUndo,
   getAgentUndo,
@@ -167,14 +166,28 @@ interface ResolvedAgentWindow {
 // 稳定伪 windowId（nanoid(10) 不会与之碰撞）。
 // ---------------------------------------------------------------------------
 
-const virtualAgentManifests = new Map<string, AppAgentManifest>();
+// The desktop installs its synchronous readers with the lazy virtual target.
+// Loading the general agent runtime must not initialize Dock or gesture state.
+type VirtualManifest = AppAgentManifest & { desktop?: typeof import('./desktopRead') };
+const virtualAgentManifests = new Map<string, VirtualManifest>();
 
 /** 注册无窗虚拟目标的 agentManifest（幂等，同 typeId 覆盖）。 */
 export function registerVirtualAgentTarget(
   typeId: string,
-  manifest: AppAgentManifest,
-): void {
+  manifest: VirtualManifest,
+): () => void {
+  if (typeId === 'desktop' && !manifest.desktop) throw new Error('Desktop reader required');
   virtualAgentManifests.set(typeId, manifest);
+  return () => {
+    if (virtualAgentManifests.get(typeId) === manifest) virtualAgentManifests.delete(typeId);
+  };
+}
+
+function desktopReader(target: ResolvedAgentWindow) {
+  if (target.win.typeId !== 'desktop') return;
+  const reader = target.virtual && virtualAgentManifests.get('desktop')?.desktop;
+  if (!reader) runtimeError('APP_AGENT_UNAVAILABLE', '桌面未就绪', '桌面就绪后重试');
+  return reader;
 }
 
 /** 虚拟目标 manifest 查询（probe/queryProviders 复用）。 */
@@ -599,9 +612,17 @@ function collectRefs(observation: AgentObservation): Map<AgentStableRef, RefDesc
   return refs;
 }
 
-export async function observeAgentWindow(
+export function observeAgentWindow(
   target: AgentWindowTarget = {},
   options: AgentRuntimeOptions = {},
+): Promise<AgentObservation> {
+  return projectAgentWindow(target, options);
+}
+
+async function projectAgentWindow(
+  target: AgentWindowTarget,
+  options: AgentRuntimeOptions,
+  desktop?: AgentAppContext['desktop'],
 ): Promise<AgentObservation> {
   const { win, manifest, virtual } = resolveAgentWindow(target);
   const state = useWindowStore.getState();
@@ -612,6 +633,7 @@ export async function observeAgentWindow(
   const declaredActions = new Set(capabilities.map((capability) => capability.name));
   let patch: AgentObservationPatch = {};
   const appContext: AgentAppContext = {
+    desktop,
     windowId: win.id,
     typeId: win.typeId,
     instanceKey: win.instanceKey,
@@ -1230,23 +1252,6 @@ function failedOutcome(
   };
 }
 
-/** Retain the exact desktop read across an await. A space can be selected
- * before its windows are restored, or leave and return with identical ids. */
-function readDesktop(typeId: string) {
-  if (typeId !== 'desktop') return undefined;
-  const before = useWindowStore.getState();
-  const dock = getDockPinned();
-  const stillVisible = (current = useWindowStore.getState()) => before.layoutGeneration === current.layoutGeneration;
-  const ownsLayout = (current = useWindowStore.getState()) => !before.layoutRestoring &&
-    !current.layoutRestoring && before.spaceId === current.spaceId && stillVisible(current);
-  const unchanged = (allowRename = false) => {
-    const current = useWindowStore.getState();
-    return ownsLayout(current) && current.desktopSize === before.desktopSize && getDockPinned() === dock &&
-      (allowRename || current.windows === before.windows) && matchesLayout(current, before);
-  };
-  return { spaceId: before.spaceId, ownsLayout, stillVisible, unchanged };
-}
-
 export async function actOnAgentWindow(
   request: AgentActRequest,
   options: AgentRuntimeOptions = {},
@@ -1333,14 +1338,10 @@ export async function actOnAgentWindow(
 
   // Space ownership belongs to the desktop request, including Dock actions
   // and persisted descriptors without a process-local layout inverse.
-  const desktop = readDesktop(resolved.win.typeId);
+  const reader = desktopReader(resolved);
+  let desktop = reader?.readDesktop();
   const layoutSpace = desktop?.spaceId;
-  let observed = desktop;
-  const validDesktop = () => !desktop || (desktop.ownsLayout() && observed?.unchanged());
-  const observe = () => {
-    observed = readDesktop(resolved.win.typeId);
-    return observeAgentWindow(request, options);
-  };
+  const validDesktop = () => !desktop || reader?.isDesktopCurrent(desktop) === true;
   if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面空间正在切换', '完成切换后重新观察桌面', true);
   let current = await observeAgentWindow(request, options);
   throwIfAgentOperationAborted(options);
@@ -1413,11 +1414,7 @@ export async function actOnAgentWindow(
     const sessionUndoBeforeAction = sessionUndoRegistrations;
     try {
       throwIfAgentOperationAborted(options);
-      // Desktop layout commands publish synchronously. Capture only their own turn,
-      // never an unrelated edit while waiting for the manifest's acknowledgement.
-      const prior = options.sessionId && resolved.win.typeId === 'desktop' &&
-        (capability.targetKinds?.includes('desktop-window') || action.name === 'tileWindows')
-        ? useWindowStore.getState().windows : undefined;
+      const prior = desktop?.windows;
       const pending = executeManifestAction(
         manifest,
         {
@@ -1433,12 +1430,10 @@ export async function actOnAgentWindow(
         action,
         options,
       );
-      const after = prior && useWindowStore.getState().windows;
-      // Reversible desktop actions publish in this turn. Observe before
-      // yielding so later user edits never become the receipt's post-state.
-      const [result, published] = desktop && capability.reversible
-        ? await Promise.all([pending, observe()])
-        : [await pending, undefined] as const;
+      const published = desktop && reader?.desktopAfterAction(desktop, capability);
+      const result = await pending;
+      if (result.handled && result.changed) desktop = published;
+      const after = desktop?.windows;
       const receiptIndex = persistentUndos.length;
       if (result.handled
         && result.undo?.inverse
@@ -1450,12 +1445,14 @@ export async function actOnAgentWindow(
           inverse,
           label: result.undo.label,
           sourceRisk: capability.risk,
-          layout: prior && after && after !== prior ? { before: prior, after } : undefined,
+          layout: options.sessionId && prior && after && after !== prior ? { before: prior, after } : undefined,
         });
       }
       // A renamed window keeps its placement and its latest live title.
-      current = !published || (observed && !observed.unchanged() && observed.unchanged(true))
-        ? await observe() : published;
+      if (desktop && desktop.windows !== useWindowStore.getState().windows && reader?.isDesktopCurrent(desktop, true)) {
+        desktop = { ...desktop, windows: useWindowStore.getState().windows };
+      }
+      current = await observeAgentWindow(request, options);
       const recorded = persistentUndos[receiptIndex];
       if (recorded?.layout) {
         layoutValidated &&= recorded.inverse.every(inverse => {
@@ -1748,15 +1745,16 @@ async function revertAgentUndoLocked(
   }
   const remaining = [...entry.inverse];
   let durability = entry.durability;
-  let desktop = readDesktop(entry.typeId);
+  const reader = desktopReader(resolved);
+  let desktop = reader?.readDesktop();
   const conflict = (): AgentUndoResult => ({
     reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false,
     message: '桌面空间或布局已变化；撤销令牌已保留',
   });
-  if (desktop && (!desktop.ownsLayout() || desktop.spaceId !== entry.layoutSpace)) return conflict();
-  const observe = () => observeAgentWindow({ windowId: resolved.win.id }, options);
+  if (desktop && (!reader?.isDesktopCurrent(desktop) || desktop.spaceId !== entry.layoutSpace)) return conflict();
+  const observe = () => projectAgentWindow({ windowId: resolved.win.id }, options, desktop);
   let observation = await observe();
-  if (desktop && !desktop.unchanged()) return conflict();
+  if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
   const revisionMismatch = storedWindowStillMatches
     && observation.revision !== entry.expectedRevision;
   if (
@@ -1776,7 +1774,7 @@ async function revertAgentUndoLocked(
   const liveLayout = hasLiveLayoutUndo(entry);
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
-    if (desktop && !desktop.unchanged()) return conflict();
+    if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
     const action = remaining[0];
     const capability = resolved.manifest.capabilities.find(
       (candidate) => candidate.name === action.name,
@@ -1846,22 +1844,12 @@ async function revertAgentUndoLocked(
         action,
         options,
       );
-      if (desktop) {
-        // Desktop inverses publish synchronously. Capture their post-state in
-        // this turn so a switch in a subscriber's microtask cannot replace it
-        // with another space's state in the retry journal.
-        // A synchronous subscriber may already have selected the next space.
-        // Only checkpoint while the outgoing generation is still on screen.
-        if (!desktop.stillVisible()) {
-          await pending;
-          return conflict();
-        }
-        desktop = readDesktop(entry.typeId);
-        [result, observation] = await Promise.all([pending, observe()]);
-      } else {
-        result = await pending;
-        observation = await observe();
-      }
+      // Journal only the owning command's publication, even if a listener
+      // has already selected another space or moved a different window.
+      const published = desktop && reader?.desktopAfterAction(desktop, capability);
+      result = await pending;
+      if (result.handled && result.changed) desktop = published;
+      observation = await observe();
     } catch (error) {
       return {
         reverted: false,
@@ -1879,6 +1867,7 @@ async function revertAgentUndoLocked(
       observation,
     );
     if (!verification.verified) {
+      if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
       return {
         reverted: false,
         undoToken,
