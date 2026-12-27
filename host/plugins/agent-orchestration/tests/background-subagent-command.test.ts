@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { CapabilityAcl } from '../../../kernel/acl.ts';
-import type { ChatExecutionContext, ChatWorkerRuntimeService } from '../../chat/api.ts';
+import { JobRegistry, type ChatExecutionContext, type ChatWorkerRuntimeService } from '../../chat/api.ts';
 import type { SubagentTaskData, WorkspaceCoordinator } from '../../agent-workspace/api.ts';
 import plugin from '../index.ts';
 import { SubagentExecutor } from '../src/subagent-executor.ts';
@@ -21,7 +21,10 @@ describe('chat_v2_background_subagent command wiring', () => {
     const worker = {
       isRunAvailable: () => true,
       sessionStore: { sessionMetadata: () => null, createSession: () => undefined },
-      runWorkspaceAgentBackend: vi.fn(async () => ({ message_id: 'child-run', status: 'running' })),
+      runWorkspaceAgentBackend: vi.fn<ChatWorkerRuntimeService['runWorkspaceAgentBackend']>(async (_request, _window, dispatch) => {
+        dispatch!.start();
+        return { agent_session_id: 'child', message_id: 'child-run', status: 'running' };
+      }),
       cancelWorkspaceAgentBackend: vi.fn(),
     } as unknown as ChatWorkerRuntimeService;
     const host = await createTestHost({ acl: CapabilityAcl.fromDirectory('linux'), plugins: [plugin], provide: {
@@ -43,7 +46,7 @@ describe('chat_v2_background_subagent command wiring', () => {
       await expect(host.invoke('chat_v2_background_subagent', { sessionId: 'parent', blockId: 'missing' })).resolves.toBe(false);
       await expect(host.invoke('chat_v2_background_subagent', { sessionId: 'parent' })).rejects.toContain('blockId');
       const chunks: string[] = [];
-      const ctx = { session_id: 'parent', message_id: 'message', block_id: 'block', chat_v2_db: {},
+      const ctx = { jobs: new JobRegistry().forSession('parent'), session_id: 'parent', message_id: 'message', block_id: 'block', chat_v2_db: {},
         skill_contents: null, llm_manager: null, cancellation_token: controller.signal,
         isCancelled: () => controller.signal.aborted,
         windowRef: () => ({ window: 'main', webview: 'main' }), services: host.ctx,
@@ -54,9 +57,13 @@ describe('chat_v2_background_subagent command wiring', () => {
       await expect.poll(() => chunks.length).toBe(1);
       await expect(host.invoke('chat_v2_background_subagent', { sessionId: 'wrong-parent', blockId: 'block' })).resolves.toBe(false);
       await expect(host.invoke('chat_v2_background_subagent', { sessionId: 'parent', blockId: 'block' })).resolves.toBe(true);
-      expect(await running).toMatchObject({ success: true, output: {
+      const result = await running;
+      expect(result).toMatchObject({ success: true, output: {
         status: 'running', backgrounded: true, run_id: 'child-run',
       } });
+      const job = ctx.jobs.get((result.output as { job_id: string }).job_id)!;
+      expect(job.awaited).toBe(false);
+      expect(job.signal.aborted).toBe(false);
       expect(worker.runWorkspaceAgentBackend).toHaveBeenCalledTimes(1);
       expect(worker.cancelWorkspaceAgentBackend).not.toHaveBeenCalled();
       await expect(host.invoke('chat_v2_background_subagent', { sessionId: 'parent', blockId: 'block' })).resolves.toBe(false);

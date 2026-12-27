@@ -12,13 +12,13 @@ import type { ChatLogger } from './logger.ts';
 import type { ChatV2State } from './state.ts';
 import { requireCoordinator } from './workspace-actions.ts';
 import { cancelWorkspaceAgentBackend } from './workspace-runtime.ts';
-import { runWorkspaceAgentBackend, type WorkerRuntimeDeps } from './workspace-run-agent.ts';
+import { runWorkspaceAgentBackend, type WorkerRuntimeDeps, type SubagentDispatch } from './workspace-run-agent.ts';
 
 export interface ChatWorkerRuntimeService {
   /** False until L03 `execute` and the L05/L06 worker surfaces are bound (same gate as `workspace_run_agent`). */
   isRunAvailable(): boolean;
   /** `run_workspace_agent_backend`; Rust `Err(String)` rejects with an Error carrying that text. */
-  runWorkspaceAgentBackend(request: RunAgentRequest, window: WindowRef): Promise<RunAgentResponse>;
+  runWorkspaceAgentBackend(request: RunAgentRequest, window: WindowRef, dispatch?: SubagentDispatch): Promise<RunAgentResponse>;
   /** `cancel_workspace_agent_backend`: trusted backend entry, no membership check. */
   cancelWorkspaceAgentBackend(workspaceId: string, agentSessionId: string): Promise<void>;
   /** `ChatV2Repo::get_session_with_conn` / `create_session_with_conn` on the chat_v2 database. */
@@ -47,12 +47,12 @@ function chatSessionFromRecord(record: WorkspaceAgentSessionRecord): ChatSession
 export function createWorkerRuntimeService(deps: WorkerRuntimeServiceDeps): ChatWorkerRuntimeService {
   return {
     isRunAvailable: () => deps.runtime() !== undefined,
-    async runWorkspaceAgentBackend(request, window) {
+    async runWorkspaceAgentBackend(request, window, dispatch) {
       const runtime = deps.runtime();
       if (runtime === undefined) {
         throw new ChatV2Error('Other', 'Worker runtime is not available: chat pipeline execute or workspace surfaces missing');
       }
-      return runWorkspaceAgentBackend(runtime, request, window);
+      return runWorkspaceAgentBackend(runtime, request, window, dispatch);
     },
     cancelWorkspaceAgentBackend: (workspaceId, agentSessionId) => cancelWorkspaceAgentBackend(
       requireCoordinator(deps.coordinator()), deps.state, workspaceId, agentSessionId, deps.log),

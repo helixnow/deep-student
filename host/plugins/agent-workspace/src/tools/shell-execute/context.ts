@@ -33,6 +33,7 @@ export function defaultShellExecuteOptions(): ShellExecuteOptions {
   return { structuredCommandApproved: false, forceReadOnly: false, allowGitMetadataWrite: false };
 }
 export interface ShellExecuteContext {
+  jobs?: import('../../../../chat/api.ts').SessionJobs;
   windowsFiles?: RuntimeRootDeps['windowsFiles'];
   sessionId: string;
   dataDir: string;
@@ -112,6 +113,15 @@ export function authoritativeShellAuthority(ctx: ShellExecuteContext): SessionAu
   }
   if (!ctx.authority) throw new Error('Chat V2 database is unavailable for shell authority lookup');
   return { authority_mode: ctx.authority[0], permission_preset: ctx.authority[1] };
+}
+export function admittedShellAuthority(ctx: ShellExecuteContext): SessionAuthorityState {
+  const authority = authoritativeShellAuthority(ctx);
+  const expected = ctx.shellAuthorityAdmission ?? ctx.authority;
+  if (!expected) throw new Error('Local shell is missing backend authority admission evidence');
+  if (expected[0] !== authority.authority_mode || expected[1] !== authority.permission_preset) {
+    throw new Error('Session authority or permission preset changed before local shell execution');
+  }
+  return authority;
 }
 export function resolvePreferredRuntimeRootId(ctx: ShellExecuteContext): string {
   const preferred = ctx.preferredRuntimeRootId == null ? undefined : rustTrim(ctx.preferredRuntimeRootId);

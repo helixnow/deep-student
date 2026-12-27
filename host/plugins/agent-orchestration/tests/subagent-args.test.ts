@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { buildProfileSkillSnapshot, buildTaskContent, deriveWorkspaceName, isOwnAgentCompletion, parseSubagentArgs } from '../src/subagent-args.ts';
+import { buildProfileSkillSnapshot, buildTaskContent, deriveWorkspaceName, parseSubagentArgs } from '../src/subagent-args.ts';
 
-describe('subagent_executor.rs argument and completion semantics', () => {
+describe('subagent_executor.rs argument semantics', () => {
   it('parse_args_requires_task', () => {
     expect(() => parseSubagentArgs({})).toThrow('task is required');
     expect(() => parseSubagentArgs({ task: '  ' })).toThrow('task is required');
@@ -45,13 +45,5 @@ describe('subagent_executor.rs argument and completion semantics', () => {
     expect([...deriveWorkspaceName('a'.repeat(40))]).toHaveLength(24);
     expect([...deriveWorkspaceName('分析这篇论文的方法论并总结创新点与局限性以及未来方向')]).toHaveLength(24);
     expect(deriveWorkspaceName('   ')).toBe('Subagent Task');
-  });
-  it('completion_dedup_matches_type_and_kind_keys_and_agent_id', () => {
-    const typeKey = '{"type":"agent_completion","agent_session_id":"subagent_x"}';
-    expect(isOwnAgentCompletion(typeKey, 'subagent_x')).toBe(true);
-    expect(isOwnAgentCompletion('{"kind":"agent_completion","agent_session_id":"subagent_x"}', 'subagent_x')).toBe(true);
-    expect(isOwnAgentCompletion(typeKey, 'subagent_other')).toBe(false);
-    expect(isOwnAgentCompletion('{"type":"progress","agent_session_id":"subagent_x"}', 'subagent_x')).toBe(false);
-    expect(isOwnAgentCompletion('plain text progress', 'subagent_x')).toBe(false);
   });
 });

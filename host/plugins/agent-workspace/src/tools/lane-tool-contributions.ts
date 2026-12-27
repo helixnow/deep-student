@@ -123,7 +123,7 @@ export function shellPreflightContribution(executor: LocalShellPreflightExecutor
  * admission tuple) at execution start and at the spawn boundary; without the Chat V2 DB it fails.
  */
 export function shellExecuteContext(context: ExecutionContext): ShellExecuteContext {
-  const shell: ShellExecuteContext = { ...baseLaneContext(context),
+  const shell: ShellExecuteContext = { ...baseLaneContext(context), jobs: context.jobs,
     shellAuthorityAdmission: context.shell_authority_admission,
     shellGuardApproved: context.shell_guard_approved,
     preferredRuntimeRootId: preferredRoot(context) };
