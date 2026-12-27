@@ -1,0 +1,49 @@
+.reader :global(.cm-editor) {
+  height: 100%;
+  font-size: 0.875rem;
+}
+
+.reader :global(.cm-editor.cm-focused) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.reader :global(.cm-scroller) {
+  font-family: var(--font-mono);
+  line-height: 1.7;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.reader :global(.cm-scroller) * {
+  font-family: inherit;
+}
+
+.reader :global(.cm-editor .cm-gutters) {
+  background: hsl(var(--muted));
+  color: hsl(var(--foreground) / 0.8);
+  border-color: hsl(var(--border));
+  padding-inline: 0.25rem;
+}
+
+.reader :global(.cm-line) {
+  padding-inline: 0.75rem;
+}
+
+.hit {
+  background: hsl(var(--primary) / 0.2);
+  box-shadow: inset 0 -2px hsl(var(--primary));
+}
+
+.pulse {
+  background: hsl(var(--primary) / 0.2);
+  animation: reveal 900ms ease-out forwards;
+}
+
+@keyframes reveal {
+  to { background: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse { animation: none; }
+}

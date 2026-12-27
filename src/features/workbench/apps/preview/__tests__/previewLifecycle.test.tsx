@@ -1,4 +1,6 @@
 import React from 'react';
+import { EditorView } from '@codemirror/view';
+import { findCodeMatches, type CodeSearchRequest } from '@/features/learning-hub/apps/views/codePreviewSearch.worker';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContentViewProps } from '@/features/learning-hub/apps/UnifiedAppPanel';
@@ -18,7 +20,11 @@ vi.mock('@/features/learning-hub/apps/views/FileContentView', () => ({
   default: ({ node, focusScopeId }: ContentViewProps) => node.name.endsWith('.csv')
     ? <TextFilePreview fileName={node.name} resourceId={node.id} focusScopeId={focusScopeId}
         sourceRevision="v1" content={'item,amount\nA,12\nB,27\nC,50'} />
-    : <pre data-scope={focusScopeId}>{node.name}</pre>,
+    : node.name.endsWith('.ts')
+      ? <TextFilePreview fileName={node.name} resourceId={node.id} content={
+          node.name === 'delayed.ts' ? 'export const id = 1;\n'.repeat(500) + '// TAIL_MARKER' : 'const id = 1;\nconst value = id;'
+        } />
+      : <pre data-scope={focusScopeId}>{node.name}</pre>,
 }));
 vi.mock('@/features/learning-hub/useReferenceToChat', () => ({
   useReferenceToChat: () => ({ canReferenceToChat: () => true, referenceToChat }),
@@ -62,9 +68,61 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('file preview window', () => {
+  it('hands off a search started before the virtual document loads and releases the selection on Escape', async () => {
+    // jsdom lacks the range geometry used by CodeMirror's viewport measurement.
+    const createRange = document.createRange.bind(document);
+    vi.spyOn(document, 'createRange').mockImplementation(() => Object.assign(createRange(), {
+      getClientRects: () => [], getBoundingClientRect: () => new DOMRect(),
+    }));
+    let load!: (value: unknown) => void;
+    get.mockReturnValue(new Promise(resolve => { load = resolve; }));
+    vi.stubGlobal('Worker', class {
+      onmessage!: (result: { data: ReturnType<typeof findCodeMatches> }) => void;
+      postMessage(request: CodeSearchRequest) { this.onmessage({ data: findCodeMatches(request) }); }
+      terminate() {}
+    });
+    render(<FilePreviewAppWindow {...props} instanceKey="delayed" />);
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const old = await screen.findByRole('searchbox', { name: 'filePreview.search' });
+    fireEvent.change(old, { target: { value: 'TAIL_MARKER' } });
+    await act(async () => load({ ok: true, value: { id: 'delayed', name: 'delayed.ts', type: 'file', previewType: 'text' } }));
+    const editor = EditorView.findFromDOM(await screen.findByLabelText('codePreview.label'))!;
+    await waitFor(() => expect(old).not.toBeInTheDocument());
+    const search = screen.getByRole('searchbox');
+    expect(search).toHaveValue('TAIL_MARKER');
+    expect(search).toHaveFocus();
+    expect(screen.getByText('1 / 1')).toBeTruthy();
+    expect(editor.state.doc.lineAt(editor.state.selection.main.head).number).toBe(501);
+    editor.contentDOM.focus();
+    fireEvent.keyDown(editor.contentDOM, { key: 'a', ctrlKey: true });
+    expect(editor.state.selection.main.to).toBe(editor.state.doc.length);
+    fireEvent.keyDown(editor.contentDOM, { key: 'Escape' });
+    expect(editor.state.selection.main.empty).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'filePreview.referenceToChat' }));
+    expect(referenceToChat).toHaveBeenCalledWith(expect.objectContaining({ metadata: { title: 'delayed.ts' } }));
+  });
+
+  it('forwards find to code and uses the full model selection over a partial DOM selection', async () => {
+    get.mockResolvedValue({ ok: true, value: { id: 'code', name: 'sample.ts', type: 'file', previewType: 'text' } });
+    render(<FilePreviewAppWindow {...props} instanceKey="code" />);
+    const editor = EditorView.findFromDOM(await screen.findByLabelText('codePreview.label'))!;
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    expect(screen.getByRole('searchbox', { name: 'codePreview.find' })).toHaveFocus();
+    act(() => editor.dispatch({ selection: { anchor: 0, head: editor.state.doc.length } }));
+    const range = document.createRange();
+    range.selectNodeContents(editor.contentDOM.querySelector('.cm-line')!);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.click(screen.getByRole('button', { name: 'filePreview.referenceToChat' }));
+    expect(referenceToChat).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: { title: 'sample.ts', selectedText: 'const id = 1;\nconst value = id;', locator: 'lines:1-2' },
+    }));
+  });
+
   it('uses the selected CSV cells in the originating session, including after reopening', async () => {
     const csv = { id: 'file_csv', sourceId: 'other-id', name: 'amounts.csv', type: 'file' };
     get.mockResolvedValue({ ok: true, value: csv });

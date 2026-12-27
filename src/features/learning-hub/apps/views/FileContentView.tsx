@@ -72,6 +72,7 @@ import { formatFileSize } from './previewUtils';
 import { RichDocumentPreview } from './RichDocumentPreview';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
+import { readCodeSelection } from './TextFilePreviewSelection';
 import { markdownConversionHandler } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
 import {
@@ -1146,6 +1147,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
                 documentTitle={node.name}
                 selectionSourceId={node.id}
                 selectionKind="document"
+                readDocumentSelection={range => readCodeSelection(range, node.id, node.name)}
               />
             </Suspense>
           )}
