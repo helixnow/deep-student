@@ -52,7 +52,7 @@ import {
 import { mapCard, validateAndEstimateCard } from './apkg-import-mapping.ts';
 import { dedupeSorted, parseDeckMap, parseDeckNames, parseModels } from './apkg-import-metadata.ts';
 import { parseNotetypeKind } from './apkg-import-zstd.ts';
-import { sanitizeMediaFilename } from './apkg-import-media.ts';
+import { mediaResolver, sanitizeMediaFilename, type MediaLookup } from './apkg-import-media.ts';
 import { defaultOcclusionConfig, parseOcclusionField, validateSpec } from './image-occlusion.ts';
 import { ankiMediaMime, ioErrorText } from './files.ts';
 
@@ -321,6 +321,7 @@ export class TemporaryApkgCollection {
     maxMaterializedCardBytes: number,
     mediaPaths: ReadonlyMap<string, string>,
     modernSchema: boolean,
+    lookup = mediaResolver(mediaPaths),
   ): ParsedPackage {
     const runtime = this.runtime;
     this.filePath = writeTemporaryCollection(runtime.tempDir, bytes);
@@ -382,8 +383,9 @@ export class TemporaryApkgCollection {
       let joinedCardRows = 0;
       let schedMetadataCards = 0;
       let currentGroup: PendingNoteGroup | null = null;
+      const media = mediaPaths.size ? lookup : mediaPaths;
       const flushGroup = (group: PendingNoteGroup) => {
-        flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, count => {
+        flushNoteGroup(models, deckNameById, group, media, cards, warnings, count => {
           schedMetadataCards += count;
         }, runtime.logger);
       };
@@ -580,7 +582,7 @@ function flushNoteGroup(
   models: ReadonlyMap<number, ModelDefinition>,
   deckNameById: ReadonlyMap<number, string>,
   group: PendingNoteGroup,
-  mediaPaths: ReadonlyMap<string, string>,
+  mediaPaths: MediaLookup,
   cards: ParsedCard[],
   warnings: string[],
   onSchedMetadata: (count: number) => void,

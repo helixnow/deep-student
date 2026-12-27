@@ -96,10 +96,11 @@ export function zstdDecompressUpTo(bytes: Uint8Array, limit: number): { overflow
 
 /** F7 `nativeCompression` 版本的同一窗口/输出上限校验（异步路径专用）。 */
 export async function zstdDecompressUpToWith(
-  compression: NativeCompression,
+  compression: NativeCompression | null | undefined,
   bytes: Uint8Array,
   limit: number,
 ): Promise<{ overflow: boolean; data: Uint8Array }> {
+  if (!compression) return zstdDecompressUpTo(bytes, limit);
   if (exceedsZstdLimit(bytes, limit)) return { overflow: true, data: new Uint8Array(0) };
   try {
     const decoded = await compression.zstdDecode(bytes, Math.max(1, limit));

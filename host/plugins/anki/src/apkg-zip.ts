@@ -247,8 +247,8 @@ export interface ZipArchiveEntry {
   readonly localHeaderOffset: number;
 }
 
-/** 桌面已有内存数据，移动 Worker 直接对选中的 OPFS 文件分段读。 */
-export type ZipSource = Uint8Array | LocalFileSnapshot;
+/** 桌面文件与移动 Worker 的 OPFS 快照均按需分段读取。 */
+export type ZipSource = Uint8Array | (LocalFileSnapshot & { verify?(): void });
 
 function range(source: ZipSource, start: number, end: number): Uint8Array {
   const bytes = source instanceof Uint8Array ? source.subarray(start, end) : source.read(start, end);

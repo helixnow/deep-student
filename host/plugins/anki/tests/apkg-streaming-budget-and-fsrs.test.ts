@@ -12,6 +12,7 @@ import { compression as nativeCompression } from '../../../platform/native/compr
 import {
   APKG_ERROR_LIMIT_EXCEEDED,
   ApkgImporterService,
+  TemporaryApkgCollection,
   FSRS_STATE_REVIEW,
   MS_PER_DAY,
   ankiSchedToFsrs,
@@ -24,6 +25,7 @@ import {
   type CardSchedState,
 } from '../src/apkg-importer.ts';
 import { ZipArchiveReader, buildZip, iterateZipChunks, readZip } from '../src/apkg-zip.ts';
+import { iterateLegacyCollectionCards } from '../repository/apkg-import.ts';
 import { ankiMediaDirectory } from '../src/plugin-runtime.ts';
 import { setAnkiLocalRuntime } from '../src/local-runtime.ts';
 import { nodeAnkiLocalRuntime } from '../src/local-runtime.node.ts';
@@ -176,6 +178,141 @@ describe('APKG streaming zstd budget, media deduplication, ZIP STORE & Protobuf 
     expect(reader.readEntry(2)).toEqual(last);
     expect([...reader.readEntry(0)]).toEqual([...first]);
     expect(reads.every(([start, end]) => end <= 256 || start >= bytes.length - 65_557)).toBe(true);
+  });
+
+  it('sorts cards before reading note payloads and keeps sibling order and exact IDs', () => {
+    const collection = env.storage.openFile(tempPath('siblings'));
+    try {
+      // Instrument the repository read with a failing last payload. Sorting joined rows
+      // evaluates it before even the first card can reach the caller's budget check.
+      collection.exec(`
+        CREATE TABLE source_notes (id INTEGER PRIMARY KEY, mid INTEGER, tags TEXT, flds TEXT);
+        CREATE VIEW notes AS SELECT id, mid, tags,
+          CASE WHEN id = 3 THEN json_extract(flds, '$.value') ELSE flds END AS flds FROM source_notes;
+        CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, ord INTEGER);
+        INSERT INTO source_notes VALUES (1, 10, '', 'first'), (2, 20, '', 'unused'), (3, 30, '', 'invalid');
+        INSERT INTO cards VALUES (1, 1, 1, 1), (2, 1, 1, 0), (9007199254740993, 3, 1, 0), (9007199254740992, 3, 1, 0);
+      `);
+      const rows = () => iterateLegacyCollectionCards(collection, {
+        hasNoteGuid: false, hasNoteData: false, hasCardData: false, hasSchedColumns: false,
+      });
+      const iterator = rows();
+      try {
+        expect(iterator.next().value).toMatchObject({ card_id: '2', flds: 'first' });
+        expect(iterator.next().value).toMatchObject({ card_id: '1', flds: 'first' });
+        expect(() => iterator.next()).toThrow(/malformed JSON/);
+      } finally {
+        iterator.return?.();
+      }
+      collection.exec(`UPDATE source_notes SET flds = '{"value":"last"}' WHERE id = 3;`);
+      expect([...rows()].map(row => [row.card_id, row.flds])).toEqual([
+        ['2', 'first'], ['1', 'first'], ['9007199254740992', 'last'], ['9007199254740993', 'last'],
+      ]);
+    } finally {
+      env.storage.close(collection);
+    }
+  });
+
+  it('shares the manifest index across mixed-case references and leaves exact matches intact', () => {
+    const source = makeModernCollection('<img src="PAPER.PnG">');
+    const handle = new TemporaryApkgCollection(importRuntime());
+    const media = new Map([['paper.png', 'first'], ['PAPER.png', 'second']]);
+    const entries = vi.spyOn(media, 'entries');
+    const file = tempPath('many-notes');
+    fs.writeFileSync(file, source);
+    const collection = env.storage.openFile(file);
+    try {
+      collection.exec(`
+        PRAGMA journal_mode = DELETE;
+        WITH RECURSIVE seq(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM seq WHERE n < 200)
+        INSERT INTO notes SELECT n, 100, '', '<img src="missing.png"><img src="PAPER.PnG">' || char(31)
+          || '<img src="PAPER.png">' FROM seq;
+        INSERT INTO cards SELECT 10*id, id, 1, 0, 0, 0, 1, 0, 2500, 0, 0, '{}' FROM notes WHERE id > 1;
+      `);
+    } finally {
+      env.storage.close(collection);
+    }
+    try {
+      const { cards } = handle.parse(fs.readFileSync(file), 4 * 1024 * 1024, media, true);
+      expect(cards).toHaveLength(200);
+      expect(cards[0]!.images).toEqual(['first']);
+      expect(cards.slice(1).every(card => card.images.join(',') === 'first,second')).toBe(true);
+      expect(entries).toHaveBeenCalledOnce();
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('waits for each media flush with the local decoder and rolls back a failed flush', async () => {
+    const mediaDir = tempDir('media-flush');
+    const names = ['one.png', 'two.png', 'three.png'];
+    const bytes = buildZip([
+      { name: 'collection.anki21b', data: zstd.zstdCompressSync(makeModernCollection('<img src="one.png">')) },
+      { name: 'media', data: zstd.zstdCompressSync(encodeModernMediaEntries(names.map(name => ({ name })))) },
+      ...names.map((name, i) => ({ name: String(i), data: zstd.zstdCompressSync(Buffer.from(name)) })),
+    ]);
+    const progress: string[][] = [];
+    setAnkiLocalRuntime({
+      ...nodeAnkiLocalRuntime,
+      async persistFile() {
+        progress.push(fs.readdirSync(mediaDir).sort());
+        if (progress.length === 2) throw new Error('storage full');
+      },
+    });
+    const service = new ApkgImporterService(importRuntime(mediaDir));
+    await expect(service.importBytesAsync(bytes, 'flush.apkg')).rejects.toThrow('storage full');
+    expect(progress).toEqual([['one.png'], ['one.png', 'two.png']]);
+    expect(fs.readdirSync(mediaDir)).toEqual([]);
+    expect(db.pluck('SELECT count(*) FROM anki_cards')).toBe(0);
+    await expect(service.importBytesAsync(bytes, 'flush.apkg')).resolves.toMatchObject({ mediaImported: 3 });
+    for (const name of names) expect(fs.readFileSync(path.join(mediaDir, name), 'utf8')).toBe(name);
+  });
+
+  it('reads a path by range, closes the handle and rejects a source changed during media persistence', async () => {
+    const mediaDir = tempDir('range');
+    const file = path.join(env.dir, 'changing.apkg');
+    const bytes = buildZip([
+      { name: 'collection.anki21b', data: makeModernCollection('<img src="one.png">') },
+      { name: 'media', data: encodeModernMediaEntries([{ name: 'one.png' }]) },
+      { name: '0', data: Buffer.from('picture') },
+      { name: 'unused', data: new Uint8Array(1024 * 1024), store: true },
+    ]);
+    fs.writeFileSync(file, bytes);
+    const sizes: number[] = [];
+    let closed = 0;
+    setAnkiLocalRuntime({
+      ...nodeAnkiLocalRuntime,
+      readBytes(name) {
+        if (name === file) throw new Error('unexpected full archive read');
+        return nodeAnkiLocalRuntime.readBytes(name);
+      },
+      openArchive(name, size) {
+        const source = nodeAnkiLocalRuntime.openArchive!(name, size);
+        return {
+          ...source,
+          read(start = 0, end = size) {
+            sizes.push(end - start);
+            return source.read(start, end);
+          },
+          close() { closed++; source.close(); },
+        };
+      },
+      async persistFile() { fs.appendFileSync(file, 'changed'); },
+    });
+    const service = new ApkgImporterService(importRuntime(mediaDir));
+    await expect(service.importPathAsync(file)).rejects.toMatchObject({
+      error_type: 'FileSystem', message: expect.stringContaining('changed during import'),
+    });
+    expect(closed).toBe(1);
+    expect(fs.readdirSync(mediaDir)).toEqual([]);
+    expect(db.pluck('SELECT count(*) FROM document_tasks')).toBe(0);
+    fs.writeFileSync(file, bytes);
+    expect(service.importPath(file)).toMatchObject({ importedCards: 1, mediaImported: 1 });
+    expect(closed).toBe(2);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(65_557);
+    fs.writeFileSync(file, 'invalid');
+    expect(() => service.importPath(file)).toThrow();
+    expect(closed).toBe(3);
   });
 
   it('rejects multi-entry zstd bomb exceeding maxTotalUncompressedBytes even when ZIP declaredSize is tiny (async & sync)', async () => {

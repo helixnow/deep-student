@@ -149,9 +149,9 @@ export interface LegacyCardQueryShape {
 }
 
 /**
- * `SELECT c.id, c.nid, c.did, c.ord, n.mid, n.tags, n.flds, {note_data}{sched}
- *  FROM cards c JOIN notes n ON n.id = c.nid
- *  ORDER BY c.nid, c.ord, c.id`
+ * LIMIT -1 prevents SQLite from flattening the sorted cards into the join. CROSS JOIN
+ * keeps those cards on the outside, so the sorter never copies a note's large fields
+ * for every sibling before the caller can enforce its materialization budget.
  *
  * ID 在 SQLite 中排序，转成文本后再交给 JS，避免相邻的 64 位笔记或卡片被合并。
  * 调度列只在真实 Anki 包中存在（极简合成包静默退化）。
@@ -162,20 +162,15 @@ export function iterateLegacyCollectionCards(
 ): IterableIterator<LegacyCollectionCardRow> {
   const guidSelect = shape.hasNoteGuid ? 'n.guid AS note_guid' : "'' AS note_guid";
   const noteDataSelect = shape.hasNoteData ? 'n.data AS note_data' : "'' AS note_data";
-  const schedSelect = shape.hasSchedColumns
-    ? shape.hasCardData
-      ? `, c.type AS sched_type, c.queue AS sched_queue, c.due AS sched_due,
-         c.ivl AS sched_ivl, c.factor AS sched_factor, c.reps AS sched_reps,
-         c.lapses AS sched_lapses, c.data AS card_data`
-      : `, c.type AS sched_type, c.queue AS sched_queue, c.due AS sched_due,
-         c.ivl AS sched_ivl, c.factor AS sched_factor, c.reps AS sched_reps,
-         c.lapses AS sched_lapses`
-    : '';
+  const sched = shape.hasSchedColumns ? ['type', 'queue', 'due', 'ivl', 'factor', 'reps', 'lapses'] : [];
+  if (shape.hasSchedColumns && shape.hasCardData) sched.push('data');
+  const columns = ['id', 'nid', 'did', 'ord', ...sched].join(', ');
+  const schedSelect = sched.map(column => `, c.${column} AS ${column === 'data' ? 'card_data' : 'sched_' + column}`).join('');
   const sql = `SELECT CAST(c.id AS TEXT) AS card_id, CAST(c.nid AS TEXT) AS note_id, c.did AS deck_id,
                       c.ord AS card_ord, n.mid AS model_id, n.tags AS tags,
                       n.flds AS flds, ${guidSelect}, ${noteDataSelect}${schedSelect}
-               FROM cards c
-               JOIN notes n ON n.id = c.nid
+               FROM (SELECT ${columns} FROM cards ORDER BY nid, ord, id LIMIT -1) c
+               CROSS JOIN notes n ON n.id = c.nid
                ORDER BY c.nid, c.ord, c.id`;
   return db.iterate<LegacyCollectionCardRow>(sql);
 }

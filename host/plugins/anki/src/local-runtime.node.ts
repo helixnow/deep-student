@@ -37,6 +37,39 @@ function probeTcp(host: string, port: number, timeoutMs: number): Promise<LocalT
 }
 
 export const nodeAnkiLocalRuntime: AnkiLocalRuntime = {
+  openArchive(path, expectedSize) {
+    const fd = fs.openSync(path, 'r');
+    try {
+      const initial = fs.fstatSync(fd, { bigint: true });
+      if (!initial.isFile() || initial.size !== BigInt(expectedSize)) throw new Error('APKG file changed before opening');
+      return {
+        size: expectedSize,
+        modifiedMs: Number(initial.mtimeMs),
+        read(start = 0, end = expectedSize) {
+          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+            || start < 0 || start > end || end > expectedSize) throw new RangeError('Invalid APKG file range');
+          const bytes = new Uint8Array(end - start);
+          let offset = 0;
+          while (offset < bytes.length) {
+            const n = fs.readSync(fd, bytes, offset, bytes.length - offset, start + offset);
+            if (!n) throw new Error('Unexpected end of APKG file');
+            offset += n;
+          }
+          return bytes;
+        },
+        verify() {
+          const current = fs.fstatSync(fd, { bigint: true });
+          if (current.size !== initial.size || current.mtimeNs !== initial.mtimeNs) {
+            throw new Error('APKG file changed during import');
+          }
+        },
+        close: () => fs.closeSync(fd),
+      };
+    } catch (error) {
+      fs.closeSync(fd);
+      throw error;
+    }
+  },
   exists: (path) => fs.existsSync(path),
   stat(path): LocalStat {
     const metadata = fs.statSync(path);

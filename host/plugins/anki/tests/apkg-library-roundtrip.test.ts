@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import { compression as nativeCompression } from '../../../platform/native/compression/index.ts';
 import type { ApkgImportResult } from '../src/apkg-types.ts';
-import { readZip } from '../src/apkg-zip.ts';
+import { buildZip, readZip } from '../src/apkg-zip.ts';
 // boundary-allow cross-plugin-impl: isolate the real VFS blob and file repositories in a migrated test database.
 import { BlobRepo } from '../../vfs-repos/repository/blobs.ts';
 // boundary-allow cross-plugin-impl: exercise the same file/resource lookup as the production mask export.
@@ -79,6 +79,64 @@ it('keeps both existing media and official deck bytes on name collisions, includ
   const backup = await exportPackage([vocab]);
   expect(backup.report.exportedMedia).toBe(2);
   expect(await importPackage(backup.path)).toMatchObject({ importedCards: 0 });
+});
+
+it('binds case-distinct image and sound references to the right bytes when either file is renamed', async () => {
+  const file = path.join(env.dir, 'case.anki2');
+  const collection = env.storage.openFile(file);
+  const entries: Array<{ name: string; bytes: string; conflict: boolean }> = [];
+  try {
+    collection.exec(`
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE col (models TEXT, decks TEXT);
+      INSERT INTO col VALUES ('{"100":{"name":"Basic","type":0,"flds":[{"name":"Front","ord":0},
+        {"name":"Back","ord":1},{"name":"Example","ord":2}]}}', '{}');
+      CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER, tags TEXT, flds TEXT);
+      CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, ord INTEGER);
+    `);
+    for (const reversed of [false, true]) {
+      for (const conflict of ['none', 'first', 'second', 'both']) {
+        const lower = 'sheet' + entries.length + '.png';
+        const names = [lower, lower.toUpperCase()];
+        if (reversed) names.reverse();
+        for (const [i, name] of names.entries()) {
+          const id = entries.length + 1;
+          const exists = conflict === 'both' || conflict === (i ? 'second' : 'first');
+          if (exists) fs.writeFileSync(path.join(mediaDir, name), 'original');
+          const fields = [`image <img src="${name}">`, `read [sound:${name}]`, `example <img src="${name}">`];
+          collection.run("INSERT INTO notes VALUES (?, 100, '', ?)", [id, fields.join('\u001f')]);
+          collection.run('INSERT INTO cards VALUES (?, ?, 1, 0)', [id, id]);
+          entries.push({ name, bytes: 'media-' + id, conflict: exists });
+        }
+      }
+    }
+  } finally {
+    env.storage.close(collection);
+  }
+  const input = path.join(env.dir, 'case.apkg');
+  const manifest = Object.fromEntries(entries.map(({ name }, i) => [i, name]));
+  fs.writeFileSync(input, buildZip([
+    { name: 'collection.anki2', data: fs.readFileSync(file) },
+    { name: 'media', data: Buffer.from(JSON.stringify(manifest)) },
+    ...entries.map(({ bytes }, i) => ({ name: String(i), data: Buffer.from(bytes) })),
+  ]));
+  const first = await importPackage(input);
+  expect(first).toMatchObject({ importedCards: 16, mediaImported: 16, mediaSkipped: 0 });
+  const files = fs.readdirSync(mediaDir).sort();
+  await expect(importPackage(input)).resolves.toMatchObject({ documentId: first.documentId, importedCards: 0 });
+  expect(fs.readdirSync(mediaDir).sort()).toEqual(files);
+  const cards = await readCards(first.documentId);
+  expect(cards).toHaveLength(entries.length);
+  for (const [i, entry] of entries.entries()) {
+    const card = cards.find(row => row.extra_fields.AnkiNoteId === String(i + 1))!;
+    expect(card.images).toHaveLength(1);
+    const target = path.basename(card.images[0]!);
+    expect(fs.readFileSync(path.join(mediaDir, target), 'utf8')).toBe(entry.bytes);
+    expect(card.front).toBe(`image <img src="${target}">`);
+    expect(card.back).toBe(`read [sound:${target}]`);
+    expect(card.extra_fields.Example).toBe(`example <img src="${target}">`);
+    if (entry.conflict) expect(fs.readFileSync(path.join(mediaDir, entry.name), 'utf8')).toBe('original');
+  }
 });
 
 it('does not leave new media or cards behind if a later database write fails, and allows retry', async () => {

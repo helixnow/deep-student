@@ -33,6 +33,7 @@ import {
   compareUtf8,
   errorCodeOf,
   errorMessage,
+  fileError,
   isAppErrorValue,
   limitError,
   validationError,
@@ -41,7 +42,7 @@ import {
   type ParsedPackage,
 } from './apkg-import-types.ts';
 import type { AnkiLogger } from './logger.ts';
-import { MediaSkipTracker, replaceApkgMedia, sanitizeMediaFilename } from './apkg-import-media.ts';
+import { MediaSkipTracker, mediaResolver, replaceApkgMedia, sanitizeMediaFilename } from './apkg-import-media.ts';
 import type { TemporaryApkgCollection } from './apkg-import-collection.ts';
 import {
   isZstdFrame,
@@ -183,7 +184,7 @@ async function decodeCollectionWithBudgetAsync(
   bytes: Uint8Array,
   collectionLimit: number,
   budget: UncompressedBudget,
-  compression: NativeCompression,
+  compression: NativeCompression | null | undefined,
 ): Promise<Uint8Array> {
   if (equalBytes(bytes.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
     budget.consume(bytes.length);
@@ -333,7 +334,7 @@ async function decodeMediaEntryBoundedAsync(
   maxEntryBytes: number,
   budget: UncompressedBudget,
   modernPackage: boolean,
-  compression: NativeCompression,
+  compression: NativeCompression | null | undefined,
 ): Promise<DecodeMediaOutcome> {
   if (!modernPackage || !isZstdFrame(entryBytes)) {
     if (entryBytes.length > maxEntryBytes) return { kind: 'oversized' };
@@ -625,7 +626,7 @@ async function extractDeclaredMediaAsync(
   warnings: string[],
   skipTracker: MediaSkipTracker,
   modernPackage: boolean,
-  compression: NativeCompression,
+  compression: NativeCompression | null | undefined,
   renameConflicts: boolean,
 ): Promise<ExtractMediaResult> {
   const mediaPaths = new Map<string, string>();
@@ -872,6 +873,7 @@ function validateManifestKeys(
 }
 
 function finalizeParsedPackage(
+  source: ZipSource,
   collection: TemporaryApkgCollection,
   limits: ImportLimits,
   modernPackage: boolean,
@@ -883,7 +885,6 @@ function finalizeParsedPackage(
   mediaImported: number,
   skipTracker: MediaSkipTracker,
   mediaWarnings: readonly string[],
-  mediaToPersist?: Set<string>,
 ): ParsedPackage {
   const mediaSkipped = Math.max(0, declaredMedia.size - mediaImported);
   const mediaReport: ApkgMediaReport = {
@@ -894,20 +895,25 @@ function finalizeParsedPackage(
     mediaDir: mediaDir !== null && declaredMedia.size > 0 ? mediaDir : null,
   };
 
+  const resolve = mediaResolver(mediaPaths);
   let packageResult: ParsedPackage;
   try {
+    if (!(source instanceof Uint8Array)) {
+      try { source.verify?.(); }
+      catch (error) { throw fileError(ioErrorText(error)); }
+    }
     packageResult = collection.parse(
       collectionBytes,
       limits.maxMaterializedCardBytes,
       mediaPaths,
       modernPackage,
+      resolve,
     );
   } catch (collectionErr) {
     // 集合库校验失败时原子回滚本次新建的媒体文件，避免坏包/恶意包残留脏媒体
     rollbackCreatedMedia(createdMediaPaths);
     throw collectionErr;
   }
-  if (mediaToPersist) for (const filePath of createdMediaPaths) mediaToPersist.add(filePath);
 
   packageResult.createdMediaPaths = createdMediaPaths;
   const renamed = new Map<string, string>();
@@ -916,13 +922,14 @@ function finalizeParsedPackage(
     if (name !== sanitizeMediaFilename(original)) renamed.set(original, name);
   }
   if (renamed.size > 0) {
+    const lookup = (raw: string) => resolve(raw, renamed);
     for (const card of packageResult.cards) {
       if (!card.images.length) continue;
-      card.front = replaceApkgMedia(card.front, renamed);
-      card.back = replaceApkgMedia(card.back, renamed);
-      if (card.text !== null) card.text = replaceApkgMedia(card.text, renamed);
+      card.front = replaceApkgMedia(card.front, lookup);
+      card.back = replaceApkgMedia(card.back, lookup);
+      if (card.text !== null) card.text = replaceApkgMedia(card.text, lookup);
       for (const [key, value] of Object.entries(card.extraFields)) {
-        if (!key.startsWith('_')) card.extraFields[key] = replaceApkgMedia(value, renamed);
+        if (!key.startsWith('_')) card.extraFields[key] = replaceApkgMedia(value, lookup);
       }
     }
   }
@@ -1002,17 +1009,7 @@ export async function parseArchiveWithNativeCompression(
   const compression = collection.runtime.compression;
   const local = ankiLocalRuntime();
   if (mediaDir) await local.readyForMedia?.();
-  if (compression === null || compression === undefined) {
-    const files = new Set<string>();
-    const parsed = parseArchive(archiveBytes, limits, collection, mediaDir, undefined, files);
-    try {
-      if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
-      return parsed;
-    } catch (error) {
-      rollbackCreatedMedia(files);
-      throw error;
-    }
-  }
+  // Keep asynchronous media writes ordered even when zstd uses the local decoder.
 
   const { archive, slots, numericMedia, collectionIndex, modernPackage } = scanArchiveHeaders(
     archiveBytes,
@@ -1117,6 +1114,7 @@ export async function parseArchiveWithNativeCompression(
   }
 
   return finalizeParsedPackage(
+    archiveBytes,
     collection,
     limits,
     modernPackage,
@@ -1138,7 +1136,6 @@ export function parseArchive(
   collection: TemporaryApkgCollection,
   mediaDir: string | null,
   predecoded: ReadonlyMap<number, Uint8Array> = new Map(),
-  mediaToPersist?: Set<string>,
 ): ParsedPackage {
   const { archive, slots, numericMedia, collectionIndex, modernPackage } = scanArchiveHeaders(
     archiveBytes,
@@ -1249,6 +1246,7 @@ export function parseArchive(
   }
 
   return finalizeParsedPackage(
+    archiveBytes,
     collection,
     limits,
     modernPackage,
@@ -1260,6 +1258,5 @@ export function parseArchive(
     mediaImported,
     skipTracker,
     mediaWarnings,
-    mediaToPersist,
   );
 }

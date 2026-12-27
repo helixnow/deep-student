@@ -13,7 +13,7 @@
  * 因为移动端同样没有 `node:fs/promises`。
  */
 import type { ZipSource } from './apkg-zip.ts';
-import type { FileKind } from '../../../platform/files/api.ts';
+import type { FileKind, LocalFileSnapshot } from '../../../platform/files/api.ts';
 import builtinTemplatesData from '../data/builtin-templates.json' with { type: 'json' };
 
 /** `statSync` / `lstatSync` 的子集：调用方只按类型与大小分支。 */
@@ -29,7 +29,14 @@ export interface LocalTcpError {
   readonly errno?: number;
 }
 
+export interface OpenApkgArchive extends LocalFileSnapshot {
+  verify(): void;
+  close(): void;
+}
+
 export interface AnkiLocalRuntime {
+  /** Pin one file across asynchronous decoding, then verify it before committing. */
+  openArchive?(path: string, expectedSize: number): OpenApkgArchive;
   /** Browser SQLite keeps database images in its own VFS, separate from user files. */
   collections?: { read(path: string): Uint8Array; write(path: string, bytes: Uint8Array): void; remove(path: string): void };
   readPickedArchive?(path: string, maxBytes: number): Promise<ZipSource>;

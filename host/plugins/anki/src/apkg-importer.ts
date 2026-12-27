@@ -13,7 +13,7 @@
 import type { ApkgImportResult, ApkgReviewEnqueueReport } from './apkg-types.ts';
 import type { ZipSource } from './apkg-zip.ts';
 import { ioErrorText } from './files.ts';
-import { ankiLocalRuntime } from './local-runtime.ts';
+import { ankiLocalRuntime, type OpenApkgArchive } from './local-runtime.ts';
 import {
   APKG_ERROR_INVALID_INPUT,
   APKG_ERROR_NOT_FOUND,
@@ -84,8 +84,7 @@ export class ApkgImporterService {
     return this;
   }
 
-  /** 校验并读取 `import_path` 的源文件。 */
-  private readPathBytes(sourcePath: string): { bytes: Uint8Array; sourceName: string } {
+  private openPath(sourcePath: string): { bytes: OpenApkgArchive | Uint8Array; sourceName: string } {
     if (sourcePath === '') {
       throw validationError(APKG_ERROR_INVALID_INPUT, 'APKG path must not be empty');
     }
@@ -114,25 +113,42 @@ export class ApkgImporterService {
       throw limitError(`APKG file is larger than the ${MAX_APKG_ARCHIVE_BYTES} byte limit`);
     }
 
-    let bytes: Uint8Array;
+    let bytes: OpenApkgArchive | Uint8Array;
     try {
-      bytes = ankiLocalRuntime().readBytes(sourcePath);
+      const local = ankiLocalRuntime();
+      bytes = local.openArchive?.(sourcePath, metadata.size) ?? local.readBytes(sourcePath);
     } catch (error) {
       throw fileError(`Failed to open APKG file ${sourcePath}: ${ioErrorText(error)}`);
     }
     return { bytes, sourceName: rustFileName(sourcePath) ?? 'imported.apkg' };
   }
 
+  private closePath(source: OpenApkgArchive | Uint8Array): void {
+    if (source instanceof Uint8Array) return;
+    try { source.close(); }
+    catch (error) {
+      this.runtime.logger.warn(`Failed to close APKG archive: ${ioErrorText(error)}`);
+    }
+  }
+
   /** `import_path`。 */
   importPath(sourcePath: string, sessionId: string | null = null): ApkgImportResult {
-    const { bytes, sourceName } = this.readPathBytes(sourcePath);
-    return this.importReader(bytes, sourceName, sessionId, defaultImportLimits());
+    const { bytes, sourceName } = this.openPath(sourcePath);
+    try {
+      return this.importReader(bytes, sourceName, sessionId);
+    } finally {
+      this.closePath(bytes);
+    }
   }
 
   /** `import_path` 的异步路径：zstd 经 F7 `nativeCompression` 解压。 */
   async importPathAsync(sourcePath: string, sessionId: string | null = null): Promise<ApkgImportResult> {
-    const { bytes, sourceName } = this.readPathBytes(sourcePath);
-    return this.importReaderAsync(bytes, sourceName, sessionId, defaultImportLimits());
+    const { bytes, sourceName } = this.openPath(sourcePath);
+    try {
+      return await this.importReaderAsync(bytes, sourceName, sessionId);
+    } finally {
+      this.closePath(bytes);
+    }
   }
 
   /** `import_bytes`。 */
@@ -181,7 +197,7 @@ export class ApkgImporterService {
 
   /** `import_reader`：解析归档并在应用库落库。 */
   importReader(
-    bytes: Uint8Array,
+    bytes: ZipSource,
     sourceName: string,
     sessionId: string | null,
     limits: Partial<ImportLimits> = {},

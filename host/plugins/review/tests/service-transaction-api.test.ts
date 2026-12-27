@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import review from '../index.ts';
 import { mistakesFixture } from './storage.ts';
@@ -164,6 +164,29 @@ it('batches imported states and logs without duplicating active cards or restori
   expect(db.all<{ review_ms: number }>('SELECT review_ms FROM fsrs_review_logs ORDER BY rowid')
     .map(row => Number(row.review_ms))).toEqual(cards.filter(c => c.cardId !== 'card-50')
     .flatMap(c => [c.reviewLogs[0]!.reviewMs, c.reviewLogs[3]!.reviewMs]));
+});
+
+it('binds at most 750 parameters across cards and flushes the filtered tail in order', async () => {
+  const { db, host } = await setup();
+  insertTaskAndCard(db, 'doc', 'task', 'left');
+  insertCardForTask(db, 'doc', 'task', 'right');
+  db.transaction(tx => {
+    const run = vi.spyOn(tx, 'run');
+    host.ctx.review.enqueueImportedCardsInTx(tx, [
+      { cardId: 'left', seed: null, reviewLogs: Array.from({ length: 49 }, (_, i) => importedLog(i + 1)) },
+      { cardId: 'right', seed: null, reviewLogs: [importedLog(50, 0), importedLog(51, 1),
+        importedLog(Number.NaN), importedLog(52, 4)] },
+    ]);
+    const logs = run.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO fsrs_review_logs'));
+    expect(logs.map(([, params]) => params?.length)).toEqual([750, 15]);
+  });
+  const rows = db.all('SELECT anki_card_id, review_ms, rating, duration_ms FROM fsrs_review_logs ORDER BY rowid');
+  expect(rows).toHaveLength(51);
+  expect(rows.slice(-3)).toEqual([
+    { anki_card_id: 'left', review_ms: 49, rating: 3, duration_ms: 2000 },
+    { anki_card_id: 'right', review_ms: 51, rating: 1, duration_ms: 2000 },
+    { anki_card_id: 'right', review_ms: 52, rating: 4, duration_ms: 2000 },
+  ]);
 });
 
 it('rolls back the caller transaction when a later batch of imported history fails', async () => {
