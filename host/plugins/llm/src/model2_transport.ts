@@ -115,9 +115,12 @@ export async function establishModel2(prepared: Model2Prepared, config: ApiConfi
     // The OAuth adapter wraps fetch rejections. Preserve local failures across it.
     try {
       assertCurrentDelivery(input);
-      return await fetcher(url, { ...options,
-        signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
-        requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit);
+      const signal = options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+      const init = { ...options, signal, requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit;
+      signal.throwIfAborted();
+      // Claim the step only when the selected transport is ready to send.
+      try { input.beforeModelDispatch?.(); } catch { throw AppError.llm('请求已被用户取消'); }
+      return await fetcher(url, init);
     } catch (error) {
       if (!isFetchFailure(error)) local = { error };
       throw error;

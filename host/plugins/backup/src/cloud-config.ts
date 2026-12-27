@@ -497,23 +497,27 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
     code: 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE',
     message: '[E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE] 无法核对上次保存的服务器和凭据，已暂停云端访问。请先确认原凭据和加密密码，再清除本机云配置并重新填写。',
   });
-  // The stage is encrypted with the device key. A crash before the settings
-  // write leaves the previous account active. After that write, replay the
-  // credential commit before authorizing any network call or password reuse.
+  // Resolve the encrypted stage before any network call or password reuse.
   const settlePublication = async (clearingInterrupted = false) => {
     const secure = store();
     try {
       const staged = await secure.getStagedCloudCredentialsRecord();
       if (!staged) return;
+      const { publication, generation } = staged;
       const current = deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
-      if (staged.publication?.nextConfig === current) {
-        await secure.commitStagedCloudCredentials(staged.generation);
-        await purgeLegacyCloudCredentialsMirror();
-        return;
+      if (publication?.previousConfig === current
+        && await secure.cloudCredentialsActiveGeneration() + 1n === generation) {
+        // Saving identical settings leaves no durable change. Only finish a
+        // password rotation if the active write already reached the store.
+        if (publication.nextConfig !== current
+          || (current !== null && !await activeCredentialsMatch(staged.credentials))) {
+          await secure.abortStagedCloudCredentials(generation);
+          return;
+        }
       }
-      if (staged.publication && staged.publication.previousConfig === current
-        && await secure.cloudCredentialsActiveGeneration() + 1n === staged.generation) {
-        await secure.abortStagedCloudCredentials(staged.generation);
+      if (publication?.nextConfig === current) {
+        await secure.commitStagedCloudCredentials(generation);
+        await purgeLegacyCloudCredentialsMirror();
         return;
       }
       if (clearingInterrupted) return 'interrupted';
@@ -578,6 +582,11 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
       throw secureStoreCommandError(error, 'get_cloud_credentials');
     }
   };
+  const activeCredentialsMatch = async (credentials: CloudStorageCredentials) => {
+    const active = await readActiveCredentials();
+    return (['webdavPassword', 's3SecretAccessKey', 'ftpPassword', 'encryptionPassword'] as const)
+      .every(key => active[key] === credentials[key]);
+  };
   // Old installations could clear the address without clearing the archive key.
   // Keep the key available for restores, but require a choice before reusing it.
   const assertEncryptionBound = (prior: CloudStorageCredentials) => {
@@ -628,10 +637,8 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
       const { ssotSnapshot, priorCredentials } = rollback;
       let ssotRestored = false;
       try {
-        const active = await readActiveCredentials();
-        const unchanged = (['webdavPassword', 's3SecretAccessKey', 'ftpPassword', 'encryptionPassword'] as const)
-          .every(key => active[key] === priorCredentials[key]);
-        if (unchanged && await secure.cloudCredentialsActiveGeneration() + 1n === stagedGeneration) {
+        if (await activeCredentialsMatch(priorCredentials)
+          && await secure.cloudCredentialsActiveGeneration() + 1n === stagedGeneration) {
           if (ssotSnapshot !== null) deps.settings.save(CLOUD_CONFIG_SSOT_SETTING_KEY, ssotSnapshot);
           else deps.settings.delete(CLOUD_CONFIG_SSOT_SETTING_KEY);
           ssotRestored = deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY) === ssotSnapshot;

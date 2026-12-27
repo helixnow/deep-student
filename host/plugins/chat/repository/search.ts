@@ -1,7 +1,9 @@
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import { parseFlexibleTimestamp, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { ChatSession, ContentSearchResult } from '../api.ts';
+import { searchPreview, searchTerms } from './search-text.ts';
+import { prepareSearchIndex, resetSearchIndex, updateSearchIndex } from './search-index.ts';
 import { databaseOperation } from './errors.ts';
 import type { ChatLogger } from '../src/logger.ts';
 import { ACTIVE_PERSIST_STATUS_SQL, SESSION_COLUMNS, VISIBLE_SESSION_FILTER, sessionRows, type SessionRow } from './sessions.ts';
@@ -36,111 +38,60 @@ export function searchSessions(db: SqlExecutor, query: string, limit: number, in
       )) ORDER BY updated_at DESC LIMIT ?2`, [pattern, limit]), log));
 }
 
-function escapeHtmlForSnippet(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
-// History and palette previews are clamped to two lines. Keep the first
-// highlight in view even when unicode61 counts a whole paragraph as one token.
-function clipSnippetPrefix(text: string, matchIdx: number): string {
-  if (matchIdx <= 16) return text;
-  let start = matchIdx - 16;
-  if (/[\uDC00-\uDFFF]/.test(text[start]!)) start--;
-  return '...' + text.slice(start);
-}
-
-function buildLikeSnippet(content: string, query: string, radius = 48): string {
-  // SQLite LIKE folds ASCII only. Unicode lowercasing can expand a character
-  // (e.g. İ) and make an index point past the actual match.
-  const fold = (text: string) => text.replace(/[A-Z]+/g, letters => letters.toLowerCase());
-  const matchIdx = fold(content).indexOf(fold(query));
-  if (matchIdx < 0) {
-    const head = content.slice(0, radius * 2);
-    return escapeHtmlForSnippet(head) + (content.length > head.length ? '...' : '');
-  }
-  let end = Math.min(content.length, matchIdx + query.length + radius);
-  if (/[\uD800-\uDBFF]/.test(content[end - 1]!)) end--;
-  const suffix = end < content.length ? '...' : '';
-  const before = escapeHtmlForSnippet(clipSnippetPrefix(content.slice(0, matchIdx), matchIdx));
-  const hit = escapeHtmlForSnippet(content.slice(matchIdx, matchIdx + query.length));
-  const after = escapeHtmlForSnippet(content.slice(matchIdx + query.length, end));
-  return `${before}<mark>${hit}</mark>${after}${suffix}`;
-}
+type SearchField = 'content' | 'thinking';
+type Candidate = Omit<ContentSearchResult, 'snippet' | 'text' | 'ranges'> & { content: string; field: SearchField };
 
 export function searchContent(db: SqlExecutor, query: string, limit: number, dateFrom: string | null = null,
-  dateTo: string | null = null, sessionId: string | null = null, includeArchived = false, log?: ChatLogger): ContentSearchResult[] {
-  const trimmed = rustTrim(query);
-  if (!trimmed || !Number.isSafeInteger(limit) || limit <= 0) return [];
-  const fts = trimmed.split(/\p{White_Space}+/u).map(token => `"${token.replaceAll('"', '""')}"`).join(' ');
-  const scope = `${searchScope(includeArchived, sessionId !== null)}
-    AND m.deleted_at IS NULL AND b.deleted_at IS NULL AND b.block_type IN ('content', 'thinking')
-    AND (?2 IS NULL OR ${UPDATED_DAY} >= julianday(?2))
-    AND (?3 IS NULL OR ${UPDATED_DAY} <= julianday(?3))
-    AND (?4 IS NULL OR s.id = ?4)`;
+  dateTo: string | null = null, sessionId: string | null = null, includeArchived = false, log?: ChatLogger,
+  fields: readonly SearchField[] | null = null): ContentSearchResult[] {
+  const { terms, trigram, pairs } = searchTerms(query);
+  const allowed = fields ?? ['content'];
+  if (!terms.length || !Number.isSafeInteger(limit) || limit <= 0 || !Array.isArray(allowed) || !allowed.length) return [];
+  const index = trigram ? 'chat_v2_content_fts' : 'chat_v2_short_fts';
+  const both = trigram && pairs;
+  const params: SqlParam[] = [trigram || pairs, dateFrom, dateTo, sessionId,
+    allowed.includes('content') ? 'content' : null, allowed.includes('thinking') ? 'thinking' : null];
+  if (both) params.push(pairs);
   return databaseOperation(() => {
-    // The standalone FTS index is linked by rowid. Never preview stale text
-    // belonging to a different version of the block (or a recycled rowid).
-    const ftsHits = db.all<ContentSearchResult>(`SELECT s.id AS sessionId, s.title AS sessionTitle,
-      m.id AS messageId, b.id AS blockId, m.role AS role,
-      snippet(chat_v2_content_fts, 0, X'02', X'03', '...', 40) AS snippet, s.updated_at AS updatedAt
-      FROM chat_v2_content_fts fts JOIN chat_v2_blocks b ON fts.rowid = b.rowid
-      JOIN chat_v2_messages m ON b.message_id = m.id JOIN chat_v2_sessions s ON m.session_id = s.id
-      WHERE chat_v2_content_fts MATCH ?1 AND fts.content = b.content AND ${scope}
-      ORDER BY bm25(chat_v2_content_fts), b.rowid LIMIT ?5`,
-    [fts, dateFrom, dateTo, sessionId, limit]).flatMap(row => {
-      if (typeof row.snippet !== 'string' || typeof row.role !== 'string' || typeof row.updatedAt !== 'string') {
-        log?.warn('[ChatV2Repo] Search row error: ' + String(row.blockId));
-        return [];
-      }
-      const clipped = clipSnippetPrefix(row.snippet, row.snippet.indexOf('\x02'));
-      return [{ ...row, updatedAt: searchTimestamp(row.updatedAt),
-        snippet: escapeHtmlForSnippet(clipped).replaceAll('\x02', '<mark>').replaceAll('\x03', '</mark>') }];
-    });
-
-    if (ftsHits.length >= limit) return ftsHits;
-
-    // FTS5 unicode61 无中文分词，对连续 CJK 子串兜底走 LIKE 匹配（保留同一返回契约与 <mark> 高亮格式）
-    const remaining = limit - ftsHits.length;
-    const seenBlocks = new Set(ftsHits.map(item => item.blockId));
-    const likePattern = `%${trimmed.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`;
-    const fallbackRows = db.all<ContentSearchResult & { content?: string }>(`SELECT s.id AS sessionId, s.title AS sessionTitle,
-      m.id AS messageId, b.id AS blockId, m.role AS role,
+    updateSearchIndex(db);
+    // Keep MATCH as the driving scan. Rank candidates, then verify all terms
+    // against the current block before counting a hit toward the limit.
+    const candidates = db.iterate<Candidate>(`SELECT s.id AS sessionId, s.title AS sessionTitle,
+      m.id AS messageId, b.id AS blockId, m.role AS role, b.block_type AS field,
       b.content AS content, s.updated_at AS updatedAt
-      FROM chat_v2_blocks b
-      JOIN chat_v2_messages m ON b.message_id = m.id JOIN chat_v2_sessions s ON m.session_id = s.id
-      WHERE b.content LIKE ?1 ESCAPE '\\' AND ${scope}
-      ORDER BY s.updated_at DESC, b.rowid LIMIT ?5`,
-    [likePattern, dateFrom, dateTo, sessionId, remaining + seenBlocks.size]);
-
-    const merged = [...ftsHits];
-    for (const row of fallbackRows) {
-      if (merged.length >= limit) break;
-      if (seenBlocks.has(row.blockId)) continue;
-      if (typeof row.content !== 'string' || typeof row.role !== 'string' || typeof row.updatedAt !== 'string') continue;
-      seenBlocks.add(row.blockId);
-      merged.push({
-        sessionId: row.sessionId,
-        sessionTitle: row.sessionTitle,
-        messageId: row.messageId,
-        blockId: row.blockId,
-        role: row.role,
-        snippet: buildLikeSnippet(row.content, trimmed),
-        updatedAt: searchTimestamp(row.updatedAt),
-      });
+      FROM ${index} f CROSS JOIN chat_v2_search_docs d ON d.docid = f.rowid AND d.dirty = 0
+      CROSS JOIN chat_v2_blocks b ON b.id = d.block_id
+      CROSS JOIN chat_v2_messages m ON b.message_id = m.id CROSS JOIN chat_v2_sessions s ON m.session_id = s.id
+      WHERE ${index} MATCH ?1
+        ${both ? 'AND f.rowid IN (SELECT rowid FROM chat_v2_short_fts WHERE chat_v2_short_fts MATCH ?7)' : ''}
+        AND ${searchScope(includeArchived, sessionId !== null)}
+        AND m.deleted_at IS NULL AND b.deleted_at IS NULL AND b.block_type IN (?5, ?6)
+        AND (?2 IS NULL OR ${UPDATED_DAY} >= julianday(?2))
+        AND (?3 IS NULL OR ${UPDATED_DAY} <= julianday(?3))
+        AND (?4 IS NULL OR s.id = ?4)
+      ORDER BY f.rank`, params);
+    const results: ContentSearchResult[] = [];
+    for (const { content, ...row } of candidates) {
+      if (typeof content !== 'string' || typeof row.role !== 'string' || typeof row.updatedAt !== 'string') {
+        log?.warn('[ChatV2Repo] Search row error: ' + String(row.blockId));
+        continue;
+      }
+      const preview = searchPreview(content, terms);
+      if (!preview) continue;
+      results.push({ ...row, ...preview, updatedAt: searchTimestamp(row.updatedAt) });
+      if (results.length === limit) break;
     }
-    return merged;
+    return results;
   });
 }
 
-export function rebuildContentFts(db: SqlExecutor): number {
+export async function rebuildContentFts(db: DatabaseHandle): Promise<number> {
+  const count = databaseOperation(() => db.transaction(resetSearchIndex, { behavior: 'immediate' }));
+  await prepareSearchIndex(db);
   return databaseOperation(() => {
-    db.run('DELETE FROM chat_v2_content_fts');
-    return db.run(`INSERT INTO chat_v2_content_fts(rowid, content) SELECT b.rowid, b.content FROM chat_v2_blocks b
-      WHERE b.content IS NOT NULL AND b.content != '' AND b.block_type IN ('content', 'thinking')`).changes;
+    updateSearchIndex(db);
+    db.exec('PRAGMA incremental_vacuum(256)');
+    return count;
   });
 }
 

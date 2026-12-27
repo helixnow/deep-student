@@ -300,6 +300,119 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
     expect(conn.get('SELECT id FROM mindmaps WHERE id = ?1', [mindmap.id])).toBeUndefined();
   });
 
+  function noteAsset(id: string): string {
+    const dir = path.join(host.ctx.vfsDatabase.appDataDir(), 'notes_assets', 'Geometry', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'drawing.svg');
+    fs.writeFileSync(file, '<svg/>');
+    return file;
+  }
+
+  it('retains assets and indexes for notes outside a filtered purge', async () => {
+    const note = await createNote('Keep');
+    const asset = noteAsset(note.id);
+    const map = await create({ type: 'mindmap', name: 'Remove', content: '{"root":{"id":"root","text":"Map"}}' });
+    await invoke('dstu_soft_delete', { itemType: 'note', id: note.id });
+    await invoke('dstu_soft_delete', { itemType: 'mindmap', id: map.id });
+    vectorDeletes.length = 0;
+    await expect(invoke('dstu_empty_trash', { itemTypes: [] })).resolves.toBe(0);
+    expect(vectorDeletes).toEqual([]);
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['mindmaps'] })).resolves.toBe(1);
+    await invoke('dstu_trash_restore', { itemType: 'note', id: note.id });
+    expect(fs.readFileSync(asset, 'utf8')).toBe('<svg/>');
+    expect(vectorDeletes).toEqual([['text', map.resourceId], ['multimodal', map.resourceId]]);
+  });
+
+  it('removes only assets and indexes of notes actually purged with a folder', async () => {
+    const parent = await folder('Purge');
+    const nested = await createNote('Nested');
+    const separate = await createNote('Separate');
+    const removed = noteAsset(nested.id);
+    const retained = noteAsset(separate.id);
+    await invoke('dstu_move_to_folder', { resourceId: nested.id, targetFolderId: parent.id });
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    await invoke('dstu_soft_delete', { itemType: 'note', id: separate.id });
+    vectorDeletes.length = 0;
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['folder'] })).resolves.toBe(1);
+    expect(fs.existsSync(removed)).toBe(false);
+    expect(fs.readFileSync(retained, 'utf8')).toBe('<svg/>');
+    expect(vectorDeletes).toEqual([['text', nested.resourceId], ['multimodal', nested.resourceId]]);
+    await expect(invoke('dstu_empty_trash')).resolves.toBe(1);
+    expect(fs.existsSync(retained)).toBe(false);
+    expect(vectorDeletes.slice(2)).toEqual([['text', separate.resourceId], ['multimodal', separate.resourceId]]);
+  });
+
+  it('keeps the index of a purged map whose resource still has another owner', async () => {
+    const map = await create({ type: 'mindmap', name: 'Shared', content: '{"root":{"id":"root","text":"Shared"}}' });
+    const id = conn.one<{ resource_id: string }>('SELECT resource_id FROM mindmaps WHERE id = ?1', [map.id]).resource_id;
+    conn.run('UPDATE resources SET ref_count = 1 WHERE id = ?1', [id]);
+    await invoke('dstu_soft_delete', { itemType: 'mindmap', id: map.id });
+    vectorDeletes.length = 0;
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['mindmap'] })).resolves.toBe(1);
+    expect(conn.get('SELECT id FROM mindmaps WHERE id = ?1', [map.id])).toBeUndefined();
+    expect(conn.get('SELECT id FROM resources WHERE id = ?1', [id])).toBeDefined();
+    expect(vectorDeletes).toEqual([]);
+  });
+
+  it('cleans released note history and individual essays removed by a folder cascade', async () => {
+    const { essays, folders, resources } = host.ctx.vfsRepo;
+    const parent = await folder('Drafts');
+    const note = await createNote('Final');
+    const old = resources.createOrReuse(conn, 'note', 'First draft', note.id, 'notes', null);
+    const session = essays.createSession(conn, { title: 'Still active' });
+    const round = essays.createEssay(conn, { content: 'Round', sessionId: session.id });
+    const separate = essays.createEssay(conn, { content: 'Standalone' });
+    folders.moveItemToFolder(conn, 'note', note.id, parent.id);
+    for (const essay of [round, separate]) folders.moveItemToFolder(conn, 'essay', essay.id, parent.id);
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    vectorDeletes.length = 0;
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['folder'] })).resolves.toBe(1);
+    expect(essays.getSession(conn, session.id)).not.toBeNull();
+    const released = [note.resourceId!, old.resourceId, round.resourceId, separate.resourceId];
+    for (const id of released) expect(resources.exists(conn, id)).toBe(false);
+    for (const mode of ['text', 'multimodal']) {
+      expect(vectorDeletes.filter(([m]) => m === mode).map(([, id]) => id).sort()).toEqual([...released].sort());
+    }
+  });
+
+  it('cleans released map versions while retaining referenced snapshots', async () => {
+    const { mindmaps, resources } = host.ctx.vfsRepo;
+    const map = mindmaps.createMindmap(conn, { title: 'Versions' });
+    const snapshot = (text: string) => mindmaps.createVersion(conn, map.id, JSON.stringify({ root: { text } }),
+      map.title, text, 'manual').resourceId;
+    const old = snapshot('Old');
+    const cited = snapshot('Cited');
+    resources.incrementRef(conn, cited);
+    await invoke('dstu_soft_delete', { itemType: 'mindmap', id: map.id });
+    vectorDeletes.length = 0;
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['mindmap'] })).resolves.toBe(1);
+    expect(resources.exists(conn, old)).toBe(false);
+    expect(resources.exists(conn, cited)).toBe(true);
+    expect(vectorDeletes.filter(([, id]) => id === old)).toEqual([['text', old], ['multimodal', old]]);
+    expect(vectorDeletes.some(([, id]) => id === cited)).toBe(false);
+  });
+
+  it('skips a linked note directory without touching its destination', async () => {
+    const note = await createNote('Selected');
+    const retained = noteAsset((await createNote('Other')).id);
+    const link = path.join(path.dirname(path.dirname(retained)), note.id);
+    fs.symlinkSync(path.dirname(retained), link, 'junction');
+    await invoke('dstu_soft_delete', { itemType: 'note', id: note.id });
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['note'] })).resolves.toBe(1);
+    expect(fs.readFileSync(retained, 'utf8')).toBe('<svg/>');
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+
+  it('never treats a dot note id as the subject directory', async () => {
+    const retained = noteAsset((await createNote('Other')).id);
+    const resource = host.ctx.vfsRepo.resources.createOrReuse(conn, 'note', 'Legacy', '.', 'notes', null);
+    const now = new Date().toISOString();
+    conn.run(`INSERT INTO notes (id, resource_id, title, created_at, updated_at, deleted_at)
+      VALUES ('.', ?1, 'Legacy', ?2, ?2, ?2)`, [resource.resourceId, now]);
+    await expect(invoke('dstu_empty_trash', { itemTypes: ['note'] })).resolves.toBe(1);
+    expect(fs.readFileSync(retained, 'utf8')).toBe('<svg/>');
+  });
+
   it('purge_all supports notes and textbooks only and purges the right rows', async () => {
     const note = await createNote('批量清理');
     await invoke('dstu_soft_delete', { id: note.id, itemType: 'note' });

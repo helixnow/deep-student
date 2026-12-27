@@ -2,7 +2,7 @@
  * Owner reads/writes go through injected owner ports; L03 owns order, cancellation and terminals.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error, type ChatV2Emitter, type ChatV2State } from '../../chat/api.ts';
+import { ChatV2Error, GoalRuntime, type ChatV2Emitter, type ChatV2State } from '../../chat/api.ts';
 import type { ApiConfig, LLMManager } from '../../llm/api.ts';
 import type { WindowRef } from '../../../kernel/api.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
@@ -75,7 +75,7 @@ export interface PromptSources {
   /** RFC-002 P2: fault-isolated `chatPipelineHooks.runAugmentSystemPrompt`. */
   pluginExtensions?(ctx: PipelineContext): Promise<string | null>;
   agentsInstructions(ctx: PipelineContext): string | null;
-  activeGoal(sessionId: string): string | null;
+  activeGoal(sessionId: string, turn?: ChatV2Emitter): string | null;
   insightHints(ctx: PipelineContext): string | null;
   rendererCapabilities(): RendererCapabilities;
 }
@@ -233,6 +233,14 @@ export class PipelineExecution {
       }
       await this.executeInternal(ctx, emitter, signal);
     } catch (error) {
+      // A superseded continuation must not enter the user-stop recovery path.
+      // Previous checkpoints and completed tool receipts already own their rows.
+      const checkReply = () => {
+        if (GoalRuntime.replyCurrent(signal)) return;
+        if (streamStarted) emitter.emitStreamError(assistantId, '目标回复已失效，已停止接收。');
+        throw new ChatV2Error('Cancelled');
+      };
+      checkReply();
       const cancelled = error instanceof ChatV2Error && error.kind === 'Cancelled';
       if (!streamStarted && !cancelled) {
         // The request was admitted even if model selection failed. Persist a failed reply
@@ -260,6 +268,7 @@ export class PipelineExecution {
       } catch (saveError) {
         log.warn(`[ChatV2::pipeline] Failed to save partial results on ${reason}: ${errorMessage(saveError)}`);
       }
+      checkReply();
       if (cancelled) emitter.emitStreamCancelled(assistantId);
       else if (error instanceof StreamTimeoutError) {
         emitter.emitStreamErrorWithDetails(assistantId, error.message, error.code(), error.details);
@@ -328,10 +337,10 @@ export class PipelineExecution {
   }
 
   /** prompt.rs:58–94 */
-  private async buildSystemPrompt(ctx: PipelineContext): Promise<string> {
-    const parts = await buildPromptPartsFromSources(this.deps.prompt, ctx, ctx.options, {
-      sources: ctx.retrievedSources, advertisement: this.deps.toolRounds?.advertisement ?? null,
-    });
+  private async buildSystemPrompt(ctx: PipelineContext, emitter: ChatV2Emitter): Promise<string> {
+    const prompt = this.deps.prompt;
+    const parts = await buildPromptPartsFromSources({ ...prompt, activeGoal: id => prompt.activeGoal(id, emitter) },
+      ctx, ctx.options, { sources: ctx.retrievedSources, advertisement: this.deps.toolRounds?.advertisement ?? null });
     ctx.turnVolatileContext = parts.turnVolatile;
     return parts.stableSystem;
   }
@@ -369,7 +378,7 @@ export class PipelineExecution {
     // token_resources.rs:171: retrieved_sources stay empty after the no-op stage, so no retrieval
     // resources are created and the snapshot gains no retrieval refs.
     ctx.addRetrievalRefsToSnapshot([], log);
-    const systemPrompt = await this.buildSystemPrompt(ctx);
+    const systemPrompt = await this.buildSystemPrompt(ctx, emitter);
     await this.raceCancel(this.compile(ctx), signal);
     try { this.deps.persistence.persistUserLlmContentEarly(ctx); }
     catch (error) {
@@ -404,6 +413,7 @@ export class PipelineExecution {
         }
       }
     }
+    GoalRuntime.checkModelDispatch(signal);
     await this.deps.finalPersistence.saveResults(ctx);
     if (ctx.needsCompaction) {
       try {

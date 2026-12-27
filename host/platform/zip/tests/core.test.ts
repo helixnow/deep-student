@@ -266,6 +266,43 @@ describe('ZipReader (memory source, web codec)', () => {
     expect(await reader.readEntry(reader.find('manifest.json')!)).toEqual(SMALL_ENTRIES[5]!.data);
   });
 
+  it('keeps Unicode display names separate from lookup and extraction even for duplicate names', async () => {
+    const bytes = await new JSZip().file('a', 'first').file('中文.txt', 'one').file('笔记.txt', 'two')
+      .generateAsync({ type: 'uint8array', encodeFileName: name => name.replace(/中文|笔记/, 'caf\x82') });
+    const source = memoryZipSource(bytes);
+    const normal = await ZipReader.open(source);
+    const names: [number, string][] = [];
+    const preview = await ZipReader.open(source, {
+      onUnicodeDisplayName: (index, name) => names.push([index, name]),
+    });
+    expect(names).toEqual([[1, '中文.txt'], [2, '笔记.txt']]);
+    expect(normal.entries.map(entry => entry.name)).toEqual(['a', 'café.txt', 'café.txt']);
+    expect(preview.entries).toEqual(normal.entries);
+    for (const reader of [normal, preview]) {
+      expect(reader.has('中文.txt')).toBe(false);
+      expect(reader.find('café.txt')).toBe(reader.entries[2]);
+      expect(await reader.readEntry(reader.find('café.txt')!)).toEqual(encoder.encode('two'));
+    }
+  });
+
+  it('reports Unicode paths by entry index across central directory windows', async () => {
+    const zip = new JSZip();
+    const comment = 'z'.repeat(60_000);
+    for (let i = 0; i < 20; i++) zip.file(String(i), '', { comment });
+    zip.file('docs/复习.txt', 'lesson', { createFolders: false });
+    const bytes = await zip.generateAsync({ type: 'uint8array', encodeFileName: name => name.replace('复习', 'review') });
+    const names: [number, string][] = [];
+    const reader = await ZipReader.open({
+      size: bytes.length,
+      async read(position, length) {
+        expect(length).toBeLessThanOrEqual(1024 * 1024);
+        return bytes.subarray(position, position + length);
+      },
+    }, { onUnicodeDisplayName: (index, name) => names.push([index, name]) });
+    expect(names).toEqual([[20, 'docs/复习.txt']]);
+    expect(await reader.readEntry(reader.find('docs/review.txt')!)).toEqual(encoder.encode('lesson'));
+  });
+
   it('reads Rust deflated fixtures with UTF-8 names, directories and CRC verification', async () => {
     const reader = await ZipReader.open(memoryZipSource(fixture('rust-deflated.zip')));
     expect(reader.entries.map(entry => entry.name))

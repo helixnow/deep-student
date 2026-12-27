@@ -89,7 +89,7 @@ export function registerPortableMediaCommands(ctx: Context, deps: PortableMediaD
     ({ resourceId }) => {
       try {
         const conn = mediaConn(vfsDatabase());
-        return getProgress(conn, vfsRepo().mediaTranscripts, resourceId);
+        return getProgress(conn, vfsRepo(), resourceId);
       } catch (error) { return mediaFailure(error); }
     });
   ctx.commands.register<Commands['media_progress_set']['args'], Commands['media_progress_set']['result']>(
@@ -97,7 +97,7 @@ export function registerPortableMediaCommands(ctx: Context, deps: PortableMediaD
     ({ resourceId, positionMs, durationMs, watchedDeltaMs, finished }) => {
       try {
         const conn = mediaConn(vfsDatabase());
-        return setProgress(conn, vfsRepo().mediaTranscripts, resourceId, {
+        return setProgress(conn, vfsRepo(), resourceId, {
           positionMs: positionMs ?? null,
           durationMs: durationMs ?? null,
           watchedDeltaMs: watchedDeltaMs ?? null,

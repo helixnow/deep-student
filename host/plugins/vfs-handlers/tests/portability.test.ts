@@ -17,6 +17,7 @@ const PORTABLE = [
   'src/filestream.ts',
   'src/media-cache.ts',
   'src/refs.ts',
+  'src/upload-file.ts',
   'src/vector-cache-files.ts',
 ].map(file => `host/plugins/vfs-handlers/${file}`);
 

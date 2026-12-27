@@ -12,6 +12,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 import type { ApiConfig, LLMManager } from '../../llm/api.ts';
 import { OpenAIAdapter } from '../../llm-providers/api.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
@@ -224,6 +225,81 @@ describe('qbank_grading/pipeline.rs', () => {
           ? { is_correct: 0, grading_method: 'manual' } : { is_correct: null, grading_method: 'auto' });
       }
     } finally { await f.dispose(); }
+  });
+
+  it('rechecks the submitted answer and its snapshots after streaming on a second connection', async () => {
+    const f = await fixture();
+    const second = createStorageService({ baseDir: f.base, dataLocalDir: f.base });
+    try {
+      const peer = second.database('vfs');
+      expect(peer).not.toBe(f.db);
+      for (const change of ['question', 'material', 'answer', 'analyze', 'time', 'lost-question', 'lost-material',
+        'legacy', 'label', 'legacy-question', 'label-with-material']) {
+        const { question, submissionId } = seedQuestionWithSubmission(f, null);
+        const source = f.questions.getSubmissionSnapshot(f.db, submissionId)!;
+        const hasMaterial = change === 'legacy-question' || change === 'label-with-material';
+        if (hasMaterial) {
+          const ids = [question.id, question.exam_id, NOW];
+          peer.run('INSERT INTO qbank_groups(id, exam_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)', ids);
+          peer.run(`INSERT INTO qbank_materials(id, exam_id, content, created_at, updated_at)
+            VALUES (?1, ?2, '共用材料', ?3, ?3)`, ids);
+          peer.run(`INSERT INTO qbank_group_materials(id, exam_id, group_id, material_id, created_at, updated_at)
+            VALUES (?1, ?2, ?1, ?1, ?3, ?3)`, ids);
+          peer.run('UPDATE questions SET group_id=id WHERE id=?1', [question.id]);
+          peer.run('UPDATE answer_submissions SET material_snapshot_json=NULL WHERE id=?1', [submissionId]);
+        }
+        if (change.startsWith('legacy')) peer.run(`UPDATE answer_submissions
+          SET question_snapshot_json=NULL, material_snapshot_json=NULL WHERE id=?1`, [submissionId]);
+        const completion: GradingCompletion = {
+          async run(input) {
+            input.onChunk('Original feedback <verdict>correct</verdict>');
+            const snapshot = f.questions.getSubmissionSnapshot(peer, submissionId)!;
+            if (hasMaterial) expect(input.userPrompt).toContain('共用材料');
+            if (change === 'legacy-question') {
+              peer.run('UPDATE answer_submissions SET question_snapshot_json=?1 WHERE id=?2',
+                [source.question_snapshot_json, submissionId]);
+            } else if (change === 'question' || change.startsWith('label')) {
+              const saved = JSON.parse(snapshot.question_snapshot_json!);
+              if (change === 'question') saved.content = '同步后的另一道题';
+              else saved.question_label = '重排后的题号';
+              peer.run('UPDATE answer_submissions SET question_snapshot_json=?1 WHERE id=?2',
+                [JSON.stringify(saved), submissionId]);
+            } else if (change === 'material') {
+              const materials = [{ id: 'm', content: '另一份材料', images: [], source_refs: [], version: 1 }];
+              peer.run('UPDATE answer_submissions SET material_snapshot_json=?1 WHERE id=?2',
+                [JSON.stringify({ materials }), submissionId]);
+            } else if (change === 'lost-question' || change === 'lost-material') {
+              peer.run('UPDATE answer_submissions SET question_snapshot_json=?1, material_snapshot_json=?2 WHERE id=?3',
+                [change === 'lost-question' ? null : snapshot.question_snapshot_json,
+                  change === 'lost-material' ? null : snapshot.material_snapshot_json, submissionId]);
+            } else if (change === 'answer' || change === 'analyze') {
+              peer.run("UPDATE answer_submissions SET user_answer='替换后的答案' WHERE id=?1", [submissionId]);
+            } else if (change === 'time') {
+              peer.run('UPDATE answer_submissions SET submitted_at=?1 WHERE id=?2', [NOW, submissionId]);
+            }
+            return { error: null };
+          },
+        };
+        const work = runQbankGrading(f.gradingHost, {
+          question_id: question.id, submission_id: submissionId, stream_session_id: change,
+          mode: change === 'analyze' ? 'analyze' : 'grade', model_config_id: null,
+        }, completion, {
+          emitData() {}, emitComplete() {}, emitError() {}, emitFailure() {}, emitCancelled() {},
+        });
+        const accepted = change === 'legacy' || change === 'label' || hasMaterial;
+        if (accepted) await expect(work).resolves.toMatchObject({ verdict: 'correct' });
+        else {
+          await expect(work).rejects.toMatchObject({ appError: { error_type: 'Validation' } });
+          expect(draftHistory(f.db, question.id).feedback).toContain('Original feedback');
+        }
+        expect(submissionState(f.db, submissionId), change).toEqual(accepted
+          ? { is_correct: 1, grading_method: 'ai' } : { is_correct: null, grading_method: 'auto' });
+        expect(f.questions.getQuestion(f.db, question.id), change).toMatchObject({
+          ai_feedback: accepted ? expect.stringContaining('Original feedback') : null, correct_count: accepted ? 1 : 0,
+        });
+        expect(liveMasteryEvents(f.db, submissionId, 'correct'), change).toBe(accepted ? 1 : 0);
+      }
+    } finally { second.dispose(); await f.dispose(); }
   });
 
   it('explicit config resolution failures keep their LLM error type and message', async () => {

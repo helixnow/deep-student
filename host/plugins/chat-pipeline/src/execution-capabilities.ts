@@ -1,6 +1,6 @@
 /** pipeline.rs owner capabilities composed by execution-runtime.ts: prompt sources, turn effects, usage, metadata. */
 import type { Context } from '@deepseek-ai/cordis';
-import { buildGoalUpdatedPayload, getGroupWithConn, getSessionWithConn, goalAddUsageWithConn, goalGetWithConn,
+import { GoalRuntime, buildGoalUpdatedPayload, getGroupWithConn, getSessionWithConn, goalAddUsageWithConn, goalGetWithConn,
   type ChatV2Emitter, type GoalRecord } from '../../chat/api.ts';
 import type { DatabaseHandle, InjectionBudgetService, LlmUsageService } from '../../../platform/storage/api.ts';
 import type {
@@ -33,27 +33,32 @@ export function formatActiveGoalSummary(goal: Pick<GoalRecord, 'objective' | 'st
 }
 
 /** prompt.rs:114 load_active_goal_summary. */
-export function loadActiveGoalSummary(connection: Connection, log: Log, sessionId: string): string | null {
+export function loadActiveGoalSummary(connection: Connection, log: Log, sessionId: string,
+  runtime?: () => GoalRuntime | undefined, turn?: ChatV2Emitter): string | null {
+  if (turn) GoalRuntime.observeGoal(turn, null);
   let conn: DatabaseHandle;
   try { conn = connection(); }
   catch (error) {
     log.warn(`[ChatV2::pipeline] load_active_goal_summary: failed to get conn (session=${sessionId}): ${errorMessage(error)}; skipping goal injection`);
     return null;
   }
-  let goal: GoalRecord | null;
+  let goal: ReturnType<typeof goalGetWithConn>;
   try { goal = goalGetWithConn(conn, sessionId); }
   catch (error) {
     log.warn(`[ChatV2::pipeline] load_active_goal_summary: failed to load goal (session=${sessionId}): ${errorMessage(error)}; skipping goal injection`);
     return null;
   }
-  return goal !== null && goal.status === 'active' ? formatActiveGoalSummary(goal) : null;
+  if (!goal || goal.status !== 'active' || (runtime && !runtime()?.isArmed(sessionId, goal.goalId, goal.revision))) return null;
+  if (turn) GoalRuntime.observeGoal(turn, goal);
+  return formatActiveGoalSummary(goal);
 }
 
 export interface GoalUsageEvents { emit(channel: string, payload: unknown): void }
 
 /** pipeline.rs:414 accumulate_goal_usage; windowless emitters skip only the broadcast. */
 export function accumulateGoalUsage(connection: Connection, events: GoalUsageEvents, log: Log, sessionId: string,
-  emitter: Pick<ChatV2Emitter, 'tryWindow'>, totalTokens: number, elapsedMs: number): void {
+  emitter: Pick<ChatV2Emitter, 'tryWindow'>, totalTokens: number, elapsedMs: number,
+  runtime?: () => GoalRuntime | undefined): void {
   const timeDeltaSeconds = Math.floor(elapsedMs / 1000);
   if (totalTokens <= 0 && timeDeltaSeconds <= 0) return;
   let conn: DatabaseHandle;
@@ -62,25 +67,20 @@ export function accumulateGoalUsage(connection: Connection, events: GoalUsageEve
     log.warn(`[ChatV2::pipeline] accumulate_goal_usage: get_conn failed (session=${sessionId}): ${errorMessage(error)}`);
     return;
   }
-  let goal: GoalRecord | null;
-  try { goal = goalGetWithConn(conn, sessionId); }
-  catch (error) {
-    log.warn(`[ChatV2::pipeline] accumulate_goal_usage: load goal failed (session=${sessionId}): ${errorMessage(error)}`);
+  let updated;
+  try {
+    const goal = goalGetWithConn(conn, sessionId);
+    if (!goal || (goal.status !== 'active' && goal.status !== 'waiting_user') || (runtime && !runtime()?.isArmed(sessionId, goal.goalId, goal.revision))) return;
+    const expected = GoalRuntime.usageGoal(emitter);
+    if (!GoalRuntime.acceptsGoal(emitter, goal) || expected === null || (expected && (expected.sessionId !== sessionId || expected.goalId !== goal.goalId
+      || expected.revision !== goal.revision))) return;
+    updated = goalAddUsageWithConn(conn, sessionId, goal.goalId, totalTokens, timeDeltaSeconds, goal.revision, goal.status);
+    if (updated) GoalRuntime.recordGoalWrite(emitter, updated, expected ? runtime?.() : undefined);
+  } catch (error) {
+    log.warn(`[ChatV2::pipeline] accumulate_goal_usage: failed (session=${sessionId}): ${errorMessage(error)}`);
     return;
   }
-  if (goal === null || (goal.status !== 'active' && goal.status !== 'waiting_user')) return;
-  try { goalAddUsageWithConn(conn, sessionId, goal.goalId, totalTokens, timeDeltaSeconds); }
-  catch (error) {
-    log.warn(`[ChatV2::pipeline] accumulate_goal_usage: add usage failed (session=${sessionId}, goal=${goal.goalId}): ${errorMessage(error)}`);
-    return;
-  }
-  let updated: GoalRecord | null;
-  try { updated = goalGetWithConn(conn, sessionId); }
-  catch (error) {
-    log.warn(`[ChatV2::pipeline] accumulate_goal_usage: reload goal failed (session=${sessionId}): ${errorMessage(error)}`);
-    return;
-  }
-  if (emitter.tryWindow() === null) return;
+  if (!updated || emitter.tryWindow() === null) return;
   try { events.emit(`chat_v2_session_${sessionId}`, buildGoalUpdatedPayload(sessionId, updated)); }
   catch (error) { log.warn(`[ChatV2::goal] Failed to emit goal_updated event: session=${sessionId}, error=${errorMessage(error)}`); }
 }

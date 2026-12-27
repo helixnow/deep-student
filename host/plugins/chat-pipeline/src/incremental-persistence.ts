@@ -1,5 +1,5 @@
 /** persistence.rs:552–849 — L03 orchestration, L04 message/block ownership, F3 transactions. */
-import { ChatV2Error, lookupToolDescriptor, streamingRetry, type ExecutionContext, type MessageBlock } from '../../chat/api.ts';
+import { ChatV2Error, GoalRuntime, lookupToolDescriptor, streamingRetry, type ExecutionContext, type MessageBlock } from '../../chat/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -210,6 +210,7 @@ export class PipelinePersistence {
     let retry: RetryWrite | undefined;
     let next: streamingRetry.Checkpoint | undefined;
     try {
+      if (!GoalRuntime.replyCurrent(execution.cancellationToken?.(), tx)) throw new ChatV2Error('Cancelled');
       retry = retryWrite(tx, execution);
       if (retry) {
         if (!retry.committed) next = saveRetry(tx, this.store, execution, retry, execution.interleavedBlocks);
@@ -372,6 +373,7 @@ export class PipelinePersistence {
     if (!execution.interleavedBlocks.length) checkToolTarget();
     try { await this.saveIntermediateResults(execution); return true; }
     catch (error) {
+      if (error instanceof ChatV2Error && error.kind === 'Cancelled') throw error;
       this.logger.warn(`[ChatV2::pipeline] Intermediate save failed at ${stage} (session=${execution.sessionId}, message=${execution.assistantMessageId}): ${text(error)}; retrying once`);
     }
     await new Promise<void>(resolve => setTimeout(resolve, 200));
@@ -380,6 +382,7 @@ export class PipelinePersistence {
       this.logger.info(`[ChatV2::pipeline] Intermediate save retry succeeded at ${stage} (session=${execution.sessionId})`);
       return true;
     } catch (error) {
+      if (error instanceof ChatV2Error && error.kind === 'Cancelled') throw error;
       checkToolTarget();
       this.logger.error(`[ChatV2::pipeline] Intermediate save failed after retry at ${stage} (session=${execution.sessionId}, message=${execution.assistantMessageId}): ${text(error)}; continuing without persistence — generated blocks may be lost on refresh until the next save point`);
       if (stage === 'post-tool-execution') {

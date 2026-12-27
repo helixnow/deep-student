@@ -26,7 +26,7 @@ import { MediaError, type BiliLinkDescriptor } from '../api.ts';
 import { MediaError as ProductionMediaError } from '../src/errors.ts';
 import { DESCRIPTOR_KIND, DESCRIPTOR_VERSION, descriptorToBytes, pageUrl } from '../src/bilibili-links.ts';
 import {
-  buildTranscriptView, exportTranscript, importSubtitle, loadMediaFile,
+  buildTranscriptView, exportTranscript, importSubtitle, loadMediaFile, replaceSubtitle,
 } from '../src/media-commands.ts';
 import { autoTranscribeEligible, estimateImpl } from '../src/pipeline.ts';
 import { MAX_SUBTITLE_BYTES } from '../src/subtitle.ts';
@@ -176,6 +176,53 @@ it('import_get_export_flow', async () => {
   const [, planned, exact] = await estimateImpl(database, repos, info, nativeAudio);
   expect(planned).toBe(2);
   expect(exact).toBe(true);
+});
+
+it('selects the live source and its own subtitles for a shared resource without redirecting file aliases', async () => {
+  const bytes = Buffer.from('shared video');
+  const blob = new BlobRepo().storeBlob(conn, database.blobsDir(), bytes, 'video/mp4', 'mp4');
+  const peer = repos.files.createFile(conn, blob.hash, 'copy.mp4', bytes.length, 'video', 'video/mp4', blob.hash);
+  const source = repos.files.copyFile(conn, peer.id, 'lecture.mp4');
+  const owner = source.resourceId!;
+  for (const file of [peer, source]) {
+    const srt = `1\n00:00:00,000 --> 00:00:01,000\n${file.fileName}\n`;
+    replaceSubtitle(conn, repos, loadMediaFile(conn, file.id), 'lesson.srt', Buffer.from(srt));
+  }
+  conn.run('UPDATE files SET resource_id = ?1 WHERE id = ?2', [owner, peer.id]);
+  conn.exec('CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT)');
+  conn.run(`INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id) VALUES
+    ('resources', 'res_old', ?1), ('files', 'att_old', ?2), ('files', ?2, ?3)`, [owner, source.id, peer.id]);
+
+  const check = async (resourceId: string, file: typeof source | null) => {
+    const view = host.invoke('media_transcript_get', { resourceId });
+    if (!file) return expect(view).rejects.toContain('not-found');
+    await expect(view).resolves.toMatchObject({
+      resourceId: file.id, mediaType: 'video', segments: [{ text: file.fileName }],
+    });
+    await expect(host.invoke('media_progress_get', { resourceId })).resolves.toMatchObject({ resourceId: file.id });
+  };
+  await check(owner, source);
+  await check('res_old', source);
+  await check('att_old', source);
+  await check(peer.id, peer);
+  for (const status of ['expired', 'deleted']) {
+    conn.run('UPDATE files SET status = ?1 WHERE id = ?2', [status, source.id]);
+    await check(owner, peer);
+    await check('res_old', peer);
+    await check(source.id, null);
+    await check('att_old', null);
+    await expect(host.invoke('media_progress_set', { resourceId: 'att_old', positionMs: 100 }))
+      .rejects.toContain('not-found');
+  }
+  await expect(host.invoke('media_progress_set', { resourceId: 'res_old', positionMs: 200 }))
+    .resolves.toMatchObject({ resourceId: peer.id, lastPositionMs: 200 });
+  conn.run("UPDATE files SET status = 'active' WHERE id = ?1", [source.id]);
+  conn.run('UPDATE resources SET deleted_at = 1 WHERE id = ?1', [owner]);
+  for (const id of [owner, 'res_old', source.id, 'att_old', peer.id]) await check(id, null);
+  conn.run('UPDATE resources SET deleted_at = NULL WHERE id = ?1', [owner]);
+  await check('res_old', source);
+  await check('att_old', source);
+  await check(peer.id, peer);
 });
 
 it('estimate_decodes_short_media', async () => {

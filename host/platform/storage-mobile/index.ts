@@ -962,7 +962,7 @@ export default definePlugin<{ recoveryOnly?: boolean }>({
         if (stat.size > limit) {
           throw new CommandError(AppError.validation(`文件过大: ${stat.size} 字节，超过读取上限 ${limit} 字节: ${normalized}`));
         }
-        return await files.readBytes(normalized);
+        return await files.readBytes(normalized, { maxBytes: limit });
       } catch (error) {
         wrapFileOpError('读取文件失败', normalized, error);
       }

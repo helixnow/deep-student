@@ -182,6 +182,42 @@ it('resolves active audio and video blobs by file or resource ID without reading
   await expect(resolveMobileBlob(media.id)).resolves.toBeNull();
 });
 
+it('never interprets a resolved file key as another upload when its owner is removed', async () => {
+  await repos.attachments.readyForRead?.();
+  const neighbor = await storeMediaBlob();
+  const id = neighbor.file.resourceId!;
+  const bytes = Uint8Array.of(4, 5, 6);
+  const dir = database.blobsDir();
+  const persisted = await repos.blobs.persistBlob(conn, dir, bytes, 'bin');
+  const blob = repos.blobs.storeBlob(conn, dir, bytes, 'audio/mpeg', 'bin', persisted);
+  const file = repos.files.createFile(conn, blob.hash, 'audio.mp3', bytes.length, 'audio', 'audio/mpeg', blob.hash);
+  conn.run('UPDATE files SET id = ?1 WHERE id = ?2', [id, file.id]);
+  conn.exec('CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT)');
+  conn.run(`INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+    VALUES ('files', 'file_old', 'att_previous'), ('files', 'att_previous', ?1)`, [id]);
+  const check = async (live: boolean) => {
+    const before = conn.pluck('SELECT total_changes()');
+    for (const key of [id, 'file_old', 'att_previous']) {
+      await expect(resolveMobileBlob(key)).resolves.toBe(live ? path.join(dir, blob.relativePath) : null);
+      const view = host.invoke('media_transcript_get', { resourceId: key });
+      if (live) await expect(view).resolves.toMatchObject({ resourceId: id, mediaType: 'audio' });
+      else await expect(view).rejects.toContain('not-found');
+    }
+    expect(conn.pluck('SELECT total_changes()')).toBe(before);
+  };
+  await check(true);
+  conn.run('UPDATE resources SET deleted_at = 1 WHERE id = ?1', [id]);
+  await check(true);
+  conn.run('UPDATE resources SET deleted_at = NULL WHERE id = ?1', [id]);
+  conn.run("UPDATE files SET deleted_at = 'removed' WHERE id = ?1", [id]);
+  await check(false);
+  conn.run('UPDATE files SET deleted_at = NULL WHERE id = ?1', [id]);
+  await check(true);
+  conn.run('UPDATE resources SET deleted_at = 1 WHERE id = ?1', [file.resourceId!]);
+  await check(false);
+  expect(fs.readFileSync(neighbor.expected)).toEqual(Buffer.from([1, 2, 3]));
+});
+
 it('keeps inline, non-media and out-of-store files off the mobile playback path', async () => {
   const { file, blob, expected } = await storeMediaBlob();
   await expect(resolveMobileBlob(expected)).resolves.toBeNull();
@@ -356,4 +392,37 @@ it('keeps the mobile OCR page, its exam archive and the image command in the sam
     expect(await host.invoke('get_image_as_base64', { relativePath })).toBe(`data:image/png;base64,${png}`);
     expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
   }
+});
+
+it('preserves Word fractions and powers instead of concatenating their operands on mobile', async () => {
+  const docs = host.ctx.get('docs');
+  if (!docs) throw new Error('Missing docs service');
+  const { zipSync, strToU8 } = await import('fflate');
+  const xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    + ' xmlns:math="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>'
+    + '<w:r><w:t>q=</w:t></w:r><math:oMath><math:f><math:num><math:sSup>'
+    + '<math:e><math:r><math:t>x</math:t></math:r></math:e><math:sup><math:r><math:t>2</math:t></math:r></math:sup>'
+    + '</math:sSup></math:num><math:den><math:r><math:t>3</math:t></math:r></math:den></math:f></math:oMath>'
+    + '</w:p></w:body></w:document>';
+  const bytes = zipSync({ 'word/document.xml': strToU8(xml) });
+  await expect(docs.extractTextFromBytes('lesson.docx', bytes)).resolves.toBe('q=$\\frac{x^{2}}{3}$');
+});
+
+it('treats equations separated by deleted text as adjacent in mobile paragraphs and cells', async () => {
+  const docs = host.ctx.get('docs');
+  if (!docs) throw new Error('Missing docs service');
+  const { zipSync, strToU8 } = await import('fflate');
+  const eq = (value: string) => '<m:oMath><m:r><m:t>' + value + '</m:t></m:r></m:oMath>';
+  const deleted = '<w:del w:id="1" w:author="Editor"><w:r><w:delText>价格 $5</w:delText></w:r></w:del>';
+  const lines = [deleted, ''].flatMap(gap => [
+    '<w:p>' + eq('a') + gap + eq('b') + '</w:p>',
+    '<w:p>' + eq('x') + gap + '<w:r><w:t>7</w:t></w:r></w:p>',
+  ]);
+  const cells = lines.map(line => '<w:tc>' + line + '</w:tc>').join('');
+  const xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    + ' xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>'
+    + lines.join('') + '<w:tbl><w:tr>' + cells + '</w:tr></w:tbl></w:body></w:document>';
+  const bytes = zipSync({ 'word/document.xml': strToU8(xml) });
+  const pair = ['$a$ $b$', '$x$ 7'];
+  expect((await docs.extractTextFromBytes('lesson.docx', bytes)).split('\n')).toEqual([...pair, ...pair, ...pair, ...pair]);
 });

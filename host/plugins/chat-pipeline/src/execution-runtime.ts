@@ -773,6 +773,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   if (!llm || !ocr || !streamEvents || !streaming) {
     throw new ChatV2Error('Other', 'chat pipeline execution requires llm, llmOcrModels, llmStreamEvents and llmModel2Streaming services');
   }
+  const goalRuntime = () => ctx.chatSession.activeGoalRuntime();
   const model2 = withRequestManifest(streaming, log, manifestHasherOf(ctx));
   const chatDb = () => ctx.chatSession.database.getConnSafe();
   const sessionMode = (sessionId: string): string | null => {
@@ -1013,7 +1014,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
         return parts.length > 0 ? parts.join('\n\n') : null;
       },
       agentsInstructions: execution => loadProjectAgentsInstructions(agentsPorts, execution.sessionId),
-      activeGoal: sessionId => loadActiveGoalSummary(chatDb, log, sessionId),
+      activeGoal: (sessionId, turn) => loadActiveGoalSummary(chatDb, log, sessionId, goalRuntime, turn),
       insightHints: execution => {
         if (execution.options.memoryEnabled === false) return null;
         const hints = ctx.get('insightHints');
@@ -1036,7 +1037,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
     },
     effects: {
       accumulateGoalUsage: (sessionId, emitter, tokens, elapsed) =>
-        accumulateGoalUsage(chatDb, ctx.backendEvents, log, sessionId, emitter, tokens, elapsed),
+        accumulateGoalUsage(chatDb, ctx.backendEvents, log, sessionId, emitter, tokens, elapsed, goalRuntime),
       emitAnswerFinished: payload => {
         emitStudyEvent(ctx, 'study/answer-finished', payload);
         const hooks = ctx.get('chatPipelineHooks');

@@ -1,6 +1,6 @@
 /** goal_executor.rs:120–385 `GoalExecutor` over the L04 goal repository. */
 import {
-  buildGoalUpdatedPayload, goalGetWithConn, goalInsertWithConn, goalUpdateStatusWithConn,
+  GoalRuntime, MAX_GOAL_CONTINUATIONS, buildGoalUpdatedPayload, goalGetWithConn, goalInsertWithConn, goalUpdateStatusWithConn,
   type ExecutionContext, type GoalRecord, type ToolCall, type ToolResultInfo, type ToolSensitivity,
 } from '../../chat/api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -93,7 +93,12 @@ export class GoalExecutor {
     const objective = rustTrim(rawObjective);
     if (objective === '') throw new Error('objective 不能为空');
     const tokenBudget = parseTokenBudget(args);
+    const max = field(args, 'max_continuations') ?? MAX_GOAL_CONTINUATIONS;
+    if (typeof max !== 'number' || !Number.isInteger(max) || max < 0 || max > MAX_GOAL_CONTINUATIONS) {
+      throw new Error(`max_continuations 必须是 0 到 ${MAX_GOAL_CONTINUATIONS} 之间的整数`);
+    }
     const existing = this.withConn(ctx, conn => goalGetWithConn(conn, ctx.session_id));
+    if (GoalRuntime.isContinuation(ctx.emitter)) throw new Error('cannot replace a goal from its continuation');
     if (existing !== null && existing.status !== 'complete') {
       throw new Error('cannot create a new goal because this session has an unfinished goal; complete the existing goal first or ask the user to clear it');
     }
@@ -102,10 +107,15 @@ export class GoalExecutor {
       sessionId: ctx.session_id, goalId: `goal_${globalThis.crypto.randomUUID().replaceAll('-', '')}`, objective, status: 'active',
       tokenBudget, tokensUsed: 0, timeUsedSeconds: 0, continuationCount: 0, createdAtMs: now, updatedAtMs: now,
     };
-    this.withConn(ctx, conn => goalInsertWithConn(conn, record));
-    this.emitGoalUpdated(ctx, record);
-    return { success: true, goal: record,
-      message: '目标已激活。它跨轮次持续存在，本轮结束后会自动续跑。推进过程中保持目标完整，不要缩小范围；确证全部完成后再调用 goal_update(complete)。' };
+    const goal = this.withConn(ctx, conn => goalInsertWithConn(conn, { ...record, maxContinuations: max }, existing ?? undefined));
+    const runtime = ctx.services.get('chatSession')?.activeGoalRuntime();
+    runtime?.arm(goal);
+    runtime?.bindForeground(goal);
+    GoalRuntime.observeGoal(ctx.emitter, goal);
+    this.emitGoalUpdated(ctx, goal);
+    return { success: true, goal,
+      message: max === 0 || !runtime ? '目标已保存，当前不会自动续跑。'
+        : '目标已激活。它跨轮次持续存在，本轮结束后会自动续跑。推进过程中保持目标完整，不要缩小范围；确证全部完成后再调用 goal_update(complete)。' };
   }
 
   private update(args: unknown, ctx: ExecutionContext): Record<string, unknown> {
@@ -116,8 +126,22 @@ export class GoalExecutor {
     }
     const existing = this.withConn(ctx, conn => goalGetWithConn(conn, ctx.session_id));
     if (existing === null) throw new Error('cannot update goal because this session has no goal');
-    const updated = this.withConn(ctx, conn => goalUpdateStatusWithConn(conn, ctx.session_id, existing.goalId, status));
+    const seen = GoalRuntime.observedGoal(ctx.emitter);
+    const revision = field(args, 'expected_revision') ?? seen?.revision;
+    if (!GoalRuntime.acceptsGoal(ctx.emitter, existing) || existing.status !== 'active' || seen?.sessionId !== ctx.session_id || seen.goalId !== existing.goalId
+      || seen.revision !== existing.revision || revision !== seen.revision) {
+      throw new Error('goal is not active or was modified concurrently; call goal_get to fetch the latest state');
+    }
+    const messageText = field(args, 'blocked_reason');
+    if (messageText != null && (typeof messageText !== 'string' || [...messageText].length > 500)) {
+      throw new Error('blocked_reason 必须是最多 500 个字符的字符串');
+    }
+    const reason = status === 'blocked' ? { code: 'model_blocked' as const, message: messageText?.trim() || undefined } : undefined;
+    const updated = this.withConn(ctx, conn => goalUpdateStatusWithConn(conn, ctx.session_id, existing.goalId,
+      status, seen.revision, reason, 'active'));
     if (updated === null) throw new Error('goal was modified concurrently; call goal_get to fetch the latest state and retry');
+    GoalRuntime.recordGoalWrite(ctx.emitter, updated, ctx.services.get('chatSession')?.activeGoalRuntime());
+    GoalRuntime.observeGoal(ctx.emitter, updated);
     this.emitGoalUpdated(ctx, updated);
     const message = status === 'complete' ? '目标已标记完成，自动续跑停止。'
       : status === 'blocked' ? '目标已标记阻塞，自动续跑停止。向用户说明阻塞原因与需要的帮助。'
@@ -127,6 +151,8 @@ export class GoalExecutor {
 
   private get(ctx: ExecutionContext): Record<string, unknown> {
     const goal = this.withConn(ctx, conn => goalGetWithConn(conn, ctx.session_id));
+    if (!GoalRuntime.acceptsGoal(ctx.emitter, goal)) throw new Error('goal was modified concurrently');
+    GoalRuntime.queueGoalRead(ctx.emitter, goal);
     const remaining = goal?.tokenBudget == null ? 'unbounded' : goal.tokenBudget - goal.tokensUsed;
     const message = goal !== null
       ? '目标存在。推进过程中保持目标完整，不要缩小范围；确证全部完成后再调用 goal_update(complete)。'

@@ -1,6 +1,6 @@
 /** tool_loop.rs:1823–2442 (tool-call round) + 2781–3585 (execute_tool_calls / retry / execute_single_tool). */
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error } from '../../chat/api.ts';
+import { ChatV2Error, GoalRuntime } from '../../chat/api.ts';
 import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, StudyContextResolution, ToolResultInfo, TurnStudyContext, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
@@ -590,6 +590,7 @@ export class ToolRounds implements ToolRoundRunner {
     if (killed !== null) return preflightBlockedResult(hook, this.ports.gate, killed);
     if (init.cancellation?.aborted) return preflightBlockedResult(hook, this.ports.gate, '流已取消，工具执行中止');
     let result: ToolResultInfo;
+    GoalRuntime.checkModelDispatch(init.cancellation, init.emitter);
     try { result = await this.ports.execute(call, contextInit); }
     catch (error) {
       if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');

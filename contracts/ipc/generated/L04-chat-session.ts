@@ -252,6 +252,9 @@ export type ContentSearchResult = {
   role: string;
   snippet: string;
   updatedAt: string;
+  field?: "content" | "thinking";
+  text?: string;
+  ranges?: [number, number][];
 };
 /** dstu_agent::chat_v2::resource_types::ContextRef */
 export type ContextRef = {
@@ -418,6 +421,10 @@ export type GoalRecord = {
   tokensUsed: number;
   timeUsedSeconds: number;
   continuationCount: number;
+  revision?: number;
+  maxContinuations?: number;
+  blockedReasonJson?: string | null;
+  armed?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 };
@@ -1240,6 +1247,8 @@ export interface Commands {
   chat_v2_goal_clear: {
     args: {
       sessionId: string;
+      expectedGoalId?: string;
+      expectedRevision?: number;
     };
     result: null;
     error: string;
@@ -1250,6 +1259,9 @@ export interface Commands {
       sessionId: string;
       objective: string;
       tokenBudget?: number | null;
+      expectedGoalId?: string;
+      expectedRevision?: number;
+      maxContinuations?: number;
     };
     result: GoalRecord;
     error: string;
@@ -1266,6 +1278,8 @@ export interface Commands {
   chat_v2_goal_pause: {
     args: {
       sessionId: string;
+      expectedGoalId?: string;
+      expectedRevision?: number;
     };
     result: GoalRecord;
     error: string;
@@ -1274,6 +1288,8 @@ export interface Commands {
   chat_v2_goal_resume: {
     args: {
       sessionId: string;
+      expectedGoalId?: string;
+      expectedRevision?: number;
     };
     result: GoalRecord;
     error: string;
@@ -1508,6 +1524,7 @@ export interface Commands {
       dateTo?: string | null;
       sessionId?: string | null;
       includeArchived?: boolean | null;
+      fields?: (("content" | "thinking")[]) | null;
     };
     result: ContentSearchResult[];
     error: string;

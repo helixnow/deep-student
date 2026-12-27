@@ -4,6 +4,7 @@ import { sanitizeSnapshotSettings } from './backup-settings.ts';
 import {
   chatReferences, portableReferences, purgeChatSessions, purgeMigratedMessages,
 } from './portable-chat-trash.ts';
+import { rebuildSessionSearchCopy } from '../../chat/api.ts';
 import { documentAssetRefs } from '../../notes/api.ts';
 
 type PortableDatabase = Pick<SqlExecutor, 'all' | 'run' | 'pluck' | 'exec'>;
@@ -138,6 +139,7 @@ export function purgePortableTrash(db: PortableDatabase, live = portableReferenc
     columns.set(row.name, listSqliteColumns(db, row.name));
   }
   const chat = columns.has('chat_v2_sessions');
+  const contentlessChat = chat && columns.has('chat_v2_search_docs');
   if (!chat && !columns.has('chat_messages')
     && ![...columns.values()].some(fields => fields.has('deleted_at') || fields.has('persist_status'))) return excluded;
 
@@ -327,6 +329,7 @@ export function purgePortableTrash(db: PortableDatabase, live = portableReferenc
       excluded.add(`notes_assets/${id}/`);
       excluded.add(`notes_assets/_global/${id}/`);
     }
+    if (contentlessChat) rebuildSessionSearchCopy(db);
     if (hasLog) db.run('DELETE FROM "__change_log" WHERE id > ?', [lastChange]);
     db.exec('COMMIT;');
   } catch (error) {
@@ -334,7 +337,7 @@ export function purgePortableTrash(db: PortableDatabase, live = portableReferenc
     throw error;
   }
   purgeAndCompactFts5(db, true);
-  if (chat && tables.some(table => table.name === 'chat_v2_content_fts')) {
+  if (chat && !contentlessChat && tables.some(table => table.name === 'chat_v2_content_fts')) {
     // FTS5 keeps historical terms in shadow segments even after deleting a row.
     db.exec(`INSERT INTO chat_v2_content_fts(chat_v2_content_fts) VALUES('rebuild');
       INSERT INTO chat_v2_content_fts(chat_v2_content_fts) VALUES('optimize');`);

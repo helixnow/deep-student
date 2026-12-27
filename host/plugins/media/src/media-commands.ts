@@ -20,7 +20,7 @@ import type {
 import { MediaError } from './errors.ts';
 import { deriveStatus, isLinkItem as isMediaLinkItem, mediaKind } from './media-types.ts';
 import {
-  loadMediaFileRow, loadMediaTaskRow, type MediaFileRow,
+  loadMediaFileRow, loadMediaTaskRow, resolveMediaFileRow, type MediaFileRow,
 } from '../repository/media-commands.ts';
 import { exportSegments, MAX_SUBTITLE_BYTES, parseExportFormat, parseSubtitle } from './subtitle.ts';
 import { buildTranscriptText } from './transcript.ts';
@@ -71,20 +71,34 @@ export function mediaConn(database: Pick<VfsDatabase, 'getConnSafe'>): DatabaseH
   return vfsStep(() => database.getConnSafe());
 }
 
-/** `pipeline.rs::load_media_file`：`res_*` 也可作为入口 ID。 */
-export function loadMediaFile(conn: SqlExecutor, id: string): MediaFileInfo {
+/** Internal tasks and subtitle replacement already have a specific file key. */
+export function loadMediaFile(conn: SqlExecutor, fileId: string): MediaFileInfo {
+  return readMediaFile(fileId, () => loadMediaFileRow(conn, fileId));
+}
+
+export function resolveMediaFile(
+  conn: SqlExecutor, repos: Pick<VfsReposService, 'attachments'>, id: string,
+): MediaFileInfo {
+  return readMediaFile(id, () => resolveMediaFileRow(conn, repos, id));
+}
+
+function readMediaFile(id: string, lookup: () => MediaFileRow | null): MediaFileInfo {
   let row: MediaFileRow | null;
-  try { row = loadMediaFileRow(conn, id); }
+  try { row = lookup(); }
   catch (error) {
-    // pipeline.rs:132-136：QueryReturnedNoRows 之外的 rusqlite 错误 → Database(e.to_string())
+    // Preserve the command's database error even when the repository wraps the query failure.
+    if (error instanceof VfsRepositoryError) {
+      throw new MediaError('Database', error.cause instanceof StorageError ? error.cause.message : error.message);
+    }
     if (error instanceof StorageError) throw new MediaError('Database', error.message);
     throw error;
   }
   if (row === null) throw new MediaError('NotFound', `媒体文件不存在: ${id}`);
-  if (kindOf(toInfo(row)) === null) {
+  const info = toInfo(row);
+  if (kindOf(info) === null) {
     throw new MediaError('InvalidInput', `不是音视频文件: ${row.file_name} (${row.mime_type})`);
   }
-  return toInfo(row);
+  return info;
 }
 
 export function mediaTypeLabel(info: MediaFileInfo): string {
@@ -215,7 +229,7 @@ function bindAutomaticSubtitle(ctx: Context, conn: DatabaseHandle, repos: VfsRep
 export async function openTranscriptView(ctx: Context, database: VfsDatabase, repos: VfsReposService,
   resourceId: string, isRunning: (fileId: string) => boolean): Promise<TranscriptView> {
   const conn = mediaConn(database);
-  const info = loadMediaFile(conn, resourceId);
+  const info = resolveMediaFile(conn, repos, resourceId);
   if (!isRunning(info.fileId) && !isLinkItem(info) && repos.mediaTranscripts.counts(conn, info.fileId).total === 0) {
     try {
       const files = ctx.reflect.get('files', false) as FilesService | undefined;
@@ -306,23 +320,24 @@ function writeSubtitleCues(
 
 export function getProgress(
   conn: SqlExecutor,
-  repo: MediaTranscriptRepository,
+  repos: Pick<VfsReposService, 'attachments' | 'mediaTranscripts'>,
   resourceId: string,
 ): WireMediaProgressRow | null {
-  const info = loadMediaFile(conn, resourceId);
-  const row = vfsStep(() => repo.getProgress(conn, info.fileId));
+  const info = resolveMediaFile(conn, repos, resourceId);
+  const row = vfsStep(() => repos.mediaTranscripts.getProgress(conn, info.fileId));
   return row === null ? null : toWireProgress(row);
 }
 
 export function setProgress(
   conn: DatabaseHandle,
-  repo: MediaTranscriptRepository,
+  repos: Pick<VfsReposService, 'attachments' | 'mediaTranscripts'>,
   resourceId: string,
   update: { positionMs?: number | null; durationMs?: number | null; watchedDeltaMs?: number | null; finished?: boolean | null },
 ): WireMediaProgressRow {
   try {
     return vfsStep(() => conn.transaction(tx => {
-      const { fileId } = loadMediaFile(tx, resourceId);
+      const { fileId } = resolveMediaFile(tx, repos, resourceId);
+      const repo = repos.mediaTranscripts;
       // 只读预览仅校正时长。不能覆盖另一窗口的播放位置、重算完成状态或刷新最近观看时间。
       if (update.durationMs != null && update.durationMs > 0 && update.positionMs == null
         && update.watchedDeltaMs == null && update.finished == null) {

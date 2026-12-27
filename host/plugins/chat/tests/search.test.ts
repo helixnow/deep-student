@@ -71,13 +71,15 @@ describe('chat_v2/repo.rs content search', () => {
       expect(searchContent(f.db, query, 2, to)).toEqual([]);
     }
   });
-  it('never attaches an obsolete indexed snippet to an unrelated live message', () => {
+  it('never attaches an obsolete indexed snippet to an unrelated live message', async () => {
     searchable('plain', null);
-    f.db.run("UPDATE chat_v2_content_fts SET content = 'obsolete private text'");
+    expect(searchContent(f.db, 'needle', 1)).toHaveLength(1);
+    f.db.run(`INSERT OR REPLACE INTO chat_v2_content_fts(rowid, content)
+      SELECT docid, 'obsolete private text needle' FROM chat_v2_search_docs`);
     expect(searchContent(f.db, 'obsolete', 2)).toEqual([]);
-    expect(searchContent(f.db, 'needle', 2)).toMatchObject([{ blockId: 'blk_plain', snippet: '<mark>needle</mark> 中文正文内容' }]);
-    expect(rebuildContentFts(f.db)).toBe(1);
-    expect(searchContent(f.db, 'needle', 2)).toMatchObject([{ blockId: 'blk_plain', snippet: '<mark>needle</mark> 中文正文内容' }]);
+    expect(searchContent(f.db, 'needle', 2)).toMatchObject([{ blockId: 'blk_plain', snippet: 'needle 中文正文内容', ranges: [[0, 6]] }]);
+    expect(await rebuildContentFts(f.db)).toBe(1);
+    expect(searchContent(f.db, 'needle', 2)).toMatchObject([{ blockId: 'blk_plain', snippet: 'needle 中文正文内容', ranges: [[0, 6]] }]);
   });
   it('excludes sync tombstones at each layer, even with archived history enabled', () => {
     for (const [layer, prefix] of [['sessions', 'sess'], ['messages', 'msg'], ['blocks', 'blk']] as const) {
@@ -98,13 +100,13 @@ describe('chat_v2/repo.rs content search', () => {
     createSession(f.db, newSession('sess_mixed', 'chat'));
     text('mixed', 'İ' + '学习'.repeat(40) + '复习点<img> & " + ' + '😀'.repeat(40));
     const [hit] = searchContent(f.db, '复习点', 1);
-    expect(hit!.snippet).toContain('<mark>复习点</mark>&lt;img&gt; &amp; &quot;');
-    expect(hit!.snippet.indexOf('<mark>')).toBeLessThan(24);
+    expect(hit!.snippet).toContain('复习点&lt;img&gt; &amp; &quot;');
+    expect(hit!.ranges![0]![0]).toBeLessThan(24);
     expect(hit!.snippet).not.toMatch(/[\uD800-\uDFFF]/u);
     f.db.run("UPDATE chat_v2_blocks SET content = ?1", ['word '.repeat(36) + 'needle <img>']);
     const [english] = searchContent(f.db, 'needle', 1);
-    expect(english!.snippet).toContain('<mark>needle</mark> &lt;img&gt;');
-    expect(english!.snippet.indexOf('<mark>')).toBeLessThan(24);
+    expect(english!.snippet).toContain('needle &lt;img&gt;');
+    expect(english!.ranges![0]![0]).toBeLessThan(24);
   });
   it('test_search_content_date_range_preserves_legacy_search', () => {
     for (const [index, updatedAt] of ['2026-07-10T12:00:00Z', '2026-07-11T18:30:00Z'].entries()) {
@@ -123,6 +125,8 @@ describe('chat_v2/repo.rs content search', () => {
     f.db.run("UPDATE chat_v2_blocks SET block_type = 'mcp_tool' WHERE id = 'blk_fts_blocktype'");
     expect(searchContent(f.db, 'blocktypeneedle', 10)).toEqual([]);
     f.db.run("UPDATE chat_v2_blocks SET block_type = 'thinking' WHERE id = 'blk_fts_blocktype'");
-    expect(searchContent(f.db, 'blocktypeneedle', 10)).toHaveLength(1);
+    expect(searchContent(f.db, 'blocktypeneedle', 10)).toEqual([]);
+    expect(searchContent(f.db, 'blocktypeneedle', 10, null, null, null, false, undefined, ['thinking']))
+      .toMatchObject([{ field: 'thinking', blockId: 'blk_fts_blocktype' }]);
   });
 });

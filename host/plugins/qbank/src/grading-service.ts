@@ -9,7 +9,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import type { AppError as AppErrorValue } from '../../../platform/errors/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ApiConfig, LLMManager, LlmStreamingService } from '../../llm/api.ts';
-import type { QuestionRepository, VfsReposService } from '../../vfs-repos/api.ts';
+import type { QuestionRepository, SubmissionSnapshot, VfsReposService } from '../../vfs-repos/api.ts';
 import type {
   GradingDiagnostics, QbankGradingMode, QbankGradingRequest, QbankGradingResponse, Question,
   Verdict,
@@ -21,7 +21,7 @@ import { fetchContextImages, fetchImageAnswerContents, guessImageMime } from './
 import { buildPrompts, parseVerdictAndScore } from './grading-prompts.ts';
 import { GradingStreamState, type GradingStreamConfig } from './grading-stream.ts';
 import { parseImageAnswerEnvelope } from './image-answer.ts';
-import { practiceSource } from './question-source.ts';
+import { lostSnapshotColumn, matchesSubmissionSource, practiceSource } from './question-source.ts';
 import { questionTypeFrom } from './question-enums.ts';
 import { runSingleShotGrading } from './llm-completion.ts';
 import type { ReviewPlanPort } from './practice-grading-queue.ts';
@@ -326,20 +326,14 @@ async function loadGradingInputs(host: GradingHost, request: QbankGradingRequest
     throw new AppErrorThrow(AppError.validation(
       `作答记录 ${submissionId} 不属于题目 ${request.question_id}`));
   }
-  let questionSnapshot: string | null = null;
-  let materialSnapshot: string | null = null;
-  if (currentSubmission !== null) {
-    const snapshot = host.questions.getSubmissionSnapshot(host.db, currentSubmission.id);
-    questionSnapshot = snapshot?.question_snapshot_json ?? null;
-    materialSnapshot = snapshot?.material_snapshot_json ?? null;
-  }
+  const snapshot = currentSubmission && host.questions.getSubmissionSnapshot(host.db, currentSubmission.id);
   const submissions = currentSubmission === null ? []
     : host.questions.getSubmissions(host.db, request.question_id, 5);
   const imageAnswer = currentSubmission === null ? null
     : parseImageAnswerEnvelope(currentSubmission.user_answer);
   const context = GradingContext.fromQuestion(question);
   context.materials = question.materials ?? [];
-  context.applySnapshots(questionSnapshot, materialSnapshot);
+  context.applySnapshots(snapshot?.question_snapshot_json ?? null, snapshot?.material_snapshot_json ?? null);
   if (currentSubmission !== null) {
     // Both grade and analyze can use a submission snapshot and write feedback
     // to the live question. Standalone analysis has no submission to check.
@@ -365,9 +359,18 @@ async function loadGradingInputs(host: GradingHost, request: QbankGradingRequest
   const prompts = buildPrompts(question, context, currentSubmission, submissions, mode, imageAnswer);
   const needsVision = answerImages.length > 0 || context.images.length > 0;
   return {
-    question, currentSubmission, submissions, context, imageAnswer, answerImages, prompts,
+    question, currentSubmission, snapshot, submissions, context, imageAnswer, answerImages, prompts,
     mode, needsVision,
   };
+}
+
+function sameGradingSource(question: Question, sent: SubmissionSnapshot | null, current: SubmissionSnapshot | null): boolean {
+  // Keep the validated legacy input when unchanged.
+  if (sent?.question_snapshot_json === current?.question_snapshot_json &&
+      sent?.material_snapshot_json === current?.material_snapshot_json) return true;
+  if (lostSnapshotColumn(sent, current)) return false;
+  // A missing material column left the loaded question's materials in the prompt.
+  return matchesSubmissionSource(question, current, question.materials);
 }
 
 export async function runQbankGrading(
@@ -487,8 +490,10 @@ export async function runQbankGrading(
       const original = loaded.currentSubmission;
       if (original) {
         const current = host.questions.getSubmissionById(tx, original.id);
-        if (!current || current.is_correct !== original.is_correct || current.grading_method !== original.grading_method ||
-            live.last_attempt_at !== loaded.question.last_attempt_at) {
+        if (!current || current.question_id !== original.question_id || current.user_answer !== original.user_answer ||
+            current.submitted_at !== original.submitted_at || current.is_correct !== original.is_correct ||
+            current.grading_method !== original.grading_method || live.last_attempt_at !== loaded.question.last_attempt_at ||
+            !sameGradingSource(loaded.question, loaded.snapshot, host.questions.getSubmissionSnapshot(tx, original.id))) {
           throw new AppErrorThrow(AppError.validation('作答或判定已更改，未覆盖最新结果。请刷新后重试。'));
         }
       }

@@ -19,6 +19,7 @@
  * numbering, comments, headers and attribute values (`?` on malformed integers);
  * those failure paths are not reproduced, only the package/document ones below.
  */
+import { wordMathText } from '../../../platform/native/office/word-math.ts';
 import { posix } from '../../../platform/util/path.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { ParsingError } from './document-errors.ts';
@@ -534,7 +535,7 @@ export function extractDocxWithImagesUnchecked(bytes: Uint8Array): DocxTextWithI
   const pkg = openPackage(bytes);
   const document = readDocxDocument(pkg);
   const state = new ImageState(buildDocxImageMap(pkg, document.path));
-  const children = readDocument(document.xml.toString('utf8'));
+  const children = readDocument(wordMathText(document.xml.toString('utf8'), 'images'));
   const text = new ByteString();
   const tooLong = (): ParsingError => new ParsingError('DocxParsingError',
     `DOCX 提取文本超过 ${mb(MAX_DOCX_TEXT_BYTES)}MB 上限`);

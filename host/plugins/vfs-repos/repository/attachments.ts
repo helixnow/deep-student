@@ -54,12 +54,85 @@ import { AttachmentUploadPipeline } from './attachment-upload.ts';
 import { BlobRepo } from './blobs.ts';
 import { databaseResult, rollbackIgnoringFailure } from './errors.ts';
 import { FolderRepo } from './folders.ts';
-import { idAliasRepository } from './id-alias.ts';
+import { detachPurgedFileLinks, isUploadLink, resolveFileAlias, tableExists, wasRecordDeleted } from './id-alias.ts';
 import { purgeIndexArtifactsByResource } from './index-artifacts.ts';
 import { parseOcrPagesJson, serializeOcrPages } from './ocr-utils.ts';
 import { ResourceRepo } from './resources.ts';
 import { utcTimestamp } from './timestamps.ts';
 
+// A file with no placement is standalone. A placed file needs at least
+// one path to the root through live folders, with the same depth as references.
+const visiblePlacement = `(NOT EXISTS (
+    SELECT 1 FROM folder_items fi WHERE fi.item_id = f.id AND fi.deleted_at IS NULL
+      AND fi.item_type IN ('file', 'image', 'textbook'))
+  OR EXISTS (
+    SELECT 1 FROM folder_items fi WHERE fi.item_id = f.id AND fi.deleted_at IS NULL
+      AND fi.item_type IN ('file', 'image', 'textbook') AND (fi.folder_id IS NULL OR EXISTS (
+        WITH RECURSIVE chain(parent_id, depth) AS (
+          SELECT parent_id, 1 FROM folders WHERE id = fi.folder_id AND deleted_at IS NULL
+          UNION ALL
+          SELECT d.parent_id, c.depth + 1 FROM folders d JOIN chain c ON d.id = c.parent_id
+          WHERE d.deleted_at IS NULL AND c.depth < 11
+        ) SELECT 1 FROM chain WHERE parent_id IS NULL))))`;
+
+// Metadata can describe a tombstone. Bytes require a live file, its owner,
+// and the resource through which the caller requested it.
+function readFileField(
+  conn: SqlExecutor, id: string, field: 'metadata' | 'id' | 'blob_hash', recoverImage = false,
+): string | null {
+  const metadata = field === 'metadata';
+  const placement = tableExists(conn, 'folder_items') ? visiblePlacement : '1';
+  const read = (key: string) => conn.pluck<string | null>(metadata
+    ? 'SELECT id FROM files WHERE id = ?1'
+    : `SELECT CASE WHEN f.deleted_at IS NULL AND f.status = 'active' AND ${placement}
+         AND (f.resource_id IS NULL OR EXISTS (
+           SELECT 1 FROM resources r WHERE r.id = f.resource_id AND r.deleted_at IS NULL
+         )) THEN ${field === 'id' ? 'f.id' : 'f.blob_hash'} END
+       FROM files f WHERE f.id = ?1`, [key]);
+  // SQL NULL blocks recovery. Only a missing row (undefined) can use the
+  // original key for a historical digest. Never expose a missing alias target.
+  const file = (key: string, historical: boolean) => {
+    const target = resolveFileAlias(conn, 'files', key);
+    const value = read(target);
+    if (value !== undefined) return value;
+    if (!historical && !(key === id && target === id && field === 'id')) return null;
+    return wasRecordDeleted(conn, 'files', target) ? null : key;
+  };
+  if (!id.startsWith('res_')) return file(id, recoverImage);
+  const exact = read(id);
+  if (exact !== undefined) return exact;
+
+  const resource = resolveFileAlias(conn, 'resources', id);
+  const reference = conn.get<{ source_id: string | null; source_table: string | null; type: string; deleted_at: number | null }>(
+    'SELECT source_id, source_table, type, deleted_at FROM resources WHERE id = ?1', [resource]);
+  if (!reference || (!metadata && reference.deleted_at !== null)) return null;
+
+  // Deduplicated uploads can have several owners. Prefer the live source,
+  // then a stable file key. An inactive owner still shadows an older reference.
+  const linked = (key: string) => conn.pluck<string>(`SELECT f.id FROM files f
+    JOIN resources r ON r.id = f.resource_id WHERE f.resource_id = ?1
+    ORDER BY (f.deleted_at IS NULL AND f.status = 'active' AND ${placement}) DESC,
+      CASE WHEN f.id = trim(r.source_id) THEN 0 ELSE 1 END, f.id LIMIT 1`, [key]);
+  const upload = linked(resource);
+  if (upload !== undefined) return read(upload) ?? null;
+  const source = reference.source_id?.trim();
+  if (!source || source === resource) return null;
+  if (reference.source_table !== 'resources') {
+    const direct = read(source);
+    if (direct !== undefined) return direct;
+    if (/^(att|file|tb)_/.test(source)) return file(source, recoverImage && reference.type === 'image');
+    if (wasRecordDeleted(conn, 'files', source)) return null;
+    if (!isUploadLink(conn, resource, reference.source_table)) return file(source, false);
+  }
+  // A saved indirect reference names a specific upload. Once purged, its
+  // old resource alias must not redirect this reference to another upload.
+  const indirect = linked(source);
+  return indirect === undefined ? null : read(indirect) ?? null;
+}
+
+export function readLiveBlobHash(conn: SqlExecutor, id: string): string | null {
+  return readFileField(conn, id, 'blob_hash');
+}
 
 export class AttachmentRepo implements AttachmentRepository {
   private readonly blobs = new BlobRepo();
@@ -365,49 +438,15 @@ export class AttachmentRepo implements AttachmentRepository {
 
   getById(conn: SqlExecutor, id: string, options?: { resolveAlias?: boolean }): VfsAttachment | null {
     return databaseResult(() => {
-      const fileId = options?.resolveAlias && id.startsWith('res_') ? this.resolveFileId(conn, id) : id;
+      const fileId = options?.resolveAlias ? readFileField(conn, id, 'metadata') : id;
       if (fileId === null) return null;
       const row = conn.get<Row>(`SELECT ${ATTACHMENT_COLUMNS} FROM files WHERE id = ?1`, [fileId]);
-      if (row !== undefined) return rowToAttachment(row);
-      if (!options?.resolveAlias) return null;
-      const canonicalId = idAliasRepository.resolvePersistedIdAlias(conn, 'files', fileId);
-      return canonicalId === fileId ? null : this.getById(conn, canonicalId);
+      return row === undefined ? null : rowToAttachment(row);
     });
   }
 
-  resolveFileId(conn: SqlExecutor, rawId: string): string | null {
-    return databaseResult(() => {
-      let id = rawId.trim();
-      if (!id.startsWith('res_')) return id;
-      const fileByResource = (resourceId: string): string | null => {
-        const value = conn.pluck<string>(
-          'SELECT id FROM files WHERE resource_id = ?1 ORDER BY deleted_at IS NULL DESC LIMIT 1',
-          [resourceId]);
-        return value === undefined ? null : value;
-      };
-      const uploadFile = fileByResource(id);
-      if (uploadFile !== null) return uploadFile;
-
-      let sourceRow = conn.get<Row>('SELECT source_id FROM resources WHERE id = ?1', [id]);
-      if (!sourceRow) {
-        const canonicalId = idAliasRepository.resolvePersistedIdAlias(conn, 'resources', id);
-        if (canonicalId === id) return null;
-        id = canonicalId;
-        const linked = fileByResource(id);
-        if (linked !== null) return linked;
-        sourceRow = conn.get<Row>('SELECT source_id FROM resources WHERE id = ?1', [id]);
-      }
-      const rawSource = sourceRow === undefined ? null : optionalText(sourceRow.source_id);
-      const sourceId = rawSource === null ? null : rawSource.trim();
-      if (sourceId === null || sourceId === '' || sourceId === id) return null;
-
-      const direct = conn.pluck<string>('SELECT id FROM files WHERE id = ?1', [sourceId]);
-      if (direct !== undefined) return direct;
-      const viaResource = fileByResource(sourceId);
-      if (viaResource !== null) return viaResource;
-      const fileLike = sourceId.startsWith('att_') || sourceId.startsWith('file_') || sourceId.startsWith('tb_');
-      return fileLike ? sourceId : null;
-    });
+  resolveFileId(conn: SqlExecutor, rawId: string, options?: { recoverImage?: boolean }): string | null {
+    return databaseResult(() => readFileField(conn, rawId.trim(), 'id', options?.recoverImage));
   }
 
   list(conn: SqlExecutor, typeFilter: string | null, limit: number, offset: number): VfsAttachment[] {
@@ -456,12 +495,40 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
+  private hasSavedImageRevision(conn: SqlExecutor, id: string, hash: string): boolean {
+    const fileId = readFileField(conn, id, 'id');
+    if (fileId === null) return false;
+    const current = conn.pluck<string>(`SELECT COALESCE(NULLIF(content_hash, ''), blob_hash, sha256)
+      FROM files WHERE id = ?1 AND type = 'image' AND mime_type LIKE 'image/%'`, [fileId]);
+    if (!current || !/^[0-9a-f]{64}$/i.test(current) || current.toLowerCase() === hash) return false;
+
+    // A caller-supplied digest alone cannot skip the current file's size check.
+    // The saved image must still resolve to this file, including after a sync merge.
+    const refs = conn.iterate<{ id: string }>(`SELECT id FROM resources
+      WHERE type = 'image' AND storage_mode = 'external' AND external_hash = ?1
+        AND source_table = 'files' AND source_id IS NOT NULL AND deleted_at IS NULL`, [hash]);
+    for (const ref of refs) {
+      if (readFileField(conn, ref.id, 'id') === fileId) return true;
+    }
+    return false;
+  }
+
   getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number, expectedImageHash?: string): string | null {
     return databaseResult(() => {
       // Historical answers can refer to a pre-merge ID, or an ID since reused
       // for a newer revision. Prefer the original bytes when a digest was saved.
       const hash = expectedImageHash && /^[0-9a-f]{64}$/i.test(expectedImageHash)
         ? expectedImageHash.toLowerCase() : null;
+      if (hash && id.startsWith('res_')) {
+        // A saved reference pins the original answer even if its file has
+        // since been removed. Upload owners and exact file keys are mutable.
+        const pinned = conn.pluck<string | null>(`SELECT external_hash FROM resources r
+          WHERE r.id = ?1 AND r.type = 'image'
+            AND NOT EXISTS (SELECT 1 FROM files WHERE id = ?2)
+            AND NOT EXISTS (SELECT 1 FROM files WHERE resource_id = r.id)`,
+        [resolveFileAlias(conn, 'resources', id), id]);
+        if (pinned && pinned.toLowerCase() !== hash) return null;
+      }
       const read = (fileId: string) => {
         const source = this.getContentSource(conn, blobsDir, fileId, maxBytes);
         if (source === null) return null;
@@ -472,7 +539,7 @@ export class AttachmentRepo implements AttachmentRepository {
         const bytes = this.readFileBounded(source.path, maxBytes);
         return !hash || this.computeHash(bytes) === hash ? toBase64(bytes) : null;
       };
-      const content = read(id);
+      const content = hash && this.hasSavedImageRevision(conn, id, hash) ? null : read(id);
       if (content !== null || !hash) return content;
       const canonical = this.getByHash(conn, hash);
       if (canonical && canonical.id !== id && canonical.mimeType.startsWith('image/')) {
@@ -491,9 +558,10 @@ export class AttachmentRepo implements AttachmentRepository {
 
   getContentSource(conn: SqlExecutor, blobsDir: string, id: string, maxInlineBytes?: number): VfsAttachmentContentSource | null {
     return databaseResult(() => {
-      const attachment = this.getById(conn, id, { resolveAlias: true });
+      const fileId = readFileField(conn, id, 'id');
+      if (fileId === null) return null;
+      const attachment = this.getById(conn, fileId);
       if (attachment === null) return null;
-      const fileId = attachment.id;
 
       if (attachment.resourceId !== undefined) {
         const resourceRow = conn.get<Row>(
@@ -637,6 +705,7 @@ export class AttachmentRepo implements AttachmentRepository {
           }
         }
 
+        detachPurgedFileLinks(conn, id);
         const deleted = conn.run('DELETE FROM files WHERE id = ?1', [id]).changes;
         if (deleted === 0) {
           logError(`[VFS::AttachmentRepo] CRITICAL: Attachment record disappeared during deletion: ${id}`);

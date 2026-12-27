@@ -20,15 +20,30 @@ export function practiceSource(live: Question | null, original: Question | undef
   return dbJsonEquals(inputs(live), inputs(original)) ? live : null;
 }
 
+// A column missing at dispatch can be a legacy record. Losing a column
+// after dispatch invalidates the result even if the remaining data matches.
+export function lostSnapshotColumn(sent: SubmissionSnapshot | null, current: SubmissionSnapshot | null): boolean {
+  return (sent?.question_snapshot_json != null && current?.question_snapshot_json == null) ||
+    (sent?.material_snapshot_json != null && current?.material_snapshot_json == null);
+}
+
 // Single-answer submissions wrap materials in an object. Practice submissions
 // store the array directly. Rows predating snapshots still use the latest-ID guard.
-export function matchesSubmissionSource(question: Question, snapshot: SubmissionSnapshot | null): boolean {
-  if (!snapshot?.question_snapshot_json) return true;
+export function matchesSubmissionSource(question: Question, snapshot: SubmissionSnapshot | null,
+  fallbackMaterials?: Question['materials']): boolean {
+  if (!snapshot) return true;
   try {
-    const original = JSON.parse(snapshot.question_snapshot_json);
-    const context = snapshot.material_snapshot_json ? JSON.parse(snapshot.material_snapshot_json) : null;
-    const materials = Array.isArray(context) ? context : context?.materials;
-    return practiceSource(question, { ...original, materials: materials ?? original.materials }) !== null;
+    // The two columns can sync independently. Validate whichever parts will enter the prompt.
+    const original = snapshot.question_snapshot_json === null ? question : JSON.parse(snapshot.question_snapshot_json);
+    if (snapshot.material_snapshot_json === null) {
+      const source = fallbackMaterials && original && !Object.hasOwn(original, 'materials')
+        ? { ...original, materials: fallbackMaterials } : original;
+      return practiceSource(question, source) !== null;
+    }
+    const context = JSON.parse(snapshot.material_snapshot_json);
+    if (context !== null && typeof context !== 'object') return false;
+    const materials = Array.isArray(context) ? context : context?.materials ?? [];
+    return practiceSource(question, { ...original, materials }) !== null;
   } catch {
     return false;
   }

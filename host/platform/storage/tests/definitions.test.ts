@@ -181,7 +181,7 @@ describe('migration/chat_v2.rs', () => {
   const set = sets.chat_v2;
   it('test_migration_set_structure', () => {
     expect(set.databaseName).toBe('chat_v2');
-    expect(set.count()).toBe(32);
+    expect(set.count()).toBe(34);
   });
   it('test_v20260130_migration', () => {
     const m = def('chat_v2', 20260130);
@@ -276,12 +276,29 @@ describe('migration/chat_v2.rs', () => {
     const expected = [
       20260130, 20260131, 20260201, 20260202, 20260203, 20260204, 20260207, 20260221, 20260301, 20260302, 20260306, 20260502,
       20260510, 20260516, 20260523, 20260524, 20260527, 20260528, 20260711, 20260717, 20260719, 20260720, 20260721, 20260806,
-      20260905, 20260907, 20260908, 20260909, 20260910, 20261111, 20261201, 20261202,
+      20260905, 20260907, 20260908, 20260909, 20260910, 20261111, 20261201, 20261202, 20261227, 20261228,
     ];
     expect(set.pending(0).map((m) => m.refineryVersion)).toEqual(expected);
     expected.forEach((v, i) => expect(set.pending(v).length).toBe(expected.length - i - 1));
-    expect(set.pending(20260910).length).toBe(3);
-    expect(set.pending(20261111).map(m => m.refineryVersion)).toEqual([20261201, 20261202]);
+    expect(set.pending(20260910).map(m => m.refineryVersion)).toEqual([20261111, 20261201, 20261202, 20261227, 20261228]);
+    expect(set.pending(20261111).map(m => m.refineryVersion)).toEqual([20261201, 20261202, 20261227, 20261228]);
+  });
+  it('upgrades populated goals without resetting usage or requiring new fields from legacy inserts', () => {
+    const conn = memory();
+    try {
+      conn.exec(def('chat_v2', 20260905).sql);
+      const insert = `INSERT INTO chat_v2_goals
+        (session_id,goal_id,objective,status,continuation_count,tokens_used,created_at_ms,updated_at_ms)
+        VALUES (?, 'g', 'review', 'active', 19, 123, 1, 2)`;
+      conn.run(insert, ['old']);
+      conn.exec(def('chat_v2', 20261227).sql);
+      conn.run(insert, ['new']);
+      const row = { continuation_count: 19, tokens_used: 123, revision: 0, max_continuations: 20, blocked_reason_json: null };
+      expect(conn.all('SELECT continuation_count,tokens_used,revision,max_continuations,blocked_reason_json FROM chat_v2_goals'))
+        .toEqual([row, row]);
+      expect(() => conn.exec('UPDATE chat_v2_goals SET max_continuations = -1')).toThrow();
+      expect(() => conn.exec("UPDATE chat_v2_goals SET blocked_reason_json = '{'")).toThrow();
+    } finally { conn.close(); }
   });
   it('test_get_compaction_migration', () => {
     expect(def('chat_v2', 20260510).name).toBe('add_compaction');

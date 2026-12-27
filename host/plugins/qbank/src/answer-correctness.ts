@@ -107,28 +107,26 @@ function parseSequence(raw: string): string[] | null {
   return parts.length ? parts : null;
 }
 
-function pairs(value: unknown): [string, string][] | null {
+function matchingKeys(value: unknown, count?: number): string[] | null {
   const array = Array.isArray(value) ? value : object(value).pairs;
-  if (!Array.isArray(array)) return null;
-  const result: [string, string][] = [];
+  if (!Array.isArray(array) || (count !== undefined && array.length !== count)) return null;
+  const keys: string[] = [];
   for (const item of array) {
     const { left, right } = object(item);
     if (typeof left !== 'string' || typeof right !== 'string') return null;
-    result.push([left, right]);
+    // Either label can contain arbitrary separators, including embedded NULs.
+    keys.push(JSON.stringify([sequenceKey(left), sequenceKey(right)]));
   }
-  return result;
+  return keys;
 }
 
 function gradeMatching(user: string, sd: unknown): Grade {
-  const correct = pairs(sd);
+  const correct = matchingKeys(sd);
   if (!correct?.length) return [false, true];
-  const input = pairs(json(trim(user)));
-  if (!input) return [false, false];
-  const normalize = (values: [string, string][]) => values.map(([l, r]) => [sequenceKey(l), sequenceKey(r)] as [string, string]);
-  const correctSet = normalize(correct).filter((pair, i, all) => all.findIndex(([l, r]) => l === pair[0] && r === pair[1]) === i);
-  const userSet = normalize(input).filter((pair, i, all) => all.findIndex(([l, r]) => l === pair[0] && r === pair[1]) === i);
-  return [input.length === userSet.length && userSet.length === correctSet.length
-    && userSet.every(([l, r]) => correctSet.some(([cl, cr]) => l === cl && r === cr)), false];
+  // The key may repeat a pair, but an answer must use each distinct pair exactly once.
+  const remaining = new Set(correct);
+  const input = matchingKeys(json(trim(user)), remaining.size);
+  return [input !== null && input.every(key => remaining.delete(key)), false];
 }
 
 export function checkAnswerCorrectness(userAnswer: string, correctAnswer: string | null, questionType: QuestionType, structuredData: unknown = null): Grade {

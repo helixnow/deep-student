@@ -1,5 +1,9 @@
 # IPC 变更
 
+## 2026-12-27
+
+会话目标可返回版本号 `revision`、续跑上限 `maxContinuations`、阻塞原因 `blockedReasonJson` 和当前进程的续跑授权 `armed`。编辑、暂停、恢复和清除命令可带上读取时的 `expectedGoalId` 和 `expectedRevision`，版本不符时拒绝写入。编辑命令可设置 0 至 20 次的续跑上限。旧调用方可省略新增参数。重启后可通过 `chat_v2_goal_resume` 重新授权仍处于 `active` 状态的目标。
+
 ## 2026-12-23
 
 `qbank_submit_answer` 支持可选的 `request.immediate_practice`，将本次作答和本轮逐题练习进度一起保存。可传入 `expected_updated_at` 和 `expected_materials` 核对题目和共享材料版本。逐题练习草稿含可选的 `immediate_results`，全部答完后自动转为练习记录。`qbank_list_practices` 返回的练习记录可包含 `elapsed_seconds`，供列表展示每轮用时。

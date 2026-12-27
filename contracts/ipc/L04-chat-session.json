@@ -1751,7 +1751,9 @@
             "type": "string"
           },
           "optional": false
-        }
+        },
+        { "key": "expectedGoalId", "schema": { "type": "string" }, "optional": true },
+        { "key": "expectedRevision", "schema": { "type": "integer", "minimum": 0 }, "optional": true }
       ],
       "injected": [
         {
@@ -1812,7 +1814,10 @@
             "x-option": "null"
           },
           "optional": true
-        }
+        },
+        { "key": "expectedGoalId", "schema": { "type": "string" }, "optional": true },
+        { "key": "expectedRevision", "schema": { "type": "integer", "minimum": 0 }, "optional": true },
+        { "key": "maxContinuations", "schema": { "type": "integer", "minimum": 0, "maximum": 20 }, "optional": true }
       ],
       "injected": [
         {
@@ -1889,7 +1894,9 @@
             "type": "string"
           },
           "optional": false
-        }
+        },
+        { "key": "expectedGoalId", "schema": { "type": "string" }, "optional": true },
+        { "key": "expectedRevision", "schema": { "type": "integer", "minimum": 0 }, "optional": true }
       ],
       "injected": [
         {
@@ -1925,7 +1932,9 @@
             "type": "string"
           },
           "optional": false
-        }
+        },
+        { "key": "expectedGoalId", "schema": { "type": "string" }, "optional": true },
+        { "key": "expectedRevision", "schema": { "type": "integer", "minimum": 0 }, "optional": true }
       ],
       "injected": [
         {
@@ -3342,6 +3351,29 @@
             "anyOf": [
               {
                 "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "fields",
+          "rustName": "fields",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "content",
+                    "thinking"
+                  ]
+                }
               },
               {
                 "type": "null"
@@ -7700,6 +7732,39 @@
         },
         "updatedAt": {
           "type": "string"
+        },
+        "field": {
+          "type": "string",
+          "enum": [
+            "content",
+            "thinking"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "x-int": "u32",
+                "minimum": 0,
+                "maximum": 4294967295
+              },
+              {
+                "type": "integer",
+                "x-int": "u32",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            ],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          }
         }
       },
       "required": [
@@ -8606,6 +8671,10 @@
           "type": "integer",
           "x-int": "i64"
         },
+        "revision": { "type": "integer", "minimum": 0 },
+        "maxContinuations": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "blockedReasonJson": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "armed": { "type": "boolean" },
         "createdAtMs": {
           "type": "integer",
           "x-int": "i64"

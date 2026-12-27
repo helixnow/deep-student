@@ -1,6 +1,6 @@
 /** persistence.rs:860–1549. Transaction/ordering belongs to L03; all chat writes use L04 ports. */
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error, streamingRetry, type ChatMessage, type MessageMeta, type MessageBlock } from '../../chat/api.ts';
+import { ChatV2Error, GoalRuntime, streamingRetry, type ChatMessage, type MessageMeta, type MessageBlock } from '../../chat/api.ts';
 import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -60,6 +60,8 @@ export class PipelineFinalPersistence {
     let retry: ReturnType<typeof retryWrite>;
     let settled = false;
     try {
+      // The owner may have changed while waiting for the immediate transaction.
+      if (!GoalRuntime.replyCurrent(ctx.cancellationToken?.(), tx)) throw new ChatV2Error('Cancelled');
       retry = retryWrite(tx, ctx);
       if (retry) {
         if (retry.failed && (ctx.failed || ctx.aborted)) {

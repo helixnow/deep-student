@@ -142,14 +142,15 @@ function matches(reserved: Reservation, id: string, entry: Entry | undefined): e
 
 /** A later model round may arrive after another device changed the first
  * receipt, including its replay data or which versions refer to it. */
-function checkReceipts(db: SqlExecutor, current: ReturnType<typeof load>, variantId: string, tools: Map<string, ToolReceipt>) {
-  if (!tools.size) return;
+function receiptsMatch(db: SqlExecutor, current: ReturnType<typeof load>, variantId: string, tools: Map<string, ToolReceipt>) {
+  if (!tools.size) return true;
   const saved = checkpointBlocks(db, current.message.id, [...tools.keys()]);
   const claimed = new Set([...current.sharedIds, ...current.variants.filter(v => v.id !== variantId).flatMap(v => v.blockIds)]);
   const indexed = new Set(current.blockIds);
   for (const [id, receipt] of tools) {
-    if (saved.get(id) !== receipt.snapshot || !indexed.has(id) || claimed.has(id)) changed();
+    if (saved.get(id) !== receipt.snapshot || !indexed.has(id) || claimed.has(id)) return false;
   }
+  return true;
 }
 
 function currentVersion(db: SqlExecutor, reserved: Reservation, variantId: string) {
@@ -158,7 +159,7 @@ function currentVersion(db: SqlExecutor, reserved: Reservation, variantId: strin
   if (!matches(reserved, variantId, entry)
     || question(db, current.message, reserved.freshUserId) !== reserved.question) changed();
   const tools = reserved.tools.get(variantId);
-  if (tools) checkReceipts(db, current, variantId, tools);
+  if (tools && !receiptsMatch(db, current, variantId, tools)) changed();
   return { current, entry };
 }
 
@@ -322,6 +323,12 @@ function patchedColumn(db: SqlExecutor, messageId: string, column: 'meta_json' |
   return stringifyJsonLossless(mergePatch(storedJson(raw, column), parseJsonLossless(JSON.stringify(patch))));
 }
 
+function positionReceipt(db: SqlExecutor, messageId: string, id: string, index: number, clock: boolean) {
+  const fields = clock ? 'block_index = ?, updated_at = ?' : 'block_index = ?';
+  if (!db.run(`UPDATE chat_v2_blocks SET ${fields} WHERE id = ? AND message_id = ?`,
+    [index, ...(clock ? [databaseNow()] : []), id, messageId]).changes) changed();
+}
+
 /** Recheck ownership under BEGIN IMMEDIATE. Only an unchanged selection can
  * follow the successful result. Return whether this run made the selection. */
 export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[], ids: string[],
@@ -338,7 +345,7 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
     const blockIds = [...result.blockIds];
     const tools = reserved.tools.get(result.id);
     if (tools?.size) {
-      checkReceipts(db, current, result.id, tools);
+      if (!receiptsMatch(db, current, result.id, tools)) changed();
       let offset = 0;
       const clock = db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_blocks') WHERE name = 'updated_at'");
       for (const [id, receipt] of tools) {
@@ -348,9 +355,7 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
         if (receipt.blockIndex === index || result.status === 'error') continue;
         // The executor saves immediately. Only now do we know the final
         // order, including text and earlier calls that finished later.
-        const fields = clock ? 'block_index = ?, updated_at = ?' : 'block_index = ?';
-        if (!db.run(`UPDATE chat_v2_blocks SET ${fields} WHERE id = ? AND message_id = ?`,
-          [index, ...(clock ? [databaseNow()] : []), id, messageId]).changes) changed();
+        positionReceipt(db, messageId, id, index, !!clock);
       }
     }
     versionIds.push(...blockIds);
@@ -384,14 +389,35 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
   return select;
 }
 
+/** A rolled-back reply can leave only the executors' checkpoints, in
+ * completion order. Preserve the global index and every other version. */
+function settledOrder(db: SqlExecutor, current: ReturnType<typeof load>, reserved: Reservation,
+  id: string, tools: Map<string, ToolReceipt>): string[] | null {
+  if (question(db, current.message, reserved.freshUserId) !== reserved.question
+    || !receiptsMatch(db, current, id, tools)) return null;
+  const order = [...tools.keys()];
+  const clock = !!db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_blocks') WHERE name = 'updated_at'");
+  order.forEach((key, index) => {
+    if (tools.get(key)!.blockIndex !== index) positionReceipt(db, reserved.messageId, key, index, clock);
+  });
+  return order;
+}
+
 /** Best effort after failure: a removed/replaced reservation belongs to
  * somebody else. Release only our own still-busy versions. */
 export function settle(db: SqlExecutor, reserved: Reservation, error: string | null): void {
   const { sessionId, messageId, versions } = reserved;
-  const { entries, versions: stored } = load(db, sessionId, messageId, [...versions.keys()]);
+  const current = load(db, sessionId, messageId, [...versions.keys()]);
+  const { entries, versions: stored } = current;
   let updated = false;
   for (const [id, entry] of entries) {
     if (!matches(reserved, id, entry) || !unfinished(entry.value)) continue;
+    const tools = reserved.tools.get(id);
+    const ids = current.variants[entry.index]!.blockIds;
+    if (tools && tools.size > 1 && tools.size === ids.length && ids.every(key => tools.has(key))) {
+      const order = settledOrder(db, current, reserved, id, tools);
+      if (order) entry.value.blockIds = order;
+    }
     entry.value.status = error === null ? 'cancelled' : 'error';
     if (error === null) delete entry.value.error; else entry.value.error = error;
     stored[entry.index] = stringifyJsonLossless(entry.value);

@@ -332,6 +332,10 @@ export interface UnifiedModel2StreamInput {
   streamRoute?: import('./src/routing.ts').StreamRoute;
   maxRetries?: number;
   maxDelayMs?: number;
+  /** Host-only, read-only admission before uploading a model attachment. */
+  checkModelDispatch?: () => void;
+  /** Synchronous host admission at the final send boundary, including retries and auth refresh. */
+  beforeModelDispatch?: () => void;
   /** Host-only permission and revision guard. Checked again for each transport attempt. */
   isDeliveryCurrent?: () => boolean;
   /** A local desktop grant only covers the selected provider, endpoint, protocol and model. */

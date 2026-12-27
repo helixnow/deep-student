@@ -40,7 +40,7 @@ export interface StreamRegistration {
  * from before the semaphore wait until the worker has settled both databases.
  */
 class WorkspaceWorkers {
-  private runs = 0;
+  private readonly children = new Map<string | undefined, { count: number; done: AbortController }>();
   private paused = false;
   private drained?: () => void;
 
@@ -51,20 +51,38 @@ class WorkspaceWorkers {
   }
 
   assertIdle(): void {
-    if (this.runs > 0) throw new Error('Workspace workers are still running. Retry maintenance after they finish.');
+    if (this.children.size > 0) throw new Error('Workspace workers are still running. Retry maintenance after they finish.');
   }
 
-  acquire(): () => void {
+  hasChildren(parent: string): boolean { return this.children.has(parent); }
+
+  /** Includes queued workers and the final delivery of their results to the parent's inbox. */
+  async waitForChildren(parent: string, signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      const batch = this.children.get(parent);
+      if (!batch) return;
+      const done = AbortSignal.any([signal, batch.done.signal]);
+      await new Promise<void>(resolve => done.addEventListener('abort', () => resolve(), { once: true }));
+    }
+  }
+
+  acquire(parent?: string): () => void {
     this.assertAvailable();
-    this.runs++;
+    const batch = this.children.get(parent) ?? { count: 0, done: new AbortController() };
+    this.children.set(parent, batch);
+    batch.count++;
     return () => {
-      if (--this.runs === 0) this.drained?.();
+      if (--batch.count === 0) {
+        this.children.delete(parent);
+        batch.done.abort();
+      }
+      if (!this.children.size) this.drained?.();
     };
   }
 
   async enterMaintenance(deadline = Date.now() + 30_000): Promise<void> {
     this.paused = true;
-    if (!this.runs) return;
+    if (!this.children.size) return;
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Timed out draining workspace workers for maintenance')),
@@ -87,7 +105,8 @@ export class ChatV2State {
   readonly killSwitch = new AgentKillSwitch();
   readonly workspaceWorkers = new WorkspaceWorkers();
   readonly jobs = new JobRegistry();
-  private _active = new Map<string, StreamRegistration>();
+  private _active = new Map<string, StreamRegistration & { release?: AbortController; goalOwner?: boolean }>();
+  private readonly interruptions = new Set<(id?: string) => void>();
   private _nextGeneration = 1n;
   private _tasks = new Set<Promise<unknown>>();
   private _closed = false;
@@ -126,10 +145,20 @@ export class ChatV2State {
       this._drainListeners.add(finish);
     });
   }
+  // A competing stream can start and stop entirely between two admission checks.
+  onStreamInterrupted(id: string, stop: () => void): () => void {
+    const listener = (target?: string) => { if (target === undefined || target === id) stop(); };
+    this.interruptions.add(listener);
+    return () => { this.interruptions.delete(listener); };
+  }
+  private interrupt(id?: string): void {
+    for (const listener of [...this.interruptions]) listener(id);
+  }
   registerStream(id: string): AbortController {
     const token = new AbortController();
     if (this.killSwitch.isTripped()) { token.abort(); return token; }
     if (this._active.has(id)) this.log?.warn('[ChatV2::state] registerStream overwrote existing registration: ' + id);
+    this.removeStream(id, false);
     this._active.set(id, { token, generation: this.allocateGeneration() });
     return token;
   }
@@ -144,7 +173,10 @@ export class ChatV2State {
   registerExistingTokenOwned(id: string, token: AbortController): StreamRegistration {
     if (this.killSwitch.isTripped()) { token.abort(); return { token, generation: 0n }; }
     const registration = { token, generation: this.allocateGeneration() };
-    if (!token.signal.aborted) this._active.set(id, registration);
+    if (!token.signal.aborted) {
+      this.removeStream(id, false);
+      this._active.set(id, registration);
+    }
     return registration;
   }
   streamRequestId(id: string, generation: number | null): string | undefined {
@@ -160,12 +192,31 @@ export class ChatV2State {
       ...(continuation?.variantId && { variantId: continuation.variantId }),
     };
   }
+  bindGoalStream(id: string): bigint | undefined {
+    const active = this._active.get(id);
+    if (active) active.goalOwner = true;
+    return active?.generation;
+  }
+  // A stopped goal still owns its partial reply until the pipeline guard runs.
+  // Other streams retain their immediate release semantics.
+  goalStopPending(id: string, generation?: bigint): boolean {
+    const active = this._active.get(id);
+    return !!active?.goalOwner && active.token.signal.aborted && (generation === undefined || generation === active.generation);
+  }
+  waitForGoalStop(id: string): Promise<void> | undefined {
+    if (!this.goalStopPending(id)) return;
+    const current = this._active.get(id)!;
+    const release = (current.release ??= new AbortController()).signal;
+    return new Promise(resolve => release.addEventListener('abort', () => resolve(), { once: true }));
+  }
   cancelStream(id: string, expected?: { streamRequestId?: string; streamGeneration?: number }): boolean {
     const active = this._active.get(id);
-    if (!active) return false;
+    if (!active || active.token.signal.aborted) return false;
     if (expected?.streamRequestId !== undefined && active.continuation?.streamRequestId !== expected.streamRequestId) return false;
     if (expected?.streamGeneration !== undefined && Number(active.generation) !== expected.streamGeneration) return false;
-    this._active.delete(id);
+    // Notify existing waiters now. A later grant may outlive this stop.
+    if (active.goalOwner) this.interrupt(id);
+    else this.removeStream(id, false);
     active.token.abort();
     return true;
   }
@@ -173,17 +224,43 @@ export class ChatV2State {
     this.jobs.cancelAll();
     const active = [...this._active.values()];
     this._active.clear();
-    for (const stream of active) stream.token.abort();
+    this.interrupt();
+    for (const stream of active) {
+      stream.token.abort();
+      stream.release?.abort('interrupted');
+    }
     return active.length;
   }
-  removeStream(id: string): void { this._active.delete(id); }
-  removeStreamIfGeneration(id: string, generation: bigint): boolean {
+  /** Capture this exact registration before yielding. Cancellation or a
+   * replacement must never look like an ordinary release to its waiters. */
+  currentStreamRelease(id: string): ((stop: AbortSignal) => Promise<boolean>) | undefined {
+    const current = this._active.get(id);
+    if (!current) return;
+    const release = (current.release ??= new AbortController()).signal;
+    // A grant made after cancellation waits only for the old guard to finish.
+    const settling = this.goalStopPending(id);
+    return async stop => {
+      const wake = AbortSignal.any(settling ? [stop, release] : [stop, current.token.signal, release]);
+      if (!wake.aborted) await new Promise<void>(resolve => wake.addEventListener('abort', () => resolve(), { once: true }));
+      return !stop.aborted && (settling || !current.token.signal.aborted) && release.reason === 'released';
+    };
+  }
+  removeStream(id: string, completed = true): void {
+    const current = this._active.get(id);
+    this._active.delete(id);
+    if (!current) return;
+    const interrupted = !completed || (current.token.signal.aborted && !current.goalOwner);
+    if (interrupted) this.interrupt(id);
+    current.release?.abort(interrupted ? 'interrupted' : 'released');
+  }
+  removeStreamIfGeneration(id: string, generation: bigint, completed = true): boolean {
     if (this._active.get(id)?.generation !== generation) return false;
-    return this._active.delete(id);
+    this.removeStream(id, completed);
+    return true;
   }
   hasActiveStream(id: string): boolean {
     const active = this._active.get(id);
-    if (active?.token.signal.aborted) {
+    if (active?.token.signal.aborted && !active.goalOwner) {
       this.removeStreamIfGeneration(id, active.generation);
       return false;
     }
@@ -209,6 +286,6 @@ export class StreamGuard {
     const registration = state.registrationForToken(sessionId, token);
     return registration === null ? null : new StreamGuard(state, sessionId, registration);
   }
-  dispose(): void { this._state.removeStreamIfGeneration(this._sessionId, this.generation); }
+  dispose(completed = true): void { this._state.removeStreamIfGeneration(this._sessionId, this.generation, completed); }
   [Symbol.dispose](): void { this.dispose(); }
 }

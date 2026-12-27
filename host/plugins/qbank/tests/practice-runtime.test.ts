@@ -147,6 +147,8 @@ describe('Q7 / qbank_practice.rs runtime through registered commands', () => {
       vi.useRealTimers();
     }
     expect(draftExists('expired_deadline')).toBe(true);
+    // Graceful disposal releases the claim immediately, even if the provider ignores cancellation.
+    expect(jobStatus(essay.id)).toBe('queued');
 
     // Session 2: the generated official profile entries in their real relative order.
     host = await createTestHost({ provide: { storage, paths } });
@@ -164,7 +166,7 @@ describe('Q7 / qbank_practice.rs runtime through registered commands', () => {
       // vfsRepo is now present but L02 (official position after vfs-repos) is not: the queue
       // must neither fail on a missing VFS service nor fail the interrupted job for a missing LLM.
       expect(qbankErrors()).toEqual([]);
-      expect(jobStatus(essay.id)).toBe('running');
+      expect(jobStatus(essay.id)).toBe('queued');
       expect(draftExists('expired_deadline')).toBe(true);
 
       const graded: string[] = [];
@@ -187,7 +189,7 @@ describe('Q7 / qbank_practice.rs runtime through registered commands', () => {
       await host.install(llmProvider);
       await settle(() => jobStatus(essay.id) === 'done' && !draftExists('expired_deadline'), 2000);
 
-      // qbank_practice.rs:744-757 resume + 790 start_grading: running → queued → graded once.
+      // The released job is resumed and graded exactly once.
       expect(jobStatus(essay.id)).toBe('done');
       expect(graded).toEqual(['call']);
       const gradedAttempt = await host.invoke('qbank_get_practice', { id: essay.id, submitted: true }) as PracticeAttempt;

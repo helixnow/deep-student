@@ -39,6 +39,7 @@ import {
   listNoteIdsInFolderTreeWithConn,
   listSessionEssayResourceIdsWithConn,
   lookupResourceIdWithConn,
+  removedIdsWithConn,
 } from '../repository/trash.ts';
 import { notesRepository, vfsRepositories } from '../repository/services.ts';
 
@@ -366,28 +367,26 @@ function cleanupNoteAssetDirs(
   const notesAssetsRoot = path.join(appDataDir, 'notes_assets');
   let baseDir: string;
   try {
-    if (!fs.statSync(notesAssetsRoot).isDirectory()) return;
+    if (!fs.lstatSync(notesAssetsRoot).isDirectory()) return;
     baseDir = fs.realpathSync(notesAssetsRoot);
   } catch {
     return;
   }
   let subjects: LocalDirent[];
-  try { subjects = fs.readdirDirentsSync(notesAssetsRoot); }
+  try { subjects = fs.readdirDirentsSync(baseDir); }
   catch { return; }
   for (const subject of subjects) {
-    if (!subject.isDirectory()) continue;
-    const subjectPath = path.join(notesAssetsRoot, subject.name);
+    if (!subject.isDirectory() || subject.isSymbolicLink()) continue;
+    const subjectPath = path.join(baseDir, subject.name);
     for (const noteId of noteIds) {
-      if (noteId === '' || noteId.includes('/') || noteId.includes('\\') || noteId.includes('..')) {
+      if (noteId === '' || noteId === '.' || noteId.includes('/') || noteId.includes('\\') || noteId.includes('..')) {
         continue;
       }
       const dir = path.join(subjectPath, noteId);
       try {
-        if (!fs.statSync(dir).isDirectory()) continue;
-        const canonical = fs.realpathSync(dir);
-        if (!(canonical === baseDir || canonical.startsWith(`${baseDir}${path.sep}`))) continue;
-        if (!fs.statSync(canonical).isDirectory()) continue;
-        fs.rmSync(canonical, { recursive: true, force: true });
+        // Only the selected direct child may be removed, never a linked destination.
+        if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync(dir) !== dir) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
         log.warn(`[DSTU::trash] Failed to remove note assets dir ${dir}: ${failureMessage(error)}`);
@@ -688,17 +687,18 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
     const blobsDir = deps.database.blobsDir();
     const appDataDir = deps.database.appDataDir();
 
-    const resourceIdsToCleanup = collectTrashResourceIdsWithConn(conn);
-    const noteIdsToCleanup = collectDeletedNoteIdsWithConn(conn);
-
     let purgedExamIds: string[] = [];
-    const totalDeleted = beginImmediate(deps, (tx) => {
+    const { totalDeleted, noteIdsToCleanup, resourceIdsToCleanup } = beginImmediate(deps, (tx) => {
+      const cascade = wantsTrashType(filter, 'folder');
+      const include = (type: string) => cascade || wantsTrashType(filter, type);
+      const resourceIds = collectTrashResourceIdsWithConn(tx, include);
+      const noteIds = include('note') ? collectDeletedNoteIdsWithConn(tx) : [];
       let total = 0;
       const sep = (operation: () => number): void => {
         try { total += operation(); }
         catch (error) { throw new DstuFailure('VfsError', failureMessage(error)); }
       };
-      if (wantsTrashType(filter, 'folder')) {
+      if (cascade) {
         sep(() => vfsRepositories().folders.purgeDeletedFolders(tx, blobsDir));
       }
       if (wantsTrashType(filter, 'note')) {
@@ -740,7 +740,11 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
       if (wantsTrashType(filter, 'mindmap')) {
         sep(() => purgeDeletedMindmapsWithConn(tx));
       }
-      return total;
+      return {
+        totalDeleted: total,
+        noteIdsToCleanup: removedIdsWithConn(tx, 'notes', noteIds),
+        resourceIdsToCleanup: removedIdsWithConn(tx, 'resources', resourceIds),
+      };
     });
 
     for (const id of purgedExamIds) emitExamChange(deps, 'exam', id, 'exam_purged');

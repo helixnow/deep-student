@@ -3,9 +3,6 @@ import { StorageError, type StorageService } from '../../../platform/storage/api
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { ChatV2Error } from './error.ts';
 import { getSession } from '../repository/sessions.ts';
-import { getGoal, updateObjective } from '../repository/goals.ts';
-
-import { rustTrim } from '../../../platform/util/index.ts';
 
 export function commandResult<T>(fn: () => T): T {
   try { return fn(); } catch (error) {
@@ -50,17 +47,4 @@ export function ensureSessionWritable(db: SqlExecutor, id: string): void {
   if (session.mode === 'subagent' || metadata?.is_subagent === true) {
     throw new ChatV2Error('Validation', 'Subagent sessions are read-only; use the workspace runtime to communicate with them.');
   }
-}
-
-export function editGoal(db: DatabaseHandle, id: string, objective: string, tokenBudget: number | null) {
-  ensureSessionWritable(db, id);
-  objective = rustTrim(objective);
-  if (!objective) throw new ChatV2Error('Validation', 'objective 不能为空');
-  if (tokenBudget !== null && tokenBudget <= 0) throw new ChatV2Error('Validation', 'token_budget 必须是正整数');
-  const existing = getGoal(db, id);
-  if (!existing) throw new ChatV2Error('Validation', 'cannot edit goal because this session has no goal');
-  if (existing.status === 'complete') throw new ChatV2Error('Validation', 'cannot edit a completed goal; clear it first and create a new one');
-  const updated = updateObjective(db, id, objective, tokenBudget);
-  if (!updated) throw new ChatV2Error('Validation', 'goal was modified concurrently; please retry');
-  return updated;
 }

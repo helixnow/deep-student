@@ -5,7 +5,7 @@ import {
 import { rustTrim } from '../../util/portable.ts';
 import { fromBase64, toBase64 } from '../../crypto/encoding.ts';
 import type { NativeImage, RgbaImage } from '../image/api.ts';
-import { buildRichParagraphChildren, latexToDocxMath } from './docx-math.ts';
+import { buildRichParagraphChildren, latexToDocxMath, type ParagraphTextMode } from './docx-math.ts';
 import { tableCellText } from './table-cell.ts';
 
 type DocxImage = Pick<NativeImage, 'decodeRgba' | 'resizeDimensions' | 'resizeRgba' | 'encode'>;
@@ -174,8 +174,10 @@ function assertWithinPixelBudget(width: number, height: number): void {
   }
 }
 
-function paragraph(value: string, run: IRunOptions = {}, options: IParagraphOptions = {}): Paragraph {
-  const children = buildRichParagraphChildren(sanitizeDocxXmlText(value, true), run);
+function paragraph(
+  value: string, run: IRunOptions = {}, options: IParagraphOptions = {}, mode: ParagraphTextMode = 'markdown',
+): Paragraph {
+  const children = buildRichParagraphChildren(sanitizeDocxXmlText(value, true), run, mode);
   const spacing = options.spacing;
   // Let tall inline equations expand the fixed-height lines of handouts.
   const inlineMath = spacing?.lineRule === LineRuleType.EXACT && children.some(child =>
@@ -184,16 +186,7 @@ function paragraph(value: string, run: IRunOptions = {}, options: IParagraphOpti
     ...(inlineMath ? { spacing: { ...spacing, lineRule: LineRuleType.AT_LEAST } } : {}),
   });
 }
-function body(value: string, cn = '仿宋', bold = false, options: IParagraphOptions = {}): Paragraph {
-  return paragraph(value, { size: 32, font: fonts(cn), bold }, {
-    spacing: exact, indent: { firstLine: 640 }, alignment: AlignmentType.BOTH, ...options,
-  });
-}
-function centered(value: string, cn: string, size: number, keepNext = false): Paragraph {
-  return paragraph(value, { font: fonts(cn), size }, { alignment: AlignmentType.CENTER, spacing: exact, keepNext });
-}
-
-async function picture(block: JsonObject, handout: boolean, image: DocxImage): Promise<Paragraph[]> {
+async function picture(block: JsonObject, handout: boolean, image: DocxImage, specParagraph: typeof paragraph): Promise<Paragraph[]> {
   const caption = rustTrim(sanitizeDocxXmlText(str(block.caption)));
   // Rust decode_image_data(..).and_then(prepare_png): invalid base64 and
   // image::load_from_memory failures are `.ok()?` — no warning, caption kept.
@@ -234,7 +227,7 @@ async function picture(block: JsonObject, handout: boolean, image: DocxImage): P
   const paragraphs: Paragraph[] = [];
   if (prepared === null) {
     const alt = rustTrim(str(block.alt));
-    paragraphs.push(paragraph(alt === '' ? '[image]' : `[${alt}]`, { size: 24 }, { alignment: AlignmentType.CENTER }));
+    paragraphs.push(specParagraph(alt === '' ? '[image]' : `[${alt}]`, { size: 24 }, { alignment: AlignmentType.CENTER }));
   } else {
     const max = (handout ? 8845 : 8504) * 635;
     const ew = Math.min(prepared.width * 9525, max);
@@ -244,23 +237,35 @@ async function picture(block: JsonObject, handout: boolean, image: DocxImage): P
       type: 'png', data: prepared.data, transformation: { width: ew / 9525, height: eh / 9525 },
     })] }));
   }
-  if (caption !== '') paragraphs.push(paragraph(caption, handout
+  if (caption !== '') paragraphs.push(specParagraph(caption, handout
     ? { size: 24, font: fonts('楷体') } : { size: 21, italics: true }, { alignment: AlignmentType.CENTER }));
   return paragraphs;
 }
 
 export async function generateDocx(value: unknown, image: DocxImage): Promise<Uint8Array> {
   const spec = object(value);
+  // Earlier exports with equations carry only the escaping flag.
+  const mode = spec.escapedMathText === true ? 'word-math' : spec.textSource === 'word' ? 'plain' : 'markdown';
+  const specParagraph = (text: string, run: IRunOptions = {}, options: IParagraphOptions = {}) =>
+    paragraph(text, run, options, mode);
+  function body(value: string, cn = '仿宋', bold = false, options: IParagraphOptions = {}): Paragraph {
+    return specParagraph(value, { size: 32, font: fonts(cn), bold }, {
+      spacing: exact, indent: { firstLine: 640 }, alignment: AlignmentType.BOTH, ...options,
+    });
+  }
+  function centered(value: string, cn: string, size: number, keepNext = false): Paragraph {
+    return specParagraph(value, { font: fonts(cn), size }, { alignment: AlignmentType.CENTER, spacing: exact, keepNext });
+  }
   const handout = spec.template === 'handout' || spec.template === 'official';
   const children: Array<Paragraph | Table> = [];
   const reportText = (text: string, run: IRunOptions = {}, alignment?: IParagraphOptions['alignment']) =>
-    paragraph(text, { size: 24, color: reportInk, ...run }, {
+    specParagraph(text, { size: 24, color: reportInk, ...run }, {
       alignment,
       spacing: { line: 336, lineRule: LineRuleType.AUTO, before: children.at(-1) instanceof Table ? 240 : 0, after: 180 },
     });
   const title = handout ? rustTrim(str(spec.title)) : str(spec.title);
   if (handout ? title !== '' : typeof spec.title === 'string') {
-    children.push(paragraph(title, handout ? { size: 44, bold: true, font: fonts('宋体') } : { size: 52, bold: true, color: reportInk },
+    children.push(specParagraph(title, handout ? { size: 44, bold: true, font: fonts('宋体') } : { size: 52, bold: true, color: reportInk },
       handout ? { style: 'Title', alignment: AlignmentType.CENTER, spacing: { before: 240, after: 480 } }
         : { style: 'Title', keepNext: true, spacing: { before: 0, after: 320 } }));
   }
@@ -275,7 +280,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         const level = Math.min(6, Math.max(1, headingLevel(block.level)));
         children.push(handout ? body(content, level <= 1 ? '黑体' : level === 2 ? '楷体' : '仿宋', level > 2, {
           style: `Heading${level}`, keepNext: true, alignment: AlignmentType.LEFT,
-        }) : paragraph(content, { bold: true, color: reportHeading, size: [34, 30, 28, 26, 24, 24][level - 1] },
+        }) : specParagraph(content, { bold: true, color: reportHeading, size: [34, 30, 28, 26, 24, 24][level - 1] },
           { style: `Heading${level}`, keepNext: true, spacing: { before: 280, after: 140 } }));
         break;
       }
@@ -289,7 +294,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         }
         break;
       }
-      case 'image': children.push(...await picture(block, handout, image)); break;
+      case 'image': children.push(...await picture(block, handout, image, specParagraph)); break;
       case 'math': children.push(new Paragraph({ alignment: AlignmentType.CENTER, children: [latexToDocxMath(content)] })); break;
       case 'table': {
         const caption = rustTrim(str(block.caption));
@@ -302,7 +307,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
           && headers.every((value, column) => value === first[column]);
         const rows = (hasHeaders && !repeated ? [headers, ...data] : data).map((row, i) => {
           const header = i === 0 && (hasHeaders || (handout && block.header === true));
-          const cells = array(row).map(cell => new TableCell({ children: [paragraph(tableCellText(cell), handout
+          const cells = array(row).map(cell => new TableCell({ children: [specParagraph(tableCellText(cell), handout
             ? { size: 21, font: fonts(header ? '黑体' : '仿宋'), bold: header }
             : { size: 24, bold: header, color: header ? reportHeading : reportInk },
           { ...(header && handout ? { alignment: AlignmentType.CENTER } : {}) })] }));

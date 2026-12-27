@@ -48,6 +48,7 @@ function compose(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
   const chatSession = { database: { getConnSafe: () => db },
+    activeGoalRuntime: () => ({ isArmed: (id: string, goalId: string) => id === 'sess' && goalId === 'g' }),
     loadAgentsInstructions: vi.fn((rootPath: string | null) => `AGENTS@${rootPath}`),
     createParallelExecutionManager: () => ({}) };
   const ctx = { get: (name: string) => services[name], logger, settings: { get: () => null },
@@ -115,6 +116,15 @@ describe('composeExecution wires the pipeline.rs owner capabilities', () => {
     const { deps, memory } = compose();
     await deps.prompt.userProfile(execution({ sessionId: 'sess-presence' } as never));
     await vi.waitFor(() => expect(memory.recordInjectionPresence).toHaveBeenCalledWith(['note_pref']));
+  });
+  it('neither injects nor charges a restored active goal without local activation', () => {
+    const { deps, chatSession } = compose();
+    chatSession.activeGoalRuntime = () => ({ isArmed: () => false });
+    const before = goalGetWithConn(db, 'sess');
+    expect(before?.status).toBe('active');
+    expect(deps.prompt.activeGoal('sess')).toBeNull();
+    deps.effects.accumulateGoalUsage('sess', { tryWindow: () => null } as never, 42, 3000);
+    expect(goalGetWithConn(db, 'sess')).toEqual(before);
   });
   it('goal usage accumulates on the chat DB', () => {
     const { deps } = compose();

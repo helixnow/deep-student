@@ -10,7 +10,7 @@ import {
   END_OF_CENTRAL_DIRECTORY_SIZE, FLAG_ENCRYPTED, FLAG_UTF8, LOCAL_FILE_HEADER_SIGNATURE, LOCAL_FILE_HEADER_SIZE,
   METHOD_DEFLATED, METHOD_STORED, ZIP64_BYTES_THR, ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR_SIGNATURE,
   ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR_SIZE, ZIP64_END_OF_CENTRAL_DIRECTORY_SIGNATURE,
-  ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE, ZIP64_EXTRA_FIELD_ID, ZipFormatError, decodeEntryName, readSafeU64, view,
+  ZIP64_END_OF_CENTRAL_DIRECTORY_SIZE, ZIP64_EXTRA_FIELD_ID, ZipFormatError, crc32Update, decodeEntryName, readSafeU64, view,
   type ZipCompressionMethod,
 } from './format.ts';
 import { observeStream, readAllBytes, readExactly, sourceRangeStream, throughTransform, webZipCodec, type ZipByteSource, type ZipCodec } from './io.ts';
@@ -19,6 +19,7 @@ const READ_CHUNK = 1 << 20;
 // Name, extra fields and comment each have a 16-bit length.
 const MAX_DIRECTORY_RECORD = CENTRAL_DIRECTORY_HEADER_SIZE + 3 * 0xffff;
 const DEFAULT_MAX_CENTRAL_DIRECTORY_BYTES = 256 * 1024 * 1024;
+const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075;
 
 export interface ZipEntry {
   readonly index: number;
@@ -48,6 +49,8 @@ export interface ZipReaderOpenOptions {
   maxCentralDirectoryBytes?: number;
   /** 条目数超限时的错误工厂；默认抛 `ZipFormatError`。 */
   tooManyEntries?: (count: number, max: number) => Error;
+  /** 仅供清单展示。有效的 Unicode Path 按条目索引报告，不参与路径查找或解压。 */
+  onUnicodeDisplayName?: (index: number, name: string) => void;
   /** 默认 `webZipCodec`。 */
   codec?: ZipCodec;
 }
@@ -142,7 +145,22 @@ async function locateCentralDirectory(source: ZipByteSource): Promise<DirectoryL
   return { archiveOffset, directoryStart: offset32 + archiveOffset, directorySize: size32, count: count32 };
 }
 
-async function parseCentralDirectory(source: ZipByteSource, location: DirectoryLocation): Promise<ZipEntry[]> {
+let unicodePathDecoder: TextDecoder | undefined;
+
+function decodeUnicodePath(rawName: Uint8Array, field: Uint8Array): string | undefined {
+  // 版本 1 的前五字节为版本号和原始文件名字节的 CRC-32。
+  if (field.length <= 5 || field[0] !== 1 || view(field).getUint32(1, true) !== crc32Update(rawName)) return;
+  unicodePathDecoder ??= new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  try {
+    return unicodePathDecoder.decode(field.subarray(5));
+  } catch {
+    return undefined;
+  }
+}
+
+async function parseCentralDirectory(
+  source: ZipByteSource, location: DirectoryLocation, onUnicodeDisplayName: ZipReaderOpenOptions['onUnicodeDisplayName'],
+): Promise<ZipEntry[]> {
   const { directoryStart, directorySize, count, archiveOffset } = location;
   const end = directoryStart + directorySize;
   let start = directoryStart;
@@ -183,6 +201,8 @@ async function parseCentralDirectory(source: ZipByteSource, location: DirectoryL
 
     let cursor = extraStart;
     const extraEnd = extraStart + extraLength;
+    let unicodeStart = 0;
+    let unicodeEnd = 0;
     while (cursor + 4 <= extraEnd) {
       const kind = buffer.getUint16(cursor, true);
       const length = buffer.getUint16(cursor + 2, true);
@@ -200,11 +220,21 @@ async function parseCentralDirectory(source: ZipByteSource, location: DirectoryL
         if (size === ZIP64_BYTES_THR) size = take() ?? size;
         if (compressedSize === ZIP64_BYTES_THR) compressedSize = take() ?? compressedSize;
         if (localOffset === ZIP64_BYTES_THR) localOffset = take() ?? localOffset;
+      } else if (kind === UNICODE_PATH_EXTRA_FIELD_ID) {
+        // 重复字段只取最后一份，避免反复计算长文件名的 CRC。
+        unicodeStart = valueStart;
+        unicodeEnd = valueEnd;
       }
       cursor = valueEnd;
     }
 
-    const name = decodeEntryName(bytes.subarray(nameStart, extraStart), (flags & FLAG_UTF8) !== 0);
+    const rawName = bytes.subarray(nameStart, extraStart);
+    const utf8 = (flags & FLAG_UTF8) !== 0;
+    const name = decodeEntryName(rawName, utf8);
+    if (onUnicodeDisplayName && !utf8 && unicodeStart) {
+      const displayName = decodeUnicodePath(rawName, bytes.subarray(unicodeStart, unicodeEnd));
+      if (displayName) onUnicodeDisplayName(index, displayName);
+    }
     entries.push({
       index,
       name,
@@ -257,7 +287,7 @@ export class ZipReader {
     if (location.directoryStart + location.directorySize > source.size) {
       throw new ZipFormatError('InvalidArchive', 'Invalid central directory size or offset');
     }
-    const entries = await parseCentralDirectory(source, location);
+    const entries = await parseCentralDirectory(source, location, options.onUnicodeDisplayName);
     return new ZipReader(source, options.codec ?? webZipCodec, entries);
   }
 

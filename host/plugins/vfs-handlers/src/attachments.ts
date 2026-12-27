@@ -14,7 +14,7 @@ import { containedBlobPath } from '../../vfs-index/api.ts';
 import { questionImagePaths } from '../repository/attachment-config.ts';
 export interface AttachmentService {
   getById(id: string): VfsAttachment | null;
-  resolveFileId(id: string): string | null;
+  resolveFileId(id: string, options?: { recoverImage?: boolean }): string | null;
   getContent(id: string): string | null;
   getContentBounded(id: string, maxBytes: number, expectedImageHash?: string): string | null;
   deleteAttachment(id: string): void;
@@ -81,8 +81,14 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
       expectedImageHash = expectedImageHash.toLowerCase();
       maxBytes = Math.min(MAX_IMAGE_BYTES, maxBytes ?? MAX_IMAGE_BYTES);
     }
-    if (id.startsWith('res_')) {
-      const resolved = service(deps).resolveFileId(id);
+    // Resolve visibility before returning content. Keep the original key
+    // for the repository to verify any revision pinned by the reference.
+    const requestedId = id;
+    const questionImage = id.startsWith('img_');
+    if (!questionImage && (id.startsWith('res_') || expectedImageHash)) {
+      const resolved = expectedImageHash
+        ? service(deps).resolveFileId(id, { recoverImage: true })
+        : service(deps).resolveFileId(id);
       if (resolved === null) {
         deps.log.warn('[VFS::handlers] vfs_get_attachment_content: resource not linked to a file: %s', id);
         return { content: null, found: false };
@@ -90,7 +96,7 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
       deps.log.info('[VFS::handlers] vfs_get_attachment_content: resolved %s -> %s', id, resolved);
       id = resolved;
     }
-    if (id.startsWith('img_')) {
+    if (questionImage) {
       const scope = deps.blobScope();
       for (const { relative, hash } of questionImagePaths(deps.conn(), id, deps.log)) {
         if (expectedImageHash && hash.toLowerCase() !== expectedImageHash) continue;
@@ -130,7 +136,7 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
       id, metadata?.resourceId ?? null, metadata?.blobHash ?? null, metadata?.originalPath ?? null);
     try {
       const value = maxBytes === null ? service(deps).getContent(id)
-        : expectedImageHash ? service(deps).getContentBounded(id, maxBytes, expectedImageHash)
+        : expectedImageHash ? service(deps).getContentBounded(requestedId, maxBytes, expectedImageHash)
           : service(deps).getContentBounded(id, maxBytes);
       if (value === null) deps.log.warn('[VFS::handlers] vfs_get_attachment_content: NOT FOUND id=%s', id);
       else deps.log.info('[VFS::handlers] vfs_get_attachment_content: SUCCESS id=%s, content_len=%d', id, utf8ByteLength(value));

@@ -4,6 +4,10 @@ import JSZip from 'jszip';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { TestHost } from '../../../kernel/testing.ts';
 import { Connection } from '../../../platform/storage/connection.ts';
+import { DEFAULT_MIGRATIONS_DIR } from '../../../platform/storage/migration/definitions/index.ts';
+import { loadSqlMigrations, Runner } from '../../../platform/storage/migration/refinery.ts';
+import { rebuildSessionSearchCopy } from '../../chat/api.ts';
+import { purgePortableTrash } from '../repository/portable-trash.ts';
 import { createMigrationWorker } from '../../../platform/storage/node.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { createBackup } from '../src/backup-manager.ts';
@@ -599,8 +603,8 @@ it('keeps live search results while purging deleted notes, insight revisions and
           attachments_json='[{"previewUrl":"notes_assets/_global/trash/shared.png"}]' WHERE id='mk';
         UPDATE chat_v2_messages SET attachments_json='[{"name":"PrivateChatAttachment"}]' WHERE id='md';
         INSERT INTO chat_v2_blocks (id, message_id, block_type, content)
-          VALUES ('bt','mt','content','PrivateChatText'), ('bk','mk','content','ArchivedChatText'),
-                 ('bd','md','content','DeletedSessionBody');
+          VALUES ('bt','mt','content','PrivateChatText'), ('bk','mk','content','ArchivedChatText 保留'),
+                 ('bd','md','content','DeletedSessionBody 玉璧');
         INSERT INTO chat_v2_attachments (id,message_id,name,type,mime_type,size,created_at,storage_path) VALUES
           ('ad','md','PrivateImage.png','image','image/png',1,'2026-02-01','images/private.png'),
           ('as','md','Shared.png','image','image/png',1,'2026-02-01','images/shared.png'),
@@ -621,6 +625,11 @@ it('keeps live search results while purging deleted notes, insight revisions and
           ('chat_v2_session_state','sd','cloud','DeletedDraftConflict'),
           ('chat_v2_messages','mk','local','ArchivedMessageConflict');
       `);
+      chat.exec('BEGIN IMMEDIATE');
+      rebuildSessionSearchCopy(chat);
+      chat.exec('COMMIT');
+      expect(chat.pluck("SELECT COUNT(*) FROM chat_v2_short_fts WHERE chat_v2_short_fts MATCH '玉璧'")).toBe(1);
+      expect(chat.pluck("SELECT COUNT(*) FROM chat_v2_content_fts WHERE chat_v2_content_fts MATCH 'DeletedSessionBody'")).toBe(1);
     } finally { chat.close(); }
     const legacy = new Connection(join(activeDir, 'mistakes.db'), { label: 'seed-legacy-chat', profile: PROFILES.plain });
     try {
@@ -652,6 +661,7 @@ it('keeps live search results while purging deleted notes, insight revisions and
     const dir = join(backupRoot, snapshot.backup_id);
     const original = readFileSync(join(dir, 'vfs.db'));
     expect(original.includes('PrivateInsightRule')).toBe(true);
+    const originalChat = readFileSync(join(dir, 'chat_v2.db'));
     const zipPath = join(baseDir, 'migrated.zip');
     await exportBackupToZip(host.ctx, dir, {
       compressionLevel: 6, outputPath: zipPath, includeChecksums: true, excludeTrash: true,
@@ -705,13 +715,37 @@ it('keeps live search results while purging deleted notes, insight revisions and
     try {
       expect(cleaned.all("SELECT rowid FROM chat_v2_content_fts WHERE chat_v2_content_fts MATCH 'DeletedSessionBody'")).toHaveLength(0);
       expect(cleaned.all("SELECT rowid FROM chat_v2_content_fts WHERE chat_v2_content_fts MATCH 'ArchivedChatText'")).toHaveLength(1);
+      expect(cleaned.pluck("SELECT COUNT(*) FROM chat_v2_short_fts WHERE chat_v2_short_fts MATCH '玉璧'")).toBe(0);
+      expect(cleaned.all(`SELECT b.content FROM chat_v2_short_fts f
+        JOIN chat_v2_search_docs d ON f.rowid=d.docid JOIN chat_v2_blocks b ON b.id=d.block_id
+        WHERE chat_v2_short_fts MATCH '保留'`)).toEqual([{ content: 'ArchivedChatText 保留' }]);
+      expect(chatBytes.includes('玉璧')).toBe(false);
       expect(cleaned.all('PRAGMA foreign_key_check')).toEqual([]);
       expect(cleaned.pluck('PRAGMA freelist_count')).toBe(0);
     } finally { cleaned.close(); }
-    expect(readFileSync(join(dir, 'chat_v2.db')).includes('DeletedSessionBody')).toBe(true);
+    expect(originalChat.includes('DeletedSessionBody')).toBe(true);
+    expect(readFileSync(join(dir, 'chat_v2.db')).equals(originalChat), 'original chat snapshot is unchanged').toBe(true);
     expect(readFileSync(join(dir, 'vfs.db')).equals(original), 'original VFS snapshot is unchanged').toBe(true);
   } finally {
     await worker.close();
     storage.dispose();
   }
+});
+
+it('purges a portable chat copy that still uses the older stored-content index', () => {
+  const legacy = new Connection(':memory:', { label: 'legacy-chat-copy', profile: PROFILES.plain });
+  try {
+    new Runner(loadSqlMigrations(join(DEFAULT_MIGRATIONS_DIR, 'chat_v2')),
+      { target: { kind: 'Version', version: 20261202 } }).run(legacy);
+    legacy.exec(`INSERT INTO chat_v2_sessions(id,mode,persist_status,created_at,updated_at) VALUES
+      ('dead','chat','deleted','2026-02-01','2026-02-01'), ('keep','chat','active','2026-02-01','2026-02-01');
+      INSERT INTO chat_v2_messages(id,session_id,role,timestamp) VALUES ('a','dead','user',1), ('b','keep','user',2);
+      INSERT INTO chat_v2_blocks(id,message_id,block_type,content) VALUES
+      ('del','a','content','LegacyDeletedTerm'), ('live','b','content','LegacyKeptTerm');`);
+    expect(legacy.pluck('SELECT COUNT(*) FROM chat_v2_content_fts')).toBe(2);
+    purgePortableTrash(legacy);
+    expect(legacy.all("SELECT content FROM chat_v2_content_fts WHERE chat_v2_content_fts MATCH 'LegacyDeletedTerm'")).toEqual([]);
+    expect(legacy.all("SELECT content FROM chat_v2_content_fts WHERE chat_v2_content_fts MATCH 'LegacyKeptTerm'"))
+      .toEqual([{ content: 'LegacyKeptTerm' }]);
+  } finally { legacy.close(); }
 });

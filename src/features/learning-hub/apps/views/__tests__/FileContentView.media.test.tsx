@@ -208,6 +208,30 @@ describe('local file playback recovery', () => {
     expect(mock.revokeUrl).toHaveBeenCalledWith('blob:lesson');
   });
 
+  it.each([
+    { mobile: true, strict: true }, { mobile: false, strict: true },
+    { mobile: true, strict: false }, { mobile: false, strict: false },
+  ])('keeps recovery actions when a small file grows (mobile=$mobile, bounded reader=$strict)', async ({ mobile, strict }) => {
+    const limit = mobile ? 30 * 1024 * 1024 : LARGE_FILE_THRESHOLD;
+    mock.mobile.mockReturnValue(mobile);
+    if (mobile) mock.stream.mockResolvedValue(null);
+    mock.invoke.mockResolvedValueOnce('lecture.mp4').mockResolvedValueOnce(8)
+      .mockImplementationOnce(async (_, { maxBytes }) => {
+        if (strict && maxBytes === limit) throw new Error('file grew');
+        return { byteLength: limit + 1 };
+      });
+
+    await renderFile({ size: 8 });
+    if (!mobile) await act(async () => fail(4));
+
+    expect(mock.invoke).toHaveBeenLastCalledWith('read_file_bytes', { path: 'lecture.mp4', maxBytes: limit });
+    expect(mock.createUrl).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(mobile ? 'mediaSourceUnavailable' : 'mediaUnsupported');
+    expect(screen.getByRole('button', { name: 'common:retry' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'learningHub:file.saveMedia' })).toBeEnabled();
+    if (!mobile) expect(screen.getByRole('button', { name: 'learningHub:file.openInPlayer' })).toBeEnabled();
+  });
+
   it('uses a mobile file snapshot without streaming, reading bytes or copying to base64', async () => {
     mock.mobile.mockReturnValue(true);
     const blob = new Blob(['media']);

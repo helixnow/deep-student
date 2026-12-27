@@ -21,7 +21,7 @@ import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import { AsrConfigError, type AsrEndpoint } from '../asr.ts';
 import { Base64DecodeError, decodeBase64Standard } from '../base64.ts';
 import { stripToolNamespace } from '../document-processing.ts';
-import { buildTranscriptView, loadMediaFile, type MediaFileInfo } from '../media-commands.ts';
+import { buildTranscriptView, resolveMediaFile, type MediaFileInfo } from '../media-commands.ts';
 import {
   MAX_AUDIO_BYTES, canHandle, capability, mediaSignature, sensitivityLevel, type VoiceInputAsrCapability,
 } from '../media-executor.ts';
@@ -181,7 +181,7 @@ export class MediaToolExecutor {
   }
 
   private mediaFile(database: VfsDatabase, resourceId: string): MediaFileInfo | null {
-    try { return loadMediaFile(database.getConnSafe(), resourceId); }
+    try { return resolveMediaFile(database.getConnSafe(), this.deps.repos(), resourceId); }
     catch { return null; }
   }
 

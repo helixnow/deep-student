@@ -69,13 +69,4 @@ export async function runBoundedOrdered<T>(operations: readonly (() => Promise<T
   return results;
 }
 
-export function mergeRoundResultsInCallOrder(calls: readonly { id: string }[], executed: ToolResultInfo[], synthetic: ToolResultInfo[]): ToolResultInfo[] {
-  const pool: (ToolResultInfo | null)[] = [...executed, ...synthetic];
-  const merged: ToolResultInfo[] = [];
-  for (const call of calls) {
-    const index = pool.findIndex(info => info !== null && info.toolCallId === call.id);
-    if (index !== -1) { merged.push(pool[index]!); pool[index] = null; }
-  }
-  for (const info of pool) if (info !== null) merged.push(info);
-  return merged;
-}
+export { mergeRoundResultsInCallOrder } from './tool-face.ts';

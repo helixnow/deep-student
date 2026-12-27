@@ -570,8 +570,10 @@ async function handleVariantSuccess(
       sessionId, messageId: ctx.messageId(), variantId: ctx.variantId(), options,
       cancellation: ctx.cancelToken(), checkToolBlock: receipts?.check,
     }, prepared.roundId, authoring, state.mapping);
-    if (ctx.isCancelled()) { ctx.cancel(); return { kind: 'stop' }; }
+    // The receipt checkpoint closes in finally, even after Stop. Give it
+    // the call order before leaving this round.
     results = mergeRoundResultsInCallOrder(calls, executed, []);
+    if (ctx.isCancelled()) { ctx.cancel(); return { kind: 'stop' }; }
     if (receipts) {
       for (const result of results) {
         if (result.blockId == null || receipts.saved(result.blockId, result.success, preBudgetOutput(result), result.error)) continue;

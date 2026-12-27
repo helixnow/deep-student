@@ -26,11 +26,11 @@ describe('database.rs via provided chatSession.database', () => {
     expect(db.dbPath()).toBe(path);
   });
   it('test_migrations_idempotent', async () => {
-    expect(db.getSchemaVersion()).toBe(20261202);
+    expect(db.getSchemaVersion()).toBe(20261228);
     const lease = await f.storage.enterMaintenance(['chat_v2']);
     try { expect(f.coordinator.migrateSingle('chat_v2').success).toBe(true); }
     finally { lease.release(); }
-    expect(db.getSchemaVersion()).toBe(20261202);
+    expect(db.getSchemaVersion()).toBe(20261228);
   });
   it('test_get_conn_rejects_maintenance_mode', async () => {
     service.createSession(newSession('sess_persisted', 'chat'));

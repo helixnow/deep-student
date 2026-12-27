@@ -3,11 +3,13 @@
  * (roster-ordered L04 ToolExecutorRegistry over real `agentTools` registrations from agent-orchestration /
  * agent-skills) → executors. Only the provider is replaced by a local OpenAI-compatible SSE server.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { createServer, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import { createBackgroundTasks } from '../../../platform/diagnostics/api.ts';
+import { goalGetWithConn, goalInsertWithConn } from '../../chat/api.ts';
 import { createPipelineHost } from './chat-host.ts';
 import { persistenceStorePort } from './persistence-store-port.ts';
 import { historyStorePort } from './history-store-port.ts';
@@ -41,6 +43,7 @@ const answerTurn = (text: string) => sse({ choices: [{ delta: { content: text },
 const toolNames = (request: Record<string, unknown> | undefined) =>
   ((request?.tools ?? []) as { function: { name: string } }[]).map(tool => tool.function.name);
 
+const background = createBackgroundTasks();
 const prefixes = new Map<string, ToolFacePrefixSnapshot>();
 beforeAll(async () => {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -48,7 +51,7 @@ beforeAll(async () => {
   const mcp = { registry: { callTool: async (name: string) => [false, null, `未知工具: ${name}`, null, null, null],
     callToolWithDetails: async () => { throw new Error('not used'); }, detectToolConflicts: async () => [],
     stripMcpNamespace: (name: string) => name } };
-  host = await createPipelineHost({ llm: true, provide: { mcp } });
+  host = await createPipelineHost({ llm: true, provide: { mcp, backgroundTasks: background } });
   await host.install(agentSkillsPlugin, orchestrationPlugin, mediaPlugin);
   const config = { id: 'tool-config', name: 'tool test', apiKey: '', authMode: 'none',
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: 'tool-model',
@@ -68,6 +71,7 @@ beforeAll(async () => {
   });
 }, 60_000);
 afterAll(async () => {
+  await background.shutdown();
   server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
   await host?.dispose();
 });
@@ -250,6 +254,366 @@ describe.skipIf(!hasTokenizer)('production tool runtime through the real tool lo
       goal: { sessionId: t.sessionId, objective: '学完第一章', status: 'active', tokenBudget: 5000, tokensUsed: 0 } });
     expect(blocks[1]!.error).toMatch(/^cannot create a new goal because this session has an unfinished goal/);
     expect(blocks[2]!.toolOutput).toMatchObject({ goal: { status: 'complete' }, message: '目标已标记完成，自动续跑停止。' });
+  });
+
+  it.each(['edit', 'read in same response', 'replace'])('rejects a stale goal_update without a revision after %s', async mode => {
+    const t = turn({ schemaToolIds: ['goal_create', 'goal_get', 'goal_update'] });
+    const db = host.ctx.chatSession.database.getConn();
+    let pending: ServerResponse | undefined;
+    responses = [
+      toolCallTurn('create_before_edit', 'goal_create', { objective: 'before' }),
+      response => { pending = response; },
+      answerTurn('updated'),
+    ];
+    const running = t.run();
+    await vi.waitFor(() => expect(pending).toBeDefined(), { timeout: 10_000 });
+    const seen = goalGetWithConn(db, t.sessionId)!;
+    const expected = { sessionId: t.sessionId, expectedGoalId: seen.goalId, expectedRevision: seen.revision };
+    try {
+      if (mode === 'replace') {
+        await host.invoke('chat_v2_goal_clear', expected);
+        const replacement = goalInsertWithConn(db, { ...seen, goalId: 'replacement', objective: 'edited' });
+        host.ctx.chatSession.activeGoalRuntime()!.arm(replacement);
+      } else await host.invoke('chat_v2_goal_edit', { ...expected, objective: 'edited' });
+    } finally {
+      if (mode === 'read in same response') sse(
+        { choices: [{ delta: { tool_calls: [
+          { index: 0, id: 'read', type: 'function', function: { name: 'goal_get', arguments: '{}' } },
+          { index: 1, id: 'stale_success', type: 'function', function: { name: 'goal_update', arguments: '{"status":"complete"}' } },
+        ] } }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage })(pending!);
+      else toolCallTurn('stale_success', 'goal_update', { status: 'complete' })(pending!);
+    }
+    await running;
+    const blocks = host.ctx.chatSession.getMessageBlocks(t.assistantId);
+    if (mode === 'read in same response') expect(blocks.find(b => b.toolName === 'goal_get')?.toolOutput)
+      .toMatchObject({ goal: { objective: 'edited', revision: 1 } });
+    expect(blocks.find(b => b.toolName === 'goal_update')?.error).toContain('modified concurrently');
+    expect(goalGetWithConn(db, t.sessionId)).toMatchObject({
+      goalId: mode === 'replace' ? 'replacement' : seen.goalId, objective: 'edited', status: 'active',
+      revision: mode === 'replace' ? 0 : 1, tokensUsed: 0, continuationCount: 0,
+    });
+  });
+
+  async function enableContinuationModel() {
+    // The default model used for continuation also enables background title requests in other sessions.
+    const previous = await host.ctx.llm.getModelAssignments();
+    const ref = { window: 'main', webview: 'main' };
+    const restore = async () => {
+      host.runtime.deliverWindow({ ref, state: 'destroyed' });
+      await host.ctx.llm.saveModelAssignments(previous);
+    };
+    await host.ctx.llm.saveModelAssignments({ model2_config_id: 'tool-config' });
+    host.runtime.deliverWindow({ ref, state: 'created' });
+    return restore;
+  }
+
+  it('arms a goal created by a real tool and charges once for a continuation with multiple model steps', async test => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_goal_provider';
+    host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = host.ctx.chatSession.database.getConn();
+    const counts: number[] = [];
+    requests.length = 0;
+    responses = [
+      toolCallTurn('goal_start', 'goal_create', { objective: '复习', max_continuations: 1 }),
+      answerTurn('开始'),
+      toolCallTurn('goal_read', 'goal_get', {}),
+      toolCallTurn('goal_stop', 'goal_update', { status: 'blocked', blocked_reason: '需要新的资料' }),
+      answerTurn('请上传资料'),
+    ].map(send => response => {
+      counts.push(goalGetWithConn(db, sessionId)?.continuationCount ?? 0);
+      send(response);
+    });
+    const manager = host.ctx.llm;
+    const subscribe = manager.subscribeCancelStream.bind(manager);
+    let cancelled = false;
+    const cancelBeforeDispatch = vi.spyOn(manager, 'subscribeCancelStream').mockImplementation(async event => {
+      const signal = await subscribe(event);
+      if (counts.length === 2 && !cancelled) cancelled = host.ctx.chatState.cancelStream(sessionId);
+      return signal;
+    });
+    test.onTestFinished(() => { cancelBeforeDispatch.mockRestore(); });
+    await host.invoke('chat_v2_send_message', { request: { sessionId, content: '请创建复习目标',
+      options: { modelId: 'tool-config', schemaToolIds: ['goal_create'], memoryEnabled: false } } });
+    await vi.waitFor(() => expect(goalGetWithConn(db, sessionId)).toMatchObject({
+      status: 'paused', continuationCount: 0,
+    }), { timeout: 10_000 });
+    expect(cancelled).toBe(true);
+    expect(counts).toEqual([0, 0]);
+    await host.invoke('chat_v2_goal_resume', { sessionId });
+    await vi.waitFor(() => expect(goalGetWithConn(db, sessionId)).toMatchObject({
+      status: 'blocked', continuationCount: 1, maxContinuations: 1,
+      blockedReasonJson: JSON.stringify({ code: 'model_blocked', message: '需要新的资料' }),
+    }), { timeout: 10_000 });
+    await vi.waitFor(() => expect(host.ctx.chatState.hasActiveStream(sessionId)).toBe(false));
+    expect(counts).toEqual([0, 0, 1, 1, 1]);
+    expect(JSON.stringify(requests[2]!.messages)).toContain('继续推进当前会话目标');
+    expect(db.pluck("SELECT COUNT(*) FROM chat_v2_messages WHERE session_id=? AND role='user'", [sessionId])).toBe(1);
+  });
+
+  for (const change of ['unchanged', 'edit', 'replace'] as const) {
+    it.for(['success', 'cancel', 'failure'])(`settles only its own foreground goal after ${change} (%s)`, async (end, test) => {
+      test.onTestFinished(await enableContinuationModel());
+      const sessionId = 'sess_foreground_' + change + '_' + end, assistantMessageId = 'msg_' + sessionId;
+      const { chatSession, chatState, storage } = host.ctx;
+      chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+        createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+      const db = chatSession.database.getConn();
+      const peer = storage.openFile(db.path, { profile: 'chat_v2', mustExist: true });
+      test.onTestFinished(() => { storage.close(peer); });
+      let pending: ServerResponse | undefined;
+      requests.length = 0;
+      responses = [
+        toolCallTurn('create', 'goal_create', { objective: 'first exercise', max_continuations: 1 }),
+        response => { pending = response; },
+        answerTurn('next step'),
+      ];
+      await host.invoke('chat_v2_send_message', { request: { sessionId, assistantMessageId, content: 'create',
+        options: { modelId: 'tool-config', schemaToolIds: ['goal_create'], memoryEnabled: false } } });
+      await vi.waitFor(() => expect(pending).toBeDefined(), { timeout: 10_000 });
+      const original = goalGetWithConn(peer, sessionId)!;
+      expect(original).toMatchObject({ objective: 'first exercise', revision: 0, continuationCount: 0, tokensUsed: 0 });
+      if (change !== 'unchanged') {
+        const column = change === 'edit' ? 'revision = revision + 1' : "goal_id = 'replacement'";
+        expect(peer.run(`UPDATE chat_v2_goals SET objective='second exercise', ${column}
+          WHERE session_id=? AND goal_id=? AND revision=?`, [sessionId, original.goalId, original.revision]).changes).toBe(1);
+      }
+      const saved = goalGetWithConn(peer, sessionId)!;
+      try {
+        if (end === 'cancel') await host.invoke('chat_v2_cancel_stream', { sessionId, messageId: assistantMessageId,
+          streamGeneration: Number(chatState.registrationGeneration(sessionId)) });
+      } finally {
+        if (end === 'failure') { pending!.writeHead(400); pending!.end('failed'); }
+        else answerTurn('created')(pending!);
+      }
+      await vi.waitFor(() => {
+        expect(chatState.hasActiveStream(sessionId)).toBe(false);
+        expect(chatState.trackedTaskCount() + background.size).toBe(0);
+      }, { timeout: 10_000 });
+      const continued = change === 'unchanged' && end === 'success';
+      expect(requests).toHaveLength(continued ? 3 : 2);
+      expect(JSON.stringify(requests)).not.toContain('second exercise');
+      const latest = goalGetWithConn(peer, sessionId);
+      expect(goalGetWithConn(db, sessionId)).toEqual(latest);
+      if (change !== 'unchanged') expect(latest).toEqual(saved);
+      else if (continued) {
+        expect(JSON.stringify(requests[2]!.messages)).toContain('first exercise');
+        expect(latest).toMatchObject({ status: 'budget_limited', revision: 4, tokensUsed: 36, continuationCount: 1 });
+      } else expect(latest).toMatchObject({ status: end === 'cancel' ? 'paused' : 'blocked',
+        revision: 1, tokensUsed: 0, continuationCount: 0 });
+      await expect(host.invoke('chat_v2_goal_get', { sessionId })).resolves.toMatchObject({ armed: false });
+    });
+  }
+
+  it('never rebinds a continuation to the replacement read by a late successful tool response', async test => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_late_goal';
+    host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = host.ctx.chatSession.database.getConn();
+    const peer = host.ctx.storage.openFile(db.path, { profile: 'chat_v2', mustExist: true });
+    test.onTestFinished(() => { host.ctx.storage.close(peer); });
+    const counts: number[] = [];
+    responses = [
+      toolCallTurn('start', 'goal_create', { objective: 'before', max_continuations: 1 }),
+      answerTurn('working'),
+      toolCallTurn('late_read', 'goal_get', {}),
+      toolCallTurn('late_write', 'goal_update', { status: 'blocked' }),
+      answerTurn('done'),
+    ].map(send => response => {
+      counts.push(goalGetWithConn(peer, sessionId)?.continuationCount ?? 0);
+      if (counts.length === 3) peer.run(`UPDATE chat_v2_goals SET goal_id='replacement', objective='after',
+        revision=0, continuation_count=0, tokens_used=0, time_used_seconds=0 WHERE session_id=?`, [sessionId]);
+      send(response);
+    });
+    await host.invoke('chat_v2_send_message', { request: { sessionId, content: 'create',
+      options: { modelId: 'tool-config', schemaToolIds: ['goal_create'], memoryEnabled: false } } });
+    await vi.waitFor(() => {
+      expect(counts.length).toBeGreaterThanOrEqual(3);
+      expect(host.ctx.chatState.hasActiveStream(sessionId)).toBe(false);
+    }, { timeout: 10_000 });
+    expect(counts).toEqual([0, 0, 1]);
+    expect(goalGetWithConn(peer, sessionId)).toMatchObject({ goalId: 'replacement', objective: 'after', status: 'active',
+      revision: 0, continuationCount: 0, tokensUsed: 0, timeUsedSeconds: 0, blockedReasonJson: null });
+    expect(peer.pluck("SELECT COUNT(*) FROM chat_v2_blocks WHERE tool_output_json LIKE '%replacement%' AND tool_name='goal_get'")).toBe(0);
+  });
+
+  it('drops late text and thinking before streaming, persistence and replay, keeping completed tools and history', async test => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_late_body';
+    host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = host.ctx.chatSession.database.getConn();
+    const peer = host.ctx.storage.openFile(db.path, { profile: 'chat_v2', mustExist: true });
+    test.onTestFinished(() => { host.ctx.storage.close(peer); });
+    const firstEvent = host.events.length;
+    let pending: ServerResponse | undefined;
+    requests.length = 0;
+    responses = [
+      toolCallTurn('create_late', 'goal_create', { objective: 'before', max_continuations: 1 }),
+      answerTurn('retained history'),
+      toolCallTurn('finished_read', 'goal_get', {}),
+      response => { pending = response; },
+      sse({ choices: [{ delta: { content: 'new response', reasoning_content: 'current thinking' } }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }], usage }),
+    ];
+    await host.invoke('chat_v2_send_message', { request: { sessionId, content: 'create',
+      options: { modelId: 'tool-config', schemaToolIds: ['goal_create'], memoryEnabled: false } } });
+    await vi.waitFor(() => expect(pending).toBeDefined(), { timeout: 10_000 });
+    const before = goalGetWithConn(peer, sessionId)!;
+    peer.run(`UPDATE chat_v2_goals SET goal_id='fresh', objective='new objective', continuation_count=0,
+      tokens_used=0, time_used_seconds=0 WHERE session_id=?`, [sessionId]);
+    sse({ choices: [{ delta: { content: 'late text', reasoning_content: 'late thinking' } }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }], usage })(pending!);
+    await vi.waitFor(() => expect(host.ctx.chatState.hasActiveStream(sessionId)).toBe(false), { timeout: 10_000 });
+    expect(requests).toHaveLength(4);
+    expect(goalGetWithConn(peer, sessionId)).toMatchObject({ goalId: 'fresh', revision: before.revision,
+      status: 'active', continuationCount: 0, tokensUsed: 0 });
+    const blocks = peer.all(`SELECT b.status, b.content, b.tool_name, json_extract(m.meta_json,'$.stoppedByUser') AS stopped
+      FROM chat_v2_messages m LEFT JOIN chat_v2_blocks b ON b.message_id=m.id WHERE m.session_id=?`, [sessionId]);
+    expect(blocks).toContainEqual(expect.objectContaining({ content: 'retained history', status: 'success' }));
+    expect(blocks).toContainEqual(expect.objectContaining({ tool_name: 'goal_get', status: 'success' }));
+    expect(blocks).not.toContainEqual(expect.objectContaining({ stopped: 1 }));
+    const stale = /late text|late thinking/;
+    expect(JSON.stringify(blocks)).not.toMatch(stale);
+    expect(JSON.stringify(host.events.slice(firstEvent))).not.toMatch(stale);
+    await host.invoke('chat_v2_goal_resume', { sessionId, expectedGoalId: 'fresh', expectedRevision: before.revision });
+    await vi.waitFor(() => expect(goalGetWithConn(peer, sessionId)).toMatchObject({
+      status: 'budget_limited', continuationCount: 1,
+    }), { timeout: 10_000 });
+    expect(requests).toHaveLength(5);
+    expect(JSON.stringify(requests[4]!.messages)).toContain('new objective');
+    expect(JSON.stringify(requests[4]!.messages)).not.toMatch(stale);
+    const events = host.events.slice(firstEvent);
+    expect(JSON.stringify(events)).not.toMatch(stale);
+    const reasoning = events.filter(e => e.event.startsWith(`chat_v2_event_${sessionId}_var_`) && e.event.endsWith('_reasoning'));
+    expect(reasoning.map(e => e.payload)).toContainEqual(expect.objectContaining({ content: 'current thinking', is_complete: true }));
+  });
+
+  it('keeps partial text received before the user stops a current continuation', async test => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_stop_current';
+    host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = host.ctx.chatSession.database.getConn();
+    goalInsertWithConn(db, { sessionId, goalId: 'current', objective: 'current', status: 'active', maxContinuations: 1,
+      tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, continuationCount: 0, createdAtMs: 1, updatedAtMs: 1 });
+    const off = host.ctx.backendEvents.listenWindow({ window: 'main', webview: 'main' }, `chat_v2_event_${sessionId}`, value => {
+      if ((value as { phase?: string }).phase === 'chunk') host.ctx.chatState.cancelStream(sessionId);
+    });
+    test.onTestFinished(() => { off(); });
+    requests.length = 0;
+    responses = [response => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'retained partial' } }] })}\n\n`);
+    }];
+    await host.invoke('chat_v2_goal_resume', { sessionId });
+    await vi.waitFor(() => expect(goalGetWithConn(db, sessionId)).toMatchObject({
+      status: 'paused', continuationCount: 1,
+    }), { timeout: 10_000 });
+    expect(requests).toHaveLength(1);
+    expect(db.get(`SELECT b.content, json_extract(m.meta_json,'$.stoppedByUser') AS stopped
+      FROM chat_v2_messages m JOIN chat_v2_blocks b ON b.message_id=m.id WHERE m.session_id=? AND b.block_type='content'`,
+      [sessionId])).toEqual({ content: 'retained partial', stopped: 1 });
+  });
+
+  it.for(['pause', 'edit'])('keeps an explicit resume issued immediately after %s during a continuation', async (action, test) => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_immediate_resume_' + action;
+    const { chatSession, chatState } = host.ctx;
+    chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = chatSession.database.getConn();
+    goalInsertWithConn(db, { sessionId, goalId: 'current', objective: 'initial objective', status: 'active', maxContinuations: 2,
+      tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, continuationCount: 0, createdAtMs: 1, updatedAtMs: 1 });
+    let announce!: () => void;
+    const partial = new Promise<void>(resolve => { announce = resolve; });
+    const off = host.ctx.backendEvents.listenWindow({ window: 'main', webview: 'main' }, `chat_v2_event_${sessionId}`, value => {
+      if ((value as { phase?: string }).phase === 'chunk') announce();
+    });
+    test.onTestFinished(() => { off(); });
+    requests.length = 0;
+    responses = [response => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'pending reply' } }] })}\n\n`);
+    }, answerTurn('resumed reply')];
+    await host.invoke('chat_v2_goal_resume', { sessionId });
+    await partial;
+    const current = goalGetWithConn(db, sessionId)!;
+    expect(current.continuationCount).toBe(1);
+    const objective = action === 'edit' ? 'updated objective' : current.objective;
+    const changed = await host.invoke<{ goalId: string; revision: number }>('chat_v2_goal_' + action, {
+      sessionId, expectedGoalId: current.goalId, expectedRevision: current.revision,
+      ...(action === 'edit' ? { objective } : {}),
+    });
+    await expect(host.invoke('chat_v2_goal_resume', {
+      sessionId, expectedGoalId: changed.goalId, expectedRevision: changed.revision,
+    })).resolves.toMatchObject({ status: 'active', armed: true });
+    await vi.waitFor(() => {
+      expect(chatState.activeStreamCount() + chatState.trackedTaskCount() + background.size).toBe(0);
+    }, { timeout: 10_000 });
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[1]!.messages)).toContain(objective);
+    expect(goalGetWithConn(db, sessionId)).toMatchObject({ objective, status: 'budget_limited', continuationCount: 2, tokensUsed: 12 });
+  });
+
+  it.for(['retry', 'reject', 'resume', 'foreground'])('finishes a stopped goal reply before the next %s', async (mode, test) => {
+    test.onTestFinished(await enableContinuationModel());
+    const sessionId = 'sess_stop_then_' + mode, assistantMessageId = 'msg_' + sessionId;
+    const { chatSession, chatState } = host.ctx;
+    chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z' });
+    const db = chatSession.database.getConn();
+    const foreground = mode === 'foreground';
+    const partial = (response: ServerResponse) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'stopped text' } }] })}\n\n`);
+    };
+    requests.length = 0;
+    responses = [toolCallTurn('create', 'goal_create', { objective: 'practice', max_continuations: 2 }),
+      ...(foreground ? [] : [answerTurn('created')]), partial, answerTurn('next'), answerTurn('ordinary')];
+    let stop!: (result: Promise<unknown>) => void;
+    const stopped = new Promise<unknown>(resolve => { stop = resolve; });
+    const messages = new Map<string, string>();
+    let target = '';
+    const off = host.ctx.backendEvents.listenWindow({ window: 'main', webview: 'main' }, `chat_v2_event_${sessionId}`, value => {
+      const event = value as { blockId: string; messageId?: string; phase?: string; streamGeneration: number };
+      if (event.messageId) messages.set(event.blockId, event.messageId);
+      if (target || event.phase !== 'chunk' || !JSON.stringify(value).includes('stopped text')) return;
+      target = event.messageId ?? messages.get(event.blockId)!;
+      stop(host.invoke('chat_v2_cancel_stream', { sessionId, messageId: target, streamGeneration: event.streamGeneration }));
+    });
+    test.onTestFinished(() => { off(); });
+    const send = (id: string) => host.invoke('chat_v2_send_message', { request: { sessionId, assistantMessageId: id,
+      content: 'question', options: { modelId: 'tool-config', schemaToolIds: ['goal_create'], memoryEnabled: false } } });
+    await send(assistantMessageId);
+    await stopped;
+    expect(target).toMatch(/^msg_/);
+    const steps = foreground ? 0 : 1;
+    expect(goalGetWithConn(db, sessionId)).toMatchObject({ status: 'paused', continuationCount: steps });
+    const readStopped = () => db.get(`SELECT b.content, json_extract(m.meta_json,'$.stoppedByUser') AS stopped
+      FROM chat_v2_messages m JOIN chat_v2_blocks b ON b.message_id=m.id WHERE m.id=? AND b.block_type='content'`, [target]);
+    expect(readStopped()).toEqual({ content: 'stopped text', stopped: 1 });
+    if (mode === 'resume') {
+      await host.invoke('chat_v2_goal_resume', { sessionId });
+    } else {
+      const retry = host.invoke('chat_v2_retry_message', { sessionId, messageId: target,
+        expectedFollowingIds: mode === 'reject' ? ['msg_unknown'] : [], options: { modelId: 'tool-config', preserveVariant: true, memoryEnabled: false } });
+      if (mode === 'reject') {
+        await expect(retry).rejects.toContain('Later messages changed');
+        expect(readStopped()).toEqual({ content: 'stopped text', stopped: 1 });
+      } else await retry;
+    }
+    const idle = () => vi.waitFor(() => {
+      expect(chatState.activeStreamCount() + chatState.trackedTaskCount() + background.size).toBe(0);
+    }, { timeout: 10_000 });
+    await idle();
+    if (mode !== 'resume') { await send('msg_after_' + sessionId); await idle(); }
+    expect(requests).toHaveLength(mode === 'retry' ? 5 : 4);
+    expect(goalGetWithConn(db, sessionId)).toMatchObject(mode === 'resume'
+      ? { status: 'budget_limited', continuationCount: 2 } : { status: 'paused', continuationCount: steps });
   });
 
   it('todo tools run against the shared session store and report continue_execution until all steps are done', async () => {

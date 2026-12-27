@@ -705,8 +705,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
           const loadSmallFile = async () => {
             const size = await invoke<number>('get_file_size', { path: blobPath });
             if (!isMounted || !Number.isSafeInteger(size) || size <= 0 || size > limit) return false;
-            const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
-            if (!isMounted) return false;
+            const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath, maxBytes: limit });
+            if (!isMounted || buffer.byteLength === 0 || buffer.byteLength > limit) return false;
             mountMediaBlob(new Blob([buffer], { type: mediaMimeType }));
             return true;
           };

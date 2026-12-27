@@ -135,7 +135,9 @@ export function llmPracticeGrader(deps: PracticeGraderDeps): PracticeGrader {
         apiKey: config.apiKey,
         systemPrompt: prompt.systemPrompt,
         userPrompt: prompt.userPrompt,
-        eventName: `practice_${request.jobId}`,
+        // A late provider cleanup must not clear the cancellation channel of a newer attempt.
+        eventName: `practice_${request.jobId}_${crypto.randomUUID()}`,
+        signal: request.signal,
         images,
         stream,
         onChunk: () => undefined,
