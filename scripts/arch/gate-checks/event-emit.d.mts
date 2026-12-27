@@ -11,6 +11,7 @@ export interface ListenSite {
   function: string;
   patterns: Pattern[] | null;
   expression: string;
+  creationEvents?: readonly string[];
 }
 
 export interface Emitters { patterns: Pattern[]; sites: number; dynamic: number }
@@ -39,6 +40,7 @@ export interface BaselineEntry {
 export interface Baseline { entries: BaselineEntry[]; [k: string]: unknown }
 
 export const REGISTRATION_ENTRIES: ({ file: string; export: string } | { file: string; hook: string; member: string })[];
+export function webviewCreationEvents(input?: string | (() => string)): string[];
 export function display(pattern: Pattern): string;
 export function matches(listener: Pattern, emitters: Pattern[]): boolean;
 export function scanListeners(entries: SourceEntry[], onlyFiles?: Set<string> | null): { sites: ListenSite[] };

@@ -94,27 +94,6 @@
   },
   {
    "rule": "unemitted-event",
-   "file": "src/components/shared/UnifiedDragDropZone.tsx",
-   "event": "tauri://file-drop",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/components/shared/UnifiedDragDropZone.tsx",
-   "event": "tauri://file-drop-cancelled",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/components/shared/UnifiedDragDropZone.tsx",
-   "event": "tauri://file-drop-hover",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
-  },
-  {
-   "rule": "unemitted-event",
    "file": "src/debug-panel/plugins/ExamSheetProcessingDebugPlugin.tsx",
    "event": "exam_sheet_progress",
    "count": 1,
@@ -129,66 +108,10 @@
   },
   {
    "rule": "unemitted-event",
-   "file": "src/features/notes/aiReview.ts",
-   "event": "canvas:ai-edit-request",
-   "count": 1,
-   "reason": "Rust canvas_executor.rs:1742 suggestion 模式 emit；host notes/canvas 只实现 apply_ops 写入主路径，未发射"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/features/notes/hooks/useCanvasAIEditHandler.ts",
-   "event": "canvas:ai-edit-request",
-   "count": 1,
-   "reason": "Rust canvas_executor.rs:1742 suggestion 模式 emit；host notes/canvas 只实现 apply_ops 写入主路径，未发射"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/features/notes/NotesContext.tsx",
-   "event": "canvas:note-updated",
-   "count": 1,
-   "reason": "Rust 与 host 均无发射点"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/features/pomodoro/miniWindow.ts",
-   "event": "tauri://created",
-   "count": 1,
-   "reason": "W06 窗口策略不创建新窗口，Electron shell 不发射 WebviewWindow 创建事件；番茄钟迷你窗创建路径不可达"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/features/pomodoro/miniWindow.ts",
-   "event": "tauri://error",
-   "count": 1,
-   "reason": "同 tauri://created"
-  },
-  {
-   "rule": "unemitted-event",
    "file": "src/hooks/useExamSheetProgress.ts",
    "event": "exam_sheet_progress",
    "count": 1,
    "reason": "Rust 与 Host 都没有发出端（审计 V03 §3.3 死监听，行为与 Rust 相同）；经 useTauriEventListener 的 attach 注册，V03 后纳入扫描"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/hooks/useTauriDragAndDrop.ts",
-   "event": "tauri://file-drop",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/hooks/useTauriDragAndDrop.ts",
-   "event": "tauri://file-drop-cancelled",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/hooks/useTauriDragAndDrop.ts",
-   "event": "tauri://file-drop-hover",
-   "count": 1,
-   "reason": "Tauri v1 事件名，Tauri v2 起就不再发出（Rust 侧无发射点）；只在 onDragDropEvent 不可用时作为第二层回退注册，主路径与 tauri://drag-* 回退均有发射点。A06 跟进 2 补扫 guardedListen 后纳入"
   },
   {
    "rule": "unemitted-event",

@@ -16,6 +16,7 @@ import { BrowserRuntimeService } from '../src/browser-service.ts';
 import { BrowserDatabase } from '../src/database.ts';
 import { BrowserSession } from '../src/session.ts';
 import { BLOCKED_EXECUTABLE_EXTENSIONS } from '../src/download-runtime.ts';
+import type { ExtendedSurfaceEventCallbacks } from '../src/surface-host.ts';
 import type { BrowserSurfaceCreateOptions, BrowserSurfaceHost, SurfaceEventCallbacks } from '../api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { JsonValue } from '../src/command-result.ts';
@@ -650,7 +651,7 @@ describe('browser security regressions', () => {
         }) | null = null;
         let windowPresent = false;
         const lifecycleOrder: string[] = [];
-        const cancelledDownloads: Array<{ url: string; filename: string; savePath: string | null }> = [];
+        const cancelledDownloads: Array<{ nativeDownloadId: string; url: string; filename: string; savePath: string | null }> = [];
         const events: Array<[string, unknown]> = [];
 
         const surface: BrowserSurfaceHost = {
@@ -745,16 +746,17 @@ describe('browser security regressions', () => {
         });
         expect(ctxEvt.sessionId).toBeUndefined();
 
-        // Blocked download (`allow: false`) invokes native `cancelDownload` callback
-        activeCallbacks.downloadStarted?.('https://example.com/dropper.exe', 'dropper.exe', '/tmp/quarantine/dropper.exe');
-        await new Promise((r) => setTimeout(r, 20));
-        expect(cancelledDownloads).toEqual([
-          {
-            url: 'https://example.com/dropper.exe',
-            filename: 'dropper.exe',
-            savePath: '/tmp/quarantine/dropper.exe',
-          },
-        ]);
+        // A path alone can also identify an earlier download. Only cancel by native ID.
+        const url = 'https://example.com/dropper.exe';
+        const path = join(root, 'quarantine', 'dropper.exe');
+        activeCallbacks.downloadStarted?.(url, 'dropper.exe', path);
+        await new Promise<void>(resolve => { setImmediate(resolve); });
+        expect(cancelledDownloads).toEqual([]);
+        const native = activeCallbacks as ExtendedSurfaceEventCallbacks;
+        native.downloadStarted?.(url, 'dropper.exe', path, { browserSessionId: finalState.id, guid: 'blocked' });
+        await vi.waitFor(() => expect(cancelledDownloads).toEqual([
+          { nativeDownloadId: 'blocked', url, filename: 'dropper.exe', savePath: path },
+        ]));
       } finally {
         storage.dispose();
         await rm(root, { recursive: true, force: true });

@@ -4,6 +4,7 @@ import type {
   ExternalCandidateModelDto,
   ExternalLlmImportResult,
   ExternalLlmScanReport,
+  ScanExternalLlmConfigsCommandArgs,
 } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { image } from '../../../platform/native/image/index.ts';
@@ -118,6 +119,57 @@ async function startModelsServer(models: Array<{ id: string; context_length?: nu
 }
 
 describe('L02 external LLM config import commands', () => {
+  it('only discovers defaults for an omitted selection and never echoes source errors', async () => {
+    const reads: string[] = [];
+    const invalid = '{"example":SYNTHETIC_RAW_VALUE}';
+    const source: ExternalConfigRawSource = {
+      source: 'custom-file', kind: 'json', pathLabel: 'selected.json', text: invalid,
+      companionText: null, sqliteTables: null, error: null,
+    };
+    const externalLlmConfigs: ExternalLlmConfigsService = {
+      async scanDefaultSources() {
+        reads.push('default');
+        return { supported: true, sources: [{ ...source, error: invalid }, { ...source, text: '{}' }] };
+      },
+      async readExternalFile(path) {
+        reads.push(path);
+        if (path === 'missing.json') throw new Error(invalid);
+        return source;
+      },
+    };
+    const host = await createTestHost({
+      plugins: [providers, llm],
+      provide: {
+        settings: createInMemorySettings(), secrets: createReversibleCrypto(), externalLlmConfigs,
+        nativeImage: image, nativeTokenizer: tokenizer, injectionBudget: realInjectionBudget,
+        vfsDatabase: {}, vfsRepo: { essays: {} },
+      },
+    });
+    activeHost = host;
+    const scan = (args: ScanExternalLlmConfigsCommandArgs) =>
+      host.invoke<ExternalLlmScanReport>('scan_external_llm_configs', args);
+
+    for (const args of [
+      { textInput: '', filePath: null }, { textInput: '\n\t' }, { filePath: '' }, { filePath: '  ' },
+      { textInput: ' ', filePath: 'selected.json' },
+    ]) {
+      await expect(scan(args)).rejects.toMatchObject({ error_type: 'Validation' });
+    }
+    const pasted = await scan({ textInput: invalid, filePath: null });
+    expect(reads).toEqual([]);
+    expect(pasted.sources).toMatchObject([{ candidateCount: 0, error: '无法解析配置，请检查内容格式' }]);
+    const selected = await scan({ textInput: null, filePath: ' selected.json ' });
+    expect(selected.sources[0]?.error).toBe(pasted.sources[0]?.error);
+    await expect(scan({ filePath: 'missing.json' })).rejects.toMatchObject({
+      error_type: 'FileSystem', message: '无法读取所选配置文件',
+    });
+    for (const args of [{}, { textInput: null, filePath: null }]) {
+      const report = await scan(args);
+      expect(report.sources.map(item => item.error)).toEqual(['无法读取配置来源', null]);
+    }
+    expect(reads).toEqual(['selected.json', 'missing.json', 'default', 'default']);
+  });
+
   it('applies relay windows only to the original model ID and preserves registered aliases and explicit limits', async () => {
     activeHost = await createTestHost({
       plugins: [providers, llm],

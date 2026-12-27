@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import BetterSqlite3 from 'better-sqlite3';
 import type { PathsService } from '../paths/api.ts';
+import { storageLog } from './logging.ts';
 import type {
   ExternalConfigFileKind,
   ExternalConfigRawSource,
@@ -33,8 +34,11 @@ export interface ExternalLlmConfigPathsOverride {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
+// Only messages constructed here may cross the import boundary.
+class ConfigReadError extends Error {}
+
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return error instanceof ConfigReadError ? error.message : '无法读取配置文件';
 }
 
 function uniqueResolvedPaths(candidates: readonly (string | null | undefined)[]): string[] {
@@ -54,7 +58,7 @@ function uniqueResolvedPaths(candidates: readonly (string | null | undefined)[])
 
 function maskHomePrefix(targetPath: string, homeDir: string): string {
   const normalizedHome = homeDir.trim().replace(/[\\/]+$/, '');
-  if (!normalizedHome) return targetPath;
+  if (!normalizedHome) return path.basename(targetPath);
   const isWin = process.platform === 'win32';
   const targetCmp = isWin ? targetPath.toLowerCase() : targetPath;
   const homeCmp = isWin ? normalizedHome.toLowerCase() : normalizedHome;
@@ -63,42 +67,75 @@ function maskHomePrefix(targetPath: string, homeDir: string): string {
   if (targetCmp.startsWith(homeCmp) && (sep === '/' || sep === '\\')) {
     return `~${targetPath.slice(normalizedHome.length).replaceAll('\\', '/')}`;
   }
-  return targetPath;
+  return path.basename(targetPath);
+}
+
+function configStat(filePath: string): fs.Stats | null {
+  try {
+    return fs.statSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null;
+    throw new ConfigReadError('无法检查配置文件属性');
+  }
+}
+
+function assertSameFile(expected: fs.Stats | null, actual: fs.Stats | null): void {
+  if (expected === null && actual === null) return;
+  if (!expected || !actual?.isFile() || actual.dev !== expected.dev || actual.ino !== expected.ino ||
+      actual.size !== expected.size || actual.mtimeMs !== expected.mtimeMs) {
+    throw new ConfigReadError('配置文件已变化，请重新选择');
+  }
 }
 
 function readRegularTextFile(filePath: string, maxBytes = MAX_TEXT_FILE_BYTES): string | null {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  if (!stat.isFile()) return null;
-  if (stat.size > maxBytes) {
-    throw new Error(`配置文件体积超出上限 (${stat.size} bytes)`);
-  }
+  const stat = configStat(filePath);
+  if (!stat?.isFile()) return null;
+  if (stat.size > maxBytes) throw new ConfigReadError('配置文件体积超出上限');
   return fs.readFileSync(filePath, 'utf8');
 }
 
-function hasSqliteMagicHeader(filePath: string): boolean {
-  let fd: number | null = null;
+// OS errors and parser messages can contain paths and configuration fragments.
+function warnConfigRead(step: 'snapshot cleanup' | 'directory settings' | 'companion file'): void {
   try {
-    fd = fs.openSync(filePath, 'r');
-    const header = Buffer.alloc(16);
-    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
-    if (bytesRead < 16) return false;
-    return header.toString('latin1') === SQLITE_HEADER_MAGIC;
+    storageLog('dstu_storage::external_config', 'warn', `External configuration: failed ${step}`);
   } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch (closeErr) {
-        void closeErr;
+    // A failing exporter must not replace the query error or stop discovery.
+    return;
+  }
+}
+
+// A null result means a complete database signature, never a failed read.
+function readSelectedText(filePath: string, expected: fs.Stats): string | null {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      assertSameFile(expected, fs.fstatSync(fd));
+      const header = Buffer.alloc(Math.min(expected.size, SQLITE_HEADER_MAGIC.length));
+      let offset = 0;
+      while (offset < header.length) {
+        const remaining = header.length - offset;
+        const read = fs.readSync(fd, header, offset, remaining, offset);
+        if (!Number.isInteger(read) || read <= 0 || read > remaining) {
+          throw new ConfigReadError('无法检查所选配置文件的格式');
+        }
+        offset += read;
       }
+      if (header.toString('latin1') === SQLITE_HEADER_MAGIC) return null;
+      if (expected.size > MAX_TEXT_FILE_BYTES) throw new ConfigReadError('配置文件体积超出上限');
+
+      // Positional reads leave the descriptor at byte zero. Do not reopen by path.
+      const bytes = fs.readFileSync(fd);
+      assertSameFile(expected, fs.fstatSync(fd));
+      if (bytes.length !== expected.size || !bytes.subarray(0, header.length).equals(header)) {
+        throw new ConfigReadError('配置文件已变化，请重新选择');
+      }
+      return bytes.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
     }
+  } catch (error) {
+    if (error instanceof ConfigReadError) throw error;
+    throw new Error('无法检查所选配置文件的格式');
   }
 }
 
@@ -108,7 +145,7 @@ function queryCcSwitchDatabase(dbPath: string): ExternalSqliteTables {
     fileMustExist: true,
     timeout: 1500,
   });
-  try {
+  const readTables = (): ExternalSqliteTables => {
     const tableRows = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all() as Array<{ name?: unknown }>;
@@ -129,49 +166,60 @@ function queryCcSwitchDatabase(dbPath: string): ExternalSqliteTables {
       providers,
       universalProviders,
     };
+  };
+  try {
+    // Keep schema discovery and both table reads on the same WAL snapshot.
+    return db.transaction(readTables)();
   } finally {
     db.close();
   }
 }
 
-function readCcSwitchSqliteSafe(dbPath: string, tempDir: string): ExternalSqliteTables {
-  const stat = fs.statSync(dbPath);
-  if (!stat.isFile()) {
-    throw new Error('目标数据库路径不是普通文件');
-  }
-  if (stat.size > MAX_SQLITE_FILE_BYTES) {
-    throw new Error(`数据库文件体积超出上限 (${stat.size} bytes)`);
-  }
+function readCcSwitchSqliteSafe(dbPath: string, tempDir: string, stat: fs.Stats): ExternalSqliteTables {
+  if (!stat.isFile()) throw new ConfigReadError('目标数据库路径不是普通文件');
+  if (stat.size > MAX_SQLITE_FILE_BYTES) throw new ConfigReadError('数据库文件体积超出上限');
 
+  // The database driver takes a path, so verify identity around the read.
+  assertSameFile(stat, configStat(dbPath));
+  let tables: ExternalSqliteTables;
   try {
-    return queryCcSwitchDatabase(dbPath);
-  } catch (directError) {
+    tables = queryCcSwitchDatabase(dbPath);
+  } catch {
     // 当数据库所在目录只读或处于 WAL 锁竞争时，复制只读快照到临时目录再读取。
     let snapshotDir: string | null = null;
     try {
       fs.mkdirSync(tempDir, { recursive: true });
       snapshotDir = fs.mkdtempSync(path.join(tempDir, 'ds-ext-ccswitch-'));
       const snapshotDb = path.join(snapshotDir, 'cc-switch.db');
+      assertSameFile(stat, configStat(dbPath));
+      const sidecars = ['-wal', '-shm'].map(suffix => ({
+        suffix, before: configStat(dbPath + suffix),
+      }));
       fs.copyFileSync(dbPath, snapshotDb);
-      for (const suffix of ['-wal', '-shm']) {
-        const sidecar = `${dbPath}${suffix}`;
-        if (fs.existsSync(sidecar) && fs.statSync(sidecar).isFile()) {
-          fs.copyFileSync(sidecar, `${snapshotDb}${suffix}`);
-        }
+      for (const { suffix, before } of sidecars) {
+        if (before === null) continue;
+        if (!before.isFile()) throw new ConfigReadError('无效的数据库附属文件');
+        fs.copyFileSync(dbPath + suffix, snapshotDb + suffix);
+      }
+      assertSameFile(stat, configStat(dbPath));
+      for (const { suffix, before } of sidecars) {
+        assertSameFile(before, configStat(dbPath + suffix));
       }
       return queryCcSwitchDatabase(snapshotDb);
     } catch {
-      throw directError;
+      throw new ConfigReadError('无法读取配置数据库');
     } finally {
       if (snapshotDir !== null) {
         try {
-          fs.rmSync(snapshotDir, { recursive: true, force: true });
-        } catch (cleanupErr) {
-          void cleanupErr;
+          fs.rmSync(snapshotDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
+        } catch {
+          warnConfigRead('snapshot cleanup');
         }
       }
     }
   }
+  assertSameFile(stat, configStat(dbPath));
+  return tables;
 }
 
 function resolveCcSwitchDirs(home: string, env: Readonly<Record<string, string | undefined>>): string[] {
@@ -191,8 +239,8 @@ function resolveCcSwitchDirs(home: string, env: Readonly<Record<string, string |
         }
       }
     }
-  } catch (err) {
-    void err;
+  } catch {
+    warnConfigRead('directory settings');
   }
 
   return uniqueResolvedPaths([...customDirs, defaultDir]);
@@ -283,9 +331,10 @@ export function createExternalLlmConfigsService(
       const ccSwitchDirs = resolveCcSwitchDirs(home, env);
       for (const dir of ccSwitchDirs) {
         const dbPath = path.join(dir, 'cc-switch.db');
-        if (fs.existsSync(dbPath)) {
-          try {
-            const sqliteTables = readCcSwitchSqliteSafe(dbPath, dirs.temp);
+        try {
+          const stat = configStat(dbPath);
+          if (stat) {
+            const sqliteTables = readCcSwitchSqliteSafe(dbPath, dirs.temp, stat);
             sources.push({
               source: 'cc-switch',
               kind: 'sqlite-rows',
@@ -296,17 +345,18 @@ export function createExternalLlmConfigsService(
               error: null,
             });
             continue;
-          } catch (error) {
-            sources.push({
-              source: 'cc-switch',
-              kind: 'sqlite-rows',
-              pathLabel: maskHomePrefix(dbPath, home),
-              text: null,
-              companionText: null,
-              sqliteTables: null,
-              error: errorMessage(error),
-            });
           }
+        } catch (error) {
+          sources.push({
+            source: 'cc-switch',
+            kind: 'sqlite-rows',
+            pathLabel: maskHomePrefix(dbPath, home),
+            text: null,
+            companionText: null,
+            sqliteTables: null,
+            error: errorMessage(error),
+          });
+          continue;
         }
         const legacyJsonPath = path.join(dir, 'config.json');
         try {
@@ -361,8 +411,8 @@ export function createExternalLlmConfigsService(
             opencodeAuthPath = authPath;
             break;
           }
-        } catch (err) {
-          void err;
+        } catch {
+          warnConfigRead('companion file');
         }
       }
       let opencodeConfigEmitted = false;
@@ -490,26 +540,20 @@ export function createExternalLlmConfigsService(
         throw new Error('文件路径不能为空');
       }
       const resolved = path.resolve(trimmed);
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(resolved);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new Error('所选配置文件不存在');
-        }
-        throw error;
-      }
+      const stat = configStat(resolved);
+      if (!stat) throw new Error('所选配置文件不存在');
       if (!stat.isFile()) {
         throw new Error('所选路径不是有效文件');
       }
 
       const pathLabel = maskHomePrefix(resolved, dirs.home);
       const ext = path.extname(resolved).toLowerCase();
-      const isSqlite =
-        ext === '.db' || ext === '.sqlite' || ext === '.sqlite3' || hasSqliteMagicHeader(resolved);
+      const text = ext === '.db' || ext === '.sqlite' || ext === '.sqlite3'
+        ? null
+        : readSelectedText(resolved, stat);
 
-      if (isSqlite) {
-        const sqliteTables = readCcSwitchSqliteSafe(resolved, dirs.temp);
+      if (text === null) {
+        const sqliteTables = readCcSwitchSqliteSafe(resolved, dirs.temp, stat);
         return {
           source: 'cc-switch',
           kind: 'sqlite-rows',
@@ -521,10 +565,6 @@ export function createExternalLlmConfigsService(
         };
       }
 
-      if (stat.size > MAX_TEXT_FILE_BYTES) {
-        throw new Error(`配置文件体积超出上限 (${stat.size} bytes)`);
-      }
-      const text = fs.readFileSync(resolved, 'utf8');
       return {
         source: inferSourceFromPath(resolved),
         kind: inferKindFromExtension(resolved),

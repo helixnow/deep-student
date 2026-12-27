@@ -78,6 +78,7 @@ import {
 import { BrowserContentsGuard } from './browser/contents-guard.ts';
 import { BrowserDownloadController } from './browser/download-controller.ts';
 import { BrowserOcclusionController } from './browser/occlusion-controller.ts';
+import type { BrowserDownloadCancelOptions } from './browser/protocol-types.ts';
 import { BrowserSessionManager } from './browser/session-manager.ts';
 import {
   callAxLiteBridge,
@@ -168,7 +169,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private activeTabId: string | null = null;
   private tabSequence = 0;
   private headless = false;
-  private lastCreateOptions: BrowserCreateOptions | null = null;
+  private lastCreateOptions: (BrowserCreateOptions & { browserSessionId?: string }) | null = null;
   private contentVisible = false;
   private sessionGeneration = 0;
   private promoteInFlight: Promise<{ promoted: boolean; headless: boolean }> | null = null;
@@ -186,6 +187,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       hasActiveTabs: () => this.tabs.size > 0,
       ownsWebContents: (contents) => [...this.tabs.values()].some((tab) => tab.webContents === contents),
       eventWindowLabel: () => this.eventWindowLabel(),
+      getBrowserSessionId: () => this.lastCreateOptions?.browserSessionId,
       emitNativeEvent: options.emitNativeEvent,
       log: options.log,
     });
@@ -336,7 +338,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     this.downloads.setPolicy(policy);
   }
 
-  cancelDownload(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean {
+  cancelDownload(options: BrowserDownloadCancelOptions): boolean {
     return this.downloads.cancel(options);
   }
 

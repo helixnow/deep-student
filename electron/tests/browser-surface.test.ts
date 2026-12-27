@@ -575,19 +575,23 @@ describe('browser-protocol::ax-lite scroll translation & download sanitization',
     const cancelledArgs: unknown[] = [];
     const s = {
       ...surface(),
-      cancelDownload: (opts: { url?: string | null; filename?: string | null; savePath?: string | null }) => {
+      cancelDownload: (opts: unknown) => {
         cancelledArgs.push(opts);
         return true;
       },
     } as unknown as BrowserSurfaceLike;
-    const res = await handleBrowserShellRequest(s, 'browser.cancelDownload', {
+    const request = {
       url: 'https://cdn.example.com/big.zip',
       filename: 'big.zip',
       savePath: '/tmp/quarantine/big.zip',
-    });
-    expect(res).toEqual({ cancelled: true });
-    expect(cancelledArgs).toEqual([
-      { url: 'https://cdn.example.com/big.zip', filename: 'big.zip', savePath: '/tmp/quarantine/big.zip' },
-    ]);
+    };
+    for (const nativeDownloadId of [undefined, null, 42, '', '   ', ' pending', 'pending ']) {
+      expect(await handleBrowserShellRequest(s, 'browser.cancelDownload', { ...request, nativeDownloadId }))
+        .toEqual({ cancelled: false });
+    }
+    expect(cancelledArgs).toEqual([]);
+    const valid = { ...request, nativeDownloadId: 'pending' };
+    expect(await handleBrowserShellRequest(s, 'browser.cancelDownload', valid)).toEqual({ cancelled: true });
+    expect(cancelledArgs).toEqual([valid]);
   });
 });

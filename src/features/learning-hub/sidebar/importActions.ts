@@ -1369,9 +1369,9 @@ export async function importPathsIntoLibrary(
       attachProgressStarted = false;
       if (isMountedRef.current) {
         setAttachImportProgress(null);
+        reportSharedImports(attachResults, t);
       }
 
-      reportSharedImports(attachResults, t);
       for (const r of attachResults) {
         if (r.ok) totalSuccess++;
         else {
@@ -1824,7 +1824,6 @@ export async function importDroppedFiles(
       }
     }
 
-    reportSharedImports(results, t);
     for (const r of results) {
       if (r.ok) totalSuccess++;
       else {
@@ -1834,6 +1833,7 @@ export async function importDroppedFiles(
     }
 
     if (!isMountedRef.current) return;
+    reportSharedImports(results, t);
     // ★ 失败时附具体文件与原因（最多 3 条），不再只报笼统"导入失败"
     const retryOptions = totalFailed === markdownFailures
       ? markdownRetryOptions(markdownRetry, { t, isMountedRef, handleRefresh })

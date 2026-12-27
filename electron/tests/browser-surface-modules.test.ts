@@ -3,9 +3,10 @@
  * Covers pure geometry/occlusion helpers, URL/download policies, selection context script execution,
  * bridge script builders, prototype-safe shell routing, and download quarantine enforcement.
  */
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadItem, Session, WebContents } from 'electron';
@@ -458,6 +459,12 @@ describe('browser/download-controller quarantine, blocking, size-cap, and cancel
     }
   });
 
+  function downloadId(payload: Record<string, unknown> | undefined): string {
+    const id = payload?.nativeDownloadId;
+    if (typeof id !== 'string' || !id) throw new Error('missing download ID');
+    return id;
+  }
+
   function makeFakeDownloadItem(opts: {
     url: string;
     filename: string;
@@ -516,6 +523,204 @@ describe('browser/download-controller quarantine, blocking, size-cap, and cancel
     expect(p1.endsWith('-passwd')).toBe(true);
   });
 
+  it('stages directly in the supplied download directory and cancels only the rejected path', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dstu-dl-target-'));
+    tempDirs.push(root);
+    let nativeDownloadId = '';
+    const controller = new BrowserDownloadController({
+      hasActiveTabs: () => true,
+      ownsWebContents: () => true,
+      eventWindowLabel: () => 'main',
+      emitNativeEvent: (_win, event, payload) => {
+        if (event === DOWNLOAD_STARTED_EVENT) nativeDownloadId = downloadId(payload);
+      },
+      log: vi.fn(),
+    });
+    const session = new EventEmitter();
+    controller.installOnSession(session as unknown as Session);
+    const url = 'https://example.edu/paper.pdf';
+    const filename = 'paper.pdf';
+    const stage = (owner: string) => {
+      const dir = join(root, owner, 'browser-downloads');
+      controller.setPolicy({ agentOwned: true, artifactDir: dir + sep });
+      const item = makeFakeDownloadItem({ url, filename, totalBytes: 4096 });
+      session.emit('will-download', {}, item, {});
+      expect(dirname(item.getSavePath())).toBe(dir);
+      writeFileSync(item.getSavePath(), 'partial');
+      return { ...item, nativeDownloadId };
+    };
+    const prior = stage('prior');
+    const current = stage('current');
+    const refused = stage('current');
+    const savePath = refused.getSavePath();
+    const request = { nativeDownloadId: refused.nativeDownloadId, url, filename, savePath };
+    expect(controller.cancel({ ...request, nativeDownloadId: prior.nativeDownloadId })).toBe(false);
+    expect(controller.cancel({ ...request, filename: 'other.pdf' })).toBe(false);
+    expect(controller.cancel({ ...request, url: 'https://other.test/paper.pdf' })).toBe(false);
+    expect(controller.cancel(request)).toBe(true);
+    expect(refused.cancel).toHaveBeenCalledTimes(1);
+    expect(existsSync(savePath)).toBe(false);
+    expect(controller.cancel(request)).toBe(false);
+    expect(controller.cancel({ nativeDownloadId: refused.nativeDownloadId })).toBe(false);
+    for (const item of [prior, current]) {
+      expect(item.cancel).not.toHaveBeenCalled();
+      expect(existsSync(item.getSavePath())).toBe(true);
+    }
+  });
+
+  it.each(['cancelled', 'size_exceeded'])('leaves user downloads alone on synchronous done (%s)', (state) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dstu-dl-user-'));
+    tempDirs.push(dir);
+    const savePath = join(dir, 'paper.pdf');
+    writeFileSync(savePath, 'user data');
+    let nativeDownloadId = '';
+    const finished: Record<string, unknown>[] = [];
+    const controller = new BrowserDownloadController({
+      hasActiveTabs: () => true,
+      ownsWebContents: () => true,
+      eventWindowLabel: () => 'main',
+      emitNativeEvent: (_win, event, payload) => {
+        if (event === DOWNLOAD_STARTED_EVENT) nativeDownloadId = downloadId(payload);
+        if (event === DOWNLOAD_FINISHED_EVENT) finished.push(payload);
+      },
+      log: vi.fn(),
+    });
+    const session = new EventEmitter();
+    controller.installOnSession(session as unknown as Session);
+    const url = 'https://example.edu/paper.pdf';
+    const item = makeFakeDownloadItem({ url, filename: 'paper.pdf', totalBytes: 0 });
+    item.setSavePath(savePath);
+    item.cancel.mockImplementation(() => item._emit('done', {}, 'cancelled'));
+    session.emit('will-download', {}, item, {});
+    const getSavePath = vi.spyOn(item, 'getSavePath');
+
+    if (state === 'cancelled') {
+      expect(controller.cancel({ nativeDownloadId, savePath })).toBe(true);
+    } else {
+      item._setReceived(MAX_ELECTRON_DOWNLOAD_BYTES + 1);
+      item._emit('updated');
+    }
+    expect(controller.cancel({ nativeDownloadId, savePath })).toBe(false);
+    expect(item.cancel).toHaveBeenCalledTimes(1);
+    expect(getSavePath).not.toHaveBeenCalled();
+    expect(existsSync(savePath)).toBe(true);
+    expect(finished).toEqual([expect.objectContaining({ state, success: false, path: null, savePath: null })]);
+  });
+
+  it.each(['cancel', 'cancel error', 'received limit', 'total limit'])(
+    'rejects a late completed event after %s and cleans up only owned paths',
+    (reason) => {
+      const dir = mkdtempSync(join(tmpdir(), 'dstu-dl-final-'));
+      tempDirs.push(dir);
+      const url = 'https://example.edu/paper.pdf';
+      for (const agentOwned of [false, true]) {
+        const events: Record<string, unknown>[] = [];
+        const controller = new BrowserDownloadController({
+          hasActiveTabs: () => true,
+          ownsWebContents: () => true,
+          eventWindowLabel: () => 'main',
+          emitNativeEvent: (_win, _event, payload) => events.push(payload),
+          log: vi.fn(),
+        });
+        const session = new EventEmitter();
+        controller.installOnSession(session as unknown as Session);
+        controller.setPolicy({ agentOwned, artifactDir: dir });
+        const item = makeFakeDownloadItem({ url, filename: 'paper.pdf', totalBytes: 0 });
+        if (!agentOwned) item.setSavePath(join(dir, 'user.pdf'));
+        session.emit('will-download', {}, item, {});
+        const savePath = item.getSavePath();
+        const nativeDownloadId = downloadId(events[0]);
+        const cancelling = reason === 'cancel' || reason === 'cancel error';
+        if (cancelling) {
+          if (reason === 'cancel error') item.cancel.mockImplementation(() => { throw new Error('cancel failed'); });
+          expect(controller.cancel({ nativeDownloadId, savePath })).toBe(true);
+        } else if (reason === 'received limit') {
+          item._setReceived(MAX_ELECTRON_DOWNLOAD_BYTES + 1);
+        } else {
+          vi.spyOn(item, 'getTotalBytes').mockReturnValue(MAX_ELECTRON_DOWNLOAD_BYTES + 1);
+        }
+        writeFileSync(savePath, 'late write');
+        item._emit('done', {}, 'completed');
+        expect(events).toHaveLength(2);
+        expect(events[1]).toMatchObject({
+          nativeDownloadId: events[0]?.nativeDownloadId,
+          state: cancelling ? 'cancelled' : 'size_exceeded',
+          success: false, path: null, savePath: null,
+        });
+        expect(existsSync(savePath)).toBe(!agentOwned);
+        expect(controller.cancel({ nativeDownloadId, savePath })).toBe(false);
+      }
+    },
+  );
+
+  it.each([false, true])('never redirects a late cancellation to another download (same path: %s)', async (samePath) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dstu-dl-receipt-'));
+    tempDirs.push(dir);
+    const started: Record<string, unknown>[] = [];
+    const controller = new BrowserDownloadController({
+      hasActiveTabs: () => true,
+      ownsWebContents: () => true,
+      eventWindowLabel: () => 'main',
+      emitNativeEvent: (_win, event, payload) => {
+        if (event === DOWNLOAD_STARTED_EVENT) started.push(payload);
+      },
+      log: vi.fn(),
+    });
+    const session = new EventEmitter();
+    controller.installOnSession(session as unknown as Session);
+    const surface = { cancelDownload: controller.cancel.bind(controller) } as unknown as BrowserSurfaceLike;
+    const url = 'https://example.edu/paper.pdf';
+    const filename = 'paper.pdf';
+    const create = () => makeFakeDownloadItem({ url, filename, totalBytes: 0 });
+    controller.setPolicy({ agentOwned: true, artifactDir: dir });
+    const prior = create();
+    session.emit('will-download', {}, prior, {});
+    const path = prior.getSavePath();
+    writeFileSync(path, 'partial');
+
+    controller.setPolicy({ agentOwned: false, artifactDir: null });
+    const rejected = create();
+    if (samePath) rejected.setSavePath(path);
+    session.emit('will-download', {}, rejected, {});
+    const request = { nativeDownloadId: downloadId(started[1]), url, filename, savePath: samePath ? path : null };
+    rejected._emit('done', {}, 'cancelled');
+    expect(await handleBrowserShellRequest(surface, 'browser.cancelDownload', request)).toEqual({ cancelled: false });
+    expect(controller.cancel(request)).toBe(false);
+
+    const current = create();
+    if (samePath) current.setSavePath(path);
+    session.emit('will-download', {}, current, {});
+    const active = { ...request, nativeDownloadId: downloadId(started[2]) };
+    expect(await handleBrowserShellRequest(surface, 'browser.cancelDownload', active)).toEqual({ cancelled: true });
+    expect(controller.cancel(active)).toBe(false);
+    expect(current.cancel).toHaveBeenCalledTimes(1);
+    expect(prior.cancel).not.toHaveBeenCalled();
+    expect(rejected.cancel).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('captures synchronous completion when the start notification triggers cancellation', () => {
+    const url = 'https://example.edu/paper.pdf';
+    const events: Array<{ event: string; payload: Record<string, unknown> }> = [];
+    const controller = new BrowserDownloadController({
+      hasActiveTabs: () => true,
+      ownsWebContents: () => true,
+      eventWindowLabel: () => 'main',
+      emitNativeEvent: (_win, event, payload) => {
+        events.push({ event, payload });
+        if (event === DOWNLOAD_STARTED_EVENT) controller.cancel({ nativeDownloadId: downloadId(payload), url });
+      },
+      log: vi.fn(),
+    });
+    const session = new EventEmitter();
+    controller.installOnSession(session as unknown as Session);
+    const item = makeFakeDownloadItem({ url, filename: 'paper.pdf', totalBytes: 0 });
+    item.cancel.mockImplementation(() => item._emit('done', {}, 'completed'));
+    session.emit('will-download', {}, item, {});
+    expect(events.map(({ event }) => event)).toEqual([DOWNLOAD_STARTED_EVENT, DOWNLOAD_FINISHED_EVENT]);
+    expect(events[1]?.payload).toMatchObject({ state: 'cancelled', success: false, path: null, savePath: null });
+  });
+
   it('blocks executables & oversized files, aborts streaming overflows, and cancels active downloads', () => {
     const dir = mkdtempSync(join(tmpdir(), 'dstu-dl-ctrl-'));
     tempDirs.push(dir);
@@ -570,13 +775,17 @@ describe('browser/download-controller quarantine, blocking, size-cap, and cancel
     const stagedPath = streamItem.getSavePath();
     expect(stagedPath.startsWith(join(dir, 'browser-downloads'))).toBe(true);
     expect(events.at(-1)?.event).toBe(DOWNLOAD_STARTED_EVENT);
+    const streamId = events.at(-1)?.payload.nativeDownloadId;
+    expect(streamId).toEqual(expect.any(String));
     writeFileSync(stagedPath, 'partial');
     streamItem._setReceived(MAX_ELECTRON_DOWNLOAD_BYTES + 512);
     streamItem._emit('updated');
     expect(streamItem.cancel).toHaveBeenCalledTimes(1);
     expect(existsSync(stagedPath)).toBe(false);
     streamItem._emit('done', {}, 'cancelled');
-    expect(events.at(-1)?.payload).toMatchObject({ state: 'size_exceeded', success: false, savePath: null });
+    expect(events.at(-1)?.payload).toMatchObject({
+      nativeDownloadId: streamId, state: 'size_exceeded', success: false, savePath: null,
+    });
 
     // 4. Explicit cancel removes staged file and returns true; second cancel returns false.
     const activeItem = makeFakeDownloadItem({
@@ -585,11 +794,13 @@ describe('browser/download-controller quarantine, blocking, size-cap, and cancel
       totalBytes: 4096,
     });
     willDownloadHandler!({}, activeItem as unknown as DownloadItem, wc);
+    expect(events.at(-1)?.payload.nativeDownloadId).not.toBe(streamId);
+    const nativeDownloadId = downloadId(events.at(-1)?.payload);
     const activeStaged = activeItem.getSavePath();
     writeFileSync(activeStaged, 'partial');
-    expect(controller.cancel({ url: 'https://example.edu/notes.pdf' })).toBe(true);
+    expect(controller.cancel({ nativeDownloadId, url: 'https://example.edu/notes.pdf' })).toBe(true);
     expect(activeItem.cancel).toHaveBeenCalledTimes(1);
     expect(existsSync(activeStaged)).toBe(false);
-    expect(controller.cancel({ url: 'https://example.edu/notes.pdf' })).toBe(false);
+    expect(controller.cancel({ nativeDownloadId, url: 'https://example.edu/notes.pdf' })).toBe(false);
   });
 });

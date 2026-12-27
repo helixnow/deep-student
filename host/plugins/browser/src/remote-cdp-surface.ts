@@ -216,7 +216,8 @@ export interface RemoteCdpDownloadFinishedMeta {
   totalBytes?: number;
 }
 
-export type RemoteCdpSurfaceCallbacks = Omit<SurfaceEventCallbacks, 'downloadFinished'> & {
+export type RemoteCdpSurfaceCallbacks = Omit<SurfaceEventCallbacks, 'downloadStarted' | 'downloadFinished'> & {
+  downloadStarted?(url: string, filename: string, savePath: string | null, meta?: { guid: string }): void;
   tabOpened?(payload: {
     tabId: string;
     url: string;
@@ -285,6 +286,7 @@ interface TrackedCdpDownload {
   url: string;
   filename: string;
   savePath: string | null;
+  cancellation?: { confirmed: boolean };
 }
 
 interface CdpConnection {
@@ -430,7 +432,6 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     quarantineDir: null,
   };
   private readonly activeDownloads = new Map<string, TrackedCdpDownload>();
-  private readonly blockedDownloadGuids = new Set<string>();
   private readonly localAccessGrants = new Map<string, LocalAccessGrant>();
   private readonly fetchEnabledSessions = new Set<string>();
   private fetchInterceptionFailed = false;
@@ -2095,7 +2096,6 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.managedPageTargets.clear();
     this.autoAttachSessions.clear();
     this.activeDownloads.clear();
-    this.blockedDownloadGuids.clear();
     this.fetchEnabledSessions.clear();
     this.committedOriginByFrameId.clear();
     this.committedOriginBySessionId.clear();
@@ -3188,11 +3188,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     const guid = typeof params.guid === 'string' ? params.guid : '';
     const url = typeof params.url === 'string' ? params.url : this.currentUrl;
     const rawSuggested = typeof params.suggestedFilename === 'string' ? params.suggestedFilename.trim() : '';
-    const filename = rawSuggested !== '' ? rawSuggested : (guid !== '' ? guid : 'download');
-    if (guid === '') return;
+    const filename = rawSuggested || guid;
+    // With allowAndName the GUID is the exact leaf name. Never alias two IDs by sanitizing one.
+    if (!/^[a-zA-Z0-9_-]+$/.test(guid) || this.activeDownloads.has(guid)) return;
 
     if (isBlockedExecutableFilename(filename)) {
-      this.blockedDownloadGuids.add(guid);
       this.log('warn', `[remote-cdp] blocked executable download before completion: ${filename} (${url})`);
       void this.sendCdp('Browser.cancelDownload', { guid }).catch((cancelErr: unknown) => {
         this.log('warn', `[remote-cdp] Browser.cancelDownload failed for ${guid}: ${String(cancelErr)}`);
@@ -3206,13 +3206,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       return;
     }
 
-    const safeGuidSegment = guid.replace(/[^a-zA-Z0-9._-]/g, '_');
     const quarantineDir = this.downloadPolicy.quarantineDir ?? this.defaultQuarantineDir;
     const normalizedQuarantine = quarantineDir !== null && quarantineDir !== ''
       ? quarantineDir.replace(/[\\/]+$/, '')
       : null;
     const savePath = normalizedQuarantine !== null
-      ? `${normalizedQuarantine}/${safeGuidSegment}`
+      ? `${normalizedQuarantine}/${guid}`
       : null;
 
     this.activeDownloads.set(guid, {
@@ -3221,7 +3220,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       filename,
       savePath,
     });
-    this.subscriber?.downloadStarted?.(url, filename, savePath);
+    this.subscriber?.downloadStarted?.(url, filename, savePath, { guid });
   }
 
   async cancelDownload(options: {
@@ -3230,43 +3229,40 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     filename?: string | null;
     savePath?: string | null;
   }): Promise<boolean> {
-    let cancelledAny = false;
-    for (const [guid, tracked] of [...this.activeDownloads.entries()]) {
-      const matchGuid = options.guid != null && options.guid !== '' && guid === options.guid;
-      const matchSavePath = options.savePath != null && options.savePath !== '' && tracked.savePath === options.savePath;
-      const matchUrl = options.url != null && options.url !== '' && tracked.url === options.url;
-      const matchFilename = options.filename != null && options.filename !== '' && tracked.filename === options.filename;
-      if (matchGuid || matchSavePath || matchUrl || (options.url == null && matchFilename)) {
-        this.activeDownloads.delete(guid);
-        this.blockedDownloadGuids.add(guid);
-        cancelledAny = true;
-        try {
-          await this.sendCdp('Browser.cancelDownload', { guid });
-        } catch (cancelErr) {
-          this.log('warn', `[remote-cdp] Browser.cancelDownload failed for ${guid}: ${String(cancelErr)}`);
-        }
-        this.subscriber?.downloadFinished?.(tracked.url, tracked.savePath, false, {
-          guid,
-          filename: tracked.filename,
-          state: 'canceled',
-          receivedBytes: 0,
-        });
-      }
+    const connection = this.connection;
+    if (!connection || connection.socket.readyState !== WS_OPEN || (!options.guid && !options.savePath)) return false;
+    const tracked = options.guid != null
+      ? this.activeDownloads.get(options.guid)
+      : [...this.activeDownloads.values()].find(item => item.savePath === options.savePath);
+    if (!tracked || tracked.cancellation
+      || (options.savePath != null && tracked.savePath !== options.savePath)
+      || (options.url != null && tracked.url !== options.url)
+      || (options.filename != null && tracked.filename !== options.filename)) return false;
+
+    const { guid } = tracked;
+    const cancellation = { confirmed: false };
+    tracked.cancellation = cancellation;
+    try {
+      await this.sendCdp('Browser.cancelDownload', { guid });
+    } catch (cancelErr) {
+      delete tracked.cancellation;
+      this.log('warn', `[remote-cdp] Browser.cancelDownload failed for ${guid}: ${String(cancelErr)}`);
+      return cancellation.confirmed;
     }
-    return cancelledAny;
+    // Completion or a disconnect can win the race with the command reply.
+    if (this.connection !== connection || this.activeDownloads.get(guid) !== tracked) return cancellation.confirmed;
+    this.activeDownloads.delete(guid);
+    this.subscriber?.downloadFinished?.(tracked.url, tracked.savePath, false, {
+      guid, filename: tracked.filename, state: 'canceled', receivedBytes: 0,
+    });
+    return true;
   }
 
   private handleDownloadProgress(params: Record<string, unknown>): void {
     const guid = typeof params.guid === 'string' ? params.guid : '';
     const state = typeof params.state === 'string' ? params.state : '';
-    if (guid === '') return;
-
-    if (this.blockedDownloadGuids.has(guid)) {
-      if (state === 'completed' || state === 'canceled') {
-        this.blockedDownloadGuids.delete(guid);
-      }
-      return;
-    }
+    const tracked = this.activeDownloads.get(guid);
+    if (!tracked) return;
 
     const receivedBytes = typeof params.receivedBytes === 'number' && Number.isFinite(params.receivedBytes)
       ? params.receivedBytes
@@ -3274,21 +3270,13 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     const totalBytes = typeof params.totalBytes === 'number' && Number.isFinite(params.totalBytes)
       ? params.totalBytes
       : undefined;
-    const reportedFilePath =
-      typeof params.filePath === 'string' && params.filePath.trim() !== ''
-        ? params.filePath.trim()
-        : null;
+    const exceeded = (receivedBytes !== undefined && receivedBytes > MAX_BROWSER_DOWNLOAD_BYTES)
+      || (totalBytes !== undefined && totalBytes > MAX_BROWSER_DOWNLOAD_BYTES);
+    if (!exceeded && state !== 'completed' && state !== 'canceled') return;
 
-    if (
-      (receivedBytes !== undefined && receivedBytes > MAX_BROWSER_DOWNLOAD_BYTES)
-      || (totalBytes !== undefined && totalBytes > 0 && totalBytes > MAX_BROWSER_DOWNLOAD_BYTES)
-    ) {
-      const tracked = this.activeDownloads.get(guid);
-      this.activeDownloads.delete(guid);
-      this.blockedDownloadGuids.add(guid);
-      const url = tracked?.url ?? this.currentUrl;
-      const filename = tracked?.filename ?? guid;
-      const quarantinePath = reportedFilePath ?? tracked?.savePath ?? null;
+    this.activeDownloads.delete(guid);
+    const { url, filename, savePath } = tracked;
+    if (exceeded) {
       this.log(
         'warn',
         `[remote-cdp] aborted download exceeding ${MAX_BROWSER_DOWNLOAD_BYTES} bytes (rx=${String(receivedBytes)}, total=${String(totalBytes)}): ${filename}`,
@@ -3296,30 +3284,18 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       void this.sendCdp('Browser.cancelDownload', { guid }).catch((cancelErr: unknown) => {
         this.log('warn', `[remote-cdp] Browser.cancelDownload on size_exceeded failed for ${guid}: ${String(cancelErr)}`);
       });
-      this.subscriber?.downloadFinished?.(url, quarantinePath, false, {
-        guid,
-        filename,
-        state: 'size_exceeded',
-        ...(receivedBytes !== undefined ? { receivedBytes } : {}),
-        ...(totalBytes !== undefined ? { totalBytes } : {}),
-      });
-      return;
     }
-
-    if (state !== 'completed' && state !== 'canceled') {
-      return;
-    }
-
-    const tracked = this.activeDownloads.get(guid);
-    this.activeDownloads.delete(guid);
-    const url = tracked?.url ?? this.currentUrl;
-    const filename = tracked?.filename ?? guid;
-    const finalPath = reportedFilePath ?? tracked?.savePath ?? null;
-
-    this.subscriber?.downloadFinished?.(url, finalPath, state === 'completed', {
+    if (state === 'canceled' && tracked.cancellation) tracked.cancellation.confirmed = true;
+    // Progress may omit filePath. A different path never grants access to a file.
+    const reported = params.filePath;
+    const matchesPath = reported == null || reported === '' || reported === savePath
+      || (typeof reported === 'string' && savePath !== null && /^(?:[a-z]:[\\/]|\\\\)/i.test(savePath)
+        && reported.replaceAll('\\', '/') === savePath.replaceAll('\\', '/'));
+    const success = !exceeded && state === 'completed' && matchesPath;
+    this.subscriber?.downloadFinished?.(url, matchesPath ? savePath : null, success, {
       guid,
       filename,
-      state,
+      state: exceeded ? 'size_exceeded' : success ? 'completed' : 'canceled',
       ...(receivedBytes !== undefined ? { receivedBytes } : {}),
       ...(totalBytes !== undefined ? { totalBytes } : {}),
     });

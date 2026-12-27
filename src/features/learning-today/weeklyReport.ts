@@ -91,10 +91,29 @@ export function bucketByWeek(
 }
 
 export async function loadWeeklyReportData(at?: Date): Promise<WeeklyReportData> {
+  // Retry the entire read once if the calendar or the flashcard quota rolled over.
+  const report = (await readWeeklyReport(at)) ?? (await readWeeklyReport());
+  if (!report) throw new Error('Day boundary crossed during both weekly report reads');
+  return report;
+}
+
+function readWeeklyReviews() {
+  return invoke<{
+    dayStartMs?: number;
+    generatedAtMs?: number;
+    dailyReviews?: Array<{ date: string; total: number; again: number }>;
+  }>('fsrs_get_review_statistics', { days: 14 }).catch<null>(() => null);
+}
+
+const minuteOf = (ms: number) => Math.floor(ms / 60_000);
+
+async function readWeeklyReport(at?: Date): Promise<WeeklyReportData | null> {
   // Read acknowledged daily totals only. Adding the live clock to an in-flight
   // database read could count the same heartbeat twice.
   const clockReady = await checkpointStudyTime('report').then(() => true, () => false);
   const now = at ?? new Date();
+  const end = localCalendarDate(now);
+  const offset = now.getTimezoneOffset();
   const years = Array.from(new Set([now.getFullYear(), shiftDate(now, -13).getFullYear()]));
   const [heatmaps, fsrs, pomodoro, studyTime, mastery, due] = await Promise.all([
     Promise.all(years.map((year) =>
@@ -102,18 +121,43 @@ export async function loadWeeklyReportData(at?: Date): Promise<WeeklyReportData>
         request: { exam_id: null, year },
       }).catch<null>(() => null),
     )),
-    invoke<{ dailyReviews?: Array<{ date: string; total: number; again: number }> }>('fsrs_get_review_statistics', { days: 14 })
-      .catch<null>(() => null),
+    readWeeklyReviews(),
     invoke<{ daily?: Array<{ date: string; focusSeconds: number; completedCount: number }> }>('pomodoro_stats_overview', { days: 14 })
       .catch<null>(() => null),
     invoke<Array<{ date: string; seconds: number }>>('study_time_range', {
       from: localCalendarDate(shiftDate(now, -13)),
-      to: localCalendarDate(now),
+      to: end,
     }).catch<null>(() => null),
     invoke<{ weakest?: Array<{ conceptKey: string; score: number }> }>('mastery_get_overview', { limit: 5 })
       .catch<null>(() => null),
     loadTodayLearning(now),
   ]);
+
+  if (!at) {
+    const finished = new Date();
+    if (finished < now || localCalendarDate(finished) !== end || finished.getTimezoneOffset() !== offset) return null;
+
+    // The host can use a different time zone. Its hourly cutoff can fall
+    // partway through a client hour, but always at a whole minute.
+    const minute = minuteOf(finished.getTime());
+    if (minute !== minuteOf(now.getTime())) {
+      const start = fsrs?.dayStartMs;
+      if (start == null || !Number.isFinite(start) || start > now.getTime()) return null;
+
+      // Verify the earlier source. A clock rollback can put the host back
+      // in a previous study day whose start predates the whole request.
+      if (fsrs.generatedAtMs != null && minuteOf(fsrs.generatedAtMs) === minute) {
+        const check = await loadTodayLearning(finished, undefined, ['cards']);
+        if (check.failed?.length || check.cards !== due.cards) return null;
+      } else {
+        const check = await readWeeklyReviews();
+        if (check?.dayStartMs !== start) return null;
+        if (fsrs.generatedAtMs != null && (check.generatedAtMs == null || minuteOf(check.generatedAtMs) !== minute)) return null;
+      }
+      const checkedAt = new Date();
+      if (checkedAt < finished || checkedAt.getTimezoneOffset() !== offset || minuteOf(checkedAt.getTime()) !== minute) return null;
+    }
+  }
 
   const unavailable: WeeklySource[] = [];
   const validCount = (n: number) => Number.isFinite(n) && n >= 0;

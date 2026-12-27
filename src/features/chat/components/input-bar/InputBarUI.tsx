@@ -5,7 +5,7 @@
  * 附件流水线、草稿/粘贴胶囊、斜杠命令与发送控制已拆分至独立 Hook。
  */
 
-import React, { useRef, useState, useCallback, useEffect, useMemo } from 'react';
+import React, { useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   UploadSimple,
@@ -49,6 +49,8 @@ import { activatePdfPageRefSession, getSoleComposerSession } from './pdfPageRefR
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { addChatEventListener, CHAT_EVENTS } from '@/events/chat';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
 import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
@@ -789,7 +791,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     };
   }, [autoFocus, isMobile, sessionSwitchKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const focusTextarea = () => {
       const textarea = textareaRef.current;
       if (!textarea) return;
@@ -805,28 +807,56 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         // Ignore selection failures from restrictive WebViews.
       }
     };
-    let disposed = false;
-    const handleFocusInput = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId?: string; windowId?: string }>).detail;
+    let cancelPending: (() => void) | undefined;
+    const stop = addChatEventListener(CHAT_EVENTS.FOCUS_INPUT, ({ detail }) => {
       if (detail?.sessionId && detail.sessionId !== sessionId) {
         return;
       }
+      cancelPending?.();
       const shell = textareaRef.current?.closest<HTMLElement>('[data-wb-window-id]');
+      const isActive = () => !shell || shell.dataset.focused === 'true';
+      if (detail?.immediate) {
+        if (detail.windowId && shell?.dataset.wbWindowId !== detail.windowId) return;
+        const input = textareaRef.current;
+        if (input && isActive() && !input.closest('[inert], [data-wb-chat-session-window]')
+          && document.activeElement !== input) focusTextarea();
+        return;
+      }
       if (detail?.windowId) {
         // 工作台已等待目标输入框挂载。同步完成选区定位，避免延迟重试抢回焦点。
         if (shell?.dataset.wbWindowId === detail.windowId) focusTextarea();
         return;
       }
-      const focusIfActive = () => {
-        if (!disposed && (!shell || shell.dataset.focused === 'true')) focusTextarea();
+      // An inert composer can become available between the zero-delay task and the frame.
+      let remaining = 2;
+      const retry = () => {
+        if (cancelPending !== cancel) return;
+        const input = textareaRef.current;
+        if (input && isActive() && !input.closest('[inert]') && document.activeElement !== input) focusTextarea();
+        if (--remaining === 0 || document.activeElement === input) cancel();
       };
-      requestAnimationFrame(focusIfActive);
-      window.setTimeout(focusIfActive, 0);
-    };
-    window.addEventListener('CHAT_V2_FOCUS_INPUT', handleFocusInput);
+      const frame = requestAnimationFrame(retry);
+      const timer = window.setTimeout(retry, 0);
+      const onFocus = (event: FocusEvent) => {
+        if (event.target !== shell) cancel();
+      };
+      const cancel = () => {
+        if (cancelPending !== cancel) return;
+        cancelPending = undefined;
+        cancelAnimationFrame(frame);
+        window.clearTimeout(timer);
+        unregisterListeners();
+      };
+      const unregisterListeners = registerEventEntries([
+        { target: 'document', type: 'focusin', listener: onFocus as EventListener, options: true },
+        { target: 'document', type: 'pointerdown', listener: cancel, options: true },
+        { target: 'document', type: 'keydown', listener: cancel, options: true },
+      ]);
+      cancelPending = cancel;
+    });
     return () => {
-      disposed = true;
-      window.removeEventListener('CHAT_V2_FOCUS_INPUT', handleFocusInput);
+      cancelPending?.();
+      stop();
     };
   }, [sessionId]);
 

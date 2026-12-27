@@ -21,6 +21,9 @@ const INLINE_CLIP_LIMIT = 8 * 1024 * 1024;
 // message is alive. Never store the clip itself or overwrite study progress.
 const pausePoints = new WeakMap<object, Map<string, number>>();
 
+// A native resume supersedes older inline requests, just like a new play click.
+let latestInlinePlay = 0;
+
 interface InlineMediaPreviewProps {
   preview: FilePreview;
   kind: 'audio' | 'video';
@@ -49,13 +52,31 @@ async function readClip(preview: FilePreview, mime: string, signal: AbortSignal)
 export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaPreviewProps) {
   const { t } = useTranslation('learningHub');
   const Icon = kind === 'audio' ? Waveform : FilmStrip;
-  const media = useRef<HTMLMediaElement | null>(null);
+  const control = useRef<HTMLButtonElement | HTMLMediaElement | null>(null);
+  const transferFocus = useRef(false);
+  // React detaches the outgoing ref before removing the button or player.
+  const setControl = useCallback((next: HTMLButtonElement | HTMLMediaElement | null) => {
+    const previous = control.current;
+    control.current = next;
+    if (!next) {
+      transferFocus.current = !!previous && previous.ownerDocument.activeElement === previous;
+    } else if (transferFocus.current) {
+      transferFocus.current = false;
+      const doc = next.ownerDocument;
+      if (!doc.hidden && doc.activeElement === doc.body && window.getComputedStyle(next).visibility === 'visible') {
+        next.focus({ preventScroll: true });
+      }
+    }
+  }, []);
   const [source, setSource] = useState<string | Blob | null>(null);
   const [error, setError] = useState(false);
+  const errorId = React.useId();
   const [loading, setLoading] = useState(false);
   const request = useRef<AbortController | null>(null);
   const saved = useRef(pausePoints.get(owner)?.get(preview.sourceId) ?? 0);
-  const wantPlay = useRef(false);
+  const autoplayRequest = useRef<number | null>(null);
+  // Keep the request id until its play event, which can arrive after another clip starts.
+  const playback = useRef<number | 'playing' | null>(null);
 
   const latestOwner = useRef(owner);
   latestOwner.current = owner;
@@ -69,13 +90,22 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
 
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
-    const el = media.current;
-    if (!el || !source) return;
+    const el = control.current;
+    if (!source || !(el instanceof HTMLMediaElement)) return;
     // Create and revoke in the same committed effect. A row can disappear
     // before React commits an async read, or StrictMode can replay the effect.
-    const url = typeof source === 'string' ? source : URL.createObjectURL(source);
-    el.src = url;
+    let url = '';
+    try {
+      url = typeof source === 'string' ? source : URL.createObjectURL(source);
+      el.src = url;
+    } catch {
+      if (url && typeof source !== 'string') URL.revokeObjectURL(url);
+      setSource(null);
+      setError(true);
+      return;
+    }
     return () => {
+      playback.current = null;
       remember(el);
       releasePlayback(el);
       el.pause();
@@ -86,9 +116,10 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
   }, [source, remember]);
 
   const play = async () => {
-    if (request.current) return;
+    if (request.current || loading) return;
     const controller = new AbortController();
     request.current = controller;
+    autoplayRequest.current = ++latestInlinePlay;
     setLoading(true);
     setError(false);
     try {
@@ -101,7 +132,6 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
         setError(true);
         return;
       }
-      wantPlay.current = true;
       setSource(src);
     } catch {
       if (!controller.signal.aborted) setError(true);
@@ -114,33 +144,65 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
   const openReader = (event: React.MouseEvent<HTMLButtonElement>) => {
     request.current?.abort();
     request.current = null;
-    wantPlay.current = false;
+    autoplayRequest.current = null;
     setLoading(false);
-    if (media.current) {
-      remember(media.current);
-      media.current.pause();
+    const el = control.current;
+    if (el instanceof HTMLMediaElement) {
+      remember(el);
+      el.pause();
     }
     setSource(null);
     dispatchOpenMediaRef(preview.sourceId, saved.current, undefined, resolveChatPreviewSource(event.currentTarget));
   };
 
+  const action = error ? t('error.retry') : t('mediaPreview.play');
+  const timestamp = saved.current > 0 ? formatMediaRefTimestamp(saved.current) : '';
+  const actionLabel = timestamp ? action + ' ' + timestamp : action;
+  const stop = (event: React.SyntheticEvent<HTMLMediaElement>) => {
+    playback.current = null;
+    releasePlayback(event.currentTarget);
+    remember(event.currentTarget);
+  };
   const controls = {
-    'aria-label': label, controls: true,
-    ref: (el: HTMLMediaElement | null) => { media.current = el; },
-    onPlay: (event: React.SyntheticEvent<HTMLMediaElement>) => claimPlayback(event.currentTarget),
-    onPause: (event: React.SyntheticEvent<HTMLMediaElement>) => {
-      releasePlayback(event.currentTarget);
-      remember(event.currentTarget);
+    'aria-label': label, controls: true, tabIndex: 0,
+    ref: setControl,
+    onPlay: (event: React.SyntheticEvent<HTMLMediaElement>) => {
+      const el = event.currentTarget;
+      const pending = playback.current;
+      if (pending === 'playing') return;
+      if (pending === null) {
+        ++latestInlinePlay;
+        autoplayRequest.current = null;
+      } else if (pending !== latestInlinePlay) {
+        playback.current = null;
+        el.pause();
+        return;
+      }
+      playback.current = 'playing';
+      claimPlayback(el);
     },
-    onEnded: (event: React.SyntheticEvent<HTMLMediaElement>) => remember(event.currentTarget),
+    onPause: stop,
+    onEnded: stop,
     onSeeked: (event: React.SyntheticEvent<HTMLMediaElement>) => remember(event.currentTarget),
     onLoadedMetadata: (event: React.SyntheticEvent<HTMLMediaElement>) => {
       const el = event.currentTarget;
       if (saved.current > 0 && saved.current < el.duration) el.currentTime = saved.current;
-      if (wantPlay.current) {
-        wantPlay.current = false;
+      const id = autoplayRequest.current;
+      if (id === latestInlinePlay) {
+        autoplayRequest.current = null;
+        playback.current = id;
         // WebViews may require another tap. Native controls remain available.
-        void el.play().catch(() => {});
+        const clearPending = () => {
+          if (playback.current === id) playback.current = null;
+        };
+        try {
+          const result = el.play();
+          // Older engines can return void even when a play event is queued.
+          if (result === undefined && el.paused) clearPending();
+          void result?.catch(clearPending);
+        } catch {
+          clearPending();
+        }
       }
     },
     onError: () => { setSource(null); setError(true); },
@@ -152,15 +214,16 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
         <ComposerResourceName name={label} className="min-w-0 text-sm font-medium" />
       </div>
       <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2">
-        {!source && !error && (
-          <DsButton variant="ghost" size="sm" onClick={play} disabled={loading}
+        {!source && (
+          <DsButton ref={setControl} variant="ghost" size="sm" onClick={play} aria-disabled={loading}
             aria-busy={loading}
-            aria-label={t('mediaPreview.play') + ' · ' + label}
-            className="shrink-0 gap-1.5 !px-1 tabular-nums">
+            aria-label={actionLabel + ' · ' + label}
+            aria-describedby={error ? errorId : undefined}
+            className="h-auto min-h-[var(--touch-target-size)] max-w-full gap-1.5 aria-disabled:cursor-not-allowed aria-disabled:opacity-40 !whitespace-normal !px-1 py-1 tabular-nums lg:h-auto lg:min-h-[var(--button-height-sm)]">
             {loading
               ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
               : <Play size={16} weight="fill" />}
-            {saved.current > 0 ? formatMediaRefTimestamp(saved.current) : t('mediaPreview.play')}
+            {error ? actionLabel : timestamp || action}
           </DsButton>
         )}
         <DsButton variant="ghost" size="sm" onClick={openReader}
@@ -172,7 +235,7 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
       {/* Reserve the player's final geometry as soon as playback is requested. */}
       {(loading || source) && (
         <div className={kind === 'video'
-          ? 'mt-1 aspect-video w-full overflow-hidden rounded-md bg-muted'
+          ? 'mt-1 aspect-video w-full overflow-hidden rounded-md bg-muted focus-within:ring-2 focus-within:ring-ring'
           : 'mt-1 h-10 w-full'}>
           {source && (kind === 'video'
             ? <video {...controls} playsInline className="block h-full w-full bg-black object-contain" />
@@ -180,7 +243,7 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
         </div>
       )}
       {error && (
-        <p role="status" className="mt-1 text-xs text-muted-foreground">
+        <p id={errorId} role="status" className="mt-1 text-xs text-muted-foreground">
           {t((preview.size ?? 0) > INLINE_CLIP_LIMIT ? 'file.previewTooLarge' : 'file.mediaRenderFailed')}
         </p>
       )}

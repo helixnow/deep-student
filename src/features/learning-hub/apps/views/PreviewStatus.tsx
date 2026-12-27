@@ -143,9 +143,7 @@ export const PreviewStatus: React.FC<PreviewStatusProps> = ({
         <p
           className={cn(
             'text-sm font-medium',
-            tone === 'error' && 'text-destructive',
-            tone === 'loading' && 'text-muted-foreground',
-            (tone === 'empty' || tone === 'warning') && 'text-foreground',
+            tone === 'loading' ? 'text-muted-foreground' : 'text-foreground',
           )}
         >
           {title}
@@ -154,7 +152,7 @@ export const PreviewStatus: React.FC<PreviewStatusProps> = ({
           <p className="text-xs text-muted-foreground">{description}</p>
         )}
         {meta && (
-          <p className="text-xs text-muted-foreground/80 break-all">
+          <p className={cn('text-xs break-all', tone === 'error' ? 'text-muted-foreground' : 'text-muted-foreground/80')}>
             {meta}
           </p>
         )}

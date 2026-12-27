@@ -510,6 +510,78 @@ describe('keyboard and pointer playback controls', () => {
     vi.restoreAllMocks();
   });
 
+  function renderWithTracks() {
+    const tracks = new Set<EventTarget>();
+    const list = Object.assign(new EventTarget(), { [Symbol.iterator]: () => tracks.values() });
+    vi.spyOn(HTMLMediaElement.prototype, 'textTracks', 'get').mockReturnValue(list as unknown as TextTrackList);
+    const { container, unmount } = render(<VideoPlayer src="blob:lesson" fileName="lesson.mp4" onError={vi.fn()} />);
+    const video = container.querySelector('video')!;
+    const measure = vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 640, 360));
+    const track = Object.assign(new EventTarget(), { cues: [{ line: 0, size: 100, snapToLines: true }] });
+    const cue = track.cues[0];
+    const writes = vi.fn();
+    let line = cue.line;
+    Object.defineProperty(cue, 'line', {
+      get: () => line,
+      set(value: number) { line = value; writes(value); },
+    });
+    const change = (type: 'addtrack' | 'removetrack') => {
+      if (type === 'addtrack') tracks.add(track);
+      else tracks.delete(track);
+      list.dispatchEvent(Object.assign(new Event(type), { track }));
+    };
+    const nextCue = () => track.dispatchEvent(new Event('cuechange'));
+    return { video, unmount, measure, cue, writes, change, nextCue };
+  }
+
+  it('keeps one caption positioner when an asynchronous track outlives repeated control fades', async () => {
+    const { video, measure, cue, writes, change, nextCue } = renderWithTracks();
+    fireEvent.play(video);
+    await act(async () => change('addtrack'));
+    const visible = cue.line;
+    expect(visible).toBeGreaterThan(0);
+    expect(visible).toBeLessThan(94);
+    for (let i = 0; i < 3; i++) {
+      act(() => vi.advanceTimersByTime(3000));
+      expect(cue.line).toBe(94);
+      measure.mockClear();
+      writes.mockClear();
+      for (let j = 0; j < 5; j++) nextCue();
+      expect(writes).not.toHaveBeenCalled();
+      expect(measure).toHaveBeenCalledTimes(5);
+      fireEvent.mouseMove(video);
+      expect(writes.mock.calls).toEqual([[visible]]);
+    }
+  });
+
+  it('detaches removed and unmounted tracks even when they arrived after mount', () => {
+    const { change, nextCue, measure, unmount } = renderWithTracks();
+    change('addtrack');
+    change('removetrack');
+    measure.mockClear();
+    nextCue();
+    expect(measure).not.toHaveBeenCalled();
+    change('addtrack');
+    measure.mockClear();
+    nextCue();
+    expect(measure).toHaveBeenCalledTimes(1);
+    unmount();
+    measure.mockClear();
+    nextCue();
+    change('addtrack');
+    expect(measure).not.toHaveBeenCalled();
+  });
+
+  it('repairs other cue settings without rewriting a stable line', () => {
+    const { cue, change, writes, nextCue } = renderWithTracks();
+    change('addtrack');
+    writes.mockClear();
+    cue.size = 100;
+    nextCue();
+    expect(cue.size).toBe(92);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
   it('keeps the control bar visible with keyboard focus and describes a long position as a clock', () => {
     const { container } = render(<VideoPlayer src="blob:lesson" fileName="lesson.mp4" onError={vi.fn()} />);
     const video = container.querySelector('video')!;

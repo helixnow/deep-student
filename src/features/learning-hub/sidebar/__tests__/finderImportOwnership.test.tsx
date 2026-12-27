@@ -123,6 +123,45 @@ afterEach(() => {
 });
 
 describe('Finder picker ownership', () => {
+  describe.each(['web', 'native'])('%s shared imports', route => {
+    it.each(['first', 'repeat'])('keeps feedback for a %s association with its mounted picker', async attempt => {
+      mocks.native = route === 'native';
+      changeFolder('fld_b');
+      const create = mocks.native ? mocks.staged : mocks.create;
+      const shared = { ...result, value: { ...result.value, name: 'lesson.mp4', metadata: { sharedImport: true } } };
+      const view = render(<Finder />);
+      const select = async () => {
+        if (mocks.native) mocks.dialog.mockResolvedValueOnce(['lesson.mp4']);
+        await act(async () => {
+          pick();
+          if (!mocks.native) choose('lesson.mp4');
+        });
+      };
+      if (attempt === 'repeat') {
+        create.mockResolvedValueOnce(shared);
+        await select();
+        await waitFor(() => expect(mocks.open).toHaveBeenCalledOnce());
+        expect(mocks.notify.mock.calls.map(([kind, key]) => [kind, key])).toEqual([
+          ['info', 'finder.dragDrop.sharedImport'], ['success', 'finder.dragDrop.importSuccess'],
+        ]);
+        expect(mocks.finder.refresh).toHaveBeenCalledOnce();
+        vi.clearAllMocks();
+      }
+
+      const pending = Promise.withResolvers<typeof shared>();
+      create.mockReturnValueOnce(pending.promise);
+      await select();
+      await waitFor(() => expect(create).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: 'lesson.mp4' }), 'file', expect.objectContaining({ folderId: 'fld_b' })));
+      view.unmount();
+      render(<Finder />);
+      await act(async () => { pending.resolve(shared); });
+      expect(mocks.notify).not.toHaveBeenCalled();
+      expect(mocks.finder.refresh).not.toHaveBeenCalled();
+      expect(mocks.open).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(['folder', 'space', 'host', 'away and back'])('discards a late result after switching %s, then reopens', async (mode) => {
     const view = render(<Finder />);
     pick();

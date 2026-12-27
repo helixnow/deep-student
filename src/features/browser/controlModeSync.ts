@@ -5,11 +5,10 @@
  * 本模块经 workbench eventHub 单订阅，把 controlMode / URL / title / history / close
  * 写回 sessionStore，避免 chrome 与 content Webview / Rust 权威漂移。
  */
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { listen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getState as getBrowserState,
   listDownloads,
-  parseBrowserVideoState,
   parseControlMode,
   parsePendingHandoffInfo,
 } from './browserApi';
@@ -48,11 +47,6 @@ export const BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT = 'dstu-browser://download-f
 export const BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT = 'browser:context-menu-learning-action';
 export const BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT =
   'dstu-browser://context-menu-learning-action';
-/** Explicit prompt when local/private origin access is blocked and can be granted. */
-export const BROWSER_LOCAL_ACCESS_REQUIRED_EVENT = 'browser:local-access-required';
-/** Live HTML5 <video> state update emitted by host/native browser surface. */
-export const BROWSER_VIDEO_STATE_CHANGED_EVENT = 'browser:video-state-changed';
-export const BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT = 'dstu-browser://video-state-changed';
 
 const SAFE_LEARNING_DOCUMENT_EXTENSIONS = new Set([
   '.pdf',
@@ -519,62 +513,17 @@ function applyDownloadFinishedPayload(payload: unknown): void {
   });
 }
 
-function applyLocalAccessRequiredPayload(payload: unknown): void {
-  if (!payload || typeof payload !== 'object') return;
-  const p = payload as Record<string, unknown>;
-  const sessionId =
-    typeof p.sessionId === 'string'
-      ? p.sessionId
-      : typeof p.session_id === 'string'
-        ? p.session_id
-        : undefined;
-  if (sessionId && !matchesCurrentSession(sessionId)) return;
-  const url = typeof p.url === 'string' ? p.url.trim() : '';
-  const rawOrigin = typeof p.origin === 'string' ? p.origin.trim() : '';
-  const reason =
-    typeof p.reason === 'string' && p.reason.trim()
-      ? p.reason.trim()
-      : browserMessages.securityPolicy();
-  const origin = rawOrigin || extractGrantableLocalOrigin(url, reason) || '';
-  if (!origin) return;
-  useBrowserSessionStore.setState({
-    pendingLocalOriginPrompt: {
-      origin,
-      url: url || origin,
-      reason,
-      sessionId: sessionId ?? useBrowserSessionStore.getState().sessionId ?? null,
-    },
-  });
-}
-
-function applyVideoStateChangedPayload(payload: unknown): void {
-  if (!payload || typeof payload !== 'object') return;
-  const p = payload as Record<string, unknown>;
-  const sessionId =
-    typeof p.sessionId === 'string'
-      ? p.sessionId
-      : typeof p.session_id === 'string'
-        ? p.session_id
-        : undefined;
-  if (sessionId && isBrowserSessionClosed(sessionId)) return;
-  if (sessionId && !matchesCurrentSession(sessionId)) return;
-  const parsed = parseBrowserVideoState(p);
-  useBrowserSessionStore.setState({
-    activeVideo: parsed.hasVideo ? parsed : null,
-  });
-}
-
 /**
  * 订阅 ControlMode 权威事件。可重入：挂载计数，末次 dispose 才拆监听。
  */
 function subscribeHostEvent(
-  eventName: string,
+  register: (receive: EventCallback<unknown>) => Promise<UnlistenFn>,
   handler: (payload: unknown) => void,
 ): () => void {
   let cancelled = false;
   let unlisten: UnlistenFn | null = null;
   void Promise.resolve(
-    listen(eventName, (event) => {
+    register((event) => {
       if (!cancelled) {
         handler(event.payload);
       }
@@ -605,26 +554,23 @@ export function ensureBrowserControlModeSync(): () => void {
   refCount += 1;
   if (unlisteners.length === 0) {
     unlisteners = [
-      subscribeHostEvent(BROWSER_CONTROL_MODE_CHANGED_EVENT, applyControlModePayload),
-      subscribeHostEvent(BROWSER_NAVIGATED_EVENT, applyNavigatedPayload),
-      subscribeHostEvent(BROWSER_NAVIGATION_BLOCKED_EVENT, applyNavigationBlockedPayload),
-      subscribeHostEvent(BROWSER_TITLE_CHANGED_EVENT, applyTitlePayload),
-      subscribeHostEvent(BROWSER_CLOSED_EVENT, applyClosedPayload),
-      subscribeHostEvent(BROWSER_SCREENCAST_FRAME_EVENT, applyScreencastFramePayload),
-      subscribeHostEvent(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
-      subscribeHostEvent(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
-      subscribeHostEvent(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
-      subscribeHostEvent(BROWSER_TAB_OPENED_EVENT, (payload) => {
+      subscribeHostEvent(fn => listen(BROWSER_CONTROL_MODE_CHANGED_EVENT, fn), applyControlModePayload),
+      subscribeHostEvent(fn => listen(BROWSER_NAVIGATED_EVENT, fn), applyNavigatedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_NAVIGATION_BLOCKED_EVENT, fn), applyNavigationBlockedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_TITLE_CHANGED_EVENT, fn), applyTitlePayload),
+      subscribeHostEvent(fn => listen(BROWSER_CLOSED_EVENT, fn), applyClosedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_SCREENCAST_FRAME_EVENT, fn), applyScreencastFramePayload),
+      subscribeHostEvent(fn => listen(BROWSER_SURFACE_DISCONNECTED_EVENT, fn), applySurfaceDisconnectedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_HANDOFF_UPDATED_EVENT, fn), applyHandoffUpdatedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_TAB_SHARE_CHANGED_EVENT, fn), applyTabShareChangedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_TAB_OPENED_EVENT, fn), (payload) => {
         if (!payload || typeof payload !== 'object') return;
         const sessionId = payloadSessionId(payload as BrowserRuntimePayload);
         const state = useBrowserSessionStore.getState();
         if (sessionId && sessionId === state.sessionId) void state.refreshTabs();
       }),
-      subscribeHostEvent(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
-      subscribeHostEvent(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
-      subscribeHostEvent(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),
-      subscribeHostEvent(BROWSER_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
-      subscribeHostEvent(BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_DOWNLOAD_FINISHED_EVENT, fn), applyDownloadFinishedPayload),
+      subscribeHostEvent(fn => listen(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, fn), applyDownloadFinishedPayload),
     ];
   }
   let disposed = false;
@@ -667,14 +613,6 @@ export function __applyScreencastFramePayloadForTest(payload: unknown): void {
 
 export function __applyDownloadFinishedPayloadForTest(payload: unknown): void {
   applyDownloadFinishedPayload(payload);
-}
-
-export function __applyLocalAccessRequiredPayloadForTest(payload: unknown): void {
-  applyLocalAccessRequiredPayload(payload);
-}
-
-export function __applyVideoStateChangedPayloadForTest(payload: unknown): void {
-  applyVideoStateChangedPayload(payload);
 }
 
 /** 单测：重置订阅计数 */

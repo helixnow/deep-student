@@ -172,7 +172,11 @@ describe('model sections mounted through the official settings plugin', () => {
     await screen.findByTestId('specialized-models-toggle', {}, { timeout: 4000 });
     switchTo('apis');
     await screen.findByTestId('vendor-icon-Alpha');
-    await waitFor(() => expect(screen.getByRole('spinbutton', { name: settings.api.modal.fields.temperature })).toHaveValue(0.13));
+    await waitFor(() => {
+      const temperature = screen.getByRole('spinbutton', { name: settings.api.modal.fields.temperature });
+      expect(temperature).toHaveValue(0.13);
+      expect(temperature).toBeVisible();
+    });
     fireEvent.click(screen.getByRole('tab', { name: settings.api.modal.basic_info }));
     expect(screen.getByDisplayValue('Unsubmitted')).toBeVisible();
     expect(saveProfiles).not.toHaveBeenCalled();

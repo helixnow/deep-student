@@ -7,7 +7,7 @@
  * - Completed download import to VFS
  */
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -61,7 +61,9 @@ export function useBrowserStudyController({
   const autoImportPdfPendingRef = useRef<{
     sessionId: string;
     tabId: string | null;
+    sourceUrl: string;
     url: string;
+    requestedAt: number;
     previousId?: string;
   } | null>(null);
 
@@ -162,14 +164,16 @@ export function useBrowserStudyController({
             action: {
               label: t('browser.fetchPaperPdf', { defaultValue: '拉取论文 PDF' }),
               onClick: () => {
-                if (page !== pageGenerationRef.current) {
+                if (page !== pageGenerationRef.current || !activeWindowRef.current) {
                   showGlobalNotification('warning', t('common:cancelled'));
                   return;
                 }
                 const request = {
                   sessionId: targetSessionId,
                   tabId: activeTabId,
+                  sourceUrl: currentUrl,
                   url: pdfUrl.split('#')[0]!,
+                  requestedAt: Date.now(),
                   previousId: useBrowserSessionStore.getState().pendingDownloadNotice?.downloadId,
                 };
                 autoImportPdfPendingRef.current = request;
@@ -226,7 +230,9 @@ export function useBrowserStudyController({
       });
   }, [
     activeTabId,
+    activeWindowRef,
     copyBibtexWithNotification,
+    currentUrl,
     gatesDisabled,
     loading,
     navigate,
@@ -280,29 +286,52 @@ export function useBrowserStudyController({
       });
   }, [dismissDownloadNotice, gatesDisabled, importingDownload, pendingDownloadNotice, t]);
 
+  // Focus is held in a ref. Recheck on each commit, including a focus-only update.
+  useLayoutEffect(() => {
+    const request = autoImportPdfPendingRef.current;
+    if (!request) return;
+    if (sessionId !== request.sessionId || activeTabId !== request.tabId || !activeWindowRef.current || gatesDisabled ||
+        (currentUrl !== request.sourceUrl && currentUrl.split('#')[0] !== request.url)) {
+      autoImportPdfPendingRef.current = null;
+    }
+  });
+
   // 当「拉取论文 PDF」触发 PDF 下载完成时，自动导入学习空间
   useEffect(() => {
     const request = autoImportPdfPendingRef.current;
-    if (!request) return;
-    if (sessionId !== request.sessionId || activeTabId !== request.tabId) {
-      autoImportPdfPendingRef.current = null;
-      return;
-    }
     if (
+      !request ||
       importingDownload ||
       !pendingDownloadNotice ||
-      pendingDownloadNotice.downloadId === request.previousId
+      pendingDownloadNotice.downloadId === request.previousId ||
+      pendingDownloadNotice.extension !== '.pdf' ||
+      pendingDownloadNotice.browserSessionId !== request.sessionId ||
+      (pendingDownloadNotice.url && pendingDownloadNotice.url.split('#')[0] !== request.url)
     ) {
       return;
     }
-    if (
-      pendingDownloadNotice.extension === '.pdf' &&
-      pendingDownloadNotice.url?.split('#')[0] === request.url
-    ) {
+    // The URL alone cannot distinguish a prior transfer of the same paper.
+    let cancelled = false;
+    void browserApi.listDownloads(request.sessionId).then((rows) => {
+      if (cancelled || autoImportPdfPendingRef.current !== request) return;
       autoImportPdfPendingRef.current = null;
-      handleImportDownload();
-    }
-  }, [activeTabId, handleImportDownload, importingDownload, pendingDownloadNotice, sessionId]);
+      if (!activeWindowRef.current || useBrowserSessionStore.getState().pendingDownloadNotice !== pendingDownloadNotice) return;
+      const [match, duplicate] = rows.filter((row) => row.browserSessionId === request.sessionId &&
+        row.state !== 'failed' && Date.parse(row.startedAt) >= request.requestedAt && row.url.split('#')[0] === request.url);
+      if (match && !duplicate && match.id === pendingDownloadNotice.downloadId && match.state === 'completed') {
+        handleImportDownload();
+      }
+    }).catch(() => {
+      if (!cancelled && autoImportPdfPendingRef.current === request) autoImportPdfPendingRef.current = null;
+    });
+    return () => {
+      cancelled = true;
+      if (autoImportPdfPendingRef.current === request &&
+          useBrowserSessionStore.getState().pendingDownloadNotice !== pendingDownloadNotice) {
+        autoImportPdfPendingRef.current = null;
+      }
+    };
+  }, [activeWindowRef, handleImportDownload, importingDownload, pendingDownloadNotice]);
 
   return {
     extracting,

@@ -27,20 +27,16 @@ vi.mock('../browserApi', async (importOriginal) => {
 import {
   __applyControlModePayloadForTest,
   __applyDownloadFinishedPayloadForTest,
-  __applyLocalAccessRequiredPayloadForTest,
   __applyNavigatedPayloadForTest,
   __applyNavigationBlockedPayloadForTest,
   __applyScreencastFramePayloadForTest,
   __applyTitlePayloadForTest,
   __applyClosedPayloadForTest,
-  __applyVideoStateChangedPayloadForTest,
   __resetControlModeSyncForTest,
   BROWSER_CLOSED_EVENT,
   BROWSER_DOWNLOAD_FINISHED_EVENT,
   BROWSER_HANDOFF_UPDATED_EVENT,
-  BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
   BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
-  BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
@@ -48,7 +44,6 @@ import {
   BROWSER_TAB_SHARE_CHANGED_EVENT,
   BROWSER_TAB_OPENED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
-  BROWSER_VIDEO_STATE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
 } from '../controlModeSync';
 import {
@@ -102,9 +97,6 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_TAB_OPENED_EVENT,
       BROWSER_DOWNLOAD_FINISHED_EVENT,
       BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
-      BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
-      BROWSER_VIDEO_STATE_CHANGED_EVENT,
-      BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
     ]);
     dispose();
   });
@@ -122,30 +114,6 @@ describe('browser controlModeSync R2-10', () => {
       refresh.mockRestore();
       dispose();
     }
-  });
-
-  it('video-state-changed 同步更新 activeVideo，无视频时归零', () => {
-    __applyVideoStateChangedPayloadForTest({
-      sessionId: 'sess-br-1',
-      hasVideo: true,
-      currentTime: 252.4,
-      duration: 1800,
-      paused: false,
-      playbackRate: 1.5,
-      activeCaptionText: '我们来看分部积分法的核心定理',
-    });
-    expect(useBrowserSessionStore.getState().activeVideo).toMatchObject({
-      hasVideo: true,
-      currentTime: 252.4,
-      playbackRate: 1.5,
-      activeCaptionText: '我们来看分部积分法的核心定理',
-    });
-
-    __applyVideoStateChangedPayloadForTest({
-      sessionId: 'sess-br-1',
-      hasVideo: false,
-    });
-    expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
   });
 
   it('download-finished 仅对安全学习文档触发一键入库通知，忽略可执行文件', () => {
@@ -213,30 +181,42 @@ describe('browser controlModeSync R2-10', () => {
     expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
   });
 
-  it('本地/内网导航被拦截时自动生成精确 origin 按需授权请求', () => {
-    __applyNavigationBlockedPayloadForTest({
-      sessionId: 'sess-br-1',
-      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
-      reason: 'local_network_blocked',
-    });
-    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
-      origin: 'http://localhost:8888',
-      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
-    });
+  it('uses blocked navigation to offer access to the exact local origin for the active session', () => {
+    const dispose = ensureBrowserControlModeSync();
+    try {
+      const blocked = listenMock.mock.calls.find(([name]) => name === BROWSER_NAVIGATION_BLOCKED_EVENT)![1];
+      const local = {
+        sessionId: 'sess-br-1',
+        url: 'http://localhost:8888/lab/tree/calculus.ipynb',
+        reason: 'local_network_blocked',
+      };
+      blocked({ payload: { ...local, sessionId: 'other' } });
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
 
-    useBrowserSessionStore.getState().dismissLocalOriginPrompt();
-    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
+      blocked({ payload: local });
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+        ...local,
+        origin: 'http://localhost:8888',
+      });
+      useBrowserSessionStore.getState().dismissLocalOriginPrompt();
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
 
-    __applyLocalAccessRequiredPayloadForTest({
-      sessionId: 'sess-br-1',
-      origin: 'http://192.168.1.20:8080',
-      url: 'http://192.168.1.20:8080/courses',
-      reason: 'campus_intranet',
-    });
-    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
-      origin: 'http://192.168.1.20:8080',
-      reason: 'campus_intranet',
-    });
+      blocked({ payload: { sessionId: 'sess-br-1', url: 'https://example.com', reason: 'blocked redirect' } });
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
+
+      blocked({ payload: {
+        sessionId: 'sess-br-1',
+        url: 'http://192.168.1.20:8080/courses',
+        reason: 'campus_intranet',
+      } });
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+        origin: 'http://192.168.1.20:8080',
+        url: 'http://192.168.1.20:8080/courses',
+        reason: 'campus_intranet',
+      });
+    } finally {
+      dispose();
+    }
   });
 
   it('invalidates a delayed selection when a new document commits at the same URL', () => {

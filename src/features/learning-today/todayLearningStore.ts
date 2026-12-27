@@ -2,7 +2,7 @@
  * 「今日学习」的可订阅快照：工作台 AI 仪表盘 / 桌面简报与首页共用 loadTodayLearning 口径。
  * 有订阅者才轮询（笔记复习需列出笔记，间隔放宽到 5 分钟），窗口回到前台或 FSRS / 冲刺写回事件到达时立即刷新。
  */
-import { listen } from '@tauri-apps/api/event';
+import { listen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import type { DstuWatchEvent } from '@/dstu/types';
 import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import { addTypedEventListener } from '@/events';
@@ -156,9 +156,12 @@ function start(): void {
     }),
   ];
   unlistenTauriEvents = [];
-  function subscribeHost<T>(eventName: string, refresh: (payload: T) => void) {
+  function subscribeHost<T>(
+    register: (receive: EventCallback<T>) => Promise<UnlistenFn>,
+    refresh: (payload: T) => void,
+  ) {
     try {
-      void listen<T>(eventName, event => {
+      void register(event => {
         if (watcherId === id) refresh(event?.payload);
       })
         .then((unlisten) => {
@@ -170,11 +173,11 @@ function start(): void {
       /* 非 Tauri / 测试环境 */
     }
   }
-  subscribeHost('fsrs://changed', refreshCards);
-  for (const name of ['review://changed', 'review-changed']) {
-    subscribeHost(name, () => { void refreshTodayLearning(['mistakes']); });
-  }
-  subscribeHost<DstuWatchEvent | null | undefined>('dstu:change', change => {
+  subscribeHost(receive => listen('fsrs://changed', receive), refreshCards);
+  subscribeHost(receive => listen('review://changed', receive), () => {
+    void refreshTodayLearning(['mistakes']);
+  });
+  subscribeHost<DstuWatchEvent | null | undefined>(receive => listen('dstu:change', receive), change => {
     // Metadata changes arrive as updates. Deletions can omit the node.
     const type = change?.node?.type;
     if (!type || type === 'note' || type === 'folder') refreshNotes();

@@ -83,6 +83,7 @@ type SaveKind = 'note' | 'mistake' | 'card' | 'todo';
 type QuickCaptureKind = 'note' | 'todo';
 type Notice = { text: string; kind: 'info' | 'success' | 'error' } | null;
 
+const subscribeShown = (refresh: () => void) => listen(QUICK_ASSISTANT_SHOWN_EVENT, refresh);
 const CAPTURE_LIMIT = 20_000;
 const INLINE_SEARCH_LIMIT = 3;
 const EMPTY_SEARCH_RESULTS: QuickSearchResult[] = [];
@@ -229,7 +230,7 @@ export const QuickAssistantWindow: React.FC = () => {
   const editingQuery = searchInput.value !== input;
   const searchEnabled = !editingQuery && input.trim().length >= 2
     && (route === 'search' || (route === 'home' && isTauriRuntime));
-  const revision = useSearchInvalidation({ sessions: searchEnabled, files: searchEnabled }, QUICK_ASSISTANT_SHOWN_EVENT);
+  const revision = useSearchInvalidation({ sessions: searchEnabled, files: searchEnabled }, subscribeShown);
   const history = useAbortableDebouncedQuery(
     input,
     searchEnabled,
@@ -422,7 +423,7 @@ export const QuickAssistantWindow: React.FC = () => {
     syncPreferencesFromStorage();
     if (!isTauriRuntime) return;
     let disposed = false;
-    const shown = listen(QUICK_ASSISTANT_SHOWN_EVENT, () => {
+    const shown = subscribeShown(() => {
       if (disposed) return;
       lastShownAtRef.current = Date.now();
       setNotice(null);

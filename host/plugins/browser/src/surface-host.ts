@@ -10,6 +10,7 @@ import type {
   SurfaceEventCallbacks,
 } from '../api.ts';
 import type { BridgeError, JsonValue } from './command-result.ts';
+import type { DownloadSource } from './download-runtime.ts';
 import { BROWSER_CONTENT_LABEL } from './window-policy.ts';
 
 /**
@@ -30,7 +31,16 @@ export const CONTEXT_MENU_LEARNING_ACTION_EVENT = 'dstu-browser://context-menu-l
 /** `{ tabId, url, title, openerTabId? }`: Electron adopted a new tab (`_blank` or OAuth popup). */
 export const TAB_OPENED_EVENT = 'dstu-browser://tab-opened';
 
-export type ExtendedSurfaceEventCallbacks = SurfaceEventCallbacks & {
+function downloadSource(payload: Record<string, unknown>): DownloadSource {
+  return {
+    ...(typeof payload.nativeDownloadId === 'string' ? { guid: payload.nativeDownloadId } : {}),
+    ...(typeof payload.browserSessionId === 'string' ? { browserSessionId: payload.browserSessionId } : {}),
+  };
+}
+
+export type ExtendedSurfaceEventCallbacks = Omit<SurfaceEventCallbacks, 'downloadStarted' | 'downloadFinished'> & {
+  downloadStarted?(url: string, filename: string, savePath: string | null, source?: DownloadSource): void;
+  downloadFinished?(url: string, path: string | null, success: boolean, source?: DownloadSource): void;
   contextMenuLearningAction?(payload: {
     action: string;
     selectionText: string;
@@ -615,15 +625,17 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
         if (typeof title !== 'string' || (url !== null && typeof url !== 'string')) return;
         this.subscriber?.titleChanged(title, url);
       });
-      fromContent(DOWNLOAD_STARTED_EVENT, ({ url, filename, savePath }) => {
+      fromContent(DOWNLOAD_STARTED_EVENT, payload => {
+        const { url, filename, savePath } = payload;
         if (typeof url !== 'string' || typeof filename !== 'string') return;
         const resolvedSavePath = typeof savePath === 'string' ? savePath : null;
-        this.subscriber?.downloadStarted?.(url, filename, resolvedSavePath);
+        this.subscriber?.downloadStarted?.(url, filename, resolvedSavePath, downloadSource(payload));
       });
-      fromContent(DOWNLOAD_FINISHED_EVENT, ({ url, path, success }) => {
+      fromContent(DOWNLOAD_FINISHED_EVENT, payload => {
+        const { url, path, success } = payload;
         if (typeof url !== 'string' || typeof success !== 'boolean') return;
         const resolvedPath = typeof path === 'string' ? path : null;
-        this.subscriber?.downloadFinished?.(url, resolvedPath, success);
+        this.subscriber?.downloadFinished?.(url, resolvedPath, success, downloadSource(payload));
       });
       fromContent(CONTEXT_MENU_LEARNING_ACTION_EVENT, ({ action, selectionText, url, title }) => {
         if (typeof action !== 'string' || typeof selectionText !== 'string') return;

@@ -1,5 +1,6 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { addTypedEventListener } from '@/events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FilePreview } from '../../hooks/useFilePreviewsFromRefs';
@@ -65,6 +66,7 @@ describe('chat media previews', () => {
 
     view = render(row([clip]));
     expect(view.getByText('00:03')).toBeTruthy();
+    expect(view.getByRole('button', { name: '播放 00:03 · lesson.wav' })).not.toHaveAttribute('aria-describedby');
     expect(view.container.querySelector('audio')).toBeNull();
     expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
     const onOpen = vi.fn();
@@ -98,6 +100,177 @@ describe('chat media previews', () => {
     await act(async () => finish('/vfs/lesson.bin'));
     const video = await view.findByLabelText('lesson.mp4', { selector: 'video' });
     expect(video.parentElement).toBe(frame);
+  });
+
+  it('lets the user retry a failed video preview without reopening the message', async () => {
+    invoke.mockRejectedValueOnce(new Error('offline'));
+    const view = render(row([preview('lesson.mp4')]));
+    const play = () => view.getByRole('button', { name: /lesson\.mp4/ });
+    fireEvent.click(play());
+    const error = await view.findByRole('status');
+    expect(play()).toHaveTextContent('重试');
+    expect(play()).toHaveAccessibleName('重试 · lesson.mp4');
+    expect(play()).toHaveAttribute('aria-describedby', error.id);
+    expect(play()).toHaveAccessibleDescription('媒体无法播放');
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector('video')).toBeNull();
+
+    fireEvent.click(play());
+    expect(play()).not.toHaveAttribute('aria-describedby');
+    await view.findByLabelText('lesson.mp4', { selector: 'video' });
+    expect(view.queryByRole('status')).toBeNull();
+    expect(invoke).toHaveBeenNthCalledWith(2, 'vfs_get_file_blob_path', { id: 'file_a' });
+    expect(invoke).toHaveBeenNthCalledWith(3, 'filestream_check_access', expect.anything());
+  });
+
+  it.each(['path', 'metadata'])('does not autoplay a retry whose %s arrives after a newer clip starts', async (stage) => {
+    invoke.mockRejectedValueOnce(new Error('offline'));
+    const view = render(row([preview(), preview('intro.mp4', 'file_b')]));
+    const playAudio = () => fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    const audio = () => view.findByLabelText('lesson.wav', { selector: 'audio' });
+    playAudio();
+    await view.findByRole('status');
+
+    let finish!: (path: string) => void;
+    if (stage === 'path') {
+      invoke.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    }
+    playAudio();
+    if (stage === 'metadata') await audio();
+    fireEvent.click(view.getByRole('button', { name: /intro\.mp4/ }));
+    const video = await view.findByLabelText('intro.mp4', { selector: 'video' });
+    fireEvent.loadedMetadata(video);
+    fireEvent.play(video);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+
+    if (stage === 'path') await act(async () => finish('lesson.bin'));
+    const previous = await audio();
+    fireEvent.loadedMetadata(previous);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+    fireEvent.play(previous);
+    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['paused', 'ended', 'playing'])('only a fresh native start overrides a pending retry (%s)', async (state) => {
+    const view = render(row([preview(), preview('intro.mp4', 'file_b')]));
+    fireEvent.click(view.getByRole('button', { name: /intro\.mp4/ }));
+    const video = await view.findByLabelText('intro.mp4', { selector: 'video' });
+    fireEvent.loadedMetadata(video);
+    fireEvent.play(video);
+    if (state === 'paused') fireEvent.pause(video);
+    if (state === 'ended') fireEvent.ended(video);
+
+    invoke.mockRejectedValueOnce(new Error('offline'));
+    const playAudio = () => fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    playAudio();
+    await view.findByRole('status');
+    playAudio();
+    const audio = await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    fireEvent.play(video);
+    fireEvent.loadedMetadata(audio);
+    expect(vi.mocked(HTMLMediaElement.prototype.play).mock.contexts).toEqual(state === 'playing' ? [video, audio] : [video]);
+  });
+
+  it('stops a late autoplay event without taking focus from the newer player', async () => {
+    const view = render(row([preview(), preview('intro.mp4', 'file_b')]));
+    fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    const audio = await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    fireEvent.loadedMetadata(audio);
+
+    fireEvent.click(view.getByRole('button', { name: /intro\.mp4/ }));
+    const video = await view.findByLabelText('intro.mp4', { selector: 'video' });
+    fireEvent.loadedMetadata(video);
+    fireEvent.play(video);
+    fireEvent.play(audio);
+    expect(vi.mocked(HTMLMediaElement.prototype.pause).mock.contexts).toEqual([audio]);
+
+    fireEvent.pause(audio);
+    fireEvent.play(audio);
+    expect(vi.mocked(HTMLMediaElement.prototype.pause).mock.contexts).toEqual([audio, video]);
+  });
+
+  it.each(['throw', 'idle', 'started'])('handles a legacy play call that returns no promise (%s)', async (mode) => {
+    const view = render(row([preview(), preview('intro.mp4', 'file_b')]));
+    fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    const audio = await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    const play = vi.fn(() => { if (mode === 'throw') throw new Error('blocked'); });
+    Object.defineProperties(audio, { play: { value: play }, paused: { value: mode !== 'started' } });
+    fireEvent.loadedMetadata(audio);
+    expect(play).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(view.getByRole('button', { name: /intro\.mp4/ }));
+    const video = await view.findByLabelText('intro.mp4', { selector: 'video' });
+    fireEvent.loadedMetadata(video);
+    fireEvent.play(video);
+    fireEvent.play(audio);
+    expect(vi.mocked(HTMLMediaElement.prototype.pause).mock.contexts).toEqual([mode === 'started' ? audio : video]);
+  });
+
+  it.each([false, true])('transfers focus on keyboard retry only if focus stayed on the trigger (moved: %s)', async (move) => {
+    let finish!: (path: string) => void;
+    invoke.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const user = userEvent.setup();
+    const view = render(row([preview()]));
+    const button = view.getByRole('button', { name: /lesson\.wav/ });
+    button.focus();
+    await user.keyboard('{Enter}');
+    await view.findByRole('status');
+    expect(button).toHaveFocus();
+    await user.keyboard(' ');
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(button).not.toBeDisabled();
+    await user.keyboard('{Enter} ');
+    fireEvent.click(button);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    const reader = view.getByRole('button', { name: '在音视频中学习' });
+    if (move) await user.tab();
+    expect(move ? reader : button).toHaveFocus();
+    await act(async () => finish('lesson.bin'));
+    const audio = await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    expect(move ? reader : audio).toHaveFocus();
+    expect(audio).toHaveAttribute('controls');
+    fireEvent.error(audio);
+    expect(move ? reader : view.getByRole('button', { name: /lesson\.wav/ })).toHaveFocus();
+  });
+
+  it.each(['create', 'assign'])('allows retry after a blob URL fails to %s', async (stage) => {
+    const fail = () => { throw new Error('unavailable'); };
+    const revoke = vi.fn();
+    const OriginalUrl = URL;
+    vi.stubGlobal('URL', class extends OriginalUrl {
+      static createObjectURL = stage === 'create' ? fail : () => 'blob:failed';
+      static revokeObjectURL = revoke;
+    });
+    if (stage === 'assign') vi.spyOn(HTMLMediaElement.prototype, 'src', 'set').mockImplementationOnce(fail);
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce({ found: true, content: 'AQIDBA==' });
+    const view = render(row([preview()]));
+    const play = () => fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    play();
+    await view.findByRole('status');
+    expect(revoke.mock.calls).toEqual(stage === 'create' ? [] : [['blob:failed']]);
+    play();
+    await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    expect(view.queryByRole('status')).toBeNull();
+  });
+
+  it('keeps the most recent click retryable even when it failed before the previous metadata arrived', async () => {
+    const view = render(row([preview(), preview('intro.mp4', 'file_b')]));
+    fireEvent.click(view.getByRole('button', { name: /lesson\.wav/ }));
+    const audio = await view.findByLabelText('lesson.wav', { selector: 'audio' });
+    const playVideo = () => fireEvent.click(view.getByRole('button', { name: /intro\.mp4/ }));
+    invoke.mockRejectedValueOnce(new Error('offline'));
+    playVideo();
+    await view.findByRole('status');
+    fireEvent.loadedMetadata(audio);
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+
+    playVideo();
+    const video = await view.findByLabelText('intro.mp4', { selector: 'video' });
+    fireEvent.loadedMetadata(video);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+    expect(view.queryByRole('status')).toBeNull();
   });
 
   it('pauses the first player when a different preview starts', async () => {

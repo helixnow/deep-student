@@ -1173,7 +1173,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         </div>
       )}
       {error && (
-        <div className="absolute inset-0 flex items-center justify-center overflow-auto p-4 text-destructive bg-background z-10" role="alert">
+        <div className="absolute inset-0 flex items-center justify-center overflow-auto p-4 text-foreground bg-background z-10" role="alert">
           <p>{t('learningHub:docPreview.cannotPreviewSlides')}: {error}</p>
         </div>
       )}

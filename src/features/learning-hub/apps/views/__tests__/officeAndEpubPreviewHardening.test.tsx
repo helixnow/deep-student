@@ -443,6 +443,7 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
 
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toContain('This file appears truncated or corrupted and cannot be previewed');
+      expect(alert).toHaveClass('text-foreground');
       expect(mocks.pptxPreviewFn).not.toHaveBeenCalled();
       expect(consoleErrSpy).not.toHaveBeenCalled();
     });
@@ -698,6 +699,7 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
 
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toBeTruthy();
+      expect(screen.getByText('broken.xmind')).toHaveClass('text-muted-foreground');
     });
   });
 

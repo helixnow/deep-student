@@ -254,9 +254,10 @@ function installGlobalListeners(): () => void {
   window.addEventListener('chat-v2:sessions-updated', handleMutation);
   window.addEventListener('chat-v2:groups-updated', handleMutation);
   window.addEventListener('ds-webui-reconnected', handleMutation);
-  const hostListeners = ['chat-v2:groups-updated', 'chat-v2:sessions-updated'].map(event =>
-    listen(event, handleMutation).catch(() => undefined)
-  );
+  const hostListeners = [
+    listen('chat-v2:groups-updated', handleMutation).catch(() => undefined),
+    listen('chat-v2:sessions-updated', handleMutation).catch(() => undefined),
+  ];
   document.addEventListener('visibilitychange', handleVisibilityChange);
   return () => {
     if (refreshTimer) clearTimeout(refreshTimer);

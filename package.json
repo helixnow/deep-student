@@ -39,6 +39,7 @@
     "lint:css": "stylelint \"src/**/*.css\" \"src/**/*.module.css\" \"public/boot.css\"",
     "lint:css:fix": "stylelint \"src/**/*.css\" \"src/**/*.module.css\" \"public/boot.css\" --fix",
     "test": "vitest run",
+    "test:snapshot": "vitest run -c vitest.snapshot.config.ts",
     "test:host": "vitest run -c vitest.host.config.ts && npm run test:plugin-manager-host",
     "test:host:electron": "ELECTRON_RUN_AS_NODE=1 electron node_modules/vitest/vitest.mjs run -c vitest.host.config.ts",
     "test:plugin-manager-host": "vitest run -c scripts/plugins/vitest.plugin-manager-host.config.ts --maxWorkers=2",

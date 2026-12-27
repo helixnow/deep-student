@@ -38,11 +38,11 @@ import {
   FLAG_UI_WORKBENCH_BROWSER, isBrowserAgentControlEnabled,
   SETTING_BROWSER_AGENT_CONTROL, SETTING_BROWSER_ENABLED, SETTING_BROWSER_NETWORK_MODE,
   SETTING_WORKBENCH_MODE, type BrowserEffectiveCapability, type SurfaceCssOcclusion,
-  applyPendingNavigation, assertSettingsGatesOpen, contentLabel,
+  applyPendingNavigation, assertSettingsGatesOpen, contentLabel, downloadOwnerForSession,
   isBrowserChildGateEnabled, physicalSurfaceBounds, physicalSurfaceOcclusions,
   PendingNavigation as NavigationAttempt, rollbackPendingNavigation, updateReusedDownloadOwner,
 } from './service.ts';
-import { DownloadRuntime } from './download-runtime.ts';
+import { DownloadRuntime, USER_DOWNLOAD_OWNER, type DownloadSource } from './download-runtime.ts';
 import { prepareBrowserSession } from './session-startup.ts';
 import { allowNavigationWithOptions, isLoopbackHost, navigationDenyMessage } from './policy.ts';
 import { validateLocalAccessGrant } from '../../../platform/net-policy/navigation.ts';
@@ -153,7 +153,9 @@ export interface BrowserServiceOptions {
   /** Artifact root resolver (chat runtime). Downloads stay user-owned while null. */
   artifactRoot?: ((chatSessionId: string) => Promise<string>) | null;
   /** Optional native download cancellation callback invoked when `onDownloadRequested` rejects a download. */
-  cancelDownload?: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
+  cancelDownload?: ((info: {
+    nativeDownloadId: string; url: string; filename: string; savePath: string | null;
+  }) => Promise<void> | void) | null;
   /** Optional learning bridge delegate for `browser_save_page` / `browser_import_download`. */
   learningBridge?: BrowserLearningBridge | null;
   now?: () => Date;
@@ -322,7 +324,11 @@ export class BrowserRuntimeService {
   private takeoverGeneration = 0;
   private sessionMode: BrowserFactsMode = 'interactive';
   private unsubscribe: (() => void) | null = null;
-  private readonly cancelDownloadCallback: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
+  private readonly cancelDownloadCallback: NonNullable<BrowserServiceOptions['cancelDownload']> | null;
+  private disposed = false;
+  private downloadScope: { session: BrowserSession; owner: string | null } | null = null;
+  private downloadPolicyVersion = 0;
+  private pendingPolicyWrite: Promise<void> | null = null;
 
   constructor(options: BrowserServiceOptions) {
     this.db = options.db;
@@ -348,6 +354,17 @@ export class BrowserRuntimeService {
         return { size: s.size, isFile: s.isFile(), isSymbolicLink: s.isSymbolicLink() };
       },
       readFile: async targetPath => new Uint8Array(await readFile(targetPath)),
+      onCompleted: (item, filename) => {
+        const owner = downloadOwnerForSession(this.session, item.browserSessionId);
+        if (!this.unsubscribe || !owner.ok || (owner.owner ?? USER_DOWNLOAD_OWNER) !== item.chatSessionId) return;
+        const url = URL.parse(item.url);
+        this.emitEvent('browser:download-finished', {
+          downloadId: item.id, browserSessionId: item.browserSessionId, filename,
+          state: item.state, sizeBytes: item.sizeBytes, finishedAt: item.finishedAt,
+          ...(url && (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password && !url.search
+            ? { url: item.url.split('#')[0] } : {}),
+        });
+      },
     });
     const surface = options.surface;
     const shellResolver = surface?.resolveAgentHost === undefined
@@ -365,8 +382,19 @@ export class BrowserRuntimeService {
   }
 
   /** Subscribe native callbacks when the surface appears after construction. */
-  attachSurface(surface: BrowserSurfaceHost, opening?: BrowserSession): void {
+  attachSurface(surface: BrowserSurfaceHost, opening?: BrowserSession, earlyDownloads: Array<() => void> = []): void {
+    if (this.disposed) throw validation('browser service is disposed');
     this.unsubscribe?.();
+    let attached = true;
+    // Only receipts explicitly bound to the private window may wait for publication.
+    // A GUID alone can also belong to a transfer from a previous native window.
+    const deferDownload = (source: DownloadSource | undefined, replay: (receipt: DownloadSource) => void) => {
+      if (!attached) return true;
+      if (this.session || !opening?.alive || source?.browserSessionId !== opening.id || !source.guid?.trim()) return false;
+      const receipt = { ...source };
+      earlyDownloads.push(() => replay(receipt));
+      return true;
+    };
     const callbacks = {
       pageFinished: (url: string) => {
         // A local page may finish before createContentWindow returns. Keep its
@@ -379,33 +407,28 @@ export class BrowserRuntimeService {
       },
       titleChanged: (title: string, url: string | null) => { void this.onTitleChanged(title, url); },
       navigationBlocked: (url: string, reason: string) => { void this.onNavigationBlocked(url, reason); },
-      downloadStarted: (url: string, filename: string, savePath?: string | null) => {
-        const activeId = this.session?.id;
-        if (activeId === undefined) return;
-        const previous = this.pendingDownloadsByUrl.get(url) ?? Promise.resolve();
-        const next = previous
-          .then(async () => {
-            await this.onDownloadRequested(activeId, url, filename, savePath ?? null);
-          })
-          .catch((error: unknown) => {
-            this.logWarn(`[browser] download tracking failed: ${String(error)}`);
-          });
+      downloadStarted: (url: string, filename: string, savePath?: string | null, source?: DownloadSource): void => {
+        if (deferDownload(source, receipt => callbacks.downloadStarted(url, filename, savePath, receipt))) return;
+        const activeId = opening?.id ?? this.session?.id;
+        if (activeId === undefined || activeId !== this.session?.id
+          || (source?.browserSessionId !== undefined && activeId !== source.browserSessionId)) return;
+        const next = this.onDownloadRequested(activeId, url, filename, savePath, source?.guid)
+          .then(() => undefined, () => { this.logWarn('[browser] download tracking failed'); });
         this.pendingDownloadsByUrl.set(url, next);
+        void next.then(() => {
+          if (this.pendingDownloadsByUrl.get(url) === next) this.pendingDownloadsByUrl.delete(url);
+        });
       },
-      downloadFinished: (url: string, path: string | null, success: boolean) => {
+      downloadFinished: (url: string, path: string | null, success: boolean, source?: DownloadSource): void => {
+        if (deferDownload(source, receipt => callbacks.downloadFinished(url, path, success, receipt))) return;
+        // A native transfer can outlive the window that started it.
+        const receipt = source?.guid === undefined
+          ? { browserSessionId: opening?.id ?? this.session?.id, ...source }
+          : { ...source };
         const previous = this.pendingDownloadsByUrl.get(url);
-        if (previous !== undefined) {
-          void previous.finally(() => {
-            if (this.pendingDownloadsByUrl.get(url) === previous) {
-              this.pendingDownloadsByUrl.delete(url);
-            }
-            this.onDownloadFinished(url, path, success);
-            this.recordChatSessionFacts();
-          });
-        } else {
-          this.onDownloadFinished(url, path, success);
-          this.recordChatSessionFacts();
-        }
+        const finish = () => this.onDownloadFinished(url, path, success, receipt);
+        if (previous) void previous.then(finish);
+        else finish();
       },
       contextMenuLearningAction: (payload: {
         action: string;
@@ -457,10 +480,20 @@ export class BrowserRuntimeService {
         });
       },
     };
-    this.unsubscribe = surface.subscribe(callbacks);
+    const unsubscribe = surface.subscribe(callbacks);
+    this.unsubscribe = () => {
+      attached = false;
+      earlyDownloads.length = 0;
+      unsubscribe();
+    };
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.downloads.dispose();
+    this.session?.markClosed(this.now());
+    if (this.downloadScope !== null) void this.pushDownloadPolicyBestEffort(null);
     this.unsubscribe?.();
     this.unsubscribe = null;
     if (this.backgroundHeadlessSession !== null) {
@@ -1290,6 +1323,7 @@ export class BrowserRuntimeService {
   }
 
   private async openSessionUnlocked(options: OpenSessionOptions): Promise<BrowserSessionState> {
+    if (this.disposed) throw validation('browser service is disposed');
     await this.assertGatesOpen();
     await this.syncSurfaceHostMode();
     const allowHttp = this.allowInsecureHttp();
@@ -1326,7 +1360,7 @@ export class BrowserRuntimeService {
       else {
         this.policy.setAgentPrivateNetworkGuard(false);
         if (this.session.controlMode === 'agent') this.takeOverWithReason('user_navigation');
-        else this.pushDownloadPolicyBestEffort();
+        else void this.pushDownloadPolicyBestEffort();
       }
       const state = await this.navigateInner(id, options.url, true);
       if (fromAgent && options.chatSessionId) {
@@ -1345,18 +1379,24 @@ export class BrowserRuntimeService {
 
     const { session, nonce, createOptions } = prepareBrowserSession(options, this.db.activeDir(), this.now());
     const sessionId = session.id;
+    const earlyDownloads: Array<() => void> = [];
     this.policy.setAgentPrivateNetworkGuard(fromAgent);
     try {
-      this.attachSurface(surface, session);
+      if (fromAgent) session.setControlMode('agent', this.now());
+      this.attachSurface(surface, session, earlyDownloads);
+      await this.pushDownloadPolicyBestEffort(session);
+      if (this.disposed) throw validation('browser service is disposed');
       await surfaceOp(() => surface.createContentWindow(createOptions));
       if (surface.waitForReady !== undefined) await surfaceOp(() => surface.waitForReady!());
       await this.bindSessionTab(session, session.chatSessionId, { url: options.url, title: session.title });
+      if (this.disposed) throw validation('browser service is disposed');
       const mode = surface.hostMode();
       this.sessionMode = mode === 'remote'
         ? 'remote'
         : (options.headless === true || mode === 'headless' ? 'headless' : 'interactive');
     } catch (error) {
       session.markClosed(this.now());
+      if (!this.disposed) void this.pushDownloadPolicyBestEffort(null);
       const unsubscribe = this.unsubscribe;
       this.unsubscribe = null;
       try { unsubscribe?.(); }
@@ -1398,8 +1438,9 @@ export class BrowserRuntimeService {
     this.session = session;
 
     this.historyTabId = session.activeTabId;
-    const state = fromAgent ? this.setAgentControl() : this.snapshotOf(session);
-    if (!fromAgent) this.pushDownloadPolicyBestEffort();
+    const state = this.snapshotOf(session);
+    for (const replay of earlyDownloads.splice(0)) replay();
+    if (fromAgent) this.emitControlMode(state, 'agent', 'agent_claim');
     this.recordChatSessionFacts();
     this.emitEvent('browser:navigated', {
       sessionId: state.id, label: state.label, url: state.url, title: state.title,
@@ -1422,11 +1463,10 @@ export class BrowserRuntimeService {
     this.pending = null;
     this.historyTabId = null;
     this.inactiveHistories.clear();
-    this.pendingDownloadsByUrl.clear();
     const session = this.session;
     this.trustedInput = null;
     this.session = null;
-    this.pushDownloadPolicyBestEffort();
+    void this.pushDownloadPolicyBestEffort();
     const surface = this.surface;
     if (session === null) {
       if (surface !== null) await this.destroySurface(surface);
@@ -1733,7 +1773,11 @@ export class BrowserRuntimeService {
   }): BrowserPendingHandoffState | null {
     const session = this.session;
     if (session === null || !session.alive) return null;
+    const previousMode = session.controlMode;
     const bound = session.bindPendingHandoffContext(context, this.now());
+    if (previousMode !== session.controlMode) {
+      void this.pushDownloadPolicyBestEffort();
+    }
     this.emitEvent('browser:handoff-updated', {
       sessionId: session.id,
       handoff: bound,
@@ -1942,6 +1986,7 @@ export class BrowserRuntimeService {
         this.takeoverGeneration += 1;
         this.settlePendingNavigation(session.id);
         const cancelled = session.cancelPendingHandoff(this.now());
+        void this.pushDownloadPolicyBestEffort();
         if (cancelled?.handoffId) {
           this.recordConsumedHandoff(cancelled.handoffId);
         }
@@ -2031,7 +2076,7 @@ export class BrowserRuntimeService {
       }
 
       this.policy.setAgentPrivateNetworkGuard(true);
-      this.pushDownloadPolicyBestEffort();
+      void this.pushDownloadPolicyBestEffort();
       this.factsTracker.recordNavigation(liveTab.url);
       this.recordChatSessionFacts();
 
@@ -2131,11 +2176,11 @@ export class BrowserRuntimeService {
     }
     this.policy.setAgentPrivateNetworkGuard(true);
     if (session.controlMode === 'agent') {
-      this.pushDownloadPolicyBestEffort();
+      void this.pushDownloadPolicyBestEffort();
       return this.snapshotOf(session);
     }
     session.setControlMode('agent', this.now());
-    this.pushDownloadPolicyBestEffort();
+    void this.pushDownloadPolicyBestEffort();
     this.recordChatSessionFacts();
     const state = this.snapshotOf(session);
     this.emitControlMode(state, 'agent', 'agent_claim');
@@ -2378,15 +2423,10 @@ export class BrowserRuntimeService {
 
     // Signal 1 baseline: wait for domcontentloaded if supported
     if (typeof surface.waitFor === 'function') {
-      try {
-        await surface.waitFor({
-          loadState: 'domcontentloaded',
-          timeoutMs: Math.min(timeoutMs, 2_000),
-        });
-      } catch (err) {
-        // Proceed to composite polling even if loadState hook is unavailable.
-        void err;
-      }
+      await ignoreSurfaceError(() => surface.waitFor!({
+        loadState: 'domcontentloaded',
+        timeoutMs: Math.min(timeoutMs, 2_000),
+      }));
     }
 
     let lastDomFingerprint: string | null = null;
@@ -2903,39 +2943,39 @@ export class BrowserRuntimeService {
   }
 
   async onDownloadRequested(
-    browserSessionId: string, url: string, originalName: string, savePath?: string | null,
+    browserSessionId: string, url: string, originalName: string, savePath?: string | null, nativeId?: string,
   ): Promise<{ allow: boolean; path: string | null }> {
-    const normalizedSavePath = savePath ?? null;
-    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, normalizedSavePath);
-    if (!result.allow) {
-      await this.cancelRejectedDownload(url, originalName, normalizedSavePath);
+    // Capture the owner before joining prior registrations for the same URL.
+    const scope = this.downloadScope;
+    const isCurrent = () => !this.disposed && scope !== null && scope === this.downloadScope
+      && scope.session === this.session && scope.session.alive && scope.session.id === browserSessionId;
+    const previous = this.pendingDownloadsByUrl.get(url);
+    if (previous) await previous;
+    if (!isCurrent()) return { allow: false, path: null };
+    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, savePath, nativeId, isCurrent);
+    // A transfer can finish while a quota decision is pending. Never cancel a
+    // different transfer by falling back to a URL, filename or reused path.
+    if (!result.allow && isCurrent() && nativeId && nativeId.trim() === nativeId && !this.downloads.hasNativeId(nativeId)) {
+      await this.cancelRejectedDownload(nativeId, url, originalName, savePath ?? null);
     }
     this.recordChatSessionFacts();
     return result;
   }
 
-  private async cancelRejectedDownload(url: string, filename: string, savePath: string | null): Promise<void> {
-    const surfaceWithCancel = this.surface as (BrowserSurfaceHost & {
-      cancelDownload?: (info: { url?: string; filename?: string; savePath?: string | null }) => Promise<unknown> | unknown;
+  private async cancelRejectedDownload(guid: string, url: string, filename: string, savePath: string | null): Promise<void> {
+    const surface = this.surface as (BrowserSurfaceHost & {
+      cancelDownload?: (info: { guid: string; url: string; filename: string; savePath: string | null }) => unknown;
     }) | null;
-    if (surfaceWithCancel !== null && typeof surfaceWithCancel.cancelDownload === 'function') {
-      try {
-        await surfaceWithCancel.cancelDownload({ url, filename, savePath });
-      } catch (error) {
-        this.logWarn(`[browser] surface.cancelDownload failed for ${url}: ${String(error)}`);
-      }
-    }
-    if (this.cancelDownloadCallback !== null) {
-      try {
-        await this.cancelDownloadCallback({ url, filename, savePath });
-      } catch (error) {
-        this.logWarn(`[browser] cancelDownloadCallback failed for ${url}: ${String(error)}`);
-      }
+    try {
+      if (surface?.cancelDownload) await surface.cancelDownload({ guid, url, filename, savePath });
+      else await this.cancelDownloadCallback?.({ nativeDownloadId: guid, url, filename, savePath });
+    } catch {
+      this.logWarn('[browser] failed to cancel rejected download');
     }
   }
 
-  onDownloadFinished(url: string, path: string | null, success: boolean): void {
-    this.downloads.finished(url, path, success);
+  onDownloadFinished(url: string, path: string | null, success: boolean, source?: DownloadSource): void {
+    this.downloads.finished(url, path, success, source);
     this.recordChatSessionFacts();
   }
 
@@ -2960,14 +3000,9 @@ export class BrowserRuntimeService {
     }
     this.reconcileSharedTabsAfterUrlUpdate(session, previousSharedTab);
     if (this.pendingOnceRevokeOrigins.size > 0) {
-      try {
-        const finishedOrigin = new URL(url).origin;
-        if (this.pendingOnceRevokeOrigins.delete(finishedOrigin)) {
-          this.localAccessGrants.delete(finishedOrigin);
-          void this.revokeLocalAccess(finishedOrigin);
-        }
-      } catch (urlErr) {
-        void urlErr;
+      const finishedOrigin = URL.parse(url)?.origin;
+      if (finishedOrigin && this.pendingOnceRevokeOrigins.delete(finishedOrigin)) {
+        void this.revokeLocalAccess(finishedOrigin);
       }
     }
     const state = this.snapshotOf(session);
@@ -3128,37 +3163,48 @@ export class BrowserRuntimeService {
     this.policy.setAgentPrivateNetworkGuard(false);
     session.takeOver(this.now(), reason);
     this.factsTracker.recordTakeover();
-    this.pushDownloadPolicyBestEffort();
+    void this.pushDownloadPolicyBestEffort();
     this.recordChatSessionFacts();
     return this.snapshotOf(session);
   }
 
-  private pushDownloadPolicyBestEffort(): void {
-    const surface = this.surface;
-    if (surface === null || typeof surface.setDownloadPolicy !== 'function') return;
-    const session = this.session;
-    const agentOwned = session !== null && session.alive && session.controlMode === 'agent'
-      && session.chatSessionId !== null;
-    if (!agentOwned || this.artifactRootResolver === null) {
-      void surface.setDownloadPolicy({ agentOwned: false, artifactDir: null }).catch((error: unknown) => {
-        this.logWarn(`[browser] failed to update native download policy: ${String(error)}`);
-      });
-      return;
+  private async pushDownloadPolicyBestEffort(session = this.session): Promise<void> {
+    const version = ++this.downloadPolicyVersion;
+    const owner = session?.alive && session.controlMode === 'agent' ? session.chatSessionId : null;
+    // Do not make a new owner's requests wait for I/O from a previous one.
+    if (this.downloadScope?.session !== session || this.downloadScope?.owner !== owner) {
+      this.pendingDownloadsByUrl.clear();
+      this.downloadScope = session ? { session, owner } : null;
     }
-    const chatSessionId = session.chatSessionId!;
-    void this.artifactRootResolver(chatSessionId)
-      .then(root => {
-        const artifactDir = `${root.replace(/\/+$/, '')}/browser-downloads`;
-        try {
-          mkdirSync(artifactDir, { recursive: true });
-        } catch (error) {
-          this.logWarn(`[browser] failed to create download artifact dir: ${String(error)}`);
-        }
-        return surface.setDownloadPolicy!({ agentOwned: true, artifactDir });
-      })
-      .catch((error: unknown) => {
-        this.logWarn(`[browser] failed to update native download policy: ${String(error)}`);
-      });
+    const surface = this.surface;
+    if (!surface?.setDownloadPolicy) return;
+    let artifactDir: string | null = null;
+    if (!this.disposed && owner !== null && this.artifactRootResolver) {
+      try {
+        const root = await this.artifactRootResolver(owner);
+        if (version !== this.downloadPolicyVersion) return;
+        const dir = `${root.replace(/\/+$/, '')}/browser-downloads`;
+        mkdirSync(dir, { recursive: true });
+        artifactDir = dir;
+      } catch {
+        this.logWarn('[browser] failed to prepare download artifact directory');
+      }
+    }
+
+    // Resolve roots independently so a slow former owner cannot delay takeover.
+    // Serialize native writes so an already dispatched write cannot win later.
+    const write = async () => {
+      if (version !== this.downloadPolicyVersion) return;
+      try {
+        await surface.setDownloadPolicy!({ agentOwned: artifactDir !== null, artifactDir });
+      } catch {
+        this.logWarn('[browser] failed to update native download policy');
+      }
+    };
+    const pending = this.pendingPolicyWrite?.then(write) ?? write();
+    this.pendingPolicyWrite = pending;
+    await pending;
+    if (this.pendingPolicyWrite === pending) this.pendingPolicyWrite = null;
   }
 
   private emitControlMode(
@@ -3246,8 +3292,15 @@ export class BrowserRuntimeService {
     catch (error) { this.logWarn(`[browser] emit ${event} failed: ${String(error)}`); }
   }
 
-  private logWarn(message: string): void {
-    this.logLine('warn', message);
+  private async logWarn(message: string): Promise<void> {
+    // Detached work can settle after the plugin context has been deactivated.
+    if (this.disposed) return;
+    try {
+      await this.logLine('warn', message);
+    } catch {
+      // Failures in the diagnostic sink must not replace a command result.
+      return;
+    }
   }
 }
 

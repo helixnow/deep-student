@@ -160,6 +160,17 @@ describe('Office content loading', () => {
     expect(commands()).toEqual(path ? ['get_file_size', 'office_document'] : ['office_document']);
   });
 
+  it.each(['OFFICE_OPERATION_FAILED', 'OFFICE_INVALID_REQUEST', 'OFFICE_UNAUTHORIZED'])(
+    'keeps the error readable without opening the slide reader after %s', async error => {
+      invoke.mockRejectedValueOnce(new Error(error));
+      render(<FileContentView node={node('file', 'slides.pptx')} />);
+      expect(await screen.findByRole('alert')).toHaveTextContent('file.loadFailed');
+      expect(screen.getByText('file.loadFailed')).toHaveClass('text-foreground');
+      expect(screen.queryByTestId('slides')).toBeNull();
+      expect(commands()).toEqual(['office_document']);
+    },
+  );
+
   it('retries conversion without falling back to a whole-file read', async () => {
     invoke.mockRejectedValueOnce(new Error('OFFICE_BUSY'));
     render(<FileContentView node={node('file', 'slides.pptx')} />);

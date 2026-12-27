@@ -230,6 +230,13 @@ export interface BrowserDownloadPolicy {
   artifactDir: string | null;
 }
 
+export interface BrowserDownloadCancelOptions {
+  nativeDownloadId: string;
+  url?: string | null;
+  filename?: string | null;
+  savePath?: string | null;
+}
+
 export interface BrowserExtractOptions {
   maxChars?: number;
   startIndex?: number;
@@ -354,7 +361,7 @@ export interface BrowserSurfaceLike {
   promoteToInteractive?(): Promise<{ promoted: boolean; headless: boolean }>;
   remoteInput?(options: BrowserRemoteInputOptions): Promise<unknown>;
   setDownloadPolicy?(policy: BrowserDownloadPolicy): void;
-  cancelDownload?(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean;
+  cancelDownload?(options: BrowserDownloadCancelOptions): boolean;
   /** Windows 模态弹窗专用静帧占位钩子（仅限 `modalOnly: true`，不用于轻量菜单）。 */
   setModalPlaceholder?(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult>;
   /** CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */

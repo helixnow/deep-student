@@ -1068,6 +1068,59 @@ describe('RemoteCdpBrowserSurface', () => {
     expect(tabs.some((t) => t.tabId === 'popup-target-9' && t.url === 'https://arxiv.org/abs/2601.00001')).toBe(true);
   });
 
+  it('requires a matching download identity and settles only once across command and progress replies', async () => {
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Browser.cancelDownload' && params.guid === 'retry') throw new Error('cancel refused');
+      return undefined;
+    }, { quarantineDir: 'quarantine' });
+    const finished: Array<[string | undefined, string | null, boolean]> = [];
+    surface.subscribe({
+      pageFinished: () => undefined,
+      titleChanged: () => undefined,
+      navigationBlocked: () => undefined,
+      downloadFinished: (_url, path, success, meta) => finished.push([meta?.guid, path, success]),
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    const socket = sockets[0]!;
+    const url = 'https://example.com/paper.pdf';
+    const filename = 'paper.pdf';
+    const begin = (guid: string) => socket.pushServerEvent('Browser.downloadWillBegin', { guid, url, suggestedFilename: filename });
+    const progress = (guid: string, state: string) => socket.pushServerEvent('Browser.downloadProgress', { guid, state });
+
+    begin('one');
+    begin('two');
+    expect(await surface.cancelDownload({ url, filename })).toBe(false);
+    expect(await surface.cancelDownload({ guid: 'one', savePath: 'quarantine/two' })).toBe(false);
+    expect(await surface.cancelDownload({ url, savePath: 'quarantine/missing' })).toBe(false);
+    expect(await surface.cancelDownload({ guid: 'two', filename: 'other.pdf' })).toBe(false);
+    expect(socket.sent.filter(m => m.method === 'Browser.cancelDownload')).toHaveLength(0);
+    const cancel = surface.cancelDownload({ savePath: 'quarantine/two' });
+    expect(await surface.cancelDownload({ guid: 'two' })).toBe(false);
+    progress('two', 'canceled');
+    expect(await cancel).toBe(true);
+    progress('two', 'completed');
+
+    const tooLate = surface.cancelDownload({ guid: 'one' });
+    progress('one', 'completed');
+    expect(await tooLate).toBe(false);
+    begin('retry');
+    expect(await surface.cancelDownload({ guid: 'retry' })).toBe(false);
+    progress('retry', 'completed');
+    begin('pending');
+    const pending = surface.cancelDownload({ guid: 'pending' });
+    socket.close();
+    expect(await pending).toBe(false);
+    await surface.createContentWindow(CREATE_OPTS);
+    sockets[1]!.pushServerEvent('Browser.downloadProgress', { guid: 'pending', state: 'canceled' });
+    expect(await surface.cancelDownload({ guid: 'pending' })).toBe(false);
+    expect(finished).toEqual([
+      ['two', 'quarantine/two', false],
+      ['one', 'quarantine/one', true],
+      ['retry', 'quarantine/retry', true],
+    ]);
+    await surface.destroyContentWindow();
+  });
+
   it('configures Browser.setDownloadBehavior quarantine, cancels executable downloads, and forwards PDF completions', async () => {
     const started: Array<{ url: string; filename: string; savePath?: string | null }> = [];
     const finished: Array<{ url: string; path: string | null; success: boolean; state?: string; filename?: string }> = [];

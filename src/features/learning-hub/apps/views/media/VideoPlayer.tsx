@@ -671,6 +671,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const video = mediaRef.current;
     const bar = controlsBarRef.current;
     if (!video || !bar) return;
+    const tracks = video.textTracks;
+    const boundTracks = new Set<TextTrack>();
     const apply = () => {
       const videoRect = video.getBoundingClientRect();
       if (!videoRect.height) return;
@@ -678,34 +680,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const controlsTop = (bar.firstElementChild ?? bar).getBoundingClientRect().top;
       const occupied = controlsVisible ? Math.max(0, videoRect.bottom - controlsTop) : 0;
       const line = Math.max(50, Math.min(94, Math.floor(100 * (1 - occupied / videoRect.height)) - 2));
-      for (const track of video.textTracks ? Array.from(video.textTracks) : []) {
+      for (const track of boundTracks) {
         for (const cue of Array.from(track.cues ?? []) as VTTCue[]) {
-          if (cue.line === line && !cue.snapToLines && cue.size === 92) continue;
-          cue.size = 92;
-          cue.snapToLines = false;
-          cue.line = line;
-          cue.lineAlign = 'end';
+          // Updating a cue can itself schedule another cuechange.
+          if (cue.size !== 92) cue.size = 92;
+          if (cue.snapToLines) cue.snapToLines = false;
+          if (cue.line !== line) cue.line = line;
+          if (cue.lineAlign !== 'end') cue.lineAlign = 'end';
         }
       }
     };
+    const bindTrack = (track: TextTrack) => {
+      if (boundTracks.has(track)) return;
+      boundTracks.add(track);
+      track.addEventListener?.('cuechange', apply);
+    };
+    const unbindTrack = (track: TextTrack) => {
+      if (boundTracks.delete(track)) track.removeEventListener?.('cuechange', apply);
+    };
+    const onAddTrack = (event: TrackEvent) => {
+      if (event.track) bindTrack(event.track);
+      apply();
+    };
+    const onRemoveTrack = (event: TrackEvent) => {
+      if (event.track) unbindTrack(event.track);
+    };
+    for (const track of tracks ? Array.from(tracks) : []) bindTrack(track);
+    tracks?.addEventListener?.('addtrack', onAddTrack);
+    tracks?.addEventListener?.('removetrack', onRemoveTrack);
     apply();
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(apply);
     ro?.observe(video);
     ro?.observe(bar);
-    // 增量加入的 cue / 新挂的轨道在下一次 cuechange 时校正
-    const tracks = video.textTracks;
-    const trackList = tracks ? Array.from(tracks) : [];
-    const bindTrack = (track: TextTrack) => track.addEventListener?.('cuechange', apply);
-    for (const track of trackList) bindTrack(track);
-    const onAddTrack = (event: TrackEvent) => {
-      if (event.track) bindTrack(event.track as TextTrack);
-      apply();
-    };
-    tracks?.addEventListener?.('addtrack', onAddTrack);
     return () => {
       ro?.disconnect();
       tracks?.removeEventListener?.('addtrack', onAddTrack);
-      for (const track of trackList) track.removeEventListener?.('cuechange', apply);
+      tracks?.removeEventListener?.('removetrack', onRemoveTrack);
+      for (const track of boundTracks) unbindTrack(track);
     };
   }, [mediaRef, controlsVisible]);
 

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const electronMocks = vi.hoisted(() => {
@@ -247,6 +248,8 @@ import { AgentNavigationGuard } from '../browser-agent-guard.ts';
 import { OcclusionSyncCoordinator } from '../browser-occlusion.ts';
 import {
   CONTEXT_MENU_LEARNING_ACTION_EVENT,
+  DOWNLOAD_FINISHED_EVENT,
+  DOWNLOAD_STARTED_EVENT,
   TAB_OPENED_EVENT,
   buildEarlyOcclusionCss,
   buildLearningContextMenuPayload,
@@ -426,6 +429,37 @@ describe('BrowserContentSurface Electron integration', () => {
     });
     return { surface, guard, mainWin, nativeEvents };
   }
+
+  it.each(['before-ready', 'after-replacement'])('keeps the opening session on download receipts (%s)', async (timing) => {
+    const { surface, nativeEvents } = createSurface('win32');
+    const url = 'https://example.edu/paper.pdf';
+    const open = (browserSessionId: string) => handleBrowserShellRequest(surface, 'browser.createContentWindow', {
+      browserSessionId, url, profileDir: '/tmp/ds-test-profile', ephemeral: true,
+    });
+    const opening = open('first');
+    const view = electronMocks.createdViews[0] as unknown as InstanceType<typeof electronMocks.MockWebContentsView>;
+    const session = electronMocks.createdSessions[0] as unknown as ReturnType<typeof electronMocks.makeSession>;
+    const item = Object.assign(new EventEmitter(), {
+      getURL: () => url, getFilename: () => 'paper.pdf', getMimeType: () => 'application/pdf',
+      getSavePath: () => '', getTotalBytes: () => 42, getReceivedBytes: () => 42,
+    });
+    session.emit('will-download', {}, item, view.webContents);
+    if (timing === 'before-ready') item.emit('done', {}, 'completed');
+    await opening;
+    if (timing === 'after-replacement') {
+      await surface.destroyContentWindow();
+      await open('second');
+      item.emit('done', {}, 'completed');
+    }
+
+    const receipts = nativeEvents.filter(({ event }) => event === DOWNLOAD_STARTED_EVENT || event === DOWNLOAD_FINISHED_EVENT);
+    expect(receipts.map(({ event }) => event)).toEqual([DOWNLOAD_STARTED_EVENT, DOWNLOAD_FINISHED_EVENT]);
+    const id = receipts[0]?.payload.nativeDownloadId;
+    expect(id).toEqual(expect.any(String));
+    expect(receipts.map(({ payload }) => [payload.browserSessionId, payload.nativeDownloadId]))
+      .toEqual([['first', id], ['first', id]]);
+    await surface.destroyContentWindow();
+  });
 
   it('applies native Chrome UA, WebRTC policy, will-prevent-unload, and session permission hard-denial', async () => {
     const { surface } = createSurface('darwin');

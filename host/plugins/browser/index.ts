@@ -123,8 +123,8 @@ export default definePlugin({
       settings: ctx.settings,
       surface,
       ...(injectedSurface === undefined ? {
-        cancelDownload: async ({ url, filename, savePath }) => {
-          await ctx.shell.request('browser.cancelDownload', { url, filename, savePath });
+        cancelDownload: async request => {
+          await ctx.shell.request('browser.cancelDownload', request);
         },
       } : {}),
       platform,

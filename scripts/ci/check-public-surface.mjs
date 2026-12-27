@@ -62,6 +62,7 @@ export const ALLOWED_ROOT_FILES = new Set([
   'vitest.config.ts',
   'vitest.host.config.ts',
   'vitest.setup.ts',
+  'vitest.snapshot.config.ts',
 ]);
 
 export const ALLOWED_SCRIPTS_ENTRIES = new Set([

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import BetterSqlite3 from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setStorageLogger } from '../logging.ts';
 import { createExternalLlmConfigsService } from '../external-llm-configs.ts';
 
 const tempDirs: string[] = [];
@@ -13,7 +14,15 @@ function makeTempRoot(): string {
   return dir;
 }
 
+function reader(root: string, env: Record<string, string> = {}) {
+  return createExternalLlmConfigsService({
+    home: root, config: root, data: root, dataLocal: root, temp: path.join(root, 'tmp'), env,
+  });
+}
+
 afterEach(() => {
+  vi.restoreAllMocks();
+  setStorageLogger(null);
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -21,6 +30,215 @@ afterEach(() => {
 });
 
 describe('externalLlmConfigs platform reader', () => {
+  it.each(['read', 'close'])('does not decode unknown files as text after a header %s failure', async stage => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.backup');
+    fs.writeFileSync(file, 'sample');
+    const close = fs.closeSync;
+    const closed = vi.spyOn(fs, 'closeSync').mockImplementationOnce(fd => {
+      close(fd);
+      if (stage === 'close') throw new Error('private close details');
+    });
+    if (stage === 'read') vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('private read details'); });
+    const read = vi.spyOn(fs, 'readFileSync');
+    await expect(reader(root).readExternalFile(file)).rejects.toThrow('无法检查所选配置文件的格式');
+    expect(closed).toHaveBeenCalledTimes(1);
+    if (stage === 'read') expect(read).not.toHaveBeenCalled();
+    else expect(read).toHaveBeenCalledWith(expect.any(Number));
+  });
+
+  it.each([0, 3])('rejects an unexpected end of the format probe after %i bytes', async prefixLength => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.backup');
+    fs.writeFileSync(file, 'SQLite format 3\0');
+    const probe = vi.spyOn(fs, 'readSync');
+    if (prefixLength) probe.mockReturnValueOnce(prefixLength);
+    probe.mockReturnValueOnce(0);
+    const text = vi.spyOn(fs, 'readFileSync');
+    const close = vi.spyOn(fs, 'closeSync');
+    await expect(reader(root).readExternalFile(file)).rejects.toThrow(/^无法检查所选配置文件的格式$/);
+    expect(text).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['', '{}', '{"note":"示例"}'])('reads all bytes of short text from the probed descriptor', async content => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.backup');
+    fs.writeFileSync(file, content);
+    const read = vi.spyOn(fs, 'readFileSync');
+    await expect(reader(root).readExternalFile(file)).resolves.toMatchObject({ kind: 'json', text: content });
+    expect(read).toHaveBeenCalledWith(expect.any(Number));
+  });
+
+  it.each(['stat', 'read', 'change'])('rejects a selected file on %s failure without returning OS details', async stage => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.backup');
+    fs.writeFileSync(file, '{"sample":true}');
+    const fail = () => { throw new Error('private input details'); };
+    if (stage === 'stat') vi.spyOn(fs, 'statSync').mockImplementationOnce(fail);
+    if (stage === 'read') vi.spyOn(fs, 'readFileSync').mockImplementationOnce(fail);
+    if (stage === 'change') vi.spyOn(fs, 'readFileSync').mockReturnValueOnce(Buffer.from('{}'));
+    const expected = stage === 'stat' ? /^无法检查配置文件属性$/ :
+      stage === 'change' ? /^配置文件已变化，请重新选择$/ : /^无法检查所选配置文件的格式$/;
+    await expect(reader(root).readExternalFile(file)).rejects.toThrow(expected);
+  });
+
+  it('does not read stale settings when the primary database is inaccessible', async () => {
+    const root = makeTempRoot();
+    const stat = fs.statSync;
+    const other = path.join(root, 'other');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'config.json'), '{"sample":true}');
+    let fallback = '';
+    const paths: string[] = [];
+    vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+      const candidate = String(file);
+      if (candidate.startsWith(root + path.sep)) {
+        paths.push(candidate);
+        if (path.extname(candidate) === '.db' && path.dirname(candidate) !== other) {
+          fallback = path.join(path.dirname(candidate), 'config.json');
+          throw new Error('private database path');
+        }
+      }
+      return stat(file, options);
+    });
+    const result = await reader(root, { CC_SWITCH_CONFIG_DIR: other }).scanDefaultSources();
+    expect(result.sources).toEqual([
+      expect.objectContaining({ kind: 'json', text: '{"sample":true}', error: null }),
+      expect.objectContaining({ kind: 'sqlite-rows', text: null, error: '无法检查配置文件属性' }),
+    ]);
+    expect(paths).not.toContain(fallback);
+  });
+
+  it('continues discovery after unreadable optional inputs without exposing their contents', async () => {
+    const root = makeTempRoot();
+    const stat = fs.statSync;
+    let settings = 0;
+    let companion = 0;
+    vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+      if (String(file).startsWith(root + path.sep)) {
+        const name = path.basename(String(file));
+        if ((name === 'settings.json' && ++settings === 1) || (name === 'auth.json' && ++companion === 1)) {
+          throw new Error('private file details');
+        }
+      }
+      return stat(file, options);
+    });
+    const warn = vi.fn();
+    setStorageLogger(target => ({ target, warn, info() {}, error() {}, debug() {}, trace() {} }));
+    const result = await reader(root).scanDefaultSources();
+    expect(result.sources).toEqual([]);
+    expect(companion).toBeGreaterThan(1);
+    expect(warn.mock.calls).toEqual([
+      ['External configuration: failed directory settings'],
+      ['External configuration: failed companion file'],
+    ]);
+  });
+
+  it.each(['providers', 'universal_providers'])('keeps a single WAL snapshot when a writer commits before reading %s', async table => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.backup');
+    const writer = new BetterSqlite3(file);
+    try {
+      writer.pragma('journal_mode = WAL');
+      writer.pragma('wal_autocheckpoint = 0');
+      writer.exec('CREATE TABLE providers (revision INTEGER); CREATE TABLE universal_providers (revision INTEGER)');
+      writer.pragma('wal_checkpoint(TRUNCATE)');
+      writer.exec('BEGIN; INSERT INTO providers VALUES (1); INSERT INTO universal_providers VALUES (1); COMMIT');
+      const prepare = BetterSqlite3.prototype.prepare;
+      let committed = false;
+      vi.spyOn(BetterSqlite3.prototype, 'prepare').mockImplementation(function (this: BetterSqlite3.Database, sql) {
+        if (!committed && this.readonly && this.name === file && sql.endsWith('FROM ' + table)) {
+          writer.exec('BEGIN; UPDATE providers SET revision = 2; UPDATE universal_providers SET revision = 2; COMMIT');
+          committed = true;
+        }
+        return prepare.call(this, sql);
+      });
+
+      const service = reader(root);
+      const first = await service.readExternalFile(file);
+      expect(committed).toBe(true);
+      expect(first.sqliteTables).toEqual({ providers: [{ revision: 1 }], universalProviders: [{ revision: 1 }] });
+      const next = await service.readExternalFile(file);
+      expect(next.sqliteTables).toEqual({ providers: [{ revision: 2 }], universalProviders: [{ revision: 2 }] });
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('rolls back both failed reads before closing the database and removing the snapshot', async () => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.db');
+    const writer = new BetterSqlite3(file);
+    try { writer.exec('CREATE TABLE providers (revision INTEGER)'); } finally { writer.close(); }
+    const prepare = BetterSqlite3.prototype.prepare;
+    const close = BetterSqlite3.prototype.close;
+    const states: boolean[] = [];
+    vi.spyOn(BetterSqlite3.prototype, 'prepare').mockImplementation(function (this: BetterSqlite3.Database, sql) {
+      if (this.readonly && sql.endsWith('FROM providers')) {
+        states.push(this.inTransaction);
+        return prepare.call(this, 'SELECT * FROM absent_table');
+      }
+      return prepare.call(this, sql);
+    });
+    vi.spyOn(BetterSqlite3.prototype, 'close').mockImplementation(function (this: BetterSqlite3.Database) {
+      states.push(this.inTransaction);
+      return close.call(this);
+    });
+
+    await expect(reader(root).readExternalFile(file)).rejects.toThrow(/^无法读取配置数据库$/);
+    expect(states).toEqual([true, false, true, false]);
+    expect(fs.readdirSync(path.join(root, 'tmp'))).toEqual([]);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it.each(['query', 'copy', 'journal'])('rejects a database that changes during %s', async stage => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.db');
+    const db = new BetterSqlite3(file);
+    try { db.exec('CREATE TABLE providers (name TEXT)'); } finally { db.close(); }
+
+    if (stage === 'query') {
+      const close = BetterSqlite3.prototype.close;
+      vi.spyOn(BetterSqlite3.prototype, 'close').mockImplementationOnce(function (this: BetterSqlite3.Database) {
+        const result = close.call(this);
+        fs.appendFileSync(file, 'changed');
+        return result;
+      });
+    } else {
+      vi.spyOn(BetterSqlite3.prototype, 'prepare').mockImplementationOnce(() => { throw new Error('busy'); });
+      const copy = fs.copyFileSync;
+      vi.spyOn(fs, 'copyFileSync').mockImplementationOnce((from, to, mode) => {
+        copy(from, to, mode);
+        if (stage === 'journal') fs.writeFileSync(file + '-wal', 'new journal');
+        else fs.appendFileSync(file, 'changed');
+      });
+    }
+    await expect(reader(root).readExternalFile(file)).rejects.toThrow(
+      stage === 'query' ? /^配置文件已变化，请重新选择$/ : /^无法读取配置数据库$/,
+    );
+  });
+
+  it.each([false, true])('keeps the database result when temporary cleanup fails (copy failure %s)', async failCopy => {
+    const root = makeTempRoot();
+    const file = path.join(root, 'input.db');
+    const db = new BetterSqlite3(file);
+    try { db.exec('CREATE TABLE providers (name TEXT)'); } finally { db.close(); }
+    vi.spyOn(BetterSqlite3.prototype, 'prepare').mockImplementationOnce(() => { throw new Error('private query details'); });
+    if (failCopy) vi.spyOn(fs, 'copyFileSync').mockImplementationOnce(() => { throw new Error('copy failed'); });
+    const remove = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => { throw new Error('private cleanup details'); });
+    const warn = vi.fn(() => { throw new Error('export failed'); });
+    setStorageLogger(target => ({ target, warn, info() {}, error() {}, debug() {}, trace() {} }));
+    const result = reader(root).readExternalFile(file);
+    if (failCopy) await expect(result).rejects.toThrow(/^无法读取配置数据库$/);
+    else await expect(result).resolves.toMatchObject({ kind: 'sqlite-rows', sqliteTables: { providers: [] } });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(path.dirname(String(remove.mock.calls[0]?.[0]))).toBe(path.join(root, 'tmp'));
+    expect(remove.mock.calls[0]?.[1]).toEqual({ recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
+    expect(warn.mock.calls).toEqual([['External configuration: failed snapshot cleanup']]);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
   it('discovers Magpie, CC Switch SQLite (custom dir), OpenCode, Claude Code, and Codex in read-only mode', async () => {
     const root = makeTempRoot();
     const home = path.join(root, 'home');
