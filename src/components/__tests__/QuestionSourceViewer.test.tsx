@@ -309,3 +309,115 @@ describe('source ref/bbox normalization', () => {
     expect(normalizeSourceBBox('bad')).toBeNull();
   });
 });
+
+it('retries the same scoped page after an image decode error without reading another page', async () => {
+  mockPageAndBlob(pageResult());
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam_1"
+    sourceRefs={[{ source_id: 'qsrc_1', page: 2 }]} />);
+  fireEvent.error(await screen.findByAltText(/原题页面/));
+  fireEvent.click(await screen.findByRole('button', { name: '重试' }));
+  expect(await screen.findByAltText(/原题页面/)).toBeVisible();
+  const reads = state.invokeMock.mock.calls.filter(([command]) => command === 'qbank_get_source_page');
+  const expected = { examId: 'exam_1', sourceId: 'qsrc_1', page: 2 };
+  expect(reads.map(([, args]) => args)).toEqual([expected, expected]);
+});
+
+const inlinePage: Partial<SourcePageResult> = {
+  page: 1, blob_hash: null, source_format: 'png', page_count: 1, available_pages: [1],
+};
+
+it.each(['att_scan', 'res_scan', 'file_old'])('reads the single inline source image for %s', async sourceId => {
+  const hash = 'a'.repeat(64);
+  state.invokeMock.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_source_page') return pageResult({ ...inlinePage, source_id: sourceId });
+    if (command === 'vfs_get_attachment') return { id: sourceId, contentHash: hash };
+    if (command === 'vfs_get_attachment_content') {
+      if (sourceId === 'file_old' && !args.expectedImageHash) return { found: false };
+      return { found: true, content: 'aW1hZ2U=' };
+    }
+  });
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam"
+    sourceRefs={[{ source_id: sourceId, page: 1 }]} />);
+  expect(await screen.findByAltText(/原题页面/)).toHaveAttribute('src', 'data:image/png;base64,aW1hZ2U=');
+  expect(state.invokeMock).toHaveBeenCalledWith('vfs_get_attachment_content', {
+    attachmentId: sourceId, maxBytes: 50 * 1024 * 1024,
+  });
+  if (sourceId === 'file_old') {
+    expect(state.invokeMock).toHaveBeenLastCalledWith('vfs_get_attachment_content', {
+      attachmentId: sourceId, expectedImageHash: hash,
+    });
+  }
+});
+
+it.each([
+  { page: 2 },
+  { page: null, blob_hash: 'first-page' },
+  { source_id: 'att_other' },
+  { page_count: 2 },
+  { available_pages: [1, 2] },
+  { available_pages: [] },
+  { source_format: 'pdf' },
+])('does not guess an attachment from a mismatched or unavailable page (%o)', async overrides => {
+  const page = { ...inlinePage, source_id: 'att_scan', ...overrides };
+  state.invokeMock.mockResolvedValue(pageResult(page));
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam"
+    sourceRefs={[{ source_id: 'att_scan', page: overrides.page === null ? null : 1 }]} />);
+  await waitFor(() => expect(screen.queryByText('正在读取原题页面…')).toBeNull());
+  expect(state.invokeMock.mock.calls.map(([command]) => command)).toEqual(['qbank_get_source_page']);
+  expect(screen.queryByAltText(/原题页面/)).toBeNull();
+});
+
+it('does not replace a failed versioned page with an unversioned attachment', async () => {
+  const page = pageResult({ ...inlinePage, source_id: 'att_scan', blob_hash: 'saved-blob' });
+  state.invokeMock.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error('missing version'));
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam"
+    sourceRefs={[{ source_id: 'att_scan', page: 1 }]} />);
+  await screen.findByRole('button', { name: '重试' });
+  expect(state.invokeMock.mock.calls.map(([command]) => command))
+    .toEqual(['qbank_get_source_page', 'vfs_get_blob_base64']);
+});
+
+it('limits numbered pages, arrows and keyboard navigation to the same source and question pages', async () => {
+  state.invokeMock.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_source_page') return pageResult({
+      source_id: args.sourceId, page: args.page, available_pages: [1, 2, 3, 4], page_count: 4,
+      blob_hash: 'blob-' + args.page,
+    });
+    if (command === 'vfs_get_blob_base64') return { base64: 'YQ==', mimeType: 'image/png' };
+  });
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam" questionPagesOnly
+    sourceRefs={[{ source_id: 'src', page: 2 }, { source_id: 'src', page: 4 }, { source_id: 'other', page: 3 }]}
+    answerSourceRefs={[{ source_id: 'src', page: 1 }]} />);
+  await screen.findByAltText(/第 2 页/);
+  expect(screen.queryByRole('button', { name: '1' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '3' })).toBeNull();
+  expect(screen.queryByText('答案来源')).toBeNull();
+  const previous = screen.getByRole('button', { name: '上一页' });
+  expect(previous).toBeDisabled();
+  fireEvent.click(previous);
+  fireEvent.keyDown(document, { key: 'ArrowLeft' });
+  fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+  await screen.findByAltText(/第 4 页/);
+  fireEvent.click(screen.getByRole('button', { name: '2' }));
+  await screen.findByAltText(/第 2 页/);
+  expect(state.invokeMock.mock.calls.filter(([cmd]) => cmd === 'qbank_get_source_page')
+    .map(([, args]) => args.page)).toEqual([2, 4, 2]);
+});
+
+it('lets a failed inline image retry the same page in place', async () => {
+  const page = pageResult({ ...inlinePage, source_id: 'res_image', source_format: 'jpg' });
+  let reads = 0;
+  state.invokeMock.mockImplementation(async command => {
+    if (command === 'qbank_get_source_page') return page;
+    if (command === 'vfs_get_attachment_content') {
+      return ++reads === 1 ? { found: false } : { found: true, content: 'YQ==' };
+    }
+  });
+  render(<QuestionSourceViewer isOpen onClose={() => {}} examId="exam"
+    sourceRefs={[{ source_id: 'res_image', page: 1 }]} />);
+  fireEvent.click(await screen.findByRole('button', { name: '重试' }));
+  expect(await screen.findByAltText(/原题页面/)).toHaveAttribute('src', 'data:image/jpeg;base64,YQ==');
+  expect(reads).toBe(2);
+  expect(state.invokeMock.mock.calls.filter(([cmd]) => cmd === 'qbank_get_source_page')
+    .map(([, args]) => args.page)).toEqual([1, 1]);
+});

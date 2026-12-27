@@ -581,6 +581,9 @@
       "material": "材料图",
       "option": "选项图"
     },
+    "open_paper": "查看整卷图片",
+    "paper_hint": "可能含其他题目和答案",
+    "figure_count": "配图 {{count}} 张",
     "source_images_bubble": "原始试卷图片 ({{count}} 张)"
   },
   "uploader": {

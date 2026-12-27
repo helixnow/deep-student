@@ -183,6 +183,9 @@ const TEXT_SIZE_CLASS: Record<TranscriptTextSize, string> = {
   lg: 'text-lg leading-7',
 };
 const TEXT_SIZE_KEY = 'media-study.transcriptTextSize';
+// Keep the native text and tab order of a long transcript. A separate, small
+// result list can be discarded without remounting thousands of original cues.
+const LONG_TRANSCRIPT = 100;
 
 function readTextSize(): TranscriptTextSize {
   try {
@@ -230,13 +233,12 @@ interface RowProps {
   active: boolean;
   pattern: RegExp | null;
   matched: boolean;
-  onSeek: (seg: TranscriptSegment) => void;
+  onSeek: (seg: TranscriptSegment, searching: boolean) => void;
   onCopy: (seg: TranscriptSegment) => void;
-  registerRow: (idx: number, el: HTMLElement | null) => void;
   /** 选择模式：点行勾选而非跳转 */
   selecting: boolean;
   selected: boolean;
-  onToggle: (seg: TranscriptSegment, range: boolean) => void;
+  onToggle?: (seg: TranscriptSegment, range: boolean) => void;
   textSize: TranscriptTextSize;
   /** 提供时显示拖拽把手（拖入导图 / 笔记） */
   onExcerptDragStart?: (seg: TranscriptSegment, event: React.DragEvent<HTMLButtonElement>) => void;
@@ -254,7 +256,6 @@ const TranscriptRow = memo(function TranscriptRow({
   matched,
   onSeek,
   onCopy,
-  registerRow,
   selecting,
   selected,
   onToggle,
@@ -271,7 +272,6 @@ const TranscriptRow = memo(function TranscriptRow({
   const selectable = selecting && !failed;
   return (
     <li
-      ref={(el) => registerRow(seg.idx, el)}
       className={cn(
         'group/row relative rounded-lg transition-colors duration-300 motion-reduce:transition-none',
         pulsed && 'bg-primary/12 ring-1 ring-primary/30',
@@ -298,19 +298,19 @@ const TranscriptRow = memo(function TranscriptRow({
         aria-disabled={selecting && !selectable ? true : undefined}
         onClick={(event) => {
           if (selecting) {
-            if (selectable) onToggle(seg, event.shiftKey);
+            if (selectable) onToggle?.(seg, event.shiftKey);
             return;
           }
-          onSeek(seg);
+          onSeek(seg, !!pattern);
         }}
         onKeyDown={(event) => {
           if (event.key !== 'Enter' && event.key !== ' ') return;
           if (selecting && !selectable) return;
           event.preventDefault();
           if (selecting) {
-            onToggle(seg, event.shiftKey);
+            onToggle?.(seg, event.shiftKey);
           } else {
-            onSeek(seg);
+            onSeek(seg, !!pattern);
           }
         }}
         aria-current={active ? 'true' : undefined}
@@ -467,6 +467,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 }) => {
   const { t } = useTranslation(['learningHub']);
   const [query, setQuery] = useState('');
+  const [reuseFullList, setReuseFullList] = useState(true);
   // 记住主动定位的段，播放经过下一句后仍能继续找下一处。
   const [matchIdx, setMatchIdx] = useState<number | null>(null);
   const canSelect = Boolean(
@@ -488,7 +489,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const [selection, setSelection] = useState<ReadonlyMap<number, TranscriptSegment>>(() => new Map());
   const rangeAnchorRef = useRef<TranscriptSegment | undefined>(undefined);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const rowsRef = useRef(new Map<number, HTMLElement>());
+  const activeListRef = useRef<HTMLUListElement | null>(null);
   const [reading, setReading] = useState(false);
   const [shortPanel, setShortPanel] = useState(false);
   const position = useRef<CuePosition | null>(null);
@@ -508,14 +509,12 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   );
   const unfinishedCount = segments.length - doneCount;
 
-  const registerRow = useCallback((idx: number, el: HTMLElement | null) => {
-    if (el) rowsRef.current.set(idx, el);
-    else rowsRef.current.delete(idx);
-  }, []);
+  const findRow = useCallback((idx: number) =>
+    activeListRef.current?.querySelector<HTMLElement>(`[data-cue-index="${idx}"]`), []);
 
   const scrollRowIntoView = useCallback((idx: number, force: boolean, align = 0.5, instant = false) => {
     const list = listRef.current;
-    const row = rowsRef.current.get(idx);
+    const row = findRow(idx);
     if (!list || !row) return;
     position.current = { idx, align };
     const { top: rowTop, height } = cueBounds(list, row);
@@ -534,7 +533,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     } else {
       list.scrollTop = targetTop;
     }
-  }, []);
+  }, [findRow]);
 
   const restorePosition = useCallback((instant: boolean) => {
     const anchor = position.current;
@@ -543,12 +542,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     if ('align' in anchor) {
       scrollRowIntoView(anchor.idx, true, anchor.align, instant);
     } else {
-      const row = rowsRef.current.get(anchor.idx);
+      const row = findRow(anchor.idx);
       if (row) view.scrollTop = row.offsetTop + Math.min(anchor.offset, Math.max(0, row.offsetHeight - 16));
     }
-  }, [scrollRowIntoView]);
+  }, [scrollRowIntoView, findRow]);
 
   const emptyResults = visibleSegments.length === 0;
+  // Once a broad search has replaced the main list, narrowing the query
+  // must not rebuild the whole transcript behind the results.
+  const separateResults = reuseFullList && searching && displaySegments.length > LONG_TRANSCRIPT
+    && visibleSegments.length <= Math.min(LONG_TRANSCRIPT, displaySegments.length / 10);
   // Observe both the viewport (panel or toolbar) and the contents (font and
   // wrapping). A user's own scroll replaces the previous targeting intent.
   useLayoutEffect(() => {
@@ -561,9 +564,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     });
     if (panel) observer.observe(panel);
     observer.observe(view);
-    if (view.firstElementChild) observer.observe(view.firstElementChild);
+    if (activeListRef.current) observer.observe(activeListRef.current);
     return () => observer.disconnect();
-  }, [restorePosition, emptyResults]);
+  }, [restorePosition, emptyResults, separateResults]);
 
   // Browsing is an explicit state, not a timeout: a paused lecture cannot
   // tell us when the learner is done reading or selecting a later passage.
@@ -594,6 +597,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
   const changeQuery = (value: string) => {
     setMatchIdx(null);
+    setReuseFullList(!searching || separateResults);
     setQuery(value);
     if (followRafRef.current !== null) {
       window.cancelAnimationFrame(followRafRef.current);
@@ -718,7 +722,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     if (followRafRef.current !== null) window.cancelAnimationFrame(followRafRef.current);
     followRafRef.current = window.requestAnimationFrame(() => {
       followRafRef.current = null;
-      rowsRef.current.get(first.idx)?.querySelector<HTMLElement>('[aria-pressed]')?.focus({ preventScroll: true });
+      findRow(first.idx)?.querySelector<HTMLElement>('[aria-pressed]')?.focus({ preventScroll: true });
       scrollRowIntoView(first.idx, true);
     });
   };
@@ -757,16 +761,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     if (payload) getAppKernel().dnd.emitAutoExcerpt(payload);
   }, [interop, buildCuePayload]);
 
-  const handleSeekRow = useCallback((seg: TranscriptSegment) => {
+  const handleSeekRow = useCallback((seg: TranscriptSegment, inResults: boolean) => {
     // 移动端长按/桌面划选字幕词句时，不把抬手误判为点击跳转
     const domSelection = typeof window !== 'undefined' ? window.getSelection() : null;
     if (domSelection && !domSelection.isCollapsed && domSelection.toString().trim()
       && domSelection.anchorNode && listRef.current?.contains(domSelection.anchorNode)) return;
-    if (searching) setMatchIdx(seg.idx);
+    if (inResults) setMatchIdx(seg.idx);
     setReading(false);
     onSeek(seg);
     emitAutoExcerpt([seg], seg.text);
-  }, [onSeek, emitAutoExcerpt, searching]);
+  }, [onSeek, emitAutoExcerpt]);
 
   const matchIndex = searching && matchIdx !== null
     ? visibleSegments.findIndex((seg) => seg.idx === matchIdx)
@@ -800,7 +804,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
   const syncNativeSelection = useCallback(() => {
     const selection = selecting || typeof window === 'undefined'
-      ? null : selectedCueText(listRef.current, visibleSegments, window.getSelection());
+      ? null : selectedCueText(activeListRef.current, visibleSegments, window.getSelection());
     if (selection) markUserScroll();
     // Keep an independent snapshot. A new transcript may reuse cue ids.
     setNativeSelection(selection && {
@@ -843,7 +847,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const runNativeAction = (action: (cues: TranscriptSegment[], text: string) => void) => {
     // A click can arrive before the next selectionchange. Only submit a
     // still-identical range from this transcript, using the live cue objects.
-    const current = selectedCueText(listRef.current, visibleSegments, window.getSelection());
+    const current = selectedCueText(activeListRef.current, visibleSegments, window.getSelection());
     clearNativeSelection();
     if (!nativeSelection || !current || nativeSelection.resourceId !== interop?.resourceId ||
         nativeSelection.text !== current.text || nativeSelection.segments.length !== current.segments.length ||
@@ -879,7 +883,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const handleListMouseUp = useCallback((event: React.MouseEvent) => {
     if (!interop?.autoExcerptActive || selecting) return;
     if (event.button !== 0 || !(event.target instanceof Element) || !event.target.closest('[data-cue-text]')) return;
-    const selected = selectedCueText(listRef.current, visibleSegments, window.getSelection());
+    const selected = selectedCueText(activeListRef.current, visibleSegments, window.getSelection());
     if (selected) emitAutoExcerpt(selected.segments, selected.text);
   }, [interop, selecting, visibleSegments, emitAutoExcerpt]);
 
@@ -915,6 +919,36 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     // 字幕可能晚于定位请求到达；目标 idx 到位后才启动脉冲，不因无关段更新反复闪烁。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pulsedCue?.nonce, pulseTargetIdx]);
+
+  const renderList = (rows: readonly TranscriptSegment[], inactive = false) => (
+    <ul
+      ref={inactive ? undefined : activeListRef}
+      aria-label={t('learningHub:mediaTranscript.listLabel')}
+      hidden={inactive}
+      className="space-y-0.5 pb-2"
+    >
+      {rows.map((seg) => (
+        <TranscriptRow
+          key={seg.idx}
+          seg={seg}
+          active={seg.idx === activeSegmentIdx}
+          pattern={inactive ? null : pattern}
+          matched={!inactive && searching && seg.idx === matchIdx}
+          onSeek={handleSeekRow}
+          onCopy={handleCopySegment}
+          selecting={selecting}
+          selected={sameCue(seg, selection.get(seg.idx))}
+          onToggle={selecting ? handleToggle : undefined}
+          textSize={textSize}
+          onExcerptDragStart={interop ? handleExcerptDragStart : undefined}
+          onExcerptDragEnd={interop ? handleExcerptDragEnd : undefined}
+          pulsed={pulsedIdx === seg.idx}
+          backlinks={cueBacklinks?.get(seg.idx)}
+          branchTint={cueBranchTints?.get(seg.idx)}
+        />
+      ))}
+    </ul>
+  );
 
   const compactStatus = shortPanel && selecting && layout === 'bottom';
   const running = status === 'running' || status === 'queued';
@@ -1181,7 +1215,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           onMouseUp={interop?.autoExcerptActive ? handleListMouseUp : undefined}
           className={cn('relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1', selecting && 'max-sm:py-px')}
         >
-          {visibleSegments.length === 0 ? (
+          {emptyResults && (
             <p className="px-3 py-6 text-center text-xs text-muted-foreground">
               {searching
                 ? t('learningHub:mediaTranscript.noMatches')
@@ -1189,31 +1223,11 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                   ? t('learningHub:mediaTranscript.emptyRunning')
                   : null}
             </p>
-          ) : (
-            <ul aria-label={t('learningHub:mediaTranscript.listLabel')} className="space-y-0.5 pb-2">
-              {visibleSegments.map((seg) => (
-                <TranscriptRow
-                  key={seg.idx}
-                  seg={seg}
-                  active={seg.idx === activeSegmentIdx}
-                  pattern={pattern}
-                  matched={searching && seg.idx === matchIdx}
-                  onSeek={handleSeekRow}
-                  onCopy={handleCopySegment}
-                  registerRow={registerRow}
-                  selecting={selecting}
-                  selected={sameCue(seg, selection.get(seg.idx))}
-                  onToggle={handleToggle}
-                  textSize={textSize}
-                  onExcerptDragStart={interop ? handleExcerptDragStart : undefined}
-                  onExcerptDragEnd={interop ? handleExcerptDragEnd : undefined}
-                  pulsed={pulsedIdx === seg.idx}
-                  backlinks={cueBacklinks?.get(seg.idx)}
-                  branchTint={cueBranchTints?.get(seg.idx)}
-                />
-              ))}
-            </ul>
           )}
+          {separateResults && !emptyResults && renderList(visibleSegments)}
+          {separateResults
+            ? renderList(displaySegments, true)
+            : !emptyResults && renderList(visibleSegments)}
         </div>
 
         {pattern && visibleSegments.length > 0 && (

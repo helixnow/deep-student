@@ -1290,6 +1290,7 @@ it.each([
     const attempt = submittedAttempt('correct', {
       results: [{ ...resultFor('correct'), source_available: sourceAvailable }],
     });
+    attempt.questions[0]!.source_refs = [{ source_id: 'src_scan', page: 2 }];
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === 'qbank_get_practice') return attempt;
       if (command === 'qbank_get_question') {
@@ -1312,6 +1313,8 @@ it.each([
     await screen.findByText('First question');
 
     expect(screen.getByText('SECRET EXPLANATION')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /查看原题来源|查看整卷图片/ })).toBeNull();
+    expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_get_source_page')).toBe(false);
     expect(screen.queryByRole('button', { name: /AI 解析/ })).toBeNull();
     expect(
       mocks.invoke.mock.calls.some(([command]) => command === 'qbank_ai_grade'),
@@ -2053,4 +2056,66 @@ it('does not revive the last draft after a normal close or across banks', async 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it.each([true, false])('uses only the matching stem source on explicit request (saved refs: %s)', async saved => {
+  const practice = draft();
+  const question = practice.questions[0]!;
+  const savedRef = { source_id: 'src_scan', page: 4 };
+  const currentRef = { source_id: 'src_current', page: 3 };
+  question.source_refs = saved ? [savedRef] : [];
+  question.answer_source_refs = [{ source_id: 'src_answer', page: 2 }];
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return practice;
+    if (command === 'qbank_get_question') return { ...question, source_refs: [currentRef] };
+    if (command === 'qbank_get_source_page') return {
+      source_id: args.sourceId, page: args.page, blob_hash: 'page', available_pages: [3, 4],
+    };
+    if (command === 'vfs_get_blob_base64') return { base64: 'YQ==', mimeType: 'image/png' };
+  });
+  render(<BatchPracticeWorkspace practiceId={practice.id} onBack={vi.fn()} />);
+  const show = await screen.findByRole('button', { name: '查看原题来源' });
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_get_source_page')).toBe(false);
+  fireEvent.click(show);
+  await screen.findByAltText(/原题页面/);
+  const ref = saved ? savedRef : currentRef;
+  expect(mocks.invoke.mock.calls.filter(([command]) => command === 'qbank_get_source_page'))
+    .toEqual([['qbank_get_source_page', { examId: question.exam_id, sourceId: ref.source_id, page: ref.page }]]);
+  expect(screen.queryByText('答案来源')).toBeNull();
+});
+
+it('does not borrow source images or a whole paper when the practice snapshot no longer matches', async () => {
+  const practice = draft();
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'qbank_get_practice') return practice;
+    if (command === 'qbank_get_question') return {
+      ...practice.questions[0], content: 'Changed question', source_refs: [{ source_id: 'src', page: 3 }],
+    };
+  });
+  render(<BatchPracticeWorkspace practiceId={practice.id} onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('qbank_get_question', { questionId: 'q1' }));
+  expect(screen.queryByRole('button', { name: /查看整卷图片|查看原题来源/ })).toBeNull();
+});
+
+it('keeps a saved stem page accessible after a live source lookup failure without unlocking the paper', async () => {
+  const practice = draft();
+  practice.questions[0]!.source_refs = [{ source_id: 'src_scan', page: 2 }];
+  practice.questions[0]!.answer_source_refs = [{ source_id: 'src_scan', page: 1 }];
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return practice;
+    if (command === 'qbank_get_question') throw new Error('offline');
+    if (command === 'qbank_get_source_page') return {
+      source_id: 'src_scan', page: args.page, available_pages: [1, 2], blob_hash: 'page_' + args.page,
+    };
+    if (command === 'vfs_get_blob_base64') return { base64: 'YQ==', mimeType: 'image/png' };
+  });
+  render(<BatchPracticeWorkspace practiceId={practice.id} onBack={vi.fn()} />);
+  fireEvent.click(await screen.findByRole('button', { name: '查看原题来源' }));
+  await screen.findByAltText(/原题页面/);
+  expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '1' })).toBeNull();
+  expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'qbank_get_source_page'))
+    .toEqual([['qbank_get_source_page', { examId: 'exam1', sourceId: 'src_scan', page: 2 }]]);
+  expect(mocks.invoke).not.toHaveBeenCalledWith('qbank_get_source_images', expect.anything());
 });

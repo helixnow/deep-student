@@ -11,6 +11,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { QuestionOriginal } from './QuestionOriginal';
 import { QuestionImagesSection } from './QuestionImages';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import type { Question, QuestionMaterial, SubmitResult } from '@/api/questionBankApi';
@@ -24,6 +25,7 @@ import { QuestionContentBlock } from './QuestionMediaPrimitives';
 import { QuestionBrowseAnswerView } from './QuestionAnswerInputSection';
 
 export interface QuestionEditorStageProps {
+  examId: string;
   variant: 'mobile' | 'desktop';
   currentQuestion: Question;
   currentIndex: number;
@@ -65,6 +67,7 @@ export interface QuestionEditorStageProps {
  * 题头页眉 + 共享材料 + 题干 Markdown + 图片区 + 浏览/作答区 + 结果卡/解析/笔记
  */
 export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
+  examId,
   variant,
   currentQuestion,
   currentIndex,
@@ -215,6 +218,13 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
             singleGridClassName={isDesktop ? 'grid-cols-1 max-w-md' : 'grid-cols-1'}
           />
         )}
+
+        <QuestionOriginal
+          key={JSON.stringify([examId, currentQuestion.id, browseMode])}
+          examId={examId}
+          question={currentQuestion}
+          canRevealAnswer={canRevealAnswerImages && (browseMode || !hideAnswerMode || answerRevealed)}
+        />
 
         {/* 答题区域（浏览模式 vs 做题模式） */}
         {browseMode ? (
