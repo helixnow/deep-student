@@ -8,6 +8,7 @@ import vfsRepos from '../../vfs-repos/index.ts';
 import review from '../../review/index.ts';
 import { fakeMasteryService } from './support/mastery.ts';
 import { rfc3339Now } from '../../../platform/storage/time.ts';
+import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import * as questions from '../repository/questions.ts';
@@ -16,6 +17,7 @@ import { QuestionRepo } from '../../vfs-repos/repository/questions.ts';
 import { vfsCreateParams } from '../src/question-repository-adapter.ts';
 import * as repo from '../repository/practice.ts';
 import * as practice from '../src/practice-service.ts';
+import { persistGradingResult } from '../src/grading-service.ts';
 import type { ApiConfig, LLMManager, LlmStreamingService } from '../../llm/api.ts';
 import { llmPracticeGrader } from '../src/llm-grader.ts';
 import {
@@ -182,6 +184,73 @@ describe('qbank_practice.rs::run_grading_queue', () => {
         [loaded.results[0]!.submission_id!])).toBeNull();
       expect(f.masteryStates).toEqual([]);
     } finally { await f.dispose(); }
+  });
+
+  it('orders failed claims, retries and the committed verdict within one millisecond', async () => {
+    const f = await fixture();
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 0, 2, 16) });
+      vi.spyOn(performance, 'now').mockReturnValue(Date.now() - performance.timeOrigin + 0.25);
+      const { attempt, question } = await pendingAttempt(f, 'practice_retry', '论述题');
+      const job = () => f.db.pluck<string>(
+        'SELECT updated_at FROM qbank_practice_jobs WHERE attempt_id = ?1', [attempt.id])!;
+      const paper = () => f.db.pluck<string>(
+        'SELECT updated_at FROM qbank_practice_attempts WHERE id = ?1', [attempt.id])!;
+      const stamps = [job()];
+      expect(stamps[0]).toBe(attempt.submitted_at);
+      await runGradingQueue(f.host, { grade: async () => {
+        stamps.push(job());
+        throw new Error('Interrupted grading');
+      } });
+      const failed = repo.loadAttempt(f.db, attempt.id)!.results[0]!;
+      stamps.push(failed.grading_drafts[0]!.created_at, job(), paper());
+      practice.retryPracticeGrading(f.host, attempt.id, question.id);
+      stamps.push(job(), paper());
+      await runGradingQueue(f.host, { grade: async request => {
+        stamps.push(job());
+        return success(request);
+      } });
+      const submission = f.db.get<{ submitted_at: string; updated_at: string }>(
+        'SELECT submitted_at, updated_at FROM answer_submissions WHERE id = ?1', [attempt.results[0]!.submission_id!])!;
+      expect(submission.submitted_at).toBe(attempt.submitted_at);
+      stamps.push(submission.updated_at, job(), paper());
+      expect(repo.loadAttempt(f.db, attempt.id)?.results[0]?.score).toBe(100);
+      expect(stamps).toHaveLength(11);
+      for (let i = 1; i < stamps.length; i++) {
+        expect(parseRfc3339(stamps[i]!)!.epochNanos).toBeGreaterThan(parseRfc3339(stamps[i - 1]!)!.epochNanos);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      await f.dispose();
+    }
+  });
+
+  it('keeps a stored claim ahead of the local clock through failure, retry and completion', async () => {
+    const f = await fixture();
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 0, 2, 16, 15) });
+      const { attempt, question } = await pendingAttempt(f, 'practice_recovered', '论述题');
+      const previous = rfc3339Now(new Date(Date.now() + 2));
+      f.db.run('UPDATE qbank_practice_jobs SET updated_at = ?1', [previous]);
+      const stamp = () => f.db.pluck<string>('SELECT updated_at FROM qbank_practice_jobs')!;
+      const claims: string[] = [];
+      const grader: PracticeGrader = { grade: async request => {
+        claims.push(stamp());
+        if (claims.length === 1) throw new Error('Interrupted grading');
+        return success(request);
+      } };
+      await runGradingQueue(f.host, grader);
+      practice.retryPracticeGrading(f.host, attempt.id, question.id);
+      await runGradingQueue(f.host, grader);
+      expect(claims).toHaveLength(2);
+      const nanos = (value: string) => parseRfc3339(value)!.epochNanos;
+      expect(nanos(claims[0]!)).toBeGreaterThan(nanos(previous));
+      expect(nanos(claims[1]!)).toBeGreaterThan(nanos(claims[0]!));
+      expect(nanos(stamp())).toBeGreaterThanOrEqual(nanos(claims[1]!));
+      practice.gradePracticeManually(f.host, attempt.id, question.id, false);
+      expect(nanos(stamp())).toBeGreaterThanOrEqual(nanos(claims[1]!));
+    } finally { vi.useRealTimers(); await f.dispose(); }
   });
 
   it('run_grading_queue_resets_running_jobs_and_processes_in_rust_order', async () => {
@@ -528,6 +597,48 @@ describe('qbank_practice.rs::run_grading_queue', () => {
     } finally { await peer.dispose(); second.dispose(); await f.dispose(); }
   });
 
+  it.each(['manual', 'ai'])('orders an independent %s verdict after a pending claim and ignores the late response', async method => {
+    const f = await fixture();
+    const { second, peer } = await gradingPeer(f);
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 0, 2, 17) });
+      vi.spyOn(performance, 'now').mockReturnValue(Date.now() - performance.timeOrigin + 0.25);
+      const { attempt, question } = await pendingAttempt(f, 'practice_peer', '论述题');
+      const submissionId = attempt.results[0]!.submission_id!;
+      const job = () => f.db.pluck<string>('SELECT updated_at FROM qbank_practice_jobs')!;
+      let claim = '';
+      await runGradingQueue(f.host, { grade: async () => {
+        claim = job();
+        if (method === 'manual') {
+          await peer.invoke('qbank_submit_answer', { request: {
+            question_id: question.id, user_answer: '我的论述', regrade_submission_id: submissionId,
+            is_correct_override: true, client_request_id: 'review',
+          } });
+        } else {
+          second.database('vfs').transaction(tx => persistGradingResult(tx, f.host, question,
+            'grade', submissionId, '已批改', 'correct', 91, false));
+        }
+        return { verdict: 'incorrect', score: 0, feedback: '旧判定', diagnostics: null };
+      } });
+      const answer = f.db.pluck<string>('SELECT updated_at FROM answer_submissions')!;
+      const paper = f.db.pluck<string>('SELECT updated_at FROM qbank_practice_attempts')!;
+      expect(repo.loadAttempt(f.db, attempt.id)?.results[0]).toMatchObject({
+        status: 'correct', score: method === 'manual' ? 100 : 91,
+      });
+      const nanos = (stamp: string) => parseRfc3339(stamp)!.epochNanos;
+      expect(nanos(answer)).toBeGreaterThan(nanos(claim));
+      expect(nanos(job())).toBeGreaterThan(nanos(answer));
+      expect(nanos(paper)).toBeGreaterThan(nanos(job()));
+      expect(f.masteryStates).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      await peer.dispose();
+      second.dispose();
+      await f.dispose();
+    }
+  });
+
   it('honours manual submission verdicts with or without receipts across connections', async () => {
     const f = await fixture();
     const { second, peer } = await gradingPeer(f);
@@ -580,6 +691,7 @@ describe('qbank_practice.rs::run_grading_queue', () => {
         if (kind === 'separate') {
           expect(after.results[0]).toMatchObject({ status: 'incorrect', score: 0 });
           expect(f.masteryStates).toHaveLength(1);
+          expect(effects).toEqual([attempt.id]);
         } else {
           expect(command).toMatchObject({ submission_id: submissionId, is_correct: true });
           expect(saved).toMatchObject({ status: 'completed', results: [{ status: 'correct', score: 100 }] });
@@ -592,6 +704,23 @@ describe('qbank_practice.rs::run_grading_queue', () => {
         }
         expect(f.db.pluck('SELECT status FROM qbank_practice_jobs WHERE attempt_id=?1', [attempt.id])).toBe('done');
       }
+    } finally { await peer.dispose(); second.dispose(); await f.dispose(); }
+  });
+
+  it('keeps an independent historical grade on its paper without scheduling the later answer', async () => {
+    const f = await fixture();
+    const { second, peer } = await gradingPeer(f);
+    try {
+      const { attempt, question } = await pendingAttempt(f, 'history', '论述题');
+      await peer.invoke('qbank_submit_answer', { request: {
+        question_id: question.id, user_answer: '另一份答案', is_correct_override: true,
+      } });
+      const submissionId = attempt.results[0]!.submission_id!;
+      const { outcome } = f.db.transaction(tx => persistGradingResult(tx, f.host, question,
+        'grade', submissionId, '已批改', 'incorrect', 0, false));
+      expect(repo.loadAttempt(f.db, attempt.id)?.results[0]).toMatchObject({ status: 'incorrect', score: 0 });
+      expect(outcome?.updated_question).toMatchObject({ is_correct: true, correct_count: 1, attempt_count: 2 });
+      expect(outcome).toMatchObject({ changed: true, needs_review_plan: false, should_advance_review_plan: false });
     } finally { await peer.dispose(); second.dispose(); await f.dispose(); }
   });
 

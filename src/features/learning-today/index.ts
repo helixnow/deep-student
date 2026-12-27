@@ -9,7 +9,6 @@ export {
   subscribeTodayLearning,
 } from './todayLearningStore';
 export {
-  TODO_PENDING_SMART_VIEW_KEY,
   openResourceLibrary,
   openTodayReviewTarget,
   type TodayReviewTarget,

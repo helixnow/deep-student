@@ -10,7 +10,7 @@ const { snapshot, openTodayReviewTarget, openResourceLibrary, weakState, todoSta
   openTodayReviewTarget: vi.fn(),
   openResourceLibrary: vi.fn(),
   weakState: { value: [] as Array<{ conceptKey: string; score: number; total: number; wrongCount: number }> | null },
-  todoState: { count: 0 },
+  todoState: { read: vi.fn(), listen: vi.fn() },
   openDailySprint: vi.fn(),
 }));
 vi.mock('../todayLearningStore', () => ({
@@ -19,7 +19,12 @@ vi.mock('../todayLearningStore', () => ({
   refreshTodayLearning: async () => {},
 }));
 vi.mock('../openTodayReview', () => ({ openTodayReviewTarget, openResourceLibrary }));
-vi.mock('../todayTodoCount', () => ({ useTodayTodoCount: () => todoState.count }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (command: string) => command === 'todo_list_today' ? todoState.read() : Promise.resolve(),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, handler: () => void) => name === 'todo://changed' ? todoState.listen(handler) : () => {},
+}));
 vi.mock('@/components/exam-sprint/sprintLauncherStore', async (original) => ({
   ...await original<typeof import('@/components/exam-sprint/sprintLauncherStore')>(),
   openDailySprint,
@@ -44,15 +49,69 @@ import {
 } from '@/components/exam-sprint/sprintLauncherStore';
 import { TodayStudySummaryCard } from '../TodayStudySummaryCard';
 import { TodayReviewHint, useTodayReviewHintAvailability } from '../TodayReviewHint';
+import { notifyLearningSync } from '@/events/learningSync';
 
 describe('TodayReviewHint', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, cardsTotal: undefined, plansTotal: undefined, failed: undefined });
     weakState.value = [];
-    todoState.count = 0;
+    todoState.read.mockResolvedValue([]);
+    todoState.listen.mockReturnValue(vi.fn());
     setSprintReadinessForTest({ ...createEmptyExamReadiness(null), selectedSprintCount: 0, estimatedSprintMinutes: 0 });
     localStorage.removeItem('learningToday.starterDismissed');
+  });
+
+  it('only watches todos while the empty chat hint is enabled or another reader needs it', async () => {
+    vi.useFakeTimers();
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    const stop = vi.fn();
+    todoState.listen.mockReturnValue(stop);
+    const availability = renderHook((enabled: boolean) => useTodayReviewHintAvailability(enabled), { initialProps: false });
+    try {
+      await settle();
+      todoState.listen.mock.calls.at(-1)?.[0]();
+      await settle();
+      notifyLearningSync('vfs');
+      await settle();
+      window.dispatchEvent(new Event('focus'));
+      await settle();
+      expect(availability.result.current).toEqual({ hasContent: false, hasDueItems: false });
+      expect(todoState.read).not.toHaveBeenCalled();
+      expect(todoState.listen).not.toHaveBeenCalled();
+
+      todoState.read.mockResolvedValue([{}]);
+      availability.rerender(true);
+      await settle();
+      expect(availability.result.current.hasDueItems).toBe(true);
+      expect(todoState.read).toHaveBeenCalledTimes(1);
+      availability.rerender(false);
+      expect(stop).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(new Event('focus'));
+      await settle();
+      expect(todoState.read).toHaveBeenCalledTimes(1);
+
+      todoState.read.mockResolvedValue([]);
+      availability.rerender(true);
+      const hint = render(<TodayReviewHint />);
+      await settle();
+      expect(availability.result.current.hasDueItems).toBe(false);
+      expect(todoState.read).toHaveBeenCalledTimes(2);
+      expect(todoState.listen).toHaveBeenCalledTimes(2);
+      availability.rerender(false);
+      expect(stop).toHaveBeenCalledTimes(1);
+      todoState.read.mockResolvedValue([{}]);
+      todoState.listen.mock.calls.at(-1)![0]();
+      await settle();
+      expect(todoState.read).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('今日待办')).toBeInTheDocument();
+      expect(availability.result.current.hasDueItems).toBe(false);
+      hint.unmount();
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      availability.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it('discovers a hidden mindmap round, preserves both CTAs on refresh and retries a same-space failure', async () => {
@@ -123,14 +182,14 @@ describe('TodayReviewHint', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('shows the available card count and opens the corresponding review for each item', () => {
+  it('shows the available card count and opens the corresponding review for each item', async () => {
     Object.assign(snapshot, { cards: 2, mistakes: 3, notes: 1 });
-    todoState.count = 4;
+    todoState.read.mockResolvedValue([{}, {}, {}, {}]);
     render(<TodayReviewHint />);
     fireEvent.click(screen.getByText('题库复习'));
     fireEvent.click(screen.getByRole('button', { name: '2 可练闪卡' }));
     fireEvent.click(screen.getByText('待复习笔记'));
-    fireEvent.click(screen.getByText('今日待办'));
+    fireEvent.click(await screen.findByText('今日待办'));
     expect(openTodayReviewTarget.mock.calls).toEqual([['mistakes'], ['cards'], ['notes'], ['todos']]);
   });
 

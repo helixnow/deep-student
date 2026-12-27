@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { listen } from '@tauri-apps/api/event';
+import { onLearningSync } from '@/events/learningSync';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 /** 与 features/todo/api.ts 的 TODO_CHANGED_EVENT 同名（避免新增跨 feature import）。 */
 const TODO_CHANGED_EVENT = 'todo:changed';
@@ -29,66 +31,127 @@ export async function loadTodayTodoCount(): Promise<number> {
 
 export type TodoCountFailure = { retry: () => Promise<void> };
 
+type CountListener = (count: number | null, retry: () => Promise<void>) => void;
+
+async function disposeHostListener(stop: () => void | Promise<void>) {
+  try {
+    // The bridge can return an asynchronous acknowledgement even for a void callback.
+    await stop();
+  } catch {
+    // The host may already be disconnected during teardown.
+  }
+}
+
+// The home hint and its availability check read the same global queue.
+// Only share live subscriptions. No count is cached across mounts.
+let subscribe: ((listener: CountListener) => () => void) | undefined;
+
+function watchTodayTodos() {
+  const listeners = new Set<CountListener>();
+  let revision = 0;
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  let midnight: ReturnType<typeof setTimeout>;
+  let stopHost: (() => void) | undefined;
+
+  async function refresh(): Promise<void> {
+    clearTimeout(pending);
+    pending = undefined;
+    if (!listeners.size) return;
+    const id = ++revision;
+    const day = new Date().toDateString();
+    const count = await queryTodayTodoCount();
+    if (id !== revision) return;
+    if (new Date().toDateString() !== day) {
+      wake();
+      return;
+    }
+    listeners.forEach(update => update(count, refresh));
+  }
+
+  function invalidate() {
+    if (!listeners.size || pending !== undefined) return;
+    // Invalidate immediately, then combine the host and window echoes of a write.
+    revision += 1;
+    pending = setTimeout(() => void refresh(), 0);
+  }
+
+  function scheduleMidnight() {
+    clearTimeout(midnight);
+    const now = new Date();
+    midnight = setTimeout(() => {
+      if (!document.hidden) void refresh();
+      scheduleMidnight();
+    }, new Date(now).setHours(24, 0, 0, 0) - now.getTime());
+  }
+
+  function wake() {
+    if (document.hidden) return;
+    scheduleMidnight();
+    invalidate();
+  }
+
+  const stopEvents = registerEventEntries([
+    { target: 'window', type: TODO_CHANGED_EVENT, listener: invalidate },
+    { target: 'window', type: 'focus', listener: wake },
+    { target: 'window', type: 'pageshow', listener: wake },
+    { target: 'document', type: 'visibilitychange', listener: wake },
+  ]);
+  const stopSync = onLearningSync(invalidate);
+  scheduleMidnight();
+
+  // Start reading even if the bridge is slow. Once connected, reconcile any
+  // writes made before registration and cancel a still-queued first read.
+  async function connect() {
+    try {
+      const stop = await listen('todo://changed', invalidate);
+      if (!listeners.size) {
+        await disposeHostListener(stop);
+        return;
+      }
+      stopHost = stop;
+      void refresh();
+    } catch {
+      // Window events and the initial read still work without the host bridge.
+    }
+  }
+  void connect();
+
+  return (listener: CountListener) => {
+    listeners.add(listener);
+    invalidate();
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size) return;
+      subscribe = undefined;
+      revision += 1;
+      clearTimeout(pending);
+      clearTimeout(midnight);
+      stopEvents();
+      stopSync();
+      if (stopHost) void disposeHostListener(stopHost);
+    };
+  };
+}
+
 export function useTodayTodoCount(
   externalCount?: number,
   reportFailure?: (failure: TodoCountFailure | null) => void,
 ): number {
   const [fetchedCount, setFetchedCount] = useState(0);
-  const request = useRef(0);
   const usesExternal = typeof externalCount === 'number';
-
-  const refresh = useCallback(async function refresh(): Promise<void> {
-    if (usesExternal) return;
-    const id = ++request.current;
-    const count = await queryTodayTodoCount();
-    if (id !== request.current) return;
-    if (count !== null) setFetchedCount(count);
-    reportFailure?.(count === null ? { retry: refresh } : null);
-  }, [usesExternal, reportFailure]);
 
   useEffect(() => {
     if (usesExternal) {
+      setFetchedCount(0);
       reportFailure?.(null);
       return;
     }
-    let timer: ReturnType<typeof setTimeout>;
-    const scheduleMidnight = () => {
-      const now = new Date();
-      const midnight = new Date(now).setHours(24, 0, 0, 0);
-      timer = setTimeout(() => {
-        if (!document.hidden) void refresh();
-        scheduleMidnight();
-      }, midnight - now.getTime());
-    };
-    void refresh();
-    scheduleMidnight();
-    return () => {
-      clearTimeout(timer);
-      request.current += 1;
-    };
-  }, [usesExternal, refresh, reportFailure]);
-
-  useEventRegistry(
-    usesExternal
-      ? []
-      : [
-          {
-            target: 'document',
-            type: 'visibilitychange',
-            listener: () => {
-              if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-                refresh();
-              }
-            },
-          },
-          {
-            target: 'window',
-            type: TODO_CHANGED_EVENT,
-            listener: refresh,
-          },
-        ],
-    [usesExternal, refresh],
-  );
+    subscribe ??= watchTodayTodos();
+    return subscribe((count, retry) => {
+      if (count !== null) setFetchedCount(count);
+      reportFailure?.(count === null ? { retry } : null);
+    });
+  }, [usesExternal, reportFailure]);
 
   return usesExternal ? Math.max(0, externalCount) : fetchedCount;
 }

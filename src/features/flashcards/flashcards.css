@@ -834,6 +834,16 @@
   }
 }
 
+.wb-fc-summary-actions > button:active:not(:disabled) {
+  color: hsl(var(--foreground));
+}
+
+.wb-fc-summary-actions > .wb-fcx-cta-primary:active:not(:disabled) {
+  background: hsl(var(--primary));
+  background: color-mix(in srgb, hsl(var(--primary)) 78%, hsl(var(--foreground)));
+  color: hsl(var(--primary-foreground));
+}
+
 /* --- 共用 keyframes --- */
 @keyframes wb-fc-fade-up {
   from {
@@ -899,6 +909,17 @@
 @media (pointer: coarse) {
   .wb-fc-tab {
     min-height: 44px;
+  }
+
+  .wb-fc-summary-actions > button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* Keep edge taps inside the button throughout press and release. */
+  .wb-fc-summary-actions > button:active {
+    scale: none;
+    transform: none;
   }
 }
 

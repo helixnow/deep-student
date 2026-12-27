@@ -357,7 +357,8 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
       if (revision !== null && draft.revision !== revision) {
         validation('Practice changed before submission; reload before submitting');
       }
-      const submittedAt = now();
+      // Keep the paper and its answers on one day, even if the writes span midnight.
+      const submittedAt = draft.mode === 'immediate' ? now() : repo.attemptTimestamp();
       if (draft.mode === 'immediate') {
         // Explicit finish when the last remaining questions have been removed.
         if (revision === null) validation('Practice revision required');
@@ -383,8 +384,8 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
         if (answer !== null && live !== null) {
           submissionId = host.questions.insertSubmission(tx, question.id, answer, isCorrect,
             manual ? 'ai' : 'auto', `practice:${draft.id}:${question.id}`,
-            practiceQuestionSnapshot(question), materialSnapshotJson(question.materials));
-          host.questions.submitAnswer(tx, question.id, answer, isCorrect, manual);
+            practiceQuestionSnapshot(question), materialSnapshotJson(question.materials), submittedAt);
+          host.questions.submitAnswer(tx, question.id, answer, isCorrect, manual, submittedAt);
           affectedExamIds.add(live.exam_id);
           if (isCorrect !== null) {
             const state = requireMastery(host).recordQbankAnswerWithConn(
@@ -482,7 +483,7 @@ function syncAfterSubmit(host: PracticeServiceHost, outcome: PracticeSyncOutcome
 
 export function deletePractice(host: PracticeServiceHost, id: string, submitted: boolean): void {
   withDatabase(() => {
-    if (submitted) repo.deleteAttempt(host.db, id, now());
+    if (submitted) repo.deleteAttempt(host.db, id, repo.attemptTimestamp());
     else repo.deleteDraft(host.db, id);
   });
 }
@@ -698,9 +699,9 @@ export function gradePracticeManually(host: PracticeServiceHost, id: string, que
         prevStatus,
       );
       target.error = null;
-      repo.finishJob(tx, id, questionId, now());
+      repo.finishJob(tx, id, questionId, repo.attemptTimestamp());
       refreshStatus(attempt);
-      if (repo.persistAttempt(tx, attempt, now()) === 0) notFound('Practice attempt not found');
+      if (repo.persistAttempt(tx, attempt, repo.attemptTimestamp()) === 0) notFound('Practice attempt not found');
       return { attempt, masteryState, wrongExamId, advanceReviewPlan };
     });
     syncManual(host, result.masteryState);
@@ -731,7 +732,7 @@ export function recordGradingFailure(result: import('../api.ts').PracticeResult,
   result.grading_diagnostics = failure.diagnostics;
   result.grading_drafts.push({
     feedback: failure.feedback, error: failure.error.message,
-    diagnostics: failure.diagnostics, created_at: now(),
+    diagnostics: failure.diagnostics, created_at: repo.attemptTimestamp(),
   });
 }
 
@@ -758,7 +759,7 @@ function applyVerdictForPractice(host: PracticeServiceHost, tx: SqlExecutor, que
     masteryState: unknown | null; needsReviewPlan: boolean; shouldAdvanceReviewPlan: boolean;
   } {
   const outcome = host.questions.applySubmissionVerdict(tx, question.id, submission.id,
-    correct, method, now());
+    correct, method, repo.attemptTimestamp());
   if (!outcome.changed) return {
     masteryState: host.mastery()?.getQbankSubmissionStateWithConn?.(tx, submission.id) ?? null,
     needsReviewPlan: false, shouldAdvanceReviewPlan: false,
@@ -769,7 +770,11 @@ function applyVerdictForPractice(host: PracticeServiceHost, tx: SqlExecutor, que
   const masteryState = submission.is_correct === null
     ? mastery.recordQbankAnswerWithConn(tx, submission.id, question.id, tags, correct)
     : mastery.recordQbankVerdictCorrectionWithConn(tx, submission.id, question.id, tags, correct);
-  return { masteryState, needsReviewPlan: !correct, shouldAdvanceReviewPlan: correct };
+  // Corrections still count toward mastery. Only the latest live answer can
+  // advance or lapse the plan, even when submission times tie.
+  const updatePlan = host.reviewPlan !== undefined
+    && host.questions.getSubmissions(tx, question.id, 1)[0]?.id === submission.id;
+  return { masteryState, needsReviewPlan: updatePlan && !correct, shouldAdvanceReviewPlan: updatePlan && correct };
 }
 
 function syncManual(host: PracticeServiceHost, state: unknown | null): void {
@@ -792,9 +797,9 @@ export function retryPracticeGrading(host: PracticeServiceHost, id: string, ques
     if (target.status !== 'failed' && target.status !== 'needs_review') validation('Only failed grading can be retried');
     target.status = 'pending';
     target.error = null;
-    repo.queueJob(tx, id, questionId, now());
+    repo.queueJob(tx, id, questionId, repo.attemptTimestamp());
     refreshStatus(attempt);
-    if (repo.persistAttempt(tx, attempt, now()) === 0) notFound('Practice attempt not found');
+    if (repo.persistAttempt(tx, attempt, repo.attemptTimestamp()) === 0) notFound('Practice attempt not found');
     return attempt;
   }));
 }

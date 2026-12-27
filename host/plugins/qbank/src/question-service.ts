@@ -15,7 +15,7 @@ import { matchesSubmissionSource } from './question-source.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
 import { attachPracticeVerdicts, localDate, pendingResetQuestion, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
-import { updatePracticeVerdict } from '../repository/practice.ts';
+import { attemptTimestamp, updatePracticeVerdict } from '../repository/practice.ts';
 import { advanceDueReviewPlan, ensureReviewPlan, type ReviewPlanHost } from './review-plan-effects.ts';
 import { vfsCreateParams, vfsFilters, vfsSearchFilters, vfsUpdateParams } from './question-repository-adapter.ts';
 
@@ -465,7 +465,7 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
   // The caller already bound `submission` to this question in the same executor.
   const outcome = host.questions.applySubmissionVerdict(conn, questionId, submission.id,
     newIsCorrect, gradingMethod, now);
-  if (outcome.changed || ai) updatePracticeVerdict(conn, question, submission, newIsCorrect, now, ai);
+  if (outcome.changed || ai) updatePracticeVerdict(conn, question, submission, newIsCorrect, ai);
   if (!outcome.changed) {
     return { changed: false, updated_question: outcome.updated_question,
       updated_stats: host.questions.refreshStats(conn, question.exam_id),
@@ -479,10 +479,14 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
   const masteryState = submission.is_correct === null
     ? mastery.recordQbankAnswerWithConn(conn, submission.id, questionId, tags, newIsCorrect)
     : mastery.recordQbankVerdictCorrectionWithConn(conn, submission.id, questionId, tags, newIsCorrect);
+  // Manual entry points already require the latest submission. A separate
+  // grader can be asked to score a historical answer by ID.
+  const updatePlan = gradingMethod === 'manual'
+    || host.questions.getSubmissions(conn, questionId, 1)[0]?.id === submission.id;
   return {
     changed: true, updated_question: outcome.updated_question,
     updated_stats: host.questions.refreshStats(conn, question.exam_id), mastery_state: masteryState,
-    needs_review_plan: !newIsCorrect, should_advance_review_plan: newIsCorrect,
+    needs_review_plan: updatePlan && !newIsCorrect, should_advance_review_plan: updatePlan && newIsCorrect,
   };
 }
 
@@ -560,7 +564,7 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
           if (latest.user_answer !== userAnswer) validation('QBANK_CONFLICT: answer changed before regrading');
         }
         if (latest && (regradeId || (latest.is_correct === null && latest.user_answer === userAnswer))) {
-          const verdict = applySubmissionVerdict(host, tx, question, latest, isCorrectOverride, 'manual', utcNow());
+          const verdict = applySubmissionVerdict(host, tx, question, latest, isCorrectOverride, 'manual', attemptTimestamp());
           if (requestId && hash) saveReceipt(tx, questionId, requestId, hash, latest.id, isCorrectOverride);
           return { kind: 'regraded' as const, question, submission: latest, verdict };
         }
@@ -666,7 +670,7 @@ export function regradeSubmission(host: QuestionServiceHost, questionId: string,
       if (latest === undefined) validation('该题还没有作答记录，无法改判');
       if (latest.id !== submissionId) validation('要改判的作答已不是最近一次提交，请刷新后重试');
       return { question, submission: latest,
-        verdict: applySubmissionVerdict(host, tx, question, latest, isCorrect, 'manual', utcNow()) };
+        verdict: applySubmissionVerdict(host, tx, question, latest, isCorrect, 'manual', attemptTimestamp()) };
     });
     if (outcome.verdict.needs_review_plan) {
       ensureReviewPlan(host, questionId, outcome.question.exam_id, {

@@ -196,6 +196,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const sessionStreak = useFsrsReviewStore((state) => state.sessionStreak);
   const sessionBestStreak = useFsrsReviewStore((state) => state.sessionBestStreak);
   const sessionStartedAtMs = useFsrsReviewStore((state) => state.sessionStartedAtMs);
+  const summaryNeedsRefresh = useFsrsReviewStore((state) => state.summaryNeedsRefresh);
   const remainingDueAfterSession = useFsrsReviewStore((state) => state.remainingDueAfterSession);
   const ratingPreviews = useFsrsReviewStore((state) => state.ratingPreviews);
   const sessionGeneration = useFsrsReviewStore((state) => state.sessionGeneration);
@@ -1122,9 +1123,11 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     const showAsEmpty = sessionEmpty && !finishedWithRatings;
     const headline = showAsEmpty
       ? t('session.emptyQueue')
-      : stillDue
-        ? t('session.batchDoneRemaining', { count: remainingDueAfterSession })
-        : t('session.done');
+      : !stillDue
+        ? t('session.done')
+        : summaryNeedsRefresh
+          ? t('session.batchDoneUnconfirmed')
+          : t('session.batchDoneRemaining', { count: remainingDueAfterSession });
 
     const summaryNode = (
       <SessionSummary

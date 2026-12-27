@@ -103,34 +103,18 @@ export type PickedExternalConfigInput =
   | { kind: 'text'; text: string }
   | null;
 
-function pickTextFileInBrowser(): Promise<PickedExternalConfigInput> {
-  if (typeof document === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+async function pickTextFileInBrowser(): Promise<PickedExternalConfigInput> {
+  if (typeof document === 'undefined') return null;
+  const file = await new Promise<File | null>((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json,.jsonc,.sql,.toml,.env,.txt';
-    let settled = false;
-    const finish = (val: PickedExternalConfigInput) => {
-      if (settled) return;
-      settled = true;
-      resolve(val);
-    };
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) {
-        finish(null);
-        return;
-      }
-      try {
-        const text = await file.text();
-        finish({ kind: 'text', text });
-      } catch {
-        finish(null);
-      }
-    };
-    input.oncancel = () => finish(null);
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.oncancel = () => resolve(null);
     input.click();
   });
+  // Cancellation keeps the current preview. A failed read must invalidate it.
+  return file ? { kind: 'text', text: await file.text() } : null;
 }
 
 export async function pickExternalConfigSource(dialogTitle: string): Promise<PickedExternalConfigInput> {

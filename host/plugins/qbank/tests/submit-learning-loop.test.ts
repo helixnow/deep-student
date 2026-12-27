@@ -6,7 +6,7 @@ import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
-import type { CreateQuestionParams, Question, SubmitAnswerResult } from '../api.ts';
+import type { CreateQuestionParams, PracticeAttempt, PracticeDraft, Question, SubmitAnswerResult } from '../api.ts';
 
 const NOW = '2026-01-01T00:00:00+00:00';
 
@@ -160,6 +160,46 @@ describe('question_bank_service.rs / qbank_practice.rs learning loop', () => {
       });
       expect(f.calls).toContainEqual({ kind: 'getOrCreate', questionId: question.id, examId: 'exam_1' });
       expect(f.calls).toContainEqual({ kind: 'lapse', planId: 'plan_grad' });
+    } finally { await f.dispose(); }
+  });
+
+  it('only lets the latest live submission change the review plan when regrading tied papers', async () => {
+    const f = await fixture();
+    try {
+      const { id: questionId } = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const submit = async (id: string, mode: string, scopeId: string) => {
+        const draft = await f.host.invoke<PracticeDraft>('qbank_create_practice', {
+          request: { id, mode, scope_id: scopeId, title: id, question_ids: [questionId] },
+        });
+        const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+          request: { id, revision: draft.revision, answers: { [questionId]: 'B' },
+            marked_ids: [], current_index: 0, elapsed_seconds: 10 },
+        });
+        return f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id, revision: saved.revision });
+      };
+      const first = await submit('exam', 'mock_exam', 'exam_1');
+      const redo = await submit('redo', 'mistake_redo', '__mistake_redo__');
+      f.db.run('UPDATE answer_submissions SET submitted_at = ?1 WHERE question_id = ?2', [NOW, questionId]);
+      const grade = (id: string, correct: boolean) =>
+        f.host.invoke<PracticeAttempt>('qbank_grade_practice_manually', { id, questionId, correct });
+      f.calls.length = 0;
+      f.setPlan({ id: 'due', next_review_date: today() });
+      expect((await grade(first.id, true)).results[0]?.is_correct).toBe(true);
+      expect(await f.host.invoke('qbank_get_question', { questionId })).toMatchObject({
+        attempt_count: 2, correct_count: 1, is_correct: false, status: 'review',
+      });
+      f.setPlan({ id: 'future', next_review_date: '2999-01-01' });
+      await grade(first.id, false);
+      expect(f.calls).toEqual([]);
+
+      f.setPlan({ id: 'due', next_review_date: today() });
+      await grade(redo.id, true);
+      await grade(redo.id, true);
+      expect(f.calls.filter(call => call.kind === 'advance')).toEqual([{ kind: 'advance', planId: 'due' }]);
+      f.calls.length = 0;
+      f.db.run('UPDATE answer_submissions SET deleted_at = ?1 WHERE id = ?2', [NOW, redo.results[0]!.submission_id!]);
+      await grade(first.id, true);
+      expect(f.calls).toContainEqual({ kind: 'advance', planId: 'due' });
     } finally { await f.dispose(); }
   });
 

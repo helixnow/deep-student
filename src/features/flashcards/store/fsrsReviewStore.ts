@@ -224,6 +224,7 @@ interface FsrsReviewState {
   lastSuspended: SuspendedReviewReceipt | null;
   retryBatchRequest: BatchReviewRequest | null;
   sessionRatedCount: number;
+  summaryNeedsRefresh: boolean;
   sessionAgainCount: number;
   /** 本轮评过「重来」(Again) 的卡片 stateId 列表（去重，供完成小结「再刷一遍遗忘卡 / 问 AI」） */
   sessionAgainCardIds: string[];
@@ -573,13 +574,13 @@ interface SessionSchedulerConfig {
   dayRolloverHour: number;
 }
 
-async function fetchSessionConfig(): Promise<SessionSchedulerConfig> {
+async function fetchSessionConfig(previousHour: number): Promise<SessionSchedulerConfig> {
   // No confirmed setting: wait until learning cards are actually due.
   const config: SessionSchedulerConfig = {
     dailyNewLimit: null,
     learnAheadMinutes: 0,
     maxAnswerMs: MAX_ANSWER_DURATION_MS,
-    dayRolloverHour: DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
+    dayRolloverHour: previousHour,
   };
   try {
     const result = await invoke<Record<string, unknown>>('fsrs_get_scheduler_config');
@@ -666,8 +667,23 @@ async function fetchDueStats(includeStreak = false): Promise<unknown> {
   }
 }
 
-async function fetchDueTotalFromStats(): Promise<number | null> {
-  return parseDueTotalFromStats(await fetchDueStats());
+function captureStudyDay(rolloverHour: number) {
+  const now = new Date();
+  const offset = now.getTimezoneOffset();
+  const date = formatLocalDateKey(now);
+  const day = formatLogicalDateKey(now, rolloverHour);
+  return () => {
+    const current = new Date();
+    return offset === current.getTimezoneOffset()
+      && date === formatLocalDateKey(current)
+      && day === formatLogicalDateKey(current, rolloverHour);
+  };
+}
+
+async function fetchDueTotalFromStats(get: StoreGet): Promise<number | null> {
+  const sameDay = captureStudyDay(get().dayRolloverHour);
+  const raw = await fetchDueStats();
+  return sameDay() ? parseDueTotalFromStats(raw) : null;
 }
 
 function readFiniteNumber(row: Record<string, unknown>, camelKey: string, snakeKey: string): number | null {
@@ -861,6 +877,49 @@ type StoreSet = (
 ) => void;
 type StoreGet = () => FsrsReviewState;
 
+function markUnconfirmedCount(set: StoreSet, lowerBound: number) {
+  set(state => {
+    const estimate = Math.max(lowerBound, state.remainingDueAfterSession ?? 0);
+    return { summaryNeedsRefresh: true, dueTotal: estimate, remainingDueAfterSession: estimate };
+  });
+}
+
+// A refresh can see a committed rating or undo before its reply reaches the
+// queue. Only the scheduler can tell which writes a count already includes.
+async function confirmCompletedCount(set: StoreSet, get: StoreGet, notify: boolean) {
+  const { statsFetchGen, sessionGeneration } = get();
+  const current = () => {
+    const state = get();
+    return state.sessionGeneration === sessionGeneration && state.statsFetchGen === statsFetchGen
+      && state.screen === 'session' && state.queue.length > 0 && state.queueIndex >= state.queue.length;
+  };
+  let lowerBound = 0;
+  let total = await fetchDueTotalFromStats(get);
+  if (total === null && current()) total = await fetchDueTotalFromStats(get);
+  if (total === null && current()) {
+    // Bound the fallback even for very large decks. A full page cannot prove
+    // the count, so retry on wake instead of publishing its length as a total.
+    const limit = 2 * DUE_BATCH_LIMIT;
+    const sameDay = captureStudyDay(get().dayRolloverHour);
+    try {
+      const page = await invoke<unknown>('fsrs_get_due', { limit, readOnly: true });
+      if (sameDay() && Array.isArray(page)) {
+        if (page.length < limit) total = page.length;
+        else lowerBound = limit;
+      }
+    } catch {
+      // The next focus can retry without interrupting the completed session.
+    }
+  }
+  if (!current()) return;
+  if (total === null) {
+    markUnconfirmedCount(set, lowerBound);
+    return;
+  }
+  set({ remainingDueAfterSession: total, dueTotal: total, summaryNeedsRefresh: false });
+  if (notify) emitDueRefresh();
+}
+
 const CARD_FRONT_STATE = { flipped: false, flippedAtMs: null, ratingPreviews: null } as const;
 
 /** 暂停 / 埋藏当前卡：后端写入成功后在本轮队列内隐藏，并记下可撤回的回执。 */
@@ -945,6 +1004,7 @@ function freshSessionProgress(sessionStartedAtMs: number | null) {
     reviewHistory: [],
     lastSuspended: null,
     sessionRatedCount: 0,
+    summaryNeedsRefresh: false,
     sessionAgainCount: 0,
     sessionAgainCardIds: [],
     sessionRatingCounts: { 1: 0, 2: 0, 3: 0, 4: 0 },
@@ -983,6 +1043,32 @@ function readyReviewQueue(queue: QueuedReviewCard[]) {
 }
 
 let latestPreviewRequest = 0;
+
+// Read the cards, count and scheduler settings as one batch. A Date uses the
+// current zone even for a past instant, so capture the offset before awaiting.
+async function fetchDueBatch(get: StoreGet) {
+  const started = new Date();
+  const timezoneOffset = started.getTimezoneOffset();
+  const { screen, statsFetchGen } = get();
+  const [fromBackend, rawStats, sessionConfig] = await Promise.all([
+    fetchDueFromBackend(),
+    fetchDueStats(screen === 'today'),
+    fetchSessionConfig(get().dayRolloverHour),
+  ]);
+  const rolloverHour = sanitizeRolloverHour(sessionConfig.dayRolloverHour);
+  const dateKey = formatLocalDateKey(started);
+  const logicalDayKey = formatLogicalDateKey(started, rolloverHour);
+  return {
+    fromBackend, rawStats, sessionConfig, rolloverHour, timezoneOffset, dateKey, logicalDayKey,
+    isCurrent() {
+      const now = new Date();
+      return get().statsFetchGen === statsFetchGen
+        && timezoneOffset === now.getTimezoneOffset()
+        && dateKey === formatLocalDateKey(now)
+        && logicalDayKey === formatLogicalDateKey(now, rolloverHour);
+    },
+  };
+}
 
 export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   ...inactiveSession(),
@@ -1042,8 +1128,6 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   },
 
   loadDue: async (options) => {
-    const fetchStartedAt = new Date();
-    const timezoneOffset = fetchStartedAt.getTimezoneOffset();
     const {
       dueTotal: previousDueTotal,
       dueDateKey: previousDueDateKey,
@@ -1055,26 +1139,15 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       && get().dueLoadGeneration === dueLoadGeneration;
     set({ dueLoadGeneration, loading: !options?.silent, error: null, errorKind: null });
     try {
-      const [fromBackend, rawStats, sessionConfig] = await Promise.all([
-        fetchDueFromBackend(),
-        fetchDueStats(get().screen === 'today'),
-        fetchSessionConfig(),
-      ]);
-      const dueTotal = parseDueTotalFromStats(rawStats);
-      // stats 失败时：仅在同一本地/逻辑日内且本批打满上限时保留上次诚实总数，
-      // 跨午夜或跨日切边界后绝不把昨日计数带入新的一天。
+      const batch = await fetchDueBatch(get);
       if (!isCurrent()) return false;
-      const rolloverHour = sanitizeRolloverHour(sessionConfig.dayRolloverHour);
-      // A foreground launch owns its loading state. Re-read a batch that
-      // straddled a day boundary instead of launching yesterday's questions.
-      const now = new Date();
-      if (timezoneOffset !== now.getTimezoneOffset()
-        || formatLocalDateKey(fetchStartedAt) !== formatLocalDateKey(now)
-        || formatLogicalDateKey(fetchStartedAt, rolloverHour) !== formatLogicalDateKey(now, rolloverHour)) {
-        return get().loadDue(options);
-      }
-      const loadedDateKey = formatLocalDateKey(fetchStartedAt);
-      const loadedLogicalDayKey = formatLogicalDateKey(fetchStartedAt, rolloverHour);
+      if (!batch.isCurrent()) return get().loadDue(options);
+      const {
+        fromBackend, rawStats, sessionConfig, rolloverHour, timezoneOffset,
+        dateKey: loadedDateKey, logicalDayKey: loadedLogicalDayKey,
+      } = batch;
+      const dueTotal = parseDueTotalFromStats(rawStats);
+      // Only keep the previous count for a capped batch in the same study day.
       const sameDay = previousDueDateKey === loadedDateKey
         && get().dueTimezoneOffset === timezoneOffset
         && previousDueLogicalDayKey === loadedLogicalDayKey;
@@ -1125,7 +1198,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     const logicalChanged =
       state.dueLogicalDayKey !== null && state.dueLogicalDayKey !== currentLogicalDayKey;
     const timezoneChanged = state.dueTimezoneOffset !== null && state.dueTimezoneOffset !== now.getTimezoneOffset();
-    if (!calendarChanged && !logicalChanged && !timezoneChanged) return false;
+    if (!calendarChanged && !logicalChanged && !timezoneChanged && !state.summaryNeedsRefresh) return false;
     // Do not invalidate Continue or an explicit due launch while its caller is
     // awaiting loadDue(). Batch preparation has a separate request lifecycle.
     if (state.loading && !state.retryBatchRequest) return false;
@@ -1135,16 +1208,23 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       const dueLoadGeneration = get().dueLoadGeneration + 1;
       set({ dueLoadGeneration });
       try {
-        const [fromBackend, rawStats, sessionConfig] = await Promise.all([
-          fetchDueFromBackend(),
-          fetchDueStats(get().screen === 'today'),
-          fetchSessionConfig(),
-        ]);
+        let batch;
+        do {
+          batch = await fetchDueBatch(get);
+          if (get().dueLoadGeneration !== dueLoadGeneration) return false;
+        } while (!batch.isCurrent());
+        const { fromBackend, rawStats, sessionConfig, rolloverHour: nextRolloverHour } = batch;
         const dueTotal = parseDueTotalFromStats(rawStats);
-        if (get().dueLoadGeneration !== dueLoadGeneration) return false;
-        const nextRolloverHour = sanitizeRolloverHour(sessionConfig.dayRolloverHour);
-        const refreshedDateKey = formatLocalDateKey(now);
-        const refreshedLogicalDayKey = formatLogicalDateKey(now, nextRolloverHour);
+        // A full page is only a lower bound. Keep the last confirmed count
+        // and let the next wake retry instead of closing out the new day.
+        if (dueTotal === null && fromBackend.length >= DUE_BATCH_LIMIT) {
+          const { screen, queue, queueIndex } = get();
+          if (screen === 'session' && queue.length > 0 && queueIndex >= queue.length) {
+            markUnconfirmedCount(set, fromBackend.length);
+          }
+          scheduleFsrsDayRolloverTimer(nextRolloverHour);
+          return false;
+        }
         const resolvedTotal = dueTotal ?? fromBackend.length;
         const live = get();
         const inSession = live.screen === 'session';
@@ -1153,14 +1233,17 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         set({
           dueCards: fromBackend,
           dueTotal: resolvedTotal,
+          summaryNeedsRefresh: false,
           dueStats: parseFsrsStats(rawStats),
           dailyNewLimit: sessionConfig.dailyNewLimit,
           learnAheadMinutes: sessionConfig.learnAheadMinutes,
           maxAnswerMs: sessionConfig.maxAnswerMs,
           dayRolloverHour: nextRolloverHour,
-          dueDateKey: refreshedDateKey,
-          dueLogicalDayKey: refreshedLogicalDayKey,
-          dueTimezoneOffset: now.getTimezoneOffset(),
+          dueDateKey: batch.dateKey,
+          dueLogicalDayKey: batch.logicalDayKey,
+          dueTimezoneOffset: batch.timezoneOffset,
+          // Only a successful refresh can supersede a pending rating or undo count.
+          statsFetchGen: live.statsFetchGen + 1,
           ...(inSession
             ? (sessionDone ? { remainingDueAfterSession: resolvedTotal } : {})
             : { loading: false, error: null, errorKind: null }),
@@ -1255,15 +1338,26 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
 
       const cardsToReview = await enqueueBatchForReview(ankiIds, contentByAnkiId);
       if (get().sessionGeneration !== sessionGeneration) return false;
-      const sessionConfig = await fetchSessionConfig();
+      const sessionConfig = await fetchSessionConfig(get().dayRolloverHour);
       if (get().sessionGeneration !== sessionGeneration) return false;
-      const enqueued = readyBeforeEarly(cardsToReview);
+      const { dayRolloverHour } = sessionConfig;
+      const now = new Date();
+      // A direct batch can supersede the first due load. Keep an existing
+      // snapshot's date so a missed boundary still triggers a refresh.
       set({
-        ...readyReviewQueue(enqueued),
+        ...readyReviewQueue(readyBeforeEarly(cardsToReview)),
         learnAheadMinutes: sessionConfig.learnAheadMinutes,
         maxAnswerMs: sessionConfig.maxAnswerMs,
+        dayRolloverHour,
+        ...(get().dueDateKey === null && {
+          dueDateKey: formatLocalDateKey(now),
+          dueLogicalDayKey: formatLogicalDateKey(now, dayRolloverHour),
+          dueTimezoneOffset: now.getTimezoneOffset(),
+        }),
         loading: false,
       });
+      scheduleFsrsDayRolloverTimer(dayRolloverHour);
+      void get().refreshIfDayRolledOver();
       return true;
     } catch (error) {
       if (get().sessionGeneration !== sessionGeneration) return false;
@@ -1610,19 +1704,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     ) {
       const gen = latest.statsFetchGen + 1;
       set({ statsFetchGen: gen });
-      void fetchDueTotalFromStats().then((total) => {
-        if (total == null) return;
-        const live = get();
-        if (
-          live.statsFetchGen !== gen
-          || live.screen !== 'session'
-          || live.queue.length === 0
-          || live.queueIndex < live.queue.length
-        ) {
-          return;
-        }
-        set({ remainingDueAfterSession: total, dueTotal: total });
-      });
+      void confirmCompletedCount(set, get, false);
     }
   },
 
@@ -1897,6 +1979,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         return {
           queue: nextQueue,
           queueIndex: nextIndex,
+          statsFetchGen: state.statsFetchGen + 1,
           ratingBusy: false,
           ...CARD_FRONT_STATE,
           lastRated: null,
@@ -1949,22 +2032,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         afterRate.queue.length > 0
         && afterRate.queueIndex >= afterRate.queue.length
       ) {
-        const gen = afterRate.statsFetchGen + 1;
-        set({ statsFetchGen: gen });
-        void fetchDueTotalFromStats().then((total) => {
-          if (total == null) return;
-          const live = get();
-          if (
-            live.statsFetchGen !== gen
-            || live.screen !== 'session'
-            || live.queue.length === 0
-            || live.queueIndex < live.queue.length
-          ) {
-            return;
-          }
-          set({ remainingDueAfterSession: total, dueTotal: total });
-          emitDueRefresh();
-        });
+        void confirmCompletedCount(set, get, true);
       }
     } catch (err) {
       if (get().sessionGeneration !== sessionGeneration) return;
@@ -2237,6 +2305,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             : s.lastSuspended,
           lastSchedule: null,
           remainingDueAfterSession: null,
+          summaryNeedsRefresh: false,
           pendingRateOp: null,
           sessionRatedCount: lastReview.persisted
             ? s.sessionRatedCount
@@ -2259,7 +2328,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       emitDueRefresh();
       const gen = get().statsFetchGen + 1;
       set({ statsFetchGen: gen });
-      void fetchDueTotalFromStats().then((total) => {
+      void fetchDueTotalFromStats(get).then((total) => {
         if (total == null) return;
         const live = get();
         if (live.sessionGeneration !== sessionGeneration || live.statsFetchGen !== gen) return;

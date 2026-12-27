@@ -66,7 +66,7 @@ export function useTodayReviewHintAvailability(enabled = true): TodayReviewHintA
   const today = useSyncExternalStore(enabled ? subscribeTodayLearning : skipSubscription,
     getTodayLearningSnapshot, getTodayLearningSnapshot);
   const { failed, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
-  const todoDueCount = useTodayTodoCount(undefined, reportTodoFailure);
+  const todoDueCount = useTodayTodoCount(enabled ? undefined : 0, reportTodoFailure);
   const weak = useWeakConcepts(WEAK_CONCEPTS_ON_HOME);
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
 

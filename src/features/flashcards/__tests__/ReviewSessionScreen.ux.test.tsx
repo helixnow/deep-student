@@ -105,6 +105,7 @@ function seedSession(cards: ReviewCard[], extra: Partial<ReturnType<typeof useFs
     sessionBestStreak: 0,
     sessionStartedAtMs: Date.now(),
     remainingDueAfterSession: null,
+    summaryNeedsRefresh: false,
     ratingPreviews: null,
     lastSchedule: null,
     ...extra,
@@ -284,6 +285,19 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     fireEvent.click(screen.getByTestId(button));
     expect(useFsrsReviewStore.getState().screen).toBe(destination);
     expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it('keeps the next batch action without presenting an unconfirmed total as exact', () => {
+    seedSession([{ id: 'reviewed', front: 'Q', back: 'A' }], {
+      sessionMode: 'batch', queueIndex: 1, sessionRatedCount: 1,
+      remainingDueAfterSession: 100, summaryNeedsRefresh: true,
+    });
+    render(<ReviewSessionScreen />);
+    expect(screen.getByText('session.batchDoneUnconfirmed')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'session.continueReview' })).toBeEnabled();
+    act(() => useFsrsReviewStore.setState({ remainingDueAfterSession: 104, summaryNeedsRefresh: false }));
+    expect(screen.getByText('session.batchDoneRemaining')).toBeVisible();
+    expect(screen.queryByText('session.batchDoneUnconfirmed')).not.toBeInTheDocument();
   });
 
   it('keeps the completed session count past the undo limit and clears it when a new batch opens', () => {

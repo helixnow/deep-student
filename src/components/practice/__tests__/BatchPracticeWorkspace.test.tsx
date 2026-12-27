@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { useTranslation } from 'react-i18next';
 import userEvent from '@testing-library/user-event';
 import type { PracticeDraft, PracticeAttempt, PracticeResult } from '@/api/practiceApi';
@@ -31,6 +31,7 @@ vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: moc
 import BatchPracticeWorkspace from '../BatchPracticeWorkspace';
 import { takeSavedPractice } from '../practiceViewportHandoff';
 import PracticeRecords from '../PracticeRecords';
+import PaperLibrary from '../PaperLibrary';
 import { readUngradedDraft } from '../ungradedDraft';
 import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import i18n from '@/i18n';
@@ -1592,6 +1593,113 @@ it('treats whitespace-only answers as unanswered, clears them before submit, and
   } finally {
     window.removeEventListener('learning-today:refresh', onRefresh);
   }
+});
+
+async function changeManualScore(score: number) {
+  fireEvent.click(await screen.findByTestId('practice-manual-override-toggle'));
+  fireEvent.change(screen.getByTestId('practice-manual-override-score-input'), { target: { value: String(score) } });
+  fireEvent.click(screen.getByTestId('practice-manual-override-save'));
+}
+
+it.each(['__mistake_redo__', 'exam1'])('refreshes the open history after a manual grade in %s', async scopeId => {
+  const paperId = scopeId === 'exam1' ? 'paper1' : undefined;
+  let attempt = submittedAttempt('correct', { scope_id: scopeId, paper_id: paperId ?? null });
+  const reads: string[] = [];
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return attempt;
+    if (command === 'qbank_list_papers') return [{ id: paperId, title: 'Paper', questions: attempt.questions }];
+    if (command === 'qbank_list_practices' && !args.submitted) return [];
+    if (command === 'qbank_list_practices') {
+      reads.push(args.scopeId);
+      return [{ ...attempt, question_count: 1, answered_count: 1,
+        correct_count: Number(attempt.results[0].is_correct), updated_at: attempt.submitted_at }];
+    }
+    if (command === 'qbank_grade_practice_manually') {
+      attempt = { ...attempt, results: [resultFor(args.correct ? 'correct' : 'incorrect')] };
+      return attempt;
+    }
+  });
+  const history = render(<PracticeRecords scopeId={scopeId} paperId={paperId} onOpen={vi.fn()} />);
+  const library = paperId && render(<PaperLibrary examId={scopeId} onStartPaper={vi.fn()} onOpenPractice={vi.fn()} />);
+  render(<PracticeRecords scopeId="unrelated" onOpen={vi.fn()} />);
+  render(<PracticeRecords scopeId={scopeId} paperId="different" onOpen={vi.fn()} />);
+  fireEvent.click(await within(history.container).findByRole('button', { name: /练习记录/ }));
+  expect(history.container).toHaveTextContent('正确 1 题');
+  if (library) expect(library.container).toHaveTextContent('最近成绩 1 / 1');
+  reads.length = 0;
+  const workspace = render(<BatchPracticeWorkspace practiceId={attempt.id} submitted onBack={vi.fn()} />);
+  await changeManualScore(0);
+  await waitFor(() => expect(history.container).toHaveTextContent('正确 0 题'));
+  if (library) expect(library.container).toHaveTextContent('最近成绩 0 / 1');
+  await changeManualScore(89);
+  await waitFor(() => expect(history.container).toHaveTextContent('正确 1 题'));
+  workspace.unmount();
+  if (library) expect(library.container).toHaveTextContent('最近成绩 1 / 1');
+  expect(reads).toEqual(Array(library ? 4 : 2).fill(scopeId));
+  expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'qbank_grade_practice_manually')).toHaveLength(2);
+  expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_submit_practice')).toBe(false);
+});
+
+it('refreshes on a late saved grade after closing the workspace and ignores an older list response', async () => {
+  const attempt = submittedAttempt('correct');
+  const row = { ...attempt, question_count: 1, answered_count: 1, correct_count: 1, updated_at: attempt.submitted_at };
+  let release!: (rows: typeof row[]) => void;
+  let save!: (attempt: PracticeAttempt) => void;
+  let reads = 0;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return attempt;
+    if (command === 'qbank_list_practices' && !args.submitted) return [];
+    if (command === 'qbank_list_practices') {
+      if (++reads === 1) return new Promise(resolve => { release = resolve; });
+      return [{ ...row, correct_count: 0 }];
+    }
+    if (command === 'qbank_grade_practice_manually') return new Promise(resolve => { save = resolve; });
+  });
+  const history = render(<PracticeRecords scopeId="exam1" onOpen={vi.fn()} />);
+  const workspace = render(<BatchPracticeWorkspace practiceId={attempt.id} submitted onBack={vi.fn()} />);
+  await changeManualScore(0);
+  workspace.unmount();
+  expect(reads).toBe(1);
+  await act(async () => { save({ ...attempt, results: [resultFor('incorrect')] }); });
+  expect(reads).toBe(2);
+  fireEvent.click(await within(history.container).findByRole('button', { name: /练习记录/ }));
+  expect(history.container).toHaveTextContent('正确 0 题');
+  await act(async () => { release([row]); });
+  expect(history.container).toHaveTextContent('正确 0 题');
+});
+
+it('does not refresh a rejected grade and retries an interrupted history read without another write', async () => {
+  const initial = submittedAttempt('correct');
+  let reads = 0;
+  let writes = 0;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return initial;
+    if (command === 'qbank_list_practices' && !args.submitted) return [];
+    if (command === 'qbank_list_practices') {
+      if (++reads === 2) throw new Error('History unavailable');
+      return [{ ...initial, question_count: 1, answered_count: 1,
+        correct_count: writes ? 0 : 1, updated_at: initial.submitted_at }];
+    }
+    if (command === 'qbank_grade_practice_manually') {
+      if (++writes === 1) throw new Error('Grade not saved');
+      return { ...initial, results: [resultFor('incorrect')] };
+    }
+  });
+  const history = render(<PracticeRecords scopeId="exam1" onOpen={vi.fn()} />);
+  fireEvent.click(await within(history.container).findByRole('button', { name: /练习记录/ }));
+  render(<BatchPracticeWorkspace practiceId={initial.id} submitted onBack={vi.fn()} />);
+  await changeManualScore(0);
+  await screen.findByText('Grade not saved');
+  expect(reads).toBe(1);
+  expect(history.container).toHaveTextContent('正确 1 题');
+  fireEvent.click(screen.getByTestId('practice-manual-override-save'));
+  const list = within(history.container);
+  expect(await list.findByRole('alert')).toHaveTextContent('History unavailable');
+  fireEvent.click(list.getByRole('button', { name: i18n.t('common:actions.retry') }));
+  await waitFor(() => expect(history.container).toHaveTextContent('正确 0 题'));
+  expect(list.queryByRole('alert')).toBeNull();
+  expect(writes).toBe(2);
+  expect(reads).toBe(3);
 });
 
 it('keeps invalid manual scores out of the grade history and clears a failed write on retry', async () => {

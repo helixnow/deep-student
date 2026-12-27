@@ -35,6 +35,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { AnimatedListRow } from '@/components/ui/AnimatedListRow';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { cn } from '@/utils/cn';
+import { cancelPendingTodoToday } from '@/events/todoNavigation';
 import { useTodoStore } from '../stores/useTodoStore';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import {
@@ -55,7 +56,11 @@ interface TodoTrashViewState {
 
 export const useTodoTrashView = create<TodoTrashViewState>((set) => ({
   isOpen: false,
-  open: () => set({ isOpen: true }),
+  open: () => {
+    // 侧栏或快捷键重选已打开的回收站，也应优先于尚未挂载的今日视图。
+    cancelPendingTodoToday();
+    set({ isOpen: true });
+  },
   close: () => set({ isOpen: false }),
 }));
 

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowClockwise, Play, Trash, ListChecks } from '@phosphor-icons/react';
-import { onPracticeSubmitted, practiceApi, type PracticeDraft, type PracticeSummary } from '@/api/practiceApi';
+import { practiceApi, type PracticeDraft, type PracticeSummary } from '@/api/practiceApi';
+import { usePracticeRecordRevision } from './practiceRecordUpdates';
 import { formatTime } from '@/utils/formatUtils';
 import { DsButton } from '@/components/ui/DsButton';
 import { isMenuControl, useLongPressMenu } from '@/hooks/mobile/useLongPressMenu';
@@ -57,7 +58,7 @@ function PracticeRecordList({ scopeId, onOpen, onResumeDrill, paperId, readOnly 
   const [drafts, setDrafts] = useState<PracticeSummary[]>([]);
   const [attempts, setAttempts] = useState<PracticeSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [revision, setRevision] = useState(0);
+  const [revision, refresh] = usePracticeRecordRevision(scopeId, paperId);
   const opening = useRef<string | null>(null);
   useEffect(() => () => { opening.current = null; }, []);
   const openRecord = async (row: PracticeSummary, submitted: boolean) => {
@@ -81,7 +82,6 @@ function PracticeRecordList({ scopeId, onOpen, onResumeDrill, paperId, readOnly 
       if (opening.current === row.id) setError(getErrorMessage(error));
     }
   };
-  useEffect(() => onPracticeSubmitted(scopeId, () => setRevision(value => value + 1)), [scopeId]);
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<{ row: PracticeSummary; finishRevision?: number } | null>(null);
   const requestDelete = (row: PracticeSummary) => {
@@ -128,7 +128,7 @@ function PracticeRecordList({ scopeId, onOpen, onResumeDrill, paperId, readOnly 
       }
       await practiceApi.remove(row.id, submitted);
       setConfirmation(null);
-      setRevision((r) => r + 1);
+      refresh();
       if (submitted) removeUngradedDraft(row.id);
     } catch (error) {
       setError(getErrorMessage(error));
@@ -214,7 +214,7 @@ function PracticeRecordList({ scopeId, onOpen, onResumeDrill, paperId, readOnly 
             size="icon"
             iconOnly
             aria-label={t('common:actions.retry')}
-            onClick={() => setRevision((r) => r + 1)}
+            onClick={refresh}
           >
             <ArrowClockwise size={16} />
           </DsButton>

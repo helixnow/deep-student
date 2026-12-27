@@ -347,6 +347,7 @@
     "retry": "重试",
     "done": "本轮复习已完成",
     "emptyQueue": "当前没有可复习的卡片",
+    "batchDoneUnconfirmed": "本轮已完成，待学数量暂时无法确认",
     "batchDoneRemaining": "本轮已完成，另有 {{count}} 张可学",
     "summaryRated": "本轮已评 {{count}} 次",
     "continueReview": "复习下一组",

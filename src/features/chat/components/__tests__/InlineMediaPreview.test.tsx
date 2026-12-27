@@ -106,9 +106,14 @@ describe('chat media previews', () => {
     invoke.mockRejectedValueOnce(new Error('offline'));
     const view = render(row([preview('lesson.mp4')]));
     const play = () => view.getByRole('button', { name: /lesson\.mp4/ });
+    const reader = view.getByRole('button', { name: '在音视频中学习' });
+    const controls = reader.parentElement;
+    expect(play().parentElement).toBe(controls);
+    expect(controls).toHaveClass('[--m-press-scale:1]');
     fireEvent.click(play());
     const error = await view.findByRole('status');
     expect(play()).toHaveTextContent('重试');
+    expect(play().parentElement).toBe(controls);
     expect(play()).toHaveAccessibleName('重试 · lesson.mp4');
     expect(play()).toHaveAttribute('aria-describedby', error.id);
     expect(play()).toHaveAccessibleDescription('媒体无法播放');
@@ -319,7 +324,7 @@ describe('chat media previews', () => {
   it('routes the table to the structured file reader with the original chat identity', async () => {
     const open = vi.fn();
     addTypedEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', (_, e) => open(e), { once: true });
-    const view = render(row([preview('/Users/demo/Ferry.csv', 'file_table')]));
+    const view = render(row([preview('/fixtures/documents/Ferry.csv', 'file_table')]));
     fireEvent.click(view.getByRole('button', { name: 'Ferry.csv' }));
     await waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({
       detail: {
