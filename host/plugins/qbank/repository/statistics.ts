@@ -1,5 +1,15 @@
 /** Read-only aggregate SQL for question_bank_service.rs statistics. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DailySourceDistribution } from '../api.ts';
+
+/** Count the final draw, including mixed fallback picks and repeat rounds. */
+export function dailySources(db: SqlExecutor, ids: readonly string[]): DailySourceDistribution {
+  return db.one<DailySourceDistribution>(`SELECT
+      COUNT(*) FILTER (WHERE status = 'review') AS mistake_count,
+      COUNT(*) FILTER (WHERE status IS NULL OR status NOT IN ('review', 'in_progress', 'mastered')) AS new_count,
+      COUNT(*) FILTER (WHERE status IN ('in_progress', 'mastered')) AS review_count
+    FROM questions WHERE id IN (SELECT value FROM json_each(?1))`, [JSON.stringify(ids)]);
+}
 
 export interface DailyActivityRow { date: string; count: number; correct_count: number }
 

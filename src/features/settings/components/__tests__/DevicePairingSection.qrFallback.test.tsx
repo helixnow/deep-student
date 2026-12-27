@@ -1,36 +1,44 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import enSync from '@/locales/en-US/sync.json';
+import zhSync from '@/locales/zh-CN/sync.json';
+import {
+  canEncodeQrCode,
+  encodeQrCodeMatrix,
+  QrCodeSvg,
+  tryEncodeQrCodeMatrix,
+} from '../../utils/qrCodeSvg';
 import { DevicePairingSection } from '../DevicePairingSection';
 
-const mockInvoke = vi.hoisted(() =>
-  vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
-    if (cmd === 'get_setting') return null;
-    if (cmd === 'data_governance_create_pairing_code') {
-      return {
-        pairingCode: `DSPAIR1:generated_payload_${String(args?.pin ?? '')}`,
-        summary: {
-          cloudProvider: 'webdav',
-          llmProviders: 1,
-          includeSkills: true,
-          includePlugins: true,
-        },
-        expiresAt: Date.now() + 15 * 60 * 1000,
-      };
-    }
-    if (cmd === 'data_governance_apply_pairing_code') {
-      return {
-        summary: {
-          cloudProvider: 'webdav',
-          llmProviders: 1,
-          includeSkills: true,
-          includePlugins: true,
-        },
-      };
-    }
-    return null;
-  }),
-);
+const defaultMockInvokeImpl = async (cmd: string, args?: Record<string, unknown>) => {
+  if (cmd === 'get_setting') return null;
+  if (cmd === 'data_governance_create_pairing_code') {
+    return {
+      pairingCode: `DSPAIR1:generated_payload_${String(args?.pin ?? '')}`,
+      summary: {
+        cloudProvider: 'webdav',
+        llmProviders: 1,
+        includeSkills: true,
+        includePlugins: true,
+      },
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    };
+  }
+  if (cmd === 'data_governance_apply_pairing_code') {
+    return {
+      summary: {
+        cloudProvider: 'webdav',
+        llmProviders: 1,
+        includeSkills: true,
+        includePlugins: true,
+      },
+    };
+  }
+  return null;
+};
+
+const mockInvoke = vi.hoisted(() => vi.fn());
 const mockCopyText = vi.hoisted(() => vi.fn(async () => true));
 const mockNotify = vi.hoisted(() => vi.fn());
 const mockDecodePairingImage = vi.hoisted(() => vi.fn());
@@ -55,6 +63,26 @@ vi.mock('../../utils/decodePairingQr', () => ({
   decodePairingFrame: (...args: unknown[]) => mockDecodePairingFrame(...args),
 }));
 
+function lookupSyncLocaleKey(
+  lang: string,
+  key: string,
+  options?: Record<string, unknown>,
+): string | null {
+  if (!key.startsWith('sync:')) return null;
+  const dict = lang.toLowerCase().startsWith('en') ? enSync : zhSync;
+  const parts = key.slice('sync:'.length).split('.');
+  let cur: unknown = dict;
+  for (const part of parts) {
+    cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[part] : undefined;
+  }
+  if (typeof cur !== 'string') return null;
+  if (!options) return cur;
+  return cur.replace(/\{\{\s*([^}\s]+)\s*\}\}/g, (placeholder, name) => {
+    const replacement = options[name];
+    return replacement == null ? placeholder : String(replacement);
+  });
+}
+
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
   return {
@@ -63,6 +91,15 @@ vi.mock('react-i18next', async (importOriginal) => {
       const base = actual.useTranslation(ns);
       return {
         ...base,
+        t: (key: string, options?: any) => {
+          const fromSync = lookupSyncLocaleKey(
+            currentLang,
+            key,
+            typeof options === 'object' && options !== null ? options : undefined,
+          );
+          if (fromSync !== null) return fromSync;
+          return base.t(key, options);
+        },
         i18n: {
           ...base.i18n,
           get language() {
@@ -78,6 +115,7 @@ describe('DevicePairingSection QR import fallback & one-click copy UX', () => {
   beforeEach(() => {
     currentLang = 'zh-CN';
     vi.clearAllMocks();
+    mockInvoke.mockImplementation(defaultMockInvokeImpl);
   });
 
   it('shows actionable alternatives and one-click focus into the manual pairing-code paste box when QR decode fails (zh-CN)', async () => {
@@ -196,5 +234,157 @@ describe('DevicePairingSection QR import fallback & one-click copy UX', () => {
       expect(mockCopyText).toHaveBeenCalledWith('DSPAIR1:generated_payload_654321');
     });
     expect(mockNotify).toHaveBeenCalledWith('success', expect.stringContaining('配对码已复制'));
+  });
+
+  it('enforces QR Version 40 capacity boundaries in canEncodeQrCode and renders QrCodeSvg fallback without throwing', () => {
+    const maxAsciiPayload = 'A'.repeat(2953);
+    const overflowAsciiPayload = 'A'.repeat(2954);
+
+    expect(canEncodeQrCode(maxAsciiPayload, 'L')).toBe(true);
+    expect(canEncodeQrCode(overflowAsciiPayload, 'L')).toBe(false);
+    expect(tryEncodeQrCodeMatrix(overflowAsciiPayload, 'L')).toBeNull();
+    expect(() => encodeQrCodeMatrix(overflowAsciiPayload, 'L')).toThrow();
+
+    const oversizedCode = `DSPAIR1:${'A'.repeat(3500)}`;
+    const { rerender, container } = render(
+      <QrCodeSvg
+        value={oversizedCode}
+        fallback={<div data-testid="custom-qr-fallback">Fallback content</div>}
+      />,
+    );
+    expect(screen.queryByTestId('device-pairing-qr-svg')).not.toBeInTheDocument();
+    expect(screen.getByTestId('custom-qr-fallback')).toHaveTextContent('Fallback content');
+
+    rerender(<QrCodeSvg value={oversizedCode} />);
+    expect(screen.queryByTestId('device-pairing-qr-svg')).not.toBeInTheDocument();
+    expect(container.firstChild).toBeNull();
+  });
+
+  it('gracefully degrades to text-only pairing when backend returns an oversized DSPAIR1 code (zh-CN)', async () => {
+    const oversizedCode = `DSPAIR1:${'A'.repeat(3500)}`;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'data_governance_create_pairing_code') {
+        return {
+          pairingCode: oversizedCode,
+          summary: {
+            cloudProvider: 'webdav',
+            llmProviders: 6,
+            includeSkills: true,
+            includePlugins: true,
+          },
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+      }
+      return defaultMockInvokeImpl(cmd, args);
+    });
+
+    render(<DevicePairingSection cloudConfigured />);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalled());
+
+    const pinInput = screen.getByPlaceholderText(zhSync.pairing.pinPlaceholder);
+    fireEvent.change(pinInput, { target: { value: '246810' } });
+    fireEvent.click(screen.getByTestId('generate-pairing-qr-btn'));
+
+    const qrPanel = await screen.findByTestId('device-pairing-qr-panel');
+    expect(screen.queryByTestId('device-pairing-qr-svg')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('device-pairing-qr-frame')).not.toBeInTheDocument();
+
+    const fallbackNotice = screen.getByTestId('device-pairing-qr-overflow-fallback');
+    expect(fallbackNotice).toHaveAttribute('role', 'status');
+    expect(fallbackNotice).toHaveTextContent(zhSync.pairing.qrOverflowTitle);
+    expect(fallbackNotice).toHaveTextContent('复制配对码');
+    expect(fallbackNotice.textContent).not.toMatch(/Version 40|2953/i);
+
+    // Status message reflects text-only pairing instead of claiming a QR code was generated
+    const statusTexts = screen.getAllByRole('status').map((el) => el.textContent ?? '');
+    expect(statusTexts.some((txt) => txt.includes('已生成加密配对码，内容超出二维码容量'))).toBe(
+      true,
+    );
+    expect(statusTexts.some((txt) => txt.includes('已生成同步二维码'))).toBe(false);
+
+    expect(screen.getByTestId('device-pairing-pin-display')).toHaveTextContent('246810');
+    expect(screen.getByTestId('device-pairing-expiry-hint')).toBeInTheDocument();
+
+    const downloadBtn = screen.getByTestId('download-pairing-qr-btn');
+    expect(downloadBtn).toBeDisabled();
+    expect(downloadBtn).toHaveAttribute('title', zhSync.pairing.downloadQrUnavailableTitle);
+
+    const codeOutput = screen.getByTestId('device-pairing-code-output') as HTMLTextAreaElement;
+    expect(codeOutput).toHaveValue(oversizedCode);
+    expect(Number(codeOutput.getAttribute('rows'))).toBe(6);
+    expect(codeOutput.className).toContain('max-h-40');
+    expect(codeOutput.className).toContain('overflow-y-auto');
+    expect(codeOutput.className).not.toContain('max-h-none');
+
+    const copyBtn = screen.getByTestId('copy-pairing-code-btn');
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(mockCopyText).toHaveBeenCalledWith(oversizedCode);
+    });
+
+    expect(qrPanel).toContainElement(screen.getByText(zhSync.pairing.clearCodeBtn));
+  });
+
+  it('gracefully degrades to text-only pairing in en-US with zero leaked CJK characters', async () => {
+    currentLang = 'en-US';
+    const oversizedCode = `DSPAIR1:${'B'.repeat(3500)}`;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_setting') return null;
+      if (cmd === 'data_governance_create_pairing_code') {
+        return {
+          pairingCode: oversizedCode,
+          summary: {
+            cloudProvider: 's3',
+            llmProviders: 5,
+            includeSkills: true,
+            includePlugins: false,
+          },
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+      }
+      return null;
+    });
+
+    render(<DevicePairingSection cloudConfigured />);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalled());
+
+    const pinInput = screen.getByPlaceholderText(enSync.pairing.pinPlaceholder);
+    fireEvent.change(pinInput, { target: { value: '135790' } });
+    fireEvent.click(screen.getByTestId('generate-pairing-qr-btn'));
+
+    const qrPanel = await screen.findByTestId('device-pairing-qr-panel');
+    expect(screen.queryByTestId('device-pairing-qr-svg')).not.toBeInTheDocument();
+
+    const fallbackNotice = screen.getByTestId('device-pairing-qr-overflow-fallback');
+    expect(fallbackNotice).toHaveAttribute('role', 'status');
+    expect(fallbackNotice).toHaveTextContent(enSync.pairing.qrOverflowTitle);
+    expect(fallbackNotice.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(fallbackNotice.textContent).not.toMatch(/Version 40|2953/i);
+
+    const downloadBtn = screen.getByTestId('download-pairing-qr-btn');
+    expect(downloadBtn).toBeDisabled();
+    expect(downloadBtn.getAttribute('title')).toBe(enSync.pairing.downloadQrUnavailableTitle);
+    expect(downloadBtn.getAttribute('title')).not.toMatch(/[\u4e00-\u9fff]/);
+
+    expect(screen.getByTestId('device-pairing-pin-display')).toHaveTextContent('135790');
+    expect(screen.getByTestId('device-pairing-expiry-hint')).toBeInTheDocument();
+
+    const codeOutput = screen.getByTestId('device-pairing-code-output') as HTMLTextAreaElement;
+    expect(codeOutput).toHaveValue(oversizedCode);
+    expect(Number(codeOutput.getAttribute('rows'))).toBe(6);
+    expect(codeOutput.className).toContain('max-h-40');
+    expect(codeOutput.className).toContain('overflow-y-auto');
+
+    // Entire QR panel and generated status banner must contain zero CJK characters in en-US
+    expect(qrPanel.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    const statusBanners = screen.getAllByRole('status');
+    for (const banner of statusBanners) {
+      expect(banner.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+
+    fireEvent.click(screen.getByTestId('copy-pairing-code-btn'));
+    await waitFor(() => {
+      expect(mockCopyText).toHaveBeenCalledWith(oversizedCode);
+    });
   });
 });

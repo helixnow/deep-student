@@ -66,7 +66,7 @@ interface ApisTabProps {
   testApiConnection: (api: ApiConfig) => Promise<void>;
   handleSiliconFlowConfig: (config: any) => Promise<string | undefined> | void;
   handleBatchCreateConfigs: (configs: any[]) => Promise<any> | void | undefined;
-  handleBatchConfigsCreated: (mapping: { [key: string]: string }) => void;
+  handleBatchConfigsCreated: (mapping: { [key: string]: string }) => void | Promise<void>;
   onReorderVendors: (reorderedVendors: VendorConfig[]) => void;
   onAddVendorModels?: (vendor: VendorConfig, models: Array<{ modelId: string; label: string }>) => Promise<void>;
   isSmallScreen?: boolean;

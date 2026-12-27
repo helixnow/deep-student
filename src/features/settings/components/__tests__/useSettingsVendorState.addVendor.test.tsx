@@ -1,8 +1,10 @@
 import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import * as core from '@tauri-apps/api/core';
 
 import { convertApiConfigToProfile, convertProfileToApiConfig } from '../modelConverters';
 import { useSettingsVendorState } from '../useSettingsVendorState';
+import { SiliconFlowSection } from '../SiliconFlowSection';
 import { VendorDetailPanel } from '../VendorDetailPanel';
 import { VendorSettingsProvider } from '../VendorSettingsContext';
 import { getKnowledgeModelCapability } from '../knowledgeModelCapabilities';
@@ -113,6 +115,143 @@ describe('useSettingsVendorState add vendor flow', () => {
     expect(deps.upsertVendor).not.toHaveBeenCalled();
     expect(result.current.vendorModalOpen).toBe(true);
     expect(result.current.editingVendor).toBeNull();
+  });
+
+  it('reuses the updated provider in a batch without assigning another account at the same endpoint its key', async () => {
+    const first: VendorConfig = { id: 'first', name: 'First', providerType: 'custom', baseUrl: 'https://first.invalid', apiKey: '' };
+    const second = { ...first, id: 'second', apiKey: '***' };
+    const deps = createDeps({ vendors: [first, second] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    act(() => result.current.handleOpenModelEditor(first));
+    const draft = { ...result.current.modelEditor!.api, apiKey: 'draft' };
+    const outcome = await result.current.handleBatchCreateConfigs([
+      { ...draft, model: 'one', tempId: 'a' },
+      { ...draft, model: 'two', tempId: 'b', vendorId: second.id, apiKey: second.apiKey },
+      { ...draft, model: 'three', tempId: 'c' },
+    ]);
+
+    expect(outcome.success).toBe(true);
+    expect(deps.upsertVendor).toHaveBeenCalledTimes(1);
+    expect(deps.upsertVendor).toHaveBeenCalledWith(expect.objectContaining({ id: first.id, apiKey: 'draft' }));
+    expect(deps.persistModelProfiles).toHaveBeenCalledWith([
+      expect.objectContaining({ vendorId: first.id, model: 'one' }),
+      expect.objectContaining({ vendorId: second.id, model: 'two' }),
+      expect.objectContaining({ vendorId: first.id, model: 'three' }),
+    ]);
+  });
+
+  it.each(['single', 'batch', 'save', 'clear'])('invalidates the masked directory before the %s profile write settles', async action => {
+    const vendor = { id: 'provider', name: 'Provider', providerType: 'siliconflow', baseUrl: 'https://example.test/v1', apiKey: '***' };
+    const failure = new Error('profile failed');
+    const write = Promise.withResolvers<never>();
+    const persist = vi.fn(() => write.promise);
+    const deps = createDeps({ vendors: [vendor], persistModelProfiles: persist, upsertModelProfile: persist });
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    act(() => result.current.handleOpenModelEditor(vendor));
+    const draft = { ...result.current.modelEditor!.api, apiKey: 'replacement', model: 'new-model' };
+    const profile = convertApiConfigToProfile({ ...draft, model: 'previous' }, vendor.id);
+    rerender({ ...deps, modelProfiles: [{ ...profile, enabled: false }] });
+    const updates: unknown[] = [];
+    const collect = (event: Event) => updates.push((event as CustomEvent).detail);
+    window.addEventListener('siliconflow-apikey-changed', collect);
+    try {
+      const operation = action === 'single' ? result.current.handleSiliconFlowConfig(draft)
+        : action === 'batch' ? result.current.handleBatchCreateConfigs([{ ...draft, tempId: 'new' }])
+        : action === 'save' ? result.current.handleSaveVendorApiKey(vendor.id, draft.apiKey)
+        : result.current.handleClearVendorApiKey(vendor.id);
+      await act(async () => {});
+      const beforeFailure = [...updates];
+      write.reject(failure);
+      await operation.catch(() => {});
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(beforeFailure).toEqual([{ vendorId: vendor.id, hasKey: action !== 'clear' }]);
+      expect(updates).toEqual(beforeFailure);
+    } finally {
+      window.removeEventListener('siliconflow-apikey-changed', collect);
+    }
+  });
+
+  it('refreshes a sibling directory once and reports one error when the batch profile write fails', async () => {
+    const vendor = { id: 'provider', name: 'Provider', providerType: 'siliconflow', baseUrl: 'https://example.test/v1', apiKey: '***' };
+    const write = Promise.withResolvers<void>();
+    const deps = createDeps({ vendors: [vendor], persistModelProfiles: () => write.promise });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const directory = vi.fn().mockResolvedValueOnce([{ id: 'original-model' }]).mockResolvedValue([{ id: 'new-model' }]);
+    const invoke = vi.spyOn(core, 'invoke').mockImplementation(async (command, args) => {
+      if (command === 'fetch_vendor_models') return directory(args);
+      if (command === 'get_model_assignments') return defaultAssignments;
+      return [];
+    });
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const notify = vi.fn();
+    window.addEventListener('showGlobalNotification', notify);
+    try {
+      render(<>
+        <SiliconFlowSection variant="inline" vendor={vendor} onCreateConfig={vi.fn()} onBatchCreateConfigs={result.current.handleBatchCreateConfigs} />
+        <SiliconFlowSection variant="models" vendor={vendor} onCreateConfig={vi.fn()} />
+      </>);
+      fireEvent.click(screen.getByRole('button', { name: /请选择模型|从列表中选择一个模型/ }));
+      fireEvent.click(await screen.findByRole('button', { name: /original-model/ }));
+      const input = screen.getByPlaceholderText(/API Key 已配置/);
+      fireEvent.change(input, { target: { value: 'replacement' } });
+      fireEvent.click(screen.getByRole('button', { name: '一键分配' }));
+      await screen.findByRole('button', { name: /new-model/ });
+      expect(notify).not.toHaveBeenCalled();
+      await act(async () => write.reject(new Error('profile failed')));
+      expect(screen.queryByText('original-model')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /创建API配置|创建接口配置/ })).toBeDisabled();
+      expect(input).toHaveValue('');
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0][0].detail.type).toBe('error');
+      expect(directory.mock.calls).toEqual([[{ vendorId: vendor.id }], [{ vendorId: vendor.id }]]);
+    } finally {
+      write.resolve();
+      window.removeEventListener('showGlobalNotification', notify);
+      invoke.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('announces only committed credential changes from the vendor editor and modal', async () => {
+    const vendor = { id: 'provider', name: 'Provider', providerType: 'siliconflow', baseUrl: 'https://example.test/v1', apiKey: '***' };
+    const deps = createDeps({ vendors: [vendor] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    const collect = vi.fn();
+    window.addEventListener('siliconflow-apikey-changed', collect);
+    try {
+      await act(async () => result.current.handleSaveVendorModal({ ...vendor, name: 'Renamed' }));
+      vi.mocked(deps.upsertVendor).mockRejectedValueOnce(new Error('write failed'));
+      await expect(result.current.handleSaveVendorApiKey(vendor.id, 'draft')).rejects.toThrow('write failed');
+      expect(collect).not.toHaveBeenCalled();
+      act(() => result.current.handleStartEditVendor({ ...vendor, apiKey: 'replacement' }));
+      await act(async () => result.current.handleSaveEditVendor());
+      await act(async () => result.current.handleSaveVendorModal({ ...vendor, apiKeys: ['backup'] }));
+      expect(collect).toHaveBeenCalledTimes(2);
+      for (const [event] of collect.mock.calls) expect(event.detail).toEqual({ vendorId: vendor.id, hasKey: true });
+    } finally {
+      window.removeEventListener('siliconflow-apikey-changed', collect);
+    }
+  });
+
+  it('does not redirect a missing account credential to another account at the same endpoint', async () => {
+    const vendor: VendorConfig = { id: 'first', name: 'First', providerType: 'siliconflow', baseUrl: 'https://example.invalid' };
+    const deps = createDeps({ vendors: [vendor] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    act(() => result.current.handleOpenModelEditor(vendor));
+    const draft = { ...result.current.modelEditor!.api, vendorId: 'removed', apiKey: 'draft', model: 'one' };
+    expect(await result.current.handleSiliconFlowConfig(draft)).toBeNull();
+    expect(deps.upsertVendor).not.toHaveBeenCalled();
+    expect(deps.upsertModelProfile).not.toHaveBeenCalled();
+  });
+
+  it('returns the assignment write failure to the one-click caller so a retry can finish', async () => {
+    const persistAssignments = vi.fn().mockRejectedValueOnce(new Error('assignment failed')).mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSettingsVendorState(createDeps({ persistAssignments })));
+    const mapping = { 'settings:mapping_keys.model2_configured': 'new-model' };
+    await expect(result.current.handleBatchConfigsCreated(mapping)).rejects.toThrow('assignment failed');
+    await result.current.handleBatchConfigsCreated(mapping);
+    expect(persistAssignments).toHaveBeenCalledTimes(2);
+    expect(persistAssignments).toHaveBeenLastCalledWith(expect.objectContaining({ model2_config_id: 'new-model' }));
   });
 
   it('builds new model drafts with the vendor api protocol inherited into runtime config', () => {

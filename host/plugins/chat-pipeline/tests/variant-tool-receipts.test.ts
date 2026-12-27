@@ -154,16 +154,26 @@ it.each(['removed', 'hidden', 'replaced', 'edited'] as const)('rejects a receipt
   expect(db().all('SELECT id FROM chat_v2_blocks WHERE message_id = ? AND tool_name IS NOT NULL', [t.messageId])).toEqual([]);
 });
 
-it('checkpoints a finished tool while the sibling is still streaming and preserves a newer selection', async () => {
+it('checkpoints a finished tool while the sibling is still streaming and preserves a newer selection', async ({ signal }) => {
   const t = turn();
+  let alpha: ServerResponse | undefined;
   let pending: ServerResponse | undefined;
-  respond = (response, model) => {
-    if (model === 'alpha') tool(response, model);
-    else pending = response;
-  };
+  const responses = new Map<ServerResponse, string>();
+  // Start the checkpoint assertion when both requests have reached the provider.
+  const ready = new Promise<ServerResponse>((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    respond = (response, model) => {
+      responses.set(response, model);
+      if (model === 'alpha' && !alpha) alpha = response;
+      else if (model === 'beta' && !pending) pending = response;
+      else return reject(new Error('Unexpected parallel request: ' + model));
+      if (alpha && pending) resolve(alpha);
+    };
+  });
   const update = vi.spyOn(host.ctx.chatSession, 'updateBlock');
   try {
-    await t.retry();
+    const [firstResponse] = await Promise.all([ready, t.retry()]);
+    tool(firstResponse, 'alpha');
     await vi.waitFor(() => {
       expect(pending).toBeDefined();
       expect(host.ctx.chatSession.getMessageBlocks(t.messageId).some(b => b.toolName)).toBe(true);
@@ -174,9 +184,13 @@ it('checkpoints a finished tool while the sibling is still streaming and preserv
     expect(second!.blockIds).toEqual([]);
     await t.select('var_old');
   } finally {
-    if (pending) tool(pending, 'beta');
+    respond = tool;
+    for (const [response, model] of responses) {
+      if (!response.writableEnded && !response.destroyed) tool(response, model);
+    }
     await drain();
   }
+  expect([...responses.values()].sort()).toEqual(models);
   const history = await t.reopen();
   expect(t.events()).toEqual(['stream_start', 'stream_complete']);
   expect(history.message.activeVariantId).toBe('var_old');

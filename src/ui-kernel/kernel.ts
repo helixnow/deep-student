@@ -16,6 +16,7 @@ import { SlotStore, type UiPluginOrigin } from './slots';
 import { currentUiBuild, normalizeUiPluginMeta, pluginNamespace, requiredHostPlugins, UiPluginDependencyError, UiPluginMetaError, type NormalizedUiPluginMeta, type UiBuildKind, type UiPlatformKind } from './meta';
 import { UiPluginScope } from './scope';
 import { UiPlatformService } from './services/platform';
+import { UiResourceService } from './services/resources';
 import { UiNavigationService } from './services/navigation';
 import { UiStorageService } from './services/storage';
 import { UiI18nService } from './services/i18n';
@@ -37,6 +38,7 @@ export type { UiDisabledPlugin, UiErrorBudgetOptions, UiErrorPhase, UiPluginErro
 export type { UiI18nAdapter, UiTranslate, UiTranslateOptions } from './services/i18n';
 export type { PluginStore, PluginStoreInit, PluginStoreOptions } from './services/store';
 export type { PluginStorage, PluginStorageCell, UiStorageBackend } from './services/storage';
+export type { UiResourceProvider, UiResourceSnapshot, UiResourcesHandle } from './services/resources';
 export type { UiNavigationRequest, UiNavigator } from './services/navigation';
 export type { SlotMap, SlotName, SlotValue } from './slot-map';
 export type { UiPluginMeta, NormalizedUiPluginMeta, UiPlatformKind, UiBuildKind } from './meta';
@@ -155,6 +157,7 @@ export class UiKernel {
   readonly slots = new SlotStore();
   readonly platform: UiPlatformService;
   readonly navigation: UiNavigationService;
+  readonly resources: UiResourceService;
   readonly storage: UiStorageService;
   readonly i18n: UiI18nService;
   /** 渲染错误与插件自报错误的计数；社区插件耗尽预算即自动卸载。 */
@@ -206,6 +209,7 @@ export class UiKernel {
       return !!current && current.meta.version === report.version;
     });
     this.platform = new UiPlatformService(adapters.platform);
+    this.resources = new UiResourceService(this.signal);
     this.navigation = new UiNavigationService((view) => !!this.slots.get('views', view), adapters.navigate);
     this.storage = new UiStorageService(adapters.storage);
     this.i18n = new UiI18nService(adapters.i18n);
@@ -228,6 +232,7 @@ export class UiKernel {
       adapters,
       platform: this.platform,
       navigation: this.navigation,
+      resources: this.resources,
       storage: this.storage,
       i18n: this.i18n,
       errors: this.errors,

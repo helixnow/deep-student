@@ -160,6 +160,24 @@ describe('W07 call sites', () => {
     expect(fs.readdirSync(base).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
+  it('checks the destination again if a busy file changes during backoff', async () => {
+    const file = path.join(base, 'chapter.txt');
+    fs.writeFileSync(file, 'original');
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async () => {
+      fs.writeFileSync(file, 'edited');
+      throw errno('EBUSY');
+    });
+    await expect(atomicWriteFile(file, 'updated', {
+      platform: 'win32',
+      async assertUnchanged() {
+        if (await fs.promises.readFile(file, 'utf8') !== 'original') throw new Error('conflict');
+      },
+    })).rejects.toThrow('conflict');
+    expect(rename).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(file, 'utf8')).toBe('edited');
+    expect(fs.readdirSync(base)).toEqual(['chapter.txt']);
+  });
+
   it(`${ID}: no rename in the W07 call-site files bypasses the retrying helper`, () => {
     const root = path.resolve(import.meta.dirname, '../../../..');
     const files = [
@@ -174,7 +192,7 @@ describe('W07 call sites', () => {
       'host/platform/storage/recovery-export.ts',
       'host/platform/storage/unified-file-manager.ts',
     ];
-    const delegation = /^\s*(return )?retryRename(Sync)?\((options\.platform \?\? )?process\.platform, \(\) => fs\.(renameSync|promises\.rename)\(from, to\)\);$/;
+    const delegation = /^\s*(return )?retryRename(Sync)?\((options\.platform \?\? )?process\.platform, \(\) => fs\.(renameSync|promises\.rename)\(from, to\)(, options\.assertUnchanged)?\);$/;
     const lines = files.flatMap((file) => fs.readFileSync(path.join(root, file), 'utf8').split('\n')
       .map((line, index) => ({ file, line: index + 1, text: line })));
     const delegations = lines.filter(({ text }) => delegation.test(text));

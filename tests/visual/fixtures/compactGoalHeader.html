@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chat header</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createElement } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import '../../ct/playwright/index.tsx';
+      import i18n from '@/i18n';
+      import { MobileHeaderProvider, MobileHeaderActiveViewSync, UnifiedMobileHeader } from '@/components/layout';
+      import { useChatPageLayout } from '@/features/chat/pages/useChatPageLayout';
+      import { sessionManager } from '@/features/chat/core/session/sessionManager';
+      import { CHAT_OPEN_MESSAGE_SEARCH_EVENT } from '@/features/chat/components/MessageSearchBar';
+      import { useGlobalSyncStore } from '@/stores/syncStatusStore';
+      import { initPlatformClasses } from '@/utils/platform';
+
+      globalThis.__DS_WEBUI__ = true;
+      initPlatformClasses();
+      useGlobalSyncStore.setState({ unresolvedConflictCount: Number(new URLSearchParams(location.search).get('conflicts')) });
+      window.addEventListener(CHAT_OPEN_MESSAGE_SEARCH_EVENT, () => { document.body.dataset.action = 'search'; });
+      const sessionId = 'reading';
+      const store = sessionManager.getOrCreate(sessionId);
+      const goal = { sessionId, goalId: 'chapter', objective: 'Review chapter two', status: 'active', tokensUsed: 120 };
+      store.setState({
+        goal,
+        pauseGoal: async () => store.setState({ goal: { ...goal, status: 'paused' } }),
+      });
+
+      function ChatHeader() {
+        useChatPageLayout({
+          currentSession: { id: sessionId, title: 'Chapter two review and exercises' },
+          currentSessionId: sessionId,
+          currentSessionHasMessages: true,
+          viewMode: 'sidebar',
+          isSmallScreen: true,
+          t: i18n.getFixedT('en-US', 'chatV2'),
+          expandGroup() {},
+          setSessionSheetOpen() {},
+          async createSession() { document.body.dataset.action = 'new'; },
+        });
+        return createElement(UnifiedMobileHeader);
+      }
+
+      await i18n.changeLanguage('en-US');
+      createRoot(document.getElementById('root')).render(createElement(
+        MobileHeaderProvider, null,
+        createElement(MobileHeaderActiveViewSync, { activeView: 'chat-v2' }),
+        createElement(ChatHeader),
+      ));
+    </script>
+  </body>
+</html>

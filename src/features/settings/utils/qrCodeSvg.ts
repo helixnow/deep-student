@@ -235,6 +235,48 @@ function computePenaltyScore(modules: boolean[][]): number {
   return result;
 }
 
+function selectQrVersionForByteLength(
+  byteLength: number,
+  eccLevel: QrEccLevel = 'L',
+): number | null {
+  for (let version = 1; version <= 40; version++) {
+    const countBits = version <= 9 ? 8 : 16;
+    const capacityBits = getNumDataCodewords(version, eccLevel) * 8;
+    if (4 + countBits + byteLength * 8 <= capacityBits) {
+      return version;
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断给定 UTF-8 字符串是否可编码为标准 QR Code（Version 1~40）
+ */
+export function canEncodeQrCode(
+  text: string,
+  eccLevel: QrEccLevel = 'L',
+): boolean {
+  const bytes = new TextEncoder().encode(text);
+  return selectQrVersionForByteLength(bytes.length, eccLevel) !== null;
+}
+
+/**
+ * 安全尝试将 UTF-8 字符串编码为标准 QR Code 布尔矩阵；超出最大容量或编码失败时返回 null
+ */
+export function tryEncodeQrCodeMatrix(
+  text: string,
+  eccLevel: QrEccLevel = 'L',
+): boolean[][] | null {
+  if (!canEncodeQrCode(text, eccLevel)) {
+    return null;
+  }
+  try {
+    return encodeQrCodeMatrix(text, eccLevel);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 将任意 UTF-8 字符串编码为标准 QR Code 布尔矩阵（true 表示深色模块）
  */
@@ -245,15 +287,8 @@ export function encodeQrCodeMatrix(
   const bytes = new TextEncoder().encode(text);
 
   // Pick minimal version 1..40 that fits byte mode payload
-  let version = 1;
-  for (; version <= 40; version++) {
-    const countBits = version <= 9 ? 8 : 16;
-    const capacityBits = getNumDataCodewords(version, eccLevel) * 8;
-    if (4 + countBits + bytes.length * 8 <= capacityBits) {
-      break;
-    }
-  }
-  if (version > 40) {
+  const version = selectQrVersionForByteLength(bytes.length, eccLevel);
+  if (version === null) {
     throw new Error('数据超出标准二维码最大容量（Version 40）');
   }
 
@@ -576,6 +611,7 @@ export interface QrCodeSvgProps {
   className?: string;
   ariaLabel?: string;
   label?: string;
+  fallback?: React.ReactNode;
 }
 
 export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({
@@ -587,11 +623,19 @@ export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({
   className,
   ariaLabel,
   label,
+  fallback = null,
 }) => {
   const encoded = useMemo(() => {
-    const matrix = encodeQrCodeMatrix(value, eccLevel);
+    const matrix = tryEncodeQrCodeMatrix(value, eccLevel);
+    if (!matrix) return null;
     return buildQrSvgPath(matrix, margin);
   }, [value, margin, eccLevel]);
+
+  if (!encoded) {
+    return fallback === null || fallback === undefined
+      ? null
+      : React.createElement(React.Fragment, null, fallback);
+  }
 
   const requestedSize =
     size ??

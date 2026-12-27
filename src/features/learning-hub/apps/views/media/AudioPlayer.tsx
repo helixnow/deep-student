@@ -24,7 +24,7 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Slider } from '@/components/ui/shad/Slider';
 import { formatMediaTime } from '../previewUtils';
-import { useMediaPlayback } from './useMediaPlayback';
+import { useMediaPlayback, type MediaPlaybackError } from './useMediaPlayback';
 import { MediaScrubber, type MediaScrubberMarker, type MediaScrubberRange } from './MediaScrubber';
 import { PlaybackRateMenu } from './PlaybackRateMenu';
 import { hasShortcutModifier, isInteractiveShortcutTarget, isPlayerInputEvent, SKIP_SECONDS } from './mediaShortcuts';
@@ -41,7 +41,7 @@ export interface AudioPlayerProps {
   isActive?: boolean;
   /** 是否允许切视图后继续后台播放（纯音频默认 true） */
   allowBackgroundPlayback?: boolean;
-  onError: () => void;
+  onError: (reason?: MediaPlaybackError) => void;
   /** 外部驱动句柄（转写面板点击跳转、引用跳转） */
   handleRef?: React.Ref<MediaPlayerHandle>;
   /** 播放状态变化（~10Hz，用于字幕跟随高亮与断点续播） */

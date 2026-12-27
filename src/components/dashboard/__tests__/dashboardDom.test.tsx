@@ -3,7 +3,7 @@
  * each card opens.
  *
  * `renderDashboard` is the assembly under test: the app's UI kernel (official plugins contribute the cards to
- * `dashboard.widgets` and `dashboard.stats`). Windows with and without the kernel share the same v4 DOM,
+ * `dashboard.widgets` and `dashboard.stats`). Windows with and without the kernel share the same v5 DOM,
  * including the wrapping weekly-report controls. Charts retain the original FE-B8 golden. The click fixture uses the question bank review label.
  */
 import { readFileSync } from 'node:fs';
@@ -96,7 +96,7 @@ async function renderDashboard(ui: React.ReactElement, withKernel = true) {
 }
 
 function expectDashboardDom(name: string, container: HTMLElement) {
-  expectGolden(`v4/${name}`, serializeDom(container));
+  expectGolden(`v5/${name}`, serializeDom(container));
 }
 
 const onNavigate = (view: string) => h.log.push(`onNavigate:${view}`);
