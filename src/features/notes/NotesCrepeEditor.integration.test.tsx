@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@t
 import { useTranslation } from 'react-i18next';
 import { consumeNotesFindRequest, publishNotesFindQuery } from '@/events/notesFindQuery';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { editorViewCtx } from '@milkdown/kit/core';
+import { editorViewCtx, parserCtx } from '@milkdown/kit/core';
 import { TextSelection } from '@milkdown/prose/state';
 import { startExcerptDrag } from '@/ui-kernel/services/excerpt-dnd';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
@@ -108,6 +108,53 @@ async function dropCue(text: string, imageDataUrl?: string, target?: Element, cl
 }
 
 describe('real Notes host entrances', () => {
+  it('keeps a hidden integral intact when editing a heading after a shell example is loaded', async () => {
+    const integral = '$$\n\\int_0^1 x^{60} \\,dx = \\frac{1}{61}\n$$';
+    const source = [
+      '# Review', '', '~~~sh', '$$', '~~~', '', ...Array(94).fill(''),
+      'Exercise', '', integral, '', 'End',
+    ].join('\n');
+    const initial = createMarkdownWindow(source, 100);
+    await mount(initial.loadedMarkdown);
+    const view = api!.getCrepe()!.editor.ctx.get(editorViewCtx);
+    act(() => view.dispatch(view.state.tr.insertText('Exam ', 1)));
+    const saved = composeWindowedSave(api!.getMarkdown(), source, initial.loadedLineCount, initial.hasMore);
+    expect(saved).toContain('# Exam Review');
+    expect(saved).toContain('sh\n$$\n');
+    expect(saved).toContain(integral);
+  });
+
+  it.each([
+    '# Test\n\n$$\nx=1\n$$$', '# Test\n\n$$ formula\nx=1\n$$', '# Test\n\n    $$',
+    '# Test\n\n- $$\n  x=1\n  $$', '# Test\n\n<pre>\n$$\n</pre>',
+    '# Test\n\n- ~~~sh\n  $$\n  ~~~', '# Test\n\n<!--\n$$\n-->',
+    '# Test\n\n- $$\n  x=1\n  $$\n\n10%\r20%\r30%',
+    '\uFEFF- $$\n  x=1\n  $$\n\n# Test', '\uFEFF$$\nx=1\n$$\n\n# Test',
+  ])(
+    'reopens the whole shell block and following heading after %j',
+    async prefix => {
+      const lines = prefix.split('\n');
+      const source = [
+        ...lines, ...Array(598 - lines.length).fill(''),
+        '~~~sh', '$$', 'echo hi', '~~~', '', '# After', ...Array(496).fill(''),
+      ].join('\n');
+      const initial = createMarkdownWindow(source, 600);
+      await mount(initial.loadedMarkdown);
+      const ctx = api!.getCrepe()!.editor.ctx;
+      const view = ctx.get(editorViewCtx);
+      select('Test');
+      act(() => view.dispatch(view.state.tr.insertText('Edited Test')));
+      const saved = composeWindowedSave(api!.getMarkdown(), source, initial.loadedLineCount, initial.hasMore);
+      const reopened = ctx.get(parserCtx)(saved)!;
+      const blocks: string[] = [];
+      reopened.forEach(node => {
+        if (node.type.name === 'heading' || node.attrs.language === 'sh') blocks.push(node.textContent);
+      });
+      expect(blocks).toEqual(['Edited Test', '$$\necho hi', 'After']);
+      expect(initial.loadedLineCount).toBe(602);
+    },
+  );
+
   it('locates the latest backlink when a retained tab becomes active before it is visible', async () => {
     const noteId = 'note_repeat';
     const slot = document.createElement('div');
