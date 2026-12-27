@@ -3,6 +3,8 @@ import JSZip from 'jszip';
 import PptxGenJS from 'pptxgenjs';
 import { render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { openSlideArchive } from '../office/slideArchive';
+import { desktopSlideSource } from '../office/slideSource';
 import { OFFICE_MATH } from '../officeMath';
 import { PptxPreview } from '../PptxPreview';
 
@@ -12,6 +14,12 @@ vi.mock('pptx-preview', async () => {
   const { createRequire } = await import('node:module');
   return createRequire(import.meta.url)('pptx-preview/dist/pptx-preview.umd.js');
 });
+
+vi.mock('@tauri-apps/api/core', () => ({
+  convertFileSrc: (_path: string, protocol: string) => protocol + '://localhost/lecture',
+  invoke: async (name: string, args: { id: string }) =>
+    name === 'vfs_get_file_blob_path' && args.id === 'file_lecture' ? 'lecture.bin' : null,
+}));
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -150,5 +158,143 @@ describe('lightweight presentation fidelity', () => {
     });
     expect(slide.querySelectorAll('.chart-node svg path[transform]').length).toBeGreaterThanOrEqual(3);
     expect(slide.querySelectorAll('.chart-node svg text').length).toBeGreaterThan(1);
+  });
+});
+
+describe('paged presentation preview', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reads bounded ranges and rejects changed lengths or whole-file replies without buffering them', async () => {
+    const signal = new AbortController().signal;
+    const chunk = 512 * 1024;
+    const length = 120 * 1024 * 1024;
+    const range = (start: number, end: number, size: number) => new Response(new Uint8Array(end - start + 1), {
+      status: 206, headers: {
+        'Content-Range': 'bytes ' + start + '-' + end + '/' + size, 'Content-Length': String(end - start + 1),
+      },
+    });
+    const full = new Response(null);
+    const buffer = vi.spyOn(full, 'arrayBuffer');
+    const fetchRange = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { headers: { 'Content-Length': String(length) } }))
+      .mockResolvedValueOnce(range(1, chunk, length))
+      .mockResolvedValueOnce(range(chunk + 1, chunk + 2, length))
+      .mockResolvedValueOnce(range(0, 3, length + 1))
+      .mockResolvedValueOnce(full);
+    vi.stubGlobal('fetch', fetchRange);
+    const source = await desktopSlideSource({ path: 'lecture.pptx' }, signal);
+    expect((await source.read(1, chunk + 2)).length).toBe(chunk + 2);
+    expect(fetchRange.mock.calls.slice(1).map(([, init]) => init.headers.Range))
+      .toEqual(['bytes=1-524288', 'bytes=524289-524290']);
+    await expect(source.read(0, 4)).rejects.toThrow('Invalid presentation range');
+    await expect(source.read(0, 4)).rejects.toThrow('Invalid presentation range');
+    expect(buffer).not.toHaveBeenCalled();
+    await expect(source.read(0, length)).rejects.toThrow('Invalid slide range');
+    expect(fetchRange).toHaveBeenCalledTimes(5);
+  });
+
+  it('interrupts a stalled slide range without closing the document', async () => {
+    const zip = new JSZip();
+    zip.file('ppt/slides/slide1.xml', '<sld/>');
+    zip.file('ppt/slides/slide2.xml', '<sld/>');
+    const data = await zip.generateAsync({ type: 'uint8array' });
+    const document = new AbortController();
+    const page = new AbortController();
+    let stalled = false;
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      if (init.method === 'HEAD') return new Response(null, { headers: { 'Content-Length': String(data.length) } });
+      if (stalled) {
+        expect(init.signal).toBe(page.signal);
+        return new Promise<Response>((_, reject) => {
+          init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+        });
+      }
+      const span = (init.headers as Record<string, string>).Range.slice(6);
+      const [start, end] = span.split('-').map(Number);
+      return new Response(data.slice(start, end + 1), { status: 206, headers: {
+        'Content-Range': 'bytes ' + span + '/' + data.length,
+        'Content-Length': String(end - start + 1),
+      } });
+    });
+    const bytes = await desktopSlideSource({ fileId: 'file_lecture' }, document.signal);
+    const archive = await openSlideArchive(bytes, () => true);
+    stalled = true;
+    const first = archive!.page(0, () => !page.signal.aborted, page.signal);
+    page.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    stalled = false;
+    expect(await archive!.page(1, () => true)).toBeDefined();
+    expect(document.signal.aborted).toBe(false);
+  });
+
+  it.each(['inline', 'asset', 'filestream'])('loads pages in order and releases offscreen formulas via %s', async protocol => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      measureText: (text: string) => ({ width: text.length * 7 }),
+    } as unknown as CanvasRenderingContext2D);
+    const deck = new PptxGenJS();
+    for (let page = 1; page <= 12; page++) {
+      const slide = deck.addSlide();
+      slide.addText('Page ' + page, { x: 1, y: 1, w: 6, h: 1 });
+      if (page === 12) {
+        slide.addChart(deck.ChartType.bar, [
+          { name: 'Example', labels: ['A', 'B'], values: [7, 2] },
+        ], { x: 1, y: 2, w: 6, h: 3 });
+      }
+    }
+    const zip = await JSZip.loadAsync(await deck.write({ outputType: 'arraybuffer' }) as ArrayBuffer);
+    const path = 'ppt/slides/slide12.xml';
+    zip.file(path, (await zip.file(path)!.async('string')).replace('</a:r>',
+      `</a:r><m:oMath xmlns:m="${OFFICE_MATH}"><m:f>` +
+      '<m:num><m:r><m:t>2</m:t></m:r></m:num><m:den><m:r><m:t>7</m:t></m:r></m:den></m:f></m:oMath>'));
+    const presentation = await zip.file('ppt/presentation.xml')!.async('string');
+    zip.file('ppt/presentation.xml', presentation.replace(/<p:sldIdLst>(.*?)<\/p:sldIdLst>/,
+      (_, list: string) => '<p:sldIdLst>' + list.match(/<p:sldId .*?\/>/g)!.reverse().join('') + '</p:sldIdLst>'));
+    let scroll: (entries: Partial<IntersectionObserverEntry>[]) => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof scroll, options: IntersectionObserverInit) {
+        if (options?.rootMargin && options.root) scroll = callback;
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const data = await zip.generateAsync({ type: 'uint8array' });
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      expect(url).toBe(protocol + '://localhost/lecture');
+      signals.push(init.signal!);
+      if (init.method === 'HEAD') return new Response(null, { headers: { 'Content-Length': String(data.length) } });
+      const span = (init.headers as Record<string, string>).Range.slice(6);
+      const [start, end] = span.split('-').map(Number);
+      return new Response(data.slice(start, end + 1), { status: 206, headers: {
+        'Content-Range': 'bytes ' + span + '/' + data.length,
+        'Content-Length': String(end - start + 1),
+      } });
+    });
+    const source = protocol === 'asset' ? { path: 'lecture.pptx' }
+      : protocol === 'filestream' ? { fileId: 'file_lecture' } : undefined;
+    const { container, unmount } = render(<PptxPreview fileName="lecture.pptx" slideSource={source}
+      base64Content={source ? '' : Buffer.from(data).toString('base64')} />);
+    await waitFor(() => expect(container.querySelector('math mfrac')).toBeTruthy());
+    const pages = container.querySelectorAll('.pptx-preview-slide-wrapper');
+    expect(pages).toHaveLength(12);
+    expect(pages[0].textContent).toContain('Page 1227');
+    expect(pages[0].querySelector('.chart-node svg path')).toBeTruthy();
+    expect(container.querySelectorAll('.slide-wrapper')).toHaveLength(1);
+    expect(container.querySelector('.pptx-fallback-slide')).toBeNull();
+    scroll!([{ target: pages[0], isIntersecting: false }, { target: pages[9], isIntersecting: true }]);
+    await waitFor(() => expect(pages[9].textContent).toBe('Page 3'));
+    expect(pages[0].childNodes).toHaveLength(0);
+    expect(container.querySelectorAll('.slide-wrapper')).toHaveLength(1);
+    scroll!([{ target: pages[9], isIntersecting: false }, { target: pages[0], isIntersecting: true }]);
+    await waitFor(() => expect(pages[0].querySelector('.chart-node svg path')).toBeTruthy());
+    expect(pages[0].querySelector('math mfrac')).toBeTruthy();
+    expect(pages[9].childNodes).toHaveLength(0);
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+    expect(signals.length > 1).toBe(Boolean(source));
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    scroll!([{ target: pages[0], isIntersecting: true }]);
+    expect(pages[0].getAttribute('aria-busy')).toBeNull();
   });
 });

@@ -27,10 +27,13 @@ import {
   decodeBase64ToArrayBuffer,
   waitForNextFrame,
 } from './previewUtils';
-import { inspectOfficeZipContainer } from './officeZipContainer';
+import { inspectOfficeZipContainer, inspectOfficeZipRanges } from './officeZipContainer';
 import { sanitizeRenderedDom } from './sanitizeRenderedDom';
 import { OFFICE_MATH, renderOfficeMath } from './officeMath';
 import { parseSlideXml, readSlidePaths, selectAlternateContent } from './office/slideReadXml';
+import { desktopSlideSource, type SlideSource } from './office/slideSource';
+import { inlineSlideSource, openSlideArchive } from './office/slideArchive';
+import { createSlideViewport } from './office/slideViewport';
 import type { SlideNavInfo } from './UnifiedPreviewToolbar';
 
 // PPTX 幻灯片选择器（pptx-preview 库生成的结构）
@@ -89,7 +92,7 @@ const PAGE_BADGE_LINGER_MS = 1400;
 const PROGRAMMATIC_SCROLL_SETTLE_MS = 160;
 
 const CORRUPT_ARCHIVE_ERROR_RE =
-  /end of central directory|corrupted zip|invalid zip|unexpected end|bad archive|invalid signature|not a valid|malformed|truncated|xml|invalid (?:block|stored|distance|code|bit|literal)|incorrect (?:header|data) check|unknown compression|uncompressed data size mismatch|data size mismatch|crc|deflate|inflate/i;
+  /central directory|corrupted zip|invalid zip|unexpected end|bad archive|invalid signature|not a valid|malformed|truncated|xml|invalid (?:block|stored|distance|code|bit|literal)|incorrect (?:header|data) check|unknown compression|uncompressed data size mismatch|data size mismatch|crc|deflate|inflate/i;
 
 /** 判断 pptx-preview 渲染后的幻灯片是否存在任何可见内容（文字/图片/矢量/表格）。 */
 function hasVisiblePptxContent(slides: NodeListOf<Element>): boolean {
@@ -508,6 +511,74 @@ async function renderMinimalPptxFallback(
   return slides.length;
 }
 
+async function renderPresentation(
+  normalizedBuffer: ArrayBuffer, renderWidth: number, emptyChart: string, current: () => boolean,
+) {
+  await waitForChartSnapshots();
+  if (!current()) return;
+  // 主库和 XML 回退都只写入本次渲染的离屏节点。消毒、页序校正和
+  // 异步读取全部完成后再提交，旧文稿的迟到结果不能触及新文稿。
+  const detached = document.createElement('div');
+  const previewer = initPptxPreview(detached, { width: renderWidth });
+  let primaryFailedError: unknown = null;
+  try {
+    try {
+      await renderSlideModel(previewer, normalizedBuffer, emptyChart, current);
+      const source = previewer.pptx;
+      if (current() && source?._zipContents && !source.slides.length) {
+        const repaired = await withoutUnusedMasterDeclarations(source._zipContents);
+        if (repaired) {
+          await waitForChartSnapshots();
+          if (!current()) return;
+          await renderSlideModel(previewer, repaired, emptyChart, current);
+        }
+      }
+    } catch (previewErr: unknown) {
+      primaryFailedError = previewErr;
+    }
+
+    // 图表由库的 setTimeout(0) + zrender 下一帧生成。消毒重建节点前
+    // 保留 SVG 快照，即使期间卸载也须等实例完成初始化后再销毁。
+    if (detached.querySelector('.chart-node')) {
+      const paint = prepareStaticCharts(previewer);
+      chartPaints.add(paint);
+      try {
+        await paint;
+        preserveChartOpacity(detached);
+      } finally {
+        chartPaints.delete(paint);
+      }
+    }
+    if (!current()) return;
+    if (!primaryFailedError) sanitizeRenderedDom(detached);
+    const primarySlides = detached.querySelectorAll(PPTX_SLIDE_SELECTOR);
+    const complete = !primaryFailedError && primarySlides.length > 0 &&
+      await orderRenderedSlides(previewer, primarySlides);
+    if (!current()) return;
+    if (!complete || !hasVisiblePptxContent(primarySlides)) {
+      const fallbackCount = await renderMinimalPptxFallback(
+        detached, normalizedBuffer, renderWidth, current,
+      );
+      if (!current()) return;
+      if (!complete && !fallbackCount) {
+        throw primaryFailedError ?? new Error('No previewable slides');
+      }
+    }
+  } finally {
+    // 消毒后展示的是静态 DOM，原图表不再参与交互或布局。
+    try {
+      await waitForChartSnapshots();
+      for (const url of Object.values(previewer.pptx?.medias ?? {})) {
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+      }
+      previewer.destroy();
+    } catch {
+      // 清理失败不能阻止展示已生成的内容。
+    }
+  }
+  return detached;
+}
+
 /** 缩略图元数据：原始幻灯片尺寸（未缩放的 CSS 像素）。克隆节点惰性生成 */
 interface SlideThumbMeta {
   width: number;
@@ -520,6 +591,7 @@ const THUMB_LAZY_ROOT_MARGIN = '160px 0px';
 interface PptxPreviewProps {
   /** Base64 编码的 PPTX 文件内容 */
   base64Content: string;
+  slideSource?: SlideSource;
   /** 文件名 */
   fileName: string;
   /** 自定义类名 */
@@ -544,7 +616,7 @@ const SlideThumbnail: React.FC<{
   index: number;
   isActive: boolean;
   meta: SlideThumbMeta | undefined;
-  cloneSlide: (index: number) => HTMLElement | null;
+  cloneSlide: (index: number, show: (node: HTMLElement) => void) => (() => void) | undefined;
   onSelect: (index: number) => void;
   label: string;
 }> = ({ index, isActive, meta, cloneSlide, onSelect, label }) => {
@@ -579,16 +651,16 @@ const SlideThumbnail: React.FC<{
     if (!canvas) return;
     canvas.replaceChildren();
     if (!inView || !meta) return;
-    const node = cloneSlide(index);
-    if (!node) return;
-    const scale = THUMB_WIDTH / thumbWidth;
-    node.style.position = 'absolute';
-    node.style.top = '0';
-    node.style.left = '0';
-    node.style.transform = `scale(${scale})`;
-    node.style.transformOrigin = 'top left';
-    canvas.appendChild(node);
+    const stop = cloneSlide(index, node => {
+      node.style.position = 'absolute';
+      node.style.top = '0';
+      node.style.left = '0';
+      node.style.transform = `scale(${THUMB_WIDTH / thumbWidth})`;
+      node.style.transformOrigin = 'top left';
+      canvas.replaceChildren(node);
+    });
     return () => {
+      stop?.();
       canvas.replaceChildren();
     };
   }, [inView, meta, index, cloneSlide, thumbWidth]);
@@ -644,6 +716,7 @@ const SlideThumbnail: React.FC<{
  */
 export const PptxPreview: React.FC<PptxPreviewProps> = ({
   base64Content,
+  slideSource,
   fileName,
   className = '',
   zoomScale: externalZoomScale,
@@ -651,6 +724,8 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
 }) => {
   const { t } = useTranslation(['learningHub']);
   const emptyChart = t('learningHub:docPreview.chartUnavailable', { defaultValue: t('learningHub:file.loadFailed') });
+  const slideError = t('learningHub:docPreview.renderPptxFailed');
+  const slideViewportRef = useRef<ReturnType<typeof createSlideViewport> | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const renderTokenRef = useRef(0);
@@ -703,6 +778,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     if (!containerRef.current) return;
 
     let isMounted = true;
+    const controller = new AbortController();
     const renderToken = ++renderTokenRef.current;
     const container = containerRef.current;
 
@@ -719,8 +795,8 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       setThumbsVersion((v) => v + 1);
 
       try {
-        const normalizedBase64 = normalizeBase64(base64Content);
-        if (!normalizedBase64) {
+        const normalizedBase64 = slideSource ? '' : normalizeBase64(base64Content);
+        if (!slideSource && !normalizedBase64) {
           if (isMounted && renderToken === renderTokenRef.current) {
             setErrorKey('learningHub:docPreview.emptyContent');
             setIsLoading(false);
@@ -732,11 +808,15 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         await waitForNextFrame();
         if (!isMounted || renderToken !== renderTokenRef.current) return;
 
-        // 解码 Base64 为 ArrayBuffer
-        const arrayBuffer = decodeBase64ToArrayBuffer(normalizedBase64);
-
-        // 提前识别加密/旧版二进制/截断或非 Office 文件，并裁剪合法 EOCD 后的尾部冗余字节
-        const { issue: containerIssue, normalizedBuffer } = inspectOfficeZipContainer(arrayBuffer);
+        // Inspect small packages in memory. For large packages only decode ZIP ranges.
+        const source = slideSource
+          ? await desktopSlideSource(slideSource, controller.signal)
+          : inlineSlideSource(normalizedBase64);
+        const inline = !slideSource && source.size < 8 * 1024 * 1024;
+        const inspected = inline
+          ? inspectOfficeZipContainer(decodeBase64ToArrayBuffer(normalizedBase64))
+          : await inspectOfficeZipRanges(source);
+        const containerIssue = inspected.issue;
         if (containerIssue) {
           if (isMounted && renderToken === renderTokenRef.current) {
             setErrorKey(
@@ -751,74 +831,32 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           return;
         }
 
-        await waitForChartSnapshots();
-        if (!isMounted || renderToken !== renderTokenRef.current) return;
-
         // 渲染宽度跟容器走：移动端/窄侧栏不再先按固定 960px 溢出（后续
         // autoScale 负责容器尺寸变化，无须旋转屏幕时重新解析文件）
         const containerWidth = viewportRef.current?.clientWidth || container.clientWidth;
         const renderWidth = Math.max(320, Math.min(960, Math.round(containerWidth || 960)));
-        // 主库和 XML 回退都只写入本次渲染的离屏节点。消毒、页序校正和
-        // 异步读取全部完成后再提交，旧文稿的迟到结果不能触及新文稿。
-        const detached = document.createElement('div');
-        const previewer = initPptxPreview(detached, { width: renderWidth });
-        let primaryFailedError: unknown = null;
-        try {
-          try {
-            const current = () => isMounted && renderToken === renderTokenRef.current;
-            await renderSlideModel(previewer, normalizedBuffer, emptyChart, current);
-            const source = previewer.pptx;
-            if (isMounted && source?._zipContents && !source.slides.length) {
-              const repaired = await withoutUnusedMasterDeclarations(source._zipContents);
-              if (repaired) {
-                await waitForChartSnapshots();
-                if (!isMounted) return;
-                await renderSlideModel(previewer, repaired, emptyChart, current);
-              }
-            }
-          } catch (previewErr: unknown) {
-            primaryFailedError = previewErr;
-          }
-
-          // 图表由库的 setTimeout(0) + zrender 下一帧生成。消毒重建节点前
-          // 保留 SVG 快照，即使期间卸载也须等实例完成初始化后再销毁。
-          if (detached.querySelector('.chart-node')) {
-            const paint = prepareStaticCharts(previewer);
-            chartPaints.add(paint);
-            try {
-              await paint;
-              preserveChartOpacity(detached);
-            } finally {
-              chartPaints.delete(paint);
-            }
-          }
-          if (!isMounted || renderToken !== renderTokenRef.current) return;
-          if (!primaryFailedError) sanitizeRenderedDom(detached);
-          const primarySlides = detached.querySelectorAll(PPTX_SLIDE_SELECTOR);
-          const complete = !primaryFailedError && primarySlides.length > 0 &&
-            await orderRenderedSlides(previewer, primarySlides);
-          if (!isMounted || renderToken !== renderTokenRef.current) return;
-          if (!complete || !hasVisiblePptxContent(primarySlides)) {
-            const fallbackCount = await renderMinimalPptxFallback(
-              detached, normalizedBuffer, renderWidth, () => isMounted,
-            );
-            if (!isMounted) return;
-            if (!complete && !fallbackCount) {
-              throw primaryFailedError ?? new Error('No previewable slides');
-            }
-          }
-        } finally {
-          // 消毒后展示的是静态 DOM，原图表不再参与交互或布局。
-          try {
-            await waitForChartSnapshots();
-            previewer.destroy();
-          } catch {
-            // 清理失败不能阻止展示已生成的内容。
-          }
+        const current = () => isMounted && renderToken === renderTokenRef.current;
+        if (!current()) return;
+        const normalizedBuffer = 'normalizedBuffer' in inspected ? inspected.normalizedBuffer : undefined;
+        const archive = await openSlideArchive('size' in inspected
+          ? { ...source, size: inspected.size } : inspected.normalizedBuffer, current);
+        if (!current()) return;
+        if (archive) {
+          const viewport = createSlideViewport(
+            archive, viewportRef.current, renderWidth,
+            (bytes, visible) => renderPresentation(bytes, renderWidth, emptyChart, visible),
+            slideError,
+          );
+          slideViewportRef.current = viewport;
+          container.replaceChildren(viewport.wrapper);
+          viewport.start();
+        } else if (normalizedBuffer) {
+          const detached = await renderPresentation(normalizedBuffer, renderWidth, emptyChart, current);
+          if (!detached || !current()) return;
+          container.replaceChildren(...Array.from(detached.childNodes));
         }
 
         if (isMounted && renderToken === renderTokenRef.current) {
-          container.replaceChildren(...Array.from(detached.childNodes));
           const slides = container.querySelectorAll(PPTX_SLIDE_SELECTOR);
 
           // 记录缩略图元数据（仅尺寸数字，克隆惰性进行——见 SlideThumbnail）。
@@ -860,6 +898,9 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
 
     return () => {
       isMounted = false;
+      controller.abort();
+      slideViewportRef.current?.dispose();
+      slideViewportRef.current = null;
       renderTokenRef.current += 1;
       if (badgeTimerRef.current) window.clearTimeout(badgeTimerRef.current);
       if (programmaticSettleTimerRef.current) window.clearTimeout(programmaticSettleTimerRef.current);
@@ -868,7 +909,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       // 清空容器内容（使用 effect 内捕获的引用，避免 cleanup 时 ref 已变化）
       container.innerHTML = '';
     };
-  }, [base64Content, emptyChart]);
+  }, [base64Content, slideSource, emptyChart, slideError]);
 
   // 自适应宽度计算
   useEffect(() => {
@@ -927,7 +968,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
     };
-  }, [base64Content]);
+  }, [base64Content, slideSource]);
 
   // ★ IntersectionObserver 同步滚动位置与当前幻灯片指示。
   //   按各幻灯片的可见比例取最大者，而不是"可见即命中"——
@@ -1003,16 +1044,18 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   // 惰性克隆指定幻灯片：从主渲染区（已消毒）取源节点。
   // 去除幻灯片选择器类：选区定位（getPreviewSelectionMetadata）与
   // IntersectionObserver 都不应命中缩略图克隆体
-  const cloneSlide = useCallback((index: number): HTMLElement | null => {
-    const container = containerRef.current;
-    if (!container) return null;
-    const slide = container.querySelectorAll(PPTX_SLIDE_SELECTOR)[index];
-    if (!slide) return null;
-    const clone = slide.cloneNode(true) as HTMLElement;
-    clone.inert = true;
-    clone.classList.remove('pptx-preview-slide-wrapper');
-    clone.classList.add('pptx-thumb-slide');
-    return clone;
+  const cloneSlide = useCallback((index: number, show: (node: HTMLElement) => void) => {
+    const slide = containerRef.current?.querySelectorAll(PPTX_SLIDE_SELECTOR)[index];
+    if (!slide) return;
+    const ready = () => {
+      const clone = slide.cloneNode(true) as HTMLElement;
+      clone.inert = true;
+      clone.classList.remove('pptx-preview-slide-wrapper');
+      clone.classList.add('pptx-thumb-slide');
+      show(clone);
+    };
+    if (slideViewportRef.current) return slideViewportRef.current.watch(index, ready);
+    ready();
   }, []);
 
   // 向父组件报告幻灯片导航信息（用于底部工具栏页码控制与缩略图抽屉开关）
