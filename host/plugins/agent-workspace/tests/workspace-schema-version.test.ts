@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
@@ -44,6 +44,7 @@ async function setup() {
   const closed = vi.spyOn(storage, 'close');
   const io = {
     open: (path: string, mustExist?: boolean) => storage.openFile(path, { profile: 'workspace', mustExist }),
+    openForRecovery: vi.fn((path: string) => storage.openFile(path, { profile: 'plain', mustExist: true })),
     openReadOnly: (path: string) => storage.openFile(path, { profile: { readonly: true }, mustExist: true }),
     close: (db: SqlExecutor) => storage.close(db as DatabaseHandle),
   };
@@ -255,16 +256,144 @@ describe.each([3, -1])('workspace user_version=%i', version => {
   });
 });
 
-it.each([2, 3])('quarantines a failed quick_check only for a supported version (user_version=%i)', async version => {
-  const { io, dir, file, install, expectRejected } = await setup();
-  // Make a real NOT NULL violation in this disposable copy, visible even to a read-only quick_check.
-  install(version, `
+// A real integrity diagnostic that is visible on a read-only connection.
+const damage = `
     CREATE TABLE damaged (value TEXT);
     INSERT INTO damaged VALUES (NULL);
     PRAGMA writable_schema = ON;
     UPDATE sqlite_schema SET sql = 'CREATE TABLE damaged (value TEXT NOT NULL)' WHERE name = 'damaged';
     PRAGMA writable_schema = RESET;
-  `);
+  `;
+
+it.each([undefined, null, '', '  ', 0, 'SQLITE_BUSY', 'unknown'])('stops on an inconclusive quick_check (%s)', async result => {
+  const { io, dir, file, install, snapshot } = await setup();
+  install(2);
+  const before = snapshot();
+  const probe = io.openReadOnly(file);
+  const pluck = vi.spyOn(probe, 'pluck').mockReturnValueOnce(2).mockReturnValueOnce(result);
+  const open = vi.fn(io.open);
+  expect(() => WorkspaceDatabase.create({ ...io, open, openReadOnly: () => probe }, dir, id)).toThrow(/quick_check/);
+  expect(pluck).toHaveBeenLastCalledWith('PRAGMA quick_check');
+  expect(io.openForRecovery).not.toHaveBeenCalled();
+  expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+  expect(snapshot()).toEqual(before);
+});
+
+it.each(['SQLITE_BUSY', 'SQLITE_LOCKED'])('never opens for writing after quick_check throws %s', async sqliteCode => {
+  const { io, dir, file, install, snapshot } = await setup();
+  install(2);
+  const before = snapshot();
+  const probe = io.openReadOnly(file);
+  vi.spyOn(probe, 'pluck').mockReturnValueOnce(2).mockImplementationOnce(() => {
+    throw Object.assign(new Error('database is locked'), { sqliteCode });
+  });
+  const open = vi.fn(io.open);
+  expect(() => WorkspaceDatabase.create({ ...io, open, openReadOnly: () => probe }, dir, id)).toThrow(/locked/);
+  expect(io.openForRecovery).not.toHaveBeenCalled();
+  expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+  expect(snapshot()).toEqual(before);
+});
+
+it('requires the same integrity diagnostic on a fresh read before moving any files', async () => {
+  const { io, dir, file, install, snapshot } = await setup();
+  install(2);
+  const before = snapshot();
+  const probe = io.openReadOnly(file);
+  vi.spyOn(probe, 'pluck').mockReturnValueOnce(2).mockReturnValueOnce('NULL value in damaged.value');
+  const openReadOnly = vi.fn(io.openReadOnly).mockReturnValueOnce(probe);
+  const open = vi.fn(io.open);
+  expect(() => WorkspaceDatabase.create({ ...io, open, openReadOnly }, dir, id)).toThrow(/diagnosis changed/);
+  expect(openReadOnly).toHaveBeenCalledTimes(2);
+  expect(io.openForRecovery).not.toHaveBeenCalled();
+  expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+  expect(snapshot()).toEqual(before);
+});
+
+it.each(['replace', 'upgrade', 'lock', 'wal'])('does not archive a database changed after diagnosis (%s)', async change => {
+  const { io, dir, file, install, snapshot, storage } = await setup();
+  install(2, damage);
+  const writer = change === 'replace' ? null : storage.openFile(file, { profile: 'plain', mustExist: true });
+  if (change === 'wal') writer!.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=2');
+  let expected: ReturnType<typeof snapshot> | undefined;
+  let wal: Buffer | undefined;
+  let probe: SqlExecutor | undefined;
+  const open = vi.fn(io.open);
+  const guarded = {
+    ...io, open,
+    openReadOnly(path: string) { probe = io.openReadOnly(path); return probe; },
+    close(db: SqlExecutor) {
+      io.close(db);
+      if (db !== probe || expected) return;
+      if (change === 'replace') {
+        renameSync(file, file + '.old');
+        install(3);
+      } else if (change === 'lock') writer!.exec('BEGIN EXCLUSIVE');
+      else writer!.exec('PRAGMA user_version=3');
+      if (change === 'wal') wal = readFileSync(file + '-wal');
+      expected = snapshot();
+    },
+  };
+  try {
+    expect(() => WorkspaceDatabase.create(guarded, dir, id).close()).toThrow(/locked|changed|user_version/);
+    expect(expected).toBeDefined();
+    expect(snapshot()).toEqual(expected);
+    if (wal) expect(readFileSync(file + '-wal')).toEqual(wal);
+    expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+  } finally {
+    if (writer) storage.close(writer);
+  }
+});
+
+it.each(['BEGIN IMMEDIATE', 'BEGIN'])('preserves a damaged database in use under %s without sidecars', async begin => {
+  const { io, storage, dir, file, install, snapshot } = await setup();
+  install(2, damage);
+  const holder = storage.openFile(file, { profile: 'plain', mustExist: true });
+  try {
+    holder.exec(begin);
+    expect(holder.pluck('SELECT count(*) FROM damaged')).toBe(1);
+    const before = snapshot();
+    const open = vi.fn(io.open);
+    expect(() => WorkspaceDatabase.create({ ...io, open }, dir, id).close()).toThrow(/locked|busy/i);
+    expect(io.openForRecovery).toHaveBeenCalledExactlyOnceWith(file);
+    expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+    expect(snapshot()).toEqual(before);
+    expect(holder.pluck('PRAGMA user_version')).toBe(2);
+  } finally { storage.close(holder); }
+});
+
+it.each(['rollback', 'wal', 'exclusive wal'])('does not move an active %s database based on a copy', async mode => {
+  const { io, storage, dir, file, install, snapshot } = await setup();
+  install(2, damage);
+  const writer = storage.openFile(file, { profile: 'plain', mustExist: true });
+  try {
+    if (mode === 'exclusive wal') writer.exec('PRAGMA locking_mode=EXCLUSIVE');
+    if (mode !== 'rollback') writer.exec('PRAGMA journal_mode=WAL');
+    writer.exec('BEGIN EXCLUSIVE');
+    if (mode === 'rollback') writer.exec("UPDATE context SET updated_by='pending'");
+    const before = snapshot();
+    const open = vi.fn(io.open);
+    expect(() => WorkspaceDatabase.create({ ...io, open }, dir, id).close()).toThrow();
+    expect(open.mock.calls.some(([source]) => source === file)).toBe(false);
+    expect(snapshot()).toEqual(before);
+  } finally { storage.close(writer); }
+});
+
+it('allows a healthy live WAL reader to update its shared-memory read marks', async () => {
+  const { io, storage, dir, file, install } = await setup();
+  install(2);
+  const writer = storage.openFile(file, { profile: 'workspace', mustExist: true });
+  try {
+    writer.exec('PRAGMA wal_autocheckpoint=0; PRAGMA user_version=2');
+    const reopened = WorkspaceDatabase.create(io, dir, id);
+    try { expect(reopened.getConnection().pluck('PRAGMA user_version')).toBe(2); }
+    finally { reopened.close(); }
+    expect(readdirSync(dir).some(name => name.includes('.bak-'))).toBe(false);
+  } finally { storage.close(writer); }
+});
+
+it.each([2, 3])('quarantines a failed quick_check only for a supported version (user_version=%i)', async version => {
+  const { io, dir, file, install, expectRejected } = await setup();
+  install(version, damage);
   const probe = io.openReadOnly(file);
   try { expect(probe.pluck('PRAGMA quick_check')).toMatch(/NULL value in damaged/); }
   finally { io.close(probe); }
@@ -272,9 +401,38 @@ it.each([2, 3])('quarantines a failed quick_check only for a supported version (
   if (version === 3) {
     expectRejected(create);
   } else {
+    const before = readFileSync(file);
     create();
-    expect(readdirSync(dir)).toContainEqual(expect.stringMatching(/^ws_ws_old\.db\.corrupt-/));
+    const saved = readdirSync(dir).filter(name => /^ws_ws_old\.db\.bak-\d+$/.test(name));
+    expect(saved).toHaveLength(1);
+    expect(readFileSync(join(dir, saved[0]!))).toEqual(before);
   }
+});
+
+it('retains each damaged database and its journals alongside older backups', async () => {
+  const { io, dir, file, install } = await setup();
+  const previous = file + '.corrupt-1';
+  writeFileSync(previous, 'previous');
+  const expected = new Map<string, Buffer>();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  try {
+    for (const marker of ['first', 'second']) {
+      install(2, damage + " CREATE TABLE marker AS SELECT '" + marker + "' AS value");
+      const original = readFileSync(file);
+      writeFileSync(file + '-journal', Buffer.alloc(0));
+      WorkspaceDatabase.create(io, dir, id).close();
+      const backups = readdirSync(dir).filter(name => /^ws_ws_old\.db\.bak-\d+$/.test(name));
+      const next = backups.filter(name => !expected.has(name));
+      expect(next).toHaveLength(1);
+      expected.set(next[0]!, original);
+    }
+    expect(expected.size).toBe(2);
+    for (const [name, original] of expected) {
+      expect(readFileSync(join(dir, name))).toEqual(original);
+      expect(statSync(join(dir, name + '.journal')).size).toBe(0);
+    }
+    expect(readFileSync(previous, 'utf8')).toBe('previous');
+  } finally { clock.mockRestore(); }
 });
 
 it.each(['open', 'pragma'])('does not delete, close or rebind a workspace after a transient %s failure', async phase => {

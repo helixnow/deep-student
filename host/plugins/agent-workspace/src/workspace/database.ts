@@ -16,9 +16,9 @@ import {
 import { readyOrPublishedDeletionExists, workspaceIndexExists } from '../../repository/chat-v2-repository.ts';
 import {
   applyWorkspaceSchema, checkpointTruncate, errorMessage, migrateWorkspaceSchema, quickCheck, readUserVersion,
-  configureDeletionJournal, enableDeletionJournalForeignKeys, workspaceOwner,
+  configureDeletionJournal, enableDeletionJournalForeignKeys, workspaceOwner, withWorkspaceRecoveryLock,
 } from '../../repository/schema.ts';
-import { chronoStamp, civilTime, nowEpochNanos } from '../../../../platform/time/index.ts';
+import { orderedNowEpochNanos } from '../../../../platform/time/index.ts';
 
 /** workspace_id 允许的最大长度（`ws_{ULID}` ≈ 29 字符）。 */
 export const WORKSPACE_ID_MAX_LEN = 128;
@@ -27,6 +27,8 @@ export const WORKSPACE_ID_MAX_LEN = 128;
 export interface WorkspaceStoreIo {
   open(dbPath: string, mustExist?: boolean): SqlExecutor;
   openReadOnly?(dbPath: string): SqlExecutor;
+  /** Existing database only. Do not initialize it or switch its journal mode. */
+  openForRecovery?(dbPath: string): SqlExecutor;
   close?(db: SqlExecutor): void;
 }
 
@@ -54,18 +56,91 @@ function isCorruptDatabase(error: unknown): boolean {
     || (code === 'ERR_SQLITE_ERROR' && (errcode === 26 || errcode === 11));
 }
 
-function probeWorkspace(io: WorkspaceStoreIo, dbPath: string, checkIntegrity = false): string | null {
+const suffixes = ['-journal', '-wal', '-shm', ''] as const;
+
+function fileIdentity(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error('Workspace database and journals must be regular files');
+  return { object: [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':'), changed: stat.ctimeNs };
+}
+
+function workspaceFiles(dbPath: string) {
+  return suffixes.map(suffix => ({ path: dbPath + suffix, suffix, identity: fileIdentity(dbPath + suffix) }));
+}
+
+function assertUnchanged(files: ReturnType<typeof workspaceFiles>, healthy = false): void {
+  if (files.some(file => {
+    // SQLite readers maintain shared-memory marks and may touch WAL metadata.
+    if (healthy && file.suffix === '-shm') return false;
+    const current = fileIdentity(file.path);
+    return current?.object !== file.identity?.object
+      || (!(healthy && file.suffix === '-wal') && current?.changed !== file.identity?.changed);
+  })) {
+    throw new WorkspaceSchemaVersionError('Workspace database changed during user_version or integrity check');
+  }
+}
+
+function archiveDamagedWorkspace(dbPath: string, files: ReturnType<typeof workspaceFiles>): void {
+  assertUnchanged(files);
+  const backup = dbPath + '.bak-' + orderedNowEpochNanos();
+  const moved: { source: string; target: string }[] = [];
+  try {
+    for (const file of files) {
+      if (!file.identity) continue;
+      const target = backup + file.suffix.replace('-', '.');
+      // Reserve the destination, then check the object actually moved. A
+      // replacement at the source must never be removed by a stale unlink.
+      fs.closeSync(fs.openSync(target, 'wx'));
+      try { fs.renameSync(file.path, target); }
+      catch (error) { fs.unlinkSync(target); throw error; }
+      moved.push({ source: file.path, target });
+      if (fileIdentity(target)?.object !== file.identity.object) throw new Error('Workspace changed during archival');
+    }
+    if (files.some(file => fileIdentity(file.path))) throw new Error('Workspace replaced during archival');
+  } catch (error) {
+    const main = moved.find(move => move.source === dbPath);
+    const expected = files.find(file => file.path === dbPath)!.identity;
+    // Once the diagnosed database has moved, its journals must stay beside it.
+    // If a replacement was moved instead, only return that replacement.
+    if (main && fileIdentity(main.target)?.object === expected?.object) throw error;
+    for (const { source, target } of moved.reverse()) {
+      if (source !== dbPath && fileIdentity(dbPath)?.object !== expected?.object) break;
+      // Linking is atomic and fails if another process has reclaimed the name.
+      fs.linkSync(target, source);
+      fs.unlinkSync(target);
+    }
+    throw error;
+  }
+}
+
+function probeWorkspace(io: WorkspaceStoreIo, dbPath: string, checkIntegrity = false,
+  confirm?: { diagnostic: string; files: ReturnType<typeof workspaceFiles> }): string | null {
   const label = path.basename(dbPath);
   try {
     return withWorkspaceProbe(dbPath, label, (file, mode) => {
+      // A copy has no lock on the original. A live WAL reader cannot exclude writers.
+      if (confirm && mode !== 'standalone') throw new Error('Cannot confirm damage on an idle workspace database');
       const probe = io.openReadOnly && mode !== 'copy' ? io.openReadOnly(file) : io.open(file, true);
       try {
         readUserVersion(probe, label);
-        if (!checkIntegrity) return null;
-        // 只有 quick_check 明确报告损坏时才隔离旧库。
-        try { return quickCheck(probe); } catch { return null; }
+        const result = checkIntegrity ? quickCheck(probe) : null;
+        if (!confirm) return result;
+        if (result !== confirm.diagnostic) throw new Error('Workspace diagnosis changed');
       } finally { io.close?.(probe); }
-    });
+
+      if (!io.openForRecovery || !io.openReadOnly || !io.close) throw new Error('Workspace recovery is unavailable');
+      assertUnchanged(confirm.files);
+      const guard = io.openForRecovery(file);
+      try {
+        return withWorkspaceRecoveryLock(guard, () => {
+          readUserVersion(guard, label);
+          if (quickCheck(guard) !== confirm.diagnostic) throw new Error('Workspace diagnosis changed');
+          archiveDamagedWorkspace(dbPath, confirm.files);
+          return confirm.diagnostic;
+        });
+      } finally { io.close(guard); }
+    }, { copyStandaloneWal: checkIntegrity });
   } catch (error) {
     if (error instanceof WorkspaceSchemaVersionError || isCorruptDatabase(error)) throw error;
     // A locked or temporarily unreadable database must not look like a missing workspace.
@@ -164,7 +239,6 @@ export class WorkspaceDatabase {
 
     // 在打开/新建同名数据库前先收敛崩溃遗留的 prepared intent；恢复完成后再
     // 创建同 ID 工作区属于显式重建，应取消尚未发布的旧 tombstone。
-    let checkResult: string | null = null;
     const journal = openDeletionJournal(io, workspacesDir);
     try {
       if (journal) {
@@ -174,7 +248,18 @@ export class WorkspaceDatabase {
           throw new Error(`Failed to recover workspace deletion intent: ${errorMessage(error)}`);
         }
       }
-      if (fs.existsSync(dbPath)) checkResult = probeWorkspace(io, dbPath, !mustExist);
+      if (fs.existsSync(dbPath)) {
+        const files = mustExist ? undefined : workspaceFiles(dbPath);
+        const diagnostic = probeWorkspace(io, dbPath, !mustExist);
+        if (files) {
+          if (diagnostic !== null && diagnostic !== 'ok') {
+            assertUnchanged(files);
+            probeWorkspace(io, dbPath, true, { diagnostic, files });
+          } else {
+            assertUnchanged(files, true);
+          }
+        }
+      }
       if (journal && !mustExist) {
         try {
           cancelReadyWorkspaceDeletion(journal, workspaceId);
@@ -184,25 +269,6 @@ export class WorkspaceDatabase {
       }
     } finally {
       if (journal) io.close?.(journal);
-    }
-
-    if (checkResult !== null && checkResult !== 'ok') {
-      const timestamp = chronoStamp(civilTime(nowEpochNanos(), false), '', false).replaceAll('-', '').replace('T', '');
-      const corruptPath = path.join(workspacesDir, `ws_${workspaceId}.db.corrupt-${timestamp}`);
-      try {
-        fs.renameSync(dbPath, corruptPath);
-      } catch (error) {
-        throw new Error(`Failed to move corrupt workspace database: ${errorMessage(error)}`);
-      }
-      for (const [suffix, target] of [['-wal', `${corruptPath}.wal`], ['-shm', `${corruptPath}.shm`]] as const) {
-        const sidecar = path.join(workspacesDir, `ws_${workspaceId}.db${suffix}`);
-        if (!fs.existsSync(sidecar)) continue;
-        try {
-          fs.renameSync(sidecar, target);
-        } catch (error) { // boundary-allow empty-catch: 损坏库 sidecar 重命名失败忽略，主库已隔离（Rust 同样忽略）
-          void error;
-        }
-      }
     }
 
     const db = openWorkspace(io, dbPath, mustExist);
