@@ -27,6 +27,8 @@ export interface SaveResourceOptions {
   notFoundMessage: string;
   /** 保存成功后尝试用系统默认应用打开（Android 为选择其他应用；失败不阻塞，文件已保存） */
   openAfterSave?: boolean;
+  /** Limit legacy inline reads, or pass zero to allow only disk-backed copies. */
+  maxInlineBytes?: number;
 }
 
 export interface SaveResourceResult {
@@ -66,10 +68,13 @@ export async function saveResourceToDevice(
       title,
     });
   } else {
+    if (options.maxInlineBytes === 0) throw new Error(notFoundMessage);
     // Legacy 内联资源：无 blob 文件，读附件 base64 再落盘
     const attachment = await invoke<{ content: string | null; found: boolean }>(
       'vfs_get_attachment_content',
-      { attachmentId: nodeId },
+      options.maxInlineBytes === undefined
+        ? { attachmentId: nodeId }
+        : { attachmentId: nodeId, maxBytes: options.maxInlineBytes },
     );
     if (!attachment?.found || !attachment?.content) {
       throw new Error(notFoundMessage);

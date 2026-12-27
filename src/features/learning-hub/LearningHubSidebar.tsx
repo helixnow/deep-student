@@ -104,6 +104,7 @@ import { SidebarFinderToolbar } from './sidebar/SidebarFinderToolbar';
 import { SidebarContentArea } from './sidebar/SidebarContentArea';
 import { SidebarContextMenu } from './sidebar/SidebarContextMenu';
 import { AttachImportProgressBanner } from './sidebar/AttachImportProgressBanner';
+import { libraryFileSizeError } from './sidebar/libraryImportSize';
 import { useLearningHubSidebarController } from './useLearningHubSidebarController';
 
 
@@ -225,7 +226,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
         enabled={isDragDropEnabled}
         acceptedFileTypes={[FILE_TYPES.IMAGE, FILE_TYPES.DOCUMENT, FILE_TYPES.CODE]}
         maxFiles={20}
-        maxFileSize={200 * 1024 * 1024}
+        validateLibraryFileSize={(name, size) => libraryFileSizeError(name, size, t)}
         customOverlayText={t('finder.dragDrop.overlayText')}
         className="flex-1 flex flex-col min-w-0 min-h-0"
       >
