@@ -1,10 +1,5 @@
-/**
- * 生产环境的 UI 内核装配：把现有应用注册表适配为 UiAdapters。
- * 动态 import 这些注册表，避免 ui-kernel 的静态依赖链触达业务模块（与 demo 壳的加载顺序教训一致）。
- *
- * 必需的依赖只有下面 Promise.all 里的六个（boot golden 的取证工具按这份清单回放本文件）；
- * 平台 os、导航事件模块与 `app-kernel`（供聊天等晚加载的官方 UI 半安装插件）按需惰性加载，加载失败不影响装配。
- */
+/** Platform adapters shared by the main window and standalone anchor consumers. */
+import { currentAppUiKernel } from './app-kernel';
 import {
   UiKernel,
   type AnchorEdgesAdapter,
@@ -17,7 +12,6 @@ import { dispatchTypedEvent } from '@/events/registry';
 
 const KNOWN_OS: readonly UiPlatformOs[] = ['macos', 'windows', 'linux', 'android', 'ios', 'web'];
 
-let activeAppKernel: UiKernel | undefined;
 let fallbackAppKernel: UiKernel | undefined;
 
 function toDstuPath(resourceId: string): string {
@@ -256,7 +250,8 @@ function createTauriAnchorEdgesAdapter(): AnchorEdgesAdapter {
  * standalone fallback `UiKernel` in isolated unit/component tests.
  */
 export function getAppKernel(): UiKernel {
-  if (activeAppKernel) return activeAppKernel;
+  const active = currentAppUiKernel();
+  if (active) return active;
   if (!fallbackAppKernel) {
     fallbackAppKernel = new UiKernel({
       openAnchor: openAnchorViaHost,
@@ -266,34 +261,12 @@ export function getAppKernel(): UiKernel {
   return fallbackAppKernel;
 }
 
-/** `options` 只给测试固定内核模式；应用入口不传，沿用内核缺省。 */
-export async function createAppUiKernel(options: UiKernelOptions = {}): Promise<UiKernel> {
-  const [{ commandRegistry }, { blockRegistry, eventRegistry, modeRegistry }, { appRegistry }, { default: i18n, waitForInitialMobileLocale }, { installOfficialUiPlugins }] = await Promise.all([
-    import('../command-palette/registry/commandRegistry'),
-    import('../features/chat/registry/blockRegistry'),
-    import('../features/workbench/core/appRegistry'),
-    import('../i18n'),
-    import('../ui-plugins/official/install'),
-  ]);
+export function createHostUiKernel(
+  registries: Pick<UiAdapters, 'legacyRegistries' | 'i18n'>,
+  options: UiKernelOptions,
+): UiKernel {
   const adapters: UiAdapters = {
-    legacyRegistries: { commandRegistry, blockRegistry, appRegistry, eventRegistry, modeRegistry },
-    i18n: {
-      addBundle: (lng, ns, resources) => {
-        // 官方插件可以向已有命名空间追加文案；撤销时恢复原包，而不是删掉整个命名空间。
-        const previous = i18n.hasResourceBundle(lng, ns) ? JSON.parse(JSON.stringify(i18n.getResourceBundle(lng, ns))) : undefined;
-        i18n.addResourceBundle(lng, ns, resources, true, true);
-        return () => {
-          i18n.removeResourceBundle(lng, ns);
-          if (previous) i18n.addResourceBundle(lng, ns, previous, true, true);
-        };
-      },
-      languages: () => (i18n.languages?.length ? i18n.languages : [i18n.language]),
-      onLanguageChanged: (listener) => {
-        i18n.on('languageChanged', listener);
-        return () => i18n.off('languageChanged', listener);
-      },
-      isReservedNamespace: (ns) => ([] as readonly string[]).concat(i18n.options.ns ?? []).includes(ns),
-    },
+    ...registries,
     // 平台缺省即桌面实现（UiKernel 内的 createDesktopPlatform）；移动端外壳桥在 FE-A5 传入 `platform`。
     navigate: ({ view, params }) => {
       void import('../events/app')
@@ -311,36 +284,13 @@ export async function createAppUiKernel(options: UiKernelOptions = {}): Promise<
     anchorEdges: createTauriAnchorEdgesAdapter(),
   };
   const kernel = new UiKernel(adapters, options);
-  const baseDispose = kernel.dispose.bind(kernel);
-  kernel.dispose = async () => {
-    if (activeAppKernel === kernel) activeAppKernel = undefined;
-    await baseDispose();
-  };
   void import('../utils/platform')
     .then(({ getPlatform }) => {
       const os = getPlatform() as UiPlatformOs;
-      if (KNOWN_OS.includes(os)) kernel.platform.update({ os });
+      if (!kernel.signal.aborted && KNOWN_OS.includes(os)) kernel.platform.update({ os });
     })
     .catch(() => {
       // 平台细节是补充信息；拿不到时保持 os: 'unknown'。
     });
-  try {
-    await import('../app/pluginWorkshop');
-    await Promise.all([
-      installOfficialUiPlugins(kernel),
-      waitForInitialMobileLocale?.() ?? Promise.resolve(),
-    ]);
-    // Published Host manager contract is now available. The settings owner's lazy point supplies ctx.ui.hostStatus.
-    await import('../features/plugin-manager/production');
-    activeAppKernel = kernel;
-    void import('./app-kernel')
-      .then(({ provideAppUiKernel }) => provideAppUiKernel(kernel))
-      .catch(() => {
-        // 晚加载的官方 UI 半拿不到内核时，仍按模块导入登记的内置条目工作。
-      });
-    return kernel;
-  } catch (error) {
-    await kernel.dispose();
-    throw error;
-  }
+  return kernel;
 }

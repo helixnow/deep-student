@@ -169,7 +169,7 @@ pinDefaultLocaleForFile();
 
 beforeAll(async () => {
   await import('../DebugPanelHost');
-  const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
+  const { createAppUiKernel } = await import('@/app/createAppUiKernel');
   kernel = await createAppUiKernel();
 }, 30_000);
 

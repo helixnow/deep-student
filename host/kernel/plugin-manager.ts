@@ -56,6 +56,7 @@ export class PluginManager {
   private readonly desktop: boolean;
   private readonly warn: (message: string) => void;
   private readonly debug: (message: string) => void;
+  private startup = new AbortController();
   private lifecycleTail: Promise<void> = Promise.resolve();
 
   constructor(options: PluginManagerOptions) {
@@ -161,24 +162,27 @@ export class PluginManager {
   }
 
   async start(id: string): Promise<PluginState> {
-    return this.serialized(() => this.startInternal(id));
+    const { signal } = this.startup;
+    return this.serialized(() => this.startInternal(id, signal));
   }
 
-  private async startInternal(id: string): Promise<PluginState> {
+  private async startInternal(id: string, startup?: AbortSignal): Promise<PluginState> {
     if (!this.desktop) throw AppError.validation('插件仅支持桌面端');
     const plugin = this.plugin(id);
     const current = this.currentState(id);
-    if (current === 'running' || current === 'starting' || current === 'waiting_login') return current;
+    if (startup?.aborted || current === 'running' || current === 'starting' || current === 'waiting_login') return current;
 
     // Stop any leftover handle first
     await this.stopInternal(id);
-    return this.startRun(id, plugin);
+    return this.startRun(id, plugin, startup);
   }
 
-  private async startRun(id: string, plugin: ChannelPlugin): Promise<PluginState> {
+  private async startRun(id: string, plugin: ChannelPlugin, startup?: AbortSignal): Promise<PluginState> {
+    if (startup?.aborted) return this.currentState(id);
     const controller = new AbortController();
     this.handles.set(id, controller);
     await this.setState(id, 'starting', null);
+    if (startup?.aborted) return this.currentState(id);
 
     let config: JsonValue = null;
     try {
@@ -186,6 +190,7 @@ export class PluginManager {
     } catch (error) {
       this.warn(`[plugins] start ${id} config failed: ${errorMessage(error)}`);
     }
+    if (startup?.aborted) return this.currentState(id);
     const context: PluginRuntimeContext = { settings: this.settings, signal: controller.signal, config, desktop: this.desktop };
 
     void (async () => {
@@ -335,6 +340,9 @@ export class PluginManager {
   }
 
   async shutdownAll(): Promise<void> {
+    // Invalidate startup synchronously, before a pending list or a queued start can resume.
+    this.startup.abort();
+    this.startup = new AbortController();
     await this.serialized(async () => {
       for (const id of [...this.plugins.keys()]) await this.stopInternal(id);
     });
@@ -343,6 +351,7 @@ export class PluginManager {
   /** Auto-start bound plugins after app setup. */
   async bootstrapEnabled(): Promise<void> {
     if (!this.desktop) return;
+    const { signal } = this.startup;
     let list: PluginInfo[];
     try {
       list = await this.list();
@@ -351,6 +360,7 @@ export class PluginManager {
       return;
     }
     for (const info of list) {
+      if (signal.aborted) return;
       if (!info.bound) continue;
       let setting: string | null = null;
       try {
@@ -359,6 +369,7 @@ export class PluginManager {
         // manager.rs:481-482 `.ok().flatten()` continues as if the key were absent.
         this.warn(`[plugins] bootstrap enabled setting read failed: ${errorMessage(error)}`);
       }
+      if (signal.aborted) return;
       if (setting === 'false' || setting === '0') continue;
       // Migrate bindings created before the enabled setting existed,
       // while respecting an explicit user pause.
@@ -370,6 +381,7 @@ export class PluginManager {
         }
       }
       try {
+        if (signal.aborted) return;
         await this.start(info.id);
       } catch (error) {
         this.warn(`[plugins] auto-start ${info.id} failed: ${errorMessage(error)}`);

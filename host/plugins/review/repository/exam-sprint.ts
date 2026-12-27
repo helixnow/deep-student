@@ -12,6 +12,7 @@ import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import { readConfigObjectExact } from '../src/config-json.ts';
 import { appError, errorText } from '../src/errors.ts';
 import { DEFAULT_DECK_ID } from '../src/fsrs-types.ts';
+import { isPlainRecord, nullableFiniteNumber, nullableTrimmed as nullableTrimmedString } from '../src/sprint-input.ts';
 import {
   STATE_COLUMNS,
   dailyCounters,
@@ -88,10 +89,6 @@ export interface HistoricalDurationStat {
   meanSeconds: number;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
   if (raw === null || raw.trim().length === 0) return null;
   try {
@@ -100,17 +97,6 @@ function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-function nullableTrimmedString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function nullableFiniteNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  return null;
 }
 
 export function spaceScopeKey(spaceId: string | null | undefined): string {

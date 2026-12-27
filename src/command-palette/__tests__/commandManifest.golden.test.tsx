@@ -208,7 +208,7 @@ async function executionTrace() {
  * (Golden captured from the previous assembly, where that hook registered the built-in commands itself.)
  */
 async function bootCommands(): Promise<() => Promise<void>> {
-  const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
+  const { createAppUiKernel } = await import('@/app/createAppUiKernel');
   const kernel = await createAppUiKernel();
   const hook = renderHook(() => useAppBackgroundServices(i18n));
   return async () => {

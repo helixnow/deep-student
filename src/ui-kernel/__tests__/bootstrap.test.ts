@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import i18n from '@/i18n';
 import { addAppEventListener, APP_EVENTS } from '@/events/app';
 import { defineUiPlugin, STRICT_COMMUNITY_NAMESPACES, type UiKernel, type UiKernelOptions } from '../kernel';
-import { createAppUiKernel } from '../bootstrap';
+import { createAppUiKernel } from '@/app/createAppUiKernel';
 
 // The first assembly loads the official plugins' whole module graph; that is shared setup, not what any case checks.
 beforeAll(async () => {

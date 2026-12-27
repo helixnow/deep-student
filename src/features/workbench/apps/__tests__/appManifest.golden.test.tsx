@@ -33,7 +33,7 @@ const GOLDEN = 'src/features/workbench/apps/__golden__/apps.json';
  * (Golden captured from the previous assembly, where the app modules wrote to `appRegistry` themselves.)
  */
 async function bootWorkbenchApps(): Promise<{ pinned: readonly string[]; dispose: () => Promise<void> }> {
-  const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
+  const { createAppUiKernel } = await import('@/app/createAppUiKernel');
   const kernel = await createAppUiKernel();
   const { DEFAULT_DOCK_PINNED } = await import('../registerAll');
   expect(kernel.registries.workbenchApps.list().map((def) => def.typeId)).toEqual(appRegistry.list().map((def) => def.typeId));

@@ -13,7 +13,7 @@ import { relative, staticClosure } from './importGraph';
 
 const GOLDEN = 'src/ui-plugins/official/__tests__/__golden__/workbench-closure.json';
 const ENTRY = ['src/main.tsx'];
-const BOOT = ['src/ui-kernel/bootstrap.ts', 'src/ui-plugins/official/install.ts'];
+const BOOT = ['src/app/createAppUiKernel.ts', 'src/ui-plugins/official/install.ts'];
 const workbench = (files: string[]) => files.filter((file) => file.startsWith('src/features/workbench/'));
 
 describe('Workbench chunk vs startup closure (FE-B4)', () => {

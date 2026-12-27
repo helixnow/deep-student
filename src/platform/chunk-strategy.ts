@@ -404,7 +404,7 @@ export function computeStartupBootGroup({ getModuleIds, getModuleInfo }: Pick<Ro
   ]);
   const vendorReach = staticClosure(ids.filter((id) => vendorChunkName(id)));
   const boot = staticClosure([
-    ...findModule('/src/ui-kernel/bootstrap.ts'),
+    ...findModule('/src/app/createAppUiKernel.ts'),
     ...findModule('/src/ui-plugins/official/install.ts'),
   ]);
   const group = new Set(

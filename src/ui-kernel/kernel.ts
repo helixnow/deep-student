@@ -177,13 +177,21 @@ export class UiKernel {
   private readonly skippedSlots = new Map<string, string>();
   /** 已告警过的“贡献者 + 槽位”（开发构建每对只告警一次）。 */
   private readonly droppedContributions = new Set<string>();
-  /** 因所需 Host 插件缺失而撤下的插件（Host 插件回来时按原参数重装）。 */
-  private readonly withheld = new Map<string, { plugin: UiPlugin<any>; options: UiPluginInstallOptions<any>; hosts: string[] }>();
+  /** 等待旧 fiber 释放时只留唯一标记，等待 Host 时保留重装参数。 */
+  private readonly pendingInstalls = new Map<string, symbol | {
+    plugin: UiPlugin<any>;
+    options: UiPluginInstallOptions<any>;
+    hosts: string[];
+  }>();
   private readonly halves = new Map<string, PairedHalf>();
   private readonly fiberOwner = new WeakMap<object, UiPluginScope>();
   /** 配对半的 fiber → 该半的 id（`ctx.ui.host` 的 caller）。 */
   private readonly halfFiber = new WeakMap<object, string>();
   private pending: Promise<void> = Promise.resolve();
+  private disposal?: Promise<void>;
+  private readonly lifetime = new AbortController();
+  /** Cancel late Host work and withdraw the published kernel as soon as shutdown begins. */
+  readonly signal = this.lifetime.signal;
 
   constructor(input: UiAdapters = {}, options: UiKernelOptions = {}) {
     const { legacyRegistries, ...explicit } = input;
@@ -236,7 +244,8 @@ export class UiKernel {
       skippedSlotOwner: (slot) => this.skippedSlots.get(slot),
       dropContribution: (contributor, slot, owner) => this.dropContribution(contributor, slot, owner),
     });
-    this.hostStatus.subscribe(() => this.enqueue(() => this.reconcileHosts(), 'host reconciliation'));
+    const stopReconciliation = this.hostStatus.subscribe(() => this.enqueue(() => this.reconcileHosts(), 'host reconciliation'));
+    this.signal.addEventListener('abort', stopReconciliation, { once: true });
   }
 
   /**
@@ -245,6 +254,7 @@ export class UiKernel {
    * 以及缺少的依赖全都是被跳过插件的插件，跳过并返回 false（见 `skipped()`）；所需 Host 插件已知缺失时暂不安装并返回 false（Host 插件回来后自动安装，见 `pairing()`）。
    */
   async install<C>(plugin: UiPlugin<C>, options: UiPluginInstallOptions<C> = {}): Promise<boolean> {
+    if (this.signal.aborted) return false;
     if (!plugin?.meta?.id || typeof plugin.apply !== 'function') throw new TypeError('install: expected a UI plugin created by defineUiPlugin');
     const meta = normalizeUiPluginMeta(plugin.meta);
     const id = meta.id;
@@ -254,39 +264,46 @@ export class UiKernel {
       throw new UiPluginMetaError(`${id}: meta.i18n.namespace must be "${pluginNamespace(id)}" (namespaces are derived from the plugin id)`);
     }
     if (origin !== 'builtin' && this.isProtectedCore(id)) throw new UiCorePluginError(id, 'replace');
-    if (meta.platforms && !meta.platforms.includes(this.platform.kind)) {
-      if (this.installed.has(id)) await this.release(id);
-      this.skip(meta, { id, reason: 'platform', platform: this.platform.kind, platforms: meta.platforms });
+    // 先拒绝无效替换，避免拆除仍可用的旧实例。
+    let skip = this.checkInstall(meta);
+
+    // release 在等待清理之前就移除旧记录。期间的同 ID 安装或卸载应当取消本次替换。
+    if (this.installed.has(id)) {
+      const ticket = Symbol(id);
+      this.pendingInstalls.set(id, ticket);
+      try {
+        await this.release(id);
+        if (this.pendingInstalls.get(id) !== ticket) return false;
+        // 等待清理期间，依赖可能已被卸载、跳过或重新装好。
+        skip = this.checkInstall(meta);
+      } finally {
+        if (this.pendingInstalls.get(id) === ticket) this.pendingInstalls.delete(id);
+      }
+    } else {
+      // 跳过新版本也要撤销上一版的 Host 等待，防止旧版本在 Host 恢复时复活。
+      this.pendingInstalls.delete(id);
+    }
+    if (this.signal.aborted) return false;
+    if (skip) {
+      this.skip(meta, skip);
       return false;
     }
-    if (meta.devOnly && this.build !== 'development') {
-      if (this.installed.has(id)) await this.release(id);
-      this.skip(meta, { id, reason: 'build', build: this.build });
-      return false;
-    }
-    const missing = meta.requires.filter((dep) => !this.installed.has(dep));
-    if (missing.length && missing.every((dep) => this.skippedPlugins.has(dep))) {
-      if (this.installed.has(id)) await this.release(id);
-      this.skip(meta, { id, reason: 'requires', requires: missing });
-      return false;
-    }
-    if (missing.length) throw new UiPluginDependencyError(id, missing);
     this.unskip(id);
     const hosts = requiredHostPlugins(meta);
     const availability = this.hostStatus.availability(hosts);
     if (availability === 'missing') {
-      if (this.installed.has(id)) await this.release(id);
-      this.withheld.set(id, { plugin, options, hosts });
+      this.pendingInstalls.set(id, { plugin, options, hosts });
       return false;
     }
-    if (this.installed.has(id)) await this.release(id);
-    this.withheld.delete(id);
     let failure: unknown;
     const entry: InstalledUiPlugin = { id, origin, plugin, meta, fiber: undefined as never, options, availability };
+    const isCurrent = () => !this.signal.aborted && this.installed.get(id) === entry;
     const wrapped = {
       name: plugin.name,
       inject: plugin.inject ? [...plugin.inject] : undefined,
       apply: async (ctx: Context, cfg: C) => {
+        // Cordis schedules the first apply in a microtask, after the fiber is registered.
+        if (!isCurrent()) return;
         const scope = new UiPluginScope(meta, origin);
         this.fiberOwner.set(ctx.fiber, scope);
         entry.scope = scope;
@@ -311,10 +328,13 @@ export class UiKernel {
       failure ??= e;
     }
     if (failure) {
-      this.errors.report({ pluginId: id, origin: entry.origin, version: meta.version, phase: 'report', slot: 'plugin.apply', error: failure });
-      await this.release(id);
+      if (isCurrent()) {
+        this.errors.report({ pluginId: id, origin: entry.origin, version: meta.version, phase: 'report', slot: 'plugin.apply', error: failure });
+        await this.release(id);
+      }
       throw failure;
     }
+    if (!isCurrent()) return false;
     this.errors.reset(id);
     return true;
   }
@@ -325,12 +345,25 @@ export class UiKernel {
    */
   async unload(id: string): Promise<boolean> {
     if (this.isProtectedCore(id)) throw new UiCorePluginError(id, 'unload');
+    this.pendingInstalls.delete(id);
     return this.release(id);
   }
 
   /** 生产构建中已安装的核心插件。 */
   isProtectedCore(id: string): boolean {
     return this.build === 'production' && !!this.installed.get(id)?.meta.core;
+  }
+
+  private checkInstall(meta: NormalizedUiPluginMeta): UiSkippedPlugin | undefined {
+    const { id, platforms } = meta;
+    if (platforms && !platforms.includes(this.platform.kind)) {
+      return { id, reason: 'platform', platform: this.platform.kind, platforms };
+    }
+    if (meta.devOnly && this.build !== 'development') return { id, reason: 'build', build: this.build };
+    const missing = meta.requires.filter((dep) => !this.installed.has(dep));
+    if (!missing.length) return;
+    if (missing.every((dep) => this.skippedPlugins.has(dep))) return { id, reason: 'requires', requires: missing };
+    throw new UiPluginDependencyError(id, missing);
   }
 
   private skip(meta: NormalizedUiPluginMeta, record: UiSkippedPlugin): void {
@@ -353,7 +386,6 @@ export class UiKernel {
   }
 
   private async release(id: string): Promise<boolean> {
-    this.withheld.delete(id);
     const entry = this.installed.get(id);
     if (!entry) return false;
     this.installed.delete(id);
@@ -384,7 +416,10 @@ export class UiKernel {
       const hosts = requiredHostPlugins(entry.meta);
       if (hosts.length) rows.push({ id: entry.id, kind: 'plugin', hosts, availability: entry.availability ?? 'available', active: true });
     }
-    for (const [id, { hosts }] of this.withheld) rows.push({ id, kind: 'plugin', hosts: [...hosts], availability: 'missing', active: false });
+    for (const [id, held] of this.pendingInstalls) {
+      if (typeof held === 'symbol') continue;
+      rows.push({ id, kind: 'plugin', hosts: [...held.hosts], availability: 'missing', active: false });
+    }
     for (const half of this.halves.values()) {
       rows.push({ id: half.id, kind: 'half', parent: half.parent, hosts: [...half.hosts], availability: half.availability ?? 'available', active: !!half.fiber });
     }
@@ -410,28 +445,49 @@ export class UiKernel {
     return this.root.ui;
   }
 
-  async dispose(): Promise<void> {
-    for (const id of [...this.installed.keys()].reverse()) await this.release(id);
-    this.anchors.dispose();
-    this.dnd.dispose();
+  dispose(): Promise<void> {
+    if (!this.disposal) {
+      // Stop accepting work synchronously, then drain the current Host task before taking a snapshot.
+      this.disposal = this.pending.then(async () => {
+        for (const id of [...this.installed.keys()].reverse()) await this.release(id);
+        this.anchors.dispose();
+        this.dnd.dispose();
+      });
+      this.lifetime.abort();
+      this.pendingInstalls.clear();
+    }
+    return this.disposal;
   }
 
   private enqueue(task: () => Promise<void>, label: string): void {
-    this.pending = this.pending.then(task).catch((error) => console.error(`[ui-plugins] ${label} failed`, error));
+    if (this.signal.aborted) return;
+    this.pending = this.pending.then(() => this.signal.aborted ? undefined : task()).catch((error) => console.error(`[ui-plugins] ${label} failed`, error));
   }
 
   /** Host 状态变化：所需 Host 插件缺失的撤下，可用 ⇄ 降级的按原参数重装，回来的装回。 */
   private async reconcileHosts(): Promise<void> {
     for (const entry of [...this.installed.values()]) {
+      if (this.signal.aborted) return;
       const hosts = requiredHostPlugins(entry.meta);
       if (!hosts.length || this.installed.get(entry.id) !== entry) continue;
-      if (this.hostStatus.availability(hosts) === entry.availability) continue;
-      await this.install(entry.plugin, entry.options ?? { origin: entry.origin }).catch((error) => {
+      const availability = this.hostStatus.availability(hosts);
+      if (availability === entry.availability) continue;
+      const options = entry.options ?? { origin: entry.origin };
+      try {
+        if (availability === 'missing') {
+          // 先登记待恢复项。即使清理期间 Host 已返回，也由下方的恢复流程重新检查依赖。
+          this.pendingInstalls.set(entry.id, { plugin: entry.plugin, options, hosts });
+          await this.release(entry.id);
+        } else {
+          await this.install(entry.plugin, options);
+        }
+      } catch (error) {
         console.error(`[ui-plugins] failed to reinstall "${entry.id}" after a host status change`, error);
-      });
+      }
     }
-    for (const [id, held] of [...this.withheld]) {
-      if (this.withheld.get(id) !== held || this.hostStatus.availability(held.hosts) === 'missing') continue;
+    for (const [id, held] of [...this.pendingInstalls]) {
+      if (typeof held === 'symbol' || this.pendingInstalls.get(id) !== held) continue;
+      if (this.hostStatus.availability(held.hosts) === 'missing') continue;
       await this.install(held.plugin, held.options).catch((error) => {
         console.error(`[ui-plugins] failed to install "${id}" after its host plugins came back`, error);
       });
@@ -450,19 +506,22 @@ export class UiKernel {
     if (this.halves.has(key)) throw new Error(`ctx.ui.pair: "${meta.id}" is already paired in "${parent.id}"`);
     const record: PairedHalf = { id: meta.id, parent: parent.id, hosts };
     this.halves.set(key, record);
+    const isCurrent = () => !this.signal.aborted && this.halves.get(key) === record
+      && this.installed.get(parent.id)?.scope === parent;
     const sync = async () => {
-      if (this.halves.get(key) !== record) return;
+      if (!isCurrent()) return;
       const availability = this.hostStatus.availability(hosts);
       if (availability === record.availability) return;
       const previous = record.fiber;
       record.fiber = undefined;
       record.availability = availability;
       await previous?.dispose();
-      if (availability === 'missing') return;
+      if (availability === 'missing' || !isCurrent()) return;
       let failure: unknown;
       const fiber = ctx.plugin({
         name: `${parent.id}/${meta.id}`,
         apply: async (child: Context) => {
+          if (!isCurrent()) return;
           this.halfFiber.set(child.fiber, meta.id);
           try {
             await half.apply(child, undefined);

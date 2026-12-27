@@ -153,6 +153,28 @@ function createInMemoryHarness(llmImpl: LlmRawPrompt['callModel2RawPromptOpts'])
 }
 
 describe('MistakeVariantGenerator', () => {
+  it('preserves the original revision and distinguishes budget, cancellation and provider failures', async () => {
+    const harness = createInMemoryHarness(async () => { throw new Error('offline'); });
+    const generator = harness.makeGenerator();
+    const originalQuestion = makeQuestion({ options: [], answer: null });
+    const expected = {
+      variantQuestionId: originalQuestion.id, variantUpdatedAt: originalQuestion.updated_at,
+      originalQuestionId: originalQuestion.id, isVariant: false, fromCache: false,
+      content: originalQuestion.content, options: null, answer: null, explanation: originalQuestion.explanation,
+      structuredData: null, questionType: originalQuestion.question_type,
+    };
+    const signal = AbortSignal.abort();
+    await expect(generator.resolveOrGenerateVariant({ originalQuestion, signal, allowLiveGeneration: false }))
+      .resolves.toStrictEqual({ ...expected, fallbackReason: 'live_generation_budget_exhausted' });
+    await expect(generator.resolveOrGenerateVariant({ originalQuestion, signal }))
+      .resolves.toStrictEqual({ ...expected, fallbackReason: 'aborted' });
+    expect(harness.callSpy).not.toHaveBeenCalled();
+    await expect(generator.resolveOrGenerateVariant({ originalQuestion }))
+      .resolves.toStrictEqual({ ...expected, fallbackReason: 'llm_call_failed' });
+    expect(harness.callSpy).toHaveBeenCalledTimes(1);
+    expect(harness.createQuestion).not.toHaveBeenCalled();
+  });
+
   it('rotates using fresh attempt timestamps instead of stale LRU copies', () => {
     const harness = createInMemoryHarness(async () => { throw new Error('offline'); });
     const original = makeQuestion();
