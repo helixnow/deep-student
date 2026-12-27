@@ -523,6 +523,8 @@ export type LaunchReason = 'dock' | 'api' | 'shortcut' | 'files' | 'command';
 
 export interface LaunchRequest {
   typeId: string;
+  /** Open or reveal the target directly behind the current foreground window. */
+  background?: boolean;
   instanceKey?: string;
   /** 瞬态，不进快照 */
   payload?: unknown;
@@ -633,7 +635,7 @@ export interface WorkbenchStoreState {
 
   openWindow: (input: OpenWindowInput) => string;
   closeWindow: (id: string) => void;
-  focusWindow: (id: string) => void;
+  focusWindow: (id: string, options?: { background?: boolean }) => void;
   minimizeWindow: (id: string, minimized?: boolean) => void;
   moveWindow: (id: string, frame: Frame) => void;
   /** Explicitly dropping a second half can bring its partner above older floating windows. */

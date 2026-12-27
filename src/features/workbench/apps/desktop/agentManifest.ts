@@ -638,6 +638,7 @@ function executeLaunchApp(typeId: string, resourceId?: string): AgentActionResul
   const windowId = workbenchBus.launch({
     typeId,
     instanceKey: resourceId?.trim() || undefined,
+    background: getAgentControlMode() === 'background',
     reason: 'api',
   });
   if (!windowId) {
@@ -651,17 +652,6 @@ function executeLaunchApp(typeId: string, resourceId?: string): AgentActionResul
   const after = useWindowStore.getState();
   if (!after.windows[windowId]) {
     return actionNoop(`launchApp 已派发但窗口 ${windowId} 未出现在桌面上`);
-  }
-  // ACR 4.0（A8 集成核对，对齐 stageManager handleOpenApp 的 background 焦点策略）：
-  // workbenchBus.launch 会 focus 新窗；background 档下把焦点还给原窗
-  // （新窗保留在桌面，不 minimize），避免 agent 后台开窗抢用户焦点。
-  if (
-    getAgentControlMode() === 'background'
-    && prevFocusedId
-    && prevFocusedId !== windowId
-    && after.windows[prevFocusedId]
-  ) {
-    useWindowStore.getState().focusWindow(prevFocusedId);
   }
   const created = !beforeIds.has(windowId);
   if (!created && prevFocusedId === windowId) {

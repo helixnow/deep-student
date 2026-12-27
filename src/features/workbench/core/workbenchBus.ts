@@ -262,7 +262,7 @@ function findExistingLaunchTarget(typeId: string, instanceKey: string | null): s
 function launchBeside(req: LaunchRequest): string {
   const store = useWindowStore.getState();
   const instanceKey = req.instanceKey ?? null;
-  const base = { typeId: req.typeId, instanceKey, payload: req.payload };
+  const base = { typeId: req.typeId, instanceKey, payload: req.payload, background: req.background };
   if (findExistingLaunchTarget(req.typeId, instanceKey)) return store.openWindow(base);
   const anchorId = req.placement?.anchorWindowId
     || store.focusStack[store.focusStack.length - 1]
@@ -330,16 +330,28 @@ export const workbenchBus = {
       return windowId;
     };
 
-    const open = (target: LaunchRequest) => ensureFocusedVisible(
-      target.placement?.mode === 'beside' && !target.dropPoint
-        ? launchBeside(target)
-        : store.openWindow({
-          typeId: target.typeId,
-          instanceKey: target.instanceKey ?? null,
-          payload: target.payload,
-          dropPoint: target.dropPoint,
-        }),
-    );
+    const open = (target: LaunchRequest) => {
+      const instanceKey = target.instanceKey ?? null;
+      // A background launch must not briefly publish the target as foreground.
+      if (target.background) {
+        const existing = findExistingLaunchTarget(target.typeId, instanceKey);
+        if (existing) {
+          store.focusWindow(existing, { background: true });
+          return ensureFocusedVisible(existing);
+        }
+      }
+      return ensureFocusedVisible(
+        target.placement?.mode === 'beside' && !target.dropPoint
+          ? launchBeside(target)
+          : store.openWindow({
+            typeId: target.typeId,
+            instanceKey,
+            payload: target.payload,
+            dropPoint: target.dropPoint,
+            background: target.background,
+          }),
+      );
+    };
     const workspaceResource = toWorkspaceResource(req.typeId, req.instanceKey);
     if (workspaceResource && appRegistry.get(NOTES_WORKSPACE_TYPE_ID)) {
       const windowId = open({

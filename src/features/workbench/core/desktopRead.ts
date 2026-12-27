@@ -1,6 +1,6 @@
 import { getDockPinned } from '../components/DockPinnedStore';
 import { getVirtualAgentManifest } from './agentRuntime';
-import type { AgentCapability } from './types';
+import type { AgentActionResult, AgentCapability } from './types';
 import { useWindowStore } from './windowStore';
 import { matchesLayout } from './workbenchOps';
 
@@ -23,13 +23,21 @@ export function isDesktopCurrent(read: DesktopRead, allowRename = false): boolea
     (allowRename || read.windows === now.windows) && matchesLayout(now, read);
 }
 
-/** Advance only the part an action can own. Never acquire a new baseline
- * from an asynchronous response or a synchronous subscriber's edit. */
-export function desktopAfterAction(before: DesktopRead, capability: AgentCapability): DesktopRead {
-  if (!capability.mutates || !capability.reversible) return before;
-  if (capability.targetKinds?.includes('desktop-app')) {
-    return { ...before, dockPinned: getDockPinned() };
-  }
-  const published = useWindowStore.getState().publishedLayoutAfter(before);
-  return published ? { ...before, ...published } : before;
+/** Capture the first publication before dispatch. A delayed launch must
+ * identify the window it actually opened or focused. Reads grant no rights. */
+export function captureDesktopAction(before: DesktopRead, capability: AgentCapability) {
+  const publication = useWindowStore.getState().captureLayoutPublication(before);
+  return (result?: AgentActionResult): DesktopRead => {
+    if (!capability.mutates) return before;
+    if (capability.reversible && capability.targetKinds?.includes('desktop-app')) {
+      return { ...before, dockPinned: getDockPinned() };
+    }
+    const update = publication();
+    if (!update) return before;
+    if (!capability.reversible && (
+      (capability.name !== 'launchApp' && capability.name !== 'openSearchResult') ||
+      !update.launchId || update.launchId !== result?.details?.windowId
+    )) return before;
+    return { ...before, ...update.next };
+  };
 }

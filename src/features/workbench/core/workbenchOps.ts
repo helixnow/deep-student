@@ -32,7 +32,7 @@ export type WorkbenchEdit =
   | { kind: 'open'; id: WindowId; typeId: string; instanceKey?: string; title?: string;
       frame: Frame; at: number; maximized?: boolean; background?: boolean }
   | { kind: 'close'; id: WindowId }
-  | { kind: 'focus'; id: WindowId; at: number }
+  | { kind: 'focus'; id: WindowId; at: number; background?: boolean }
   | { kind: 'minimize'; id: WindowId; minimized: boolean }
   | { kind: 'mode'; id: WindowId; mode: DisplayMode; revealPair?: boolean }
   | { kind: 'drop'; id: WindowId; frame: Frame }
@@ -151,7 +151,8 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
     return undefined;
   }
 
-  function raise(win: WorkbenchWindow, at: number) {
+  function raise(win: WorkbenchWindow, at: number, background = false) {
+    const previous = background && focusStack.at(-1);
     if (!Number.isFinite(at)) throw new Error('Invalid focus time');
     const zIndex = Object.values(windows).reduce((z, w) => Math.max(z, w.zIndex), WINDOW_Z_BASE) + 1;
     setWindow(windowId(win.id), { ...win, minimized: false, lastFocusedAt: at, zIndex });
@@ -161,6 +162,7 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
       });
     }
     focusStack = [...focusStack.filter(id => id !== win.id), win.id];
+    if (previous) raise(windows[previous], at + 1);
   }
 
   for (const edit of op.kind === 'batch' ? op.edits : [op]) {
@@ -184,13 +186,11 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
     const win = windows[id];
     if (edit.kind === 'open') {
       if (win || !edit.typeId.trim()) throw new Error('Invalid window open');
-      const previous = edit.background && focusStack.at(-1);
       raise({
         id, typeId: edit.typeId, instanceKey: edit.instanceKey ?? null, title: edit.title ?? '',
         frame: copyFrame(edit.frame), restoreFrame: null, displayMode: edit.maximized ? 'maximized' : 'floating',
         minimized: false, zIndex: 0, createdAt: edit.at, lastFocusedAt: edit.at,
-      }, edit.at);
-      if (previous) raise(windows[previous], edit.at + 1);
+      }, edit.at, edit.background);
       continue;
     }
     if (!win) throw new Error('Unknown workbench window');
@@ -201,7 +201,7 @@ function editLayout(state: WorkbenchLayout, op: WorkbenchOp): WorkbenchLayout {
         tilingRatios = pruneTilingRatios(tilingRatios, windows);
         break;
       case 'focus':
-        if (win.minimized || focusStack.at(-1) !== id) raise(win, edit.at);
+        if (win.minimized || focusStack.at(-1) !== id) raise(win, edit.at, edit.background);
         break;
       case 'minimize':
         if (win.minimized === edit.minimized) break;
@@ -263,11 +263,13 @@ export type LayoutOwner = { sessionId: string; token: string };
 export type LayoutStep = { before: WorkbenchLayout['windows']; after: WorkbenchLayout['windows'] };
 type Source = 'user' | LayoutOwner;
 type Entry = { source: Source; inverse: Inverse };
+type Publication = Readonly<{ before: WorkbenchLayout; next: WorkbenchLayout; launchId?: WindowId }>;
 
 /** One synchronous layout history per space. Agent authorization stays with the action runtime. */
 export class Sequencer {
   private readonly past: Entry[] = [];
   private readonly future: Entry[] = [];
+  private pending?: { value?: Publication };
 
   constructor(private readonly space: SpaceId, private readonly limit = 20) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid history limit');
@@ -293,17 +295,26 @@ export class Sequencer {
     this.past.push({ source: owner, inverse });
     if (this.past.length > this.limit) this.past.shift();
     this.future.length = 0;
+    this.publish(inverse, op.kind === 'open' || op.kind === 'focus' ? op.id : undefined);
     return next;
   }
 
-  /** The first publication from a known layout, before reentrant listeners ran. */
-  publishedAfter(before: WorkbenchLayout): WorkbenchLayout | undefined {
-    for (let i = this.past.length - 1; i >= 0; i--) {
-      const { source, inverse } = this.past[i];
-      if (source === 'user' && inverse.previous.windows === before.windows &&
-          matchesLayout(inverse.previous, before)) return inverse.expected;
+  /** A read-only, single-publication cursor. Listeners may replace the whole
+   * history before the command returns, or synchronously publish another edit. */
+  capturePublication(before: WorkbenchLayout): () => Publication | undefined {
+    const slot = this.pending ??= {};
+    return () => {
+      const update = slot.value;
+      return update && update.before.windows === before.windows && matchesLayout(update.before, before)
+        ? update : undefined;
+    };
+  }
+
+  private publish(inverse: Inverse, launchId?: WindowId) {
+    if (this.pending) {
+      this.pending.value = { before: inverse.previous, next: inverse.expected, launchId };
+      this.pending = undefined;
     }
-    return undefined;
   }
 
   /** Only consecutive synchronous edits can be owned by the same action receipt.
@@ -347,6 +358,7 @@ export class Sequencer {
     const { next, inverse } = applyWorkbenchOp(state, entry.inverse);
     from.pop();
     to.push({ source: owner, inverse });
+    this.publish(inverse);
     return next;
   }
 }

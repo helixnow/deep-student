@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { StudySpaceChangedEventDetail } from '@/shared/study-space/types';
+import { setAgentControlMode } from '../../../agent/gates';
 import * as chatApp from '../../chat/register';
 import { getDockPinned, setDockPinned, subscribeDockPinned } from '../../../components/DockPinnedStore';
 import { makeWin, registerTestApp } from '../../../core/__tests__/testUtils';
@@ -48,6 +49,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  setAgentControlMode('follow');
   unregister();
   cancelPendingSnapshotSave();
   registerDockPinnedProvider(null);
@@ -485,4 +487,209 @@ it('stops an outstanding command when a subscriber replaces the desktop registra
   expect(receipt.results[1]).toMatchObject({ handled: false, code: 'STALE_OBSERVATION' });
   expect(receipt.undoToken).toBeUndefined();
   expect(state().windows.a.frame.x).toBe(20);
+});
+
+const launchChat = { name: 'launchApp', args: { typeId: 'chat' } };
+const openChat = { name: 'openSearchResult', args: { kind: 'chat', id: 'temp' } };
+const pinChat = { name: 'pinApp', args: { typeId: 'chat' } };
+const moveAfterOpen = { ...move, args: { ...move.args, x: 500 } };
+
+async function launchBatch(first: typeof launchChat | typeof openChat, second: typeof pinChat | typeof moveAfterOpen) {
+  vi.mocked(invoke).mockImplementation(async name => (name === 'chat_v2_get_session' ? { id: 'temp' } : []) as never);
+  return workbenchBus.actAgent({
+    typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+    actions: [first, second],
+  }, session);
+}
+
+for (const open of [launchChat, openChat]) {
+  it.each([pinChat, moveAfterOpen])(`continues ${open.name} with $name and reverts only the latter`, async second => {
+    state().hydrate([state().windows.a, makeWin({ id: 'b' })], {});
+    const receipt = await launchBatch(open, second);
+    expect(receipt.status).toBe('completed');
+    expect(receipt.undoToken).toBeTruthy();
+    const chat = Object.values(state().windows).find(win => win.typeId === 'chat')!;
+    expect(chat).toBeDefined();
+    expect(getDockPinned()).toEqual(second.name === 'pinApp' ? ['chat'] : []);
+    expect(state().windows.a.frame.x).toBe(second.name === 'moveWindow' ? 500 : 20);
+    expect(getAgentUndo(receipt.undoToken!)?.inverse.map(item => item.name))
+      .toEqual([second.name === 'pinApp' ? 'unpinApp' : 'moveWindow']);
+    expect((await workbenchBus.revertAgentAction(receipt.undoToken!, session)).reverted).toBe(true);
+    expect(state().windows[chat.id]).toBeDefined();
+    expect(state().windows.a.frame.x).toBe(20);
+    expect(getDockPinned()).toEqual([]);
+  });
+
+  it.each(['sync', 'microtask'])(`does not adopt a %s user edit during ${open.name}`, async timing => {
+    const stop = useWindowStore.subscribe((next, previous) => {
+      if (next.windows === previous.windows) return;
+      stop();
+      const edit = () => state().moveWindow('a', { ...state().windows.a.frame, x: 300 });
+      if (timing === 'sync') edit();
+      else queueMicrotask(edit);
+    });
+    const receipt = await launchBatch(open, moveAfterOpen).finally(stop);
+    expect(receipt.results[0].handled).toBe(true);
+    expect(receipt.results[1]).toMatchObject({ handled: false, code: 'STALE_OBSERVATION' });
+    expect(receipt.undoToken).toBeUndefined();
+    expect(state().windows.a.frame.x).toBe(300);
+  });
+}
+
+for (const timing of ['sync', 'microtask']) {
+  it.each(['switch', 'unmount', 'live unmount'])(`checkpoints the original window before a ${timing} %s`, async interruption => {
+    const live = interruption === 'live unmount';
+    const receipt = await workbenchBus.actAgent({
+      typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+      actions: live ? [move] : [pin, move],
+    }, session);
+    const token = receipt.undoToken!;
+    expect(token).toBeTruthy();
+    await saveSpaceWorkbenchEntry({ spaceKey: 'second', snapshot: buildSnapshot(), activeStagePreset: 'freeform-desktop' });
+    let switched: Promise<void> | undefined;
+    const stop = useWindowStore.subscribe((next, previous) => {
+      if (next.windows === previous.windows) return;
+      stop();
+      const interrupt = () => {
+        if (interruption === 'switch') switched = handleStudySpaceChanged(space('second'), { setDockPinned });
+        else unregister();
+      };
+      if (timing === 'sync') interrupt();
+      else queueMicrotask(interrupt);
+    });
+    const result = await workbenchBus.revertAgentAction(token, session).finally(stop);
+    await switched;
+    if (live) {
+      expect(result.reverted).toBe(true);
+      expect(result.observation?.state).toMatchObject({ windowStates: { a: { x: 20 } } });
+      expect(state().windows.a.frame.x).toBe(20);
+      expect(getAgentUndo(token)).toBeNull();
+      return;
+    }
+    expect(result).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+    expect(getDockPinned()).toEqual(['test-app']);
+    resetAgentUndoJournalForTests();
+    expect(getAgentUndo(token)?.inverse.map(action => action.name)).toEqual(['unpinApp']);
+    expect(getAgentUndo(token)?.expectedState).toMatchObject({ dockPinned: ['test-app'], windowStates: { a: { x: 20 } } });
+    if (interruption === 'switch') {
+      expect(state().windows.a.frame.x).toBe(140);
+      await handleStudySpaceChanged(space('first'), { setDockPinned });
+    } else unregister = registerDesktopAgentTarget();
+    expect(state().windows.a.frame.x).toBe(20);
+    expect((await workbenchBus.revertAgentAction(token, session)).reverted).toBe(true);
+    expect(getDockPinned()).toEqual([]);
+  });
+}
+
+for (const mode of ['background', 'follow'] as const) {
+  it.each(['new', 'open', 'minimized'])(`publishes only the final focus for a ${mode} launch (%s)`, async kind => {
+    setAgentControlMode(mode);
+    if (kind !== 'new') {
+      const chat = makeWin({ id: 'existing', zIndex: 1, typeId: 'chat', minimized: kind === 'minimized' });
+      state().hydrate([chat, state().windows.a], {});
+    }
+    const focus: string[] = [];
+    const stop = useWindowStore.subscribe((next, previous) => {
+      if (next.windows !== previous.windows) focus.push(next.focusStack.at(-1)!);
+    });
+    const receipt = await launchBatch(launchChat, pinChat).finally(stop);
+    expect(receipt.status).toBe('completed');
+    const chats = Object.values(state().windows).filter(win => win.typeId === 'chat');
+    expect(chats).toHaveLength(1);
+    const chat = chats[0];
+    if (kind !== 'new') expect(chat.id).toBe('existing');
+    expect(chat.minimized).toBe(false);
+    expect(focus).toEqual([mode === 'follow' ? chat.id : 'a']);
+    expect(getDockPinned()).toEqual(['chat']);
+    expect((await workbenchBus.revertAgentAction(receipt.undoToken!, session)).reverted).toBe(true);
+    expect(getDockPinned()).toEqual([]);
+    expect(state().focusStack.at(-1)).toBe(focus[0]);
+    expect(state().windows[chat.id].minimized).toBe(false);
+  });
+}
+
+it.each(['open', 'minimized', 'focused'])('can pin after navigating an existing %s chat', async kind => {
+  const chat = makeWin({
+    id: 'existing', typeId: 'chat', instanceKey: 'temp', minimized: kind === 'minimized',
+    zIndex: kind === 'focused' ? 2000 : 1,
+  });
+  state().hydrate([chat, state().windows.a], {});
+  const receipt = await launchBatch(openChat, pinChat);
+  expect(receipt.status).toBe('completed');
+  expect(getDockPinned()).toEqual(['chat']);
+  expect(state().focusStack).toEqual(['a', 'existing']);
+  expect((await workbenchBus.revertAgentAction(receipt.undoToken!, session)).reverted).toBe(true);
+  expect(getDockPinned()).toEqual([]);
+  expect(state().focusStack).toEqual(['a', 'existing']);
+});
+
+it('keeps a user change during a read between opening a chat and moving a window', async () => {
+  const lookup = holdRequest('chat_v2_search_content');
+  const pending = workbenchBus.actAgent({
+    typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+    actions: [launchChat, { name: 'globalSearch', args: { query: 'title', kinds: ['chat'] } }, moveAfterOpen],
+  }, session);
+  await lookup.ready;
+  state().moveWindow('a', { ...state().windows.a.frame, x: 300 });
+  lookup.release([]);
+  const receipt = await pending;
+  expect(receipt.results.map(result => result.handled)).toEqual([true, true, false]);
+  expect(receipt.results[2].code).toBe('STALE_OBSERVATION');
+  expect(receipt.undoToken).toBeUndefined();
+  expect(state().windows.a.frame.x).toBe(300);
+});
+
+for (const open of [launchChat, openChat]) {
+  it.each(['last', 'middle'])(`replays only the moves around ${open.name} (%s)`, async position => {
+    vi.mocked(invoke).mockImplementation(async name => (name === 'chat_v2_get_session' ? { id: 'temp' } : []) as never);
+    const middle = position === 'middle';
+    const receipt = await workbenchBus.actAgent({
+      typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+      actions: middle ? [move, open, moveAfterOpen] : [move, open],
+    }, session);
+    expect(receipt.status).toBe('completed');
+    expect(receipt.undoToken).toBeTruthy();
+    expect(state().windows.a.frame.x).toBe(middle ? 500 : 140);
+    const chat = state().focusStack.at(-1)!;
+    expect(state().windows[chat].typeId).toBe('chat');
+    const journal = getAgentUndo(receipt.undoToken!);
+    expect(journal?.inverse.map(item => item.name)).toEqual(middle ? ['moveWindow', 'moveWindow'] : ['moveWindow']);
+    expect(journal?.expectedState).toMatchObject({ windowStates: { a: { x: middle ? 500 : 140 } } });
+    expect((await workbenchBus.revertAgentAction(receipt.undoToken!, session)).reverted).toBe(true);
+    expect(state().windows.a.frame.x).toBe(20);
+    expect(state().windows[chat].typeId).toBe('chat');
+    expect(state().focusStack.at(-1)).toBe(chat);
+  });
+}
+
+it.each(['unverified', 'reentrant'])('does not issue a descriptor across a launch (%s)', async interruption => {
+  const stop = useWindowStore.subscribe((next, previous) => {
+    if (interruption !== 'reentrant' || next.windows === previous.windows ||
+        !Object.values(next.windows).some(win => win.typeId === 'chat')) return;
+    stop();
+    next.moveWindow('a', { ...next.windows.a.frame, x: 300 });
+  });
+  const receipt = await workbenchBus.actAgent({
+    typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+    actions: [move, interruption === 'reentrant' ? launchChat : {
+      ...launchChat, expect: [{ kind: 'state_equals', path: 'dockPinned', value: ['chat'] }],
+    }],
+  }, session).finally(stop);
+  expect(receipt.results[1].verified).toBe(interruption === 'reentrant');
+  expect(receipt.undoToken).toBeUndefined();
+  expect(state().windows.a.frame.x).toBe(interruption === 'reentrant' ? 300 : 140);
+});
+
+it('never falls back to a descriptor when ordinary layout binding fails after a launch', async () => {
+  const stop = useWindowStore.subscribe((next, previous) => {
+    if (next.windows === previous.windows || next.windows.a.frame.x !== 500) return;
+    stop();
+    // A viewport change resets history even when the original size returns.
+    next.setDesktopSize({ w: 1400, h: 900 });
+    next.setDesktopSize(previous.desktopSize);
+  });
+  const receipt = await launchBatch(launchChat, moveAfterOpen).finally(stop);
+  expect(receipt.status).toBe('completed');
+  expect(receipt.undoToken).toBeUndefined();
+  expect(state().windows.a.frame.x).toBe(500);
 });

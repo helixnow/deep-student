@@ -13,7 +13,7 @@ import type {
 } from './types';
 import { getActiveTilingPair, pruneTilingRatios } from './tiling';
 import {
-  applyWorkbenchOp, isWindowId, Sequencer, spaceId, StaleLayoutError, windowId, WINDOW_Z_BASE as Z_BASE,
+  isWindowId, Sequencer, spaceId, StaleLayoutError, windowId, WINDOW_Z_BASE as Z_BASE,
   type LayoutOwner, type LayoutStep, type SpaceId, type WorkbenchEdit, type WorkbenchLayout,
 } from './workbenchOps';
 
@@ -227,7 +227,7 @@ interface WindowStore extends WorkbenchStoreState {
   layoutRestoring: boolean;
   setLayoutSpace: (key: string, restoring?: boolean) => void;
   commitGesture: (id: string, frame: Frame, mode: DisplayMode | null, focus: boolean) => void;
-  publishedLayoutAfter: (before: WorkbenchLayout) => WorkbenchLayout | undefined;
+  captureLayoutPublication: Sequencer['capturePublication'];
   bindAgentLayout: (steps: readonly LayoutStep[], source: LayoutOwner) => boolean;
   undoLayout: (source?: LayoutOwner) => boolean;
   redoLayout: () => boolean;
@@ -246,19 +246,18 @@ export const useWindowStore = create<WindowStore>((set, get) => {
 
   function commit(state: WindowStore, edit: WorkbenchEdit | { kind: 'batch'; edits: WorkbenchEdit[] }) {
     const op = { ...edit, spaceId: state.spaceId };
-    if (edit.kind === 'open' || edit.kind === 'close') {
-      const { next } = applyWorkbenchOp(state, op);
-      history = new Sequencer(state.spaceId);
-      return next;
-    }
+    let next: WorkbenchLayout;
     try {
-      return history.commit(state, op);
+      next = history.commit(state, op);
     } catch (error) {
       if (!(error instanceof StaleLayoutError)) throw error;
       // A wholesale external replacement invalidates the old inverse chain.
       history = new Sequencer(state.spaceId);
-      return history.commit(state, op);
+      next = history.commit(state, op);
     }
+    // The launch is observable to its caller, but never undoable as a close.
+    if (edit.kind === 'open' || edit.kind === 'close') history = new Sequencer(state.spaceId);
+    return next;
   }
 
   function replay(direction: 'undo' | 'redo', source?: LayoutOwner) {
@@ -310,7 +309,7 @@ export const useWindowStore = create<WindowStore>((set, get) => {
         transientPhases: {}, tilingRatios: {}, desktopSize,
       });
     },
-    publishedLayoutAfter: before => history.publishedAfter(before),
+    captureLayoutPublication: before => history.capturePublication(before),
     bindAgentLayout: (steps, source) => history.bindAgent(get(), steps, source),
     undoLayout: source => replay('undo', source),
     redoLayout: () => replay('redo'),
@@ -372,10 +371,10 @@ export const useWindowStore = create<WindowStore>((set, get) => {
       };
     }),
 
-    focusWindow: (id) => set(s => {
+    focusWindow: (id, options) => set(s => {
       if (!Object.hasOwn(s.windows, id)) return s;
       const phase = s.transientPhases?.[id];
-      const next = commit(s, { kind: 'focus', id: windowId(id), at: Date.now() });
+      const next = commit(s, { kind: 'focus', id: windowId(id), at: Date.now(), background: options?.background });
       if (s.windows[id].minimized || phase === 'minimizing') {
         return { ...next, transientPhases: { ...s.transientPhases, [id]: 'restoring' as const } };
       }
