@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
+import { append, beginIn, STAGED_UPLOAD_MAX_BYTES, stagingDir } from '../../../platform/storage/staged-upload.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
 import { MobileLocalRuntime } from '../../../platform/files/mobile-local-runtime.ts';
@@ -49,6 +50,37 @@ const exists = (hash: string) => {
 const store = (data: Buffer) => vfsRepositories().blobs.storeBlob(db, blobs, data, null, null);
 const createFile = (data: Buffer, blob: string | null) => vfsRepositories().files.createFileWithDocDataInFolderOutcome(
   db, hash(data), 'upload.pdf', data.length, 'pdf', 'application/pdf', blob, null, null, null, 'text', 1);
+
+it.each(['document', 'media'])('repairs a reused desktop %s without acquiring another reference', async kind => {
+  const data = kind === 'media' ? Buffer.alloc(512 * 1024 + 11, 65) : Buffer.from('repeat document upload');
+  const media = kind === 'media';
+  const name = media ? 'lecture.mp4' : 'notes.txt';
+  const upload = () => {
+    const stagedUploadId = beginIn(stagingDir(root), name, data.length, STAGED_UPLOAD_MAX_BYTES);
+    append(stagedUploadId, 0, data);
+    return host.invoke<{ sourceId: string; isNew: boolean }>('vfs_upload_file', {
+      params: { name, mimeType: media ? 'video/mp4' : 'text/plain', stagedUploadId, base64Content: '' },
+    });
+  };
+  const first = await upload();
+  expect(first.isNew).toBe(true);
+  const id = hash(data);
+  const target = vfsRepositories().blobs.getBlobPath(db, blobs, id)!;
+  const originalRefs = refs(id);
+  expect(originalRefs).toBe(1);
+  for (const damage of [null, data.subarray(0, 20), Buffer.alloc(data.length)]) {
+    if (damage === null) fs.unlinkSync(target);
+    else fs.writeFileSync(target, damage);
+    await expect(upload()).resolves.toMatchObject({ isNew: false, sourceId: first.sourceId });
+    expect(fs.readFileSync(target).equals(data)).toBe(true);
+    expect(refs(id)).toBe(originalRefs);
+  }
+  const before = fs.statSync(target);
+  await expect(upload()).resolves.toMatchObject({ isNew: false, sourceId: first.sourceId });
+  expect(fs.statSync(target)).toMatchObject({ ino: before.ino, mtimeMs: before.mtimeMs });
+  expect(refs(id)).toBe(originalRefs);
+  if (media) expect(fs.readdirSync(path.join(blobs, '.staging'))).toEqual([]);
+});
 
 it('mobile file and media uploads reject real storage failures before committing references', async () => {
   const files = createNodeFiles({ roots: [{ name: 'appData', path: root }], backupRoot: path.join(root, 'backups') });

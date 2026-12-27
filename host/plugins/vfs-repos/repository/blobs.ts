@@ -4,7 +4,7 @@ import { createHasherSync, sha256HexSync } from '../../../platform/crypto/sync.t
 import { hostPath as path, basename, dirname, join, win32 } from '../../../platform/util/path.ts';
 import { nanoid } from 'nanoid';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { vfsReposLocalRuntime, type LocalReadHandle, type LocalWriteHandle } from '../src/local-runtime.ts';
+import { vfsReposLocalRuntime, type LocalReadHandle, type LocalStat, type LocalWriteHandle } from '../src/local-runtime.ts';
 import {
   VfsRepositoryError,
   type BlobRepository,
@@ -28,12 +28,23 @@ function localRuntime() {
   return vfsReposLocalRuntime();
 }
 
+// A desktop repair may move the staged file before registration. Only the
+// verified object may register that exact replacement, and only once.
+const preparedUploads = new WeakMap<StagedBlob, { target: string; entry: LocalStat }>();
+
+function unchanged(path: string, before: LocalStat): boolean {
+  const after = localRuntime().lstat(path);
+  return after.kind === 'file' && after.size === before.size
+    && after.mtimeMs === before.mtimeMs && after.identity === before.identity;
+}
+
 class StagedBlobValue implements StagedBlob {
   path: string | null;
   hash = '';
   size = 0;
   constructor(path: string) { this.path = path; }
   dispose(): void {
+    preparedUploads.delete(this);
     if (this.path !== null) {
       try { localRuntime().removeForce(this.path); }
       catch (error) { logWarn('[VFS::BlobRepo] Failed to remove staged blob:', error); }
@@ -273,11 +284,14 @@ function quarantinePath(path: string, operationId: string): string {
 export class BlobRepo implements BlobRepository {
   async persistBlob(conn: SqlExecutor, blobsDir: string, data: Uint8Array, extension?: string | null, expectedHash?: string): Promise<string | undefined> {
     const runtime = localRuntime();
-    if (!runtime.writeDurableFile) return undefined;
+    if (!runtime.writeDurableFile && expectedHash === undefined) return undefined;
     const hash = computeBlobHash(data);
     if (expectedHash !== undefined && hash !== expectedHash) throw invalidState('uploaded bytes do not match the existing blob');
     const releaseGuard = enterBlobHashGuard(hash);
     try {
+      if (!runtime.writeDurableFile) {
+        return await this.verifyRegistered(conn, blobsDir, hash, { kind: 'bytes', data });
+      }
       return await this.persistBytes(conn, blobsDir, data, hash, extension ?? null, runtime.writeDurableFile);
     } finally {
       releaseGuard();
@@ -324,16 +338,30 @@ export class BlobRepo implements BlobRepository {
 
   storeStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, mimeType?: string | null, extension?: string | null, persistedPath?: string): VfsBlob {
     return databaseResult(() => {
-      if (staged.path === null) throw new VfsRepositoryError('VFS_INTERNAL', 'Internal error: staged blob already consumed');
-      return this.storeSource(conn, blobsDir, { kind: 'staged', staged }, mimeType ?? null, extension ?? null, persistedPath);
+      const prepared = preparedUploads.get(staged);
+      preparedUploads.delete(staged);
+      if (prepared) {
+        if (prepared.target !== persistedPath || !unchanged(prepared.target, prepared.entry)) {
+          throw conflict('blob.persisted_path', 'The verified recording changed before registration');
+        }
+      } else if (staged.path === null || (persistedPath !== undefined && !localRuntime().writeDurableFile)) {
+        throw invalidState('staged blob already consumed or unavailable');
+      }
+      const result = this.storeSource(conn, blobsDir, { kind: 'staged', staged }, mimeType ?? null, extension ?? null, persistedPath);
+      if (prepared) staged.dispose();
+      return result;
     });
   }
 
-  async persistStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, extension?: string | null): Promise<string | undefined> {
+  async persistStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, extension?: string | null, expectedHash?: string): Promise<string | undefined> {
     const runtime = localRuntime();
-    if (!runtime.writeDurableFile) return undefined;
+    if (expectedHash !== undefined && staged.hash !== expectedHash) throw invalidState('uploaded bytes do not match the existing blob');
     const releaseGuard = enterBlobHashGuard(staged.hash);
     try {
+      if (!runtime.writeDurableFile) {
+        if (!staged.path || preparedUploads.has(staged)) throw invalidState('staged blob already consumed or prepared');
+        return await this.verifyRegistered(conn, blobsDir, staged.hash, { kind: 'staged', staged });
+      }
       let data: Uint8Array;
       if (staged.path === null && staged.size === 0) {
         data = new Uint8Array();
@@ -342,19 +370,85 @@ export class BlobRepo implements BlobRepository {
       } else {
         data = readFileChunked(staged.path, staged.size);
       }
-      if (data.byteLength !== staged.size) throw invalidState('staged attachment size changed');
+      if (data.byteLength !== staged.size || computeBlobHash(data) !== staged.hash) {
+        throw invalidState('staged attachment changed before persistence');
+      }
       return await this.persistBytes(conn, blobsDir, data, staged.hash, extension ?? null, runtime.writeDurableFile);
     } finally {
       releaseGuard();
     }
   }
 
+  // A duplicate can return before the metadata transaction. Verify its physical
+  // payload here, without incrementing the reference count or changing its suffix.
+  private async verifyRegistered(conn: SqlExecutor, dir: string, hash: string, source: BlobSource): Promise<string | undefined> {
+    this.assertNotDeleting(conn, hash);
+    const row = this.getBlob(conn, hash);
+    if (!row) return undefined;
+    const size = source.kind === 'bytes' ? source.data.length : source.staged.size;
+    if (row.size !== size) throw conflict('blob.size', 'The recorded size does not match the upload');
+    const target = safeBlobPath(dir, row.relativePath, BLOB_PATH_REASON);
+    const runtime = localRuntime();
+    const digest = runtime.hashFile ?? computeFileHash;
+    let entry;
+    try { entry = runtime.lstat(target); }
+    catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw ioError('Failed to inspect the existing blob', error);
+    }
+    if (entry && entry.kind !== 'file') throw invalidState('existing blob is not a regular file');
+    const original = source.kind === 'staged' ? source.staged.path : undefined;
+    const valid = entry?.size === size && await digest(target) === hash;
+    if (!valid && source.kind === 'bytes' && computeBlobHash(source.data) !== hash) {
+      throw invalidState('uploaded bytes changed before repair');
+    }
+    let verified: { path: string; entry: LocalStat } | undefined;
+    if (!valid && source.kind === 'staged') {
+      const path = source.staged.path;
+      if (!path || dirname(path) !== join(dir, '.staging')) throw invalidState('staged attachment path changed');
+      const input = runtime.lstat(path);
+      if (input.kind !== 'file' || input.size !== size || await digest(path) !== hash) {
+        throw invalidState('staged attachment changed before repair');
+      }
+      verified = { path, entry: input };
+    }
+    // The hash read yields to other imports, deletion recovery and sync.
+    this.assertNotDeleting(conn, hash);
+    const current = this.getBlob(conn, hash);
+    if (current?.relativePath !== row.relativePath || current.size !== size
+      || safeBlobPath(dir, current.relativePath, BLOB_PATH_REASON) !== target) {
+      throw conflict('blob.reimport', 'Blob metadata changed during verification');
+    }
+    if (entry ? !unchanged(target, entry) : runtime.exists(target)) {
+      throw conflict('blob.reimport', 'Blob changed during verification');
+    }
+    if (source.kind === 'staged' && (source.staged.path !== original || preparedUploads.has(source.staged))) {
+      throw invalidState('staged attachment changed during verification');
+    }
+    if (!valid) {
+      runtime.mkdirp(dirname(target));
+      if (source.kind === 'staged' && (!verified || source.staged.path !== verified.path
+        || !unchanged(verified.path, verified.entry))) {
+        throw invalidState('staged attachment changed before repair');
+      }
+      this.publishSource(source, target, verified?.path);
+    }
+    if (source.kind === 'staged') {
+      preparedUploads.set(source.staged, { target, entry: runtime.lstat(target) });
+    }
+    return target;
+  }
+
   private async persistBytes(conn: SqlExecutor, blobsDir: string, data: Uint8Array, hash: string, extension: string | null,
     write: NonNullable<ReturnType<typeof localRuntime>['writeDurableFile']>): Promise<string> {
     this.assertNotDeleting(conn, hash);
+    const existedBefore = this.blobExists(conn, hash);
     const [, target] = this.blobPath(conn, blobsDir, hash, extension);
     try { await write(target, data, hash); }
     catch (error) { throw ioError('Failed to persist attachment', error); }
+    this.assertNotDeleting(conn, hash);
+    if ((existedBefore && !this.blobExists(conn, hash)) || this.blobPath(conn, blobsDir, hash, extension)[1] !== target) {
+      throw conflict('blob.reimport', 'Blob metadata changed during persistence');
+    }
     return target;
   }
 
@@ -409,18 +503,45 @@ export class BlobRepo implements BlobRepository {
       throw conflict('blob.persisted_path', 'The persisted attachment changed before its metadata could be committed');
     }
 
+    if (shouldWrite || (persistedPath === undefined && localRuntime().hashFile && computeFileHash(absolutePath) !== hash)) {
+      this.publishSource(source, absolutePath);
+    }
+
+    const now = Date.now();
+    const stored = withSavepoint(conn, 'blob_store_metadata', () => {
+      const row = conn.get<{ ref_count: number; created_at: number }>(`INSERT INTO blobs
+          (hash, relative_path, size, mime_type, ref_count, created_at)
+        VALUES (?1, ?2, ?3, ?4, 1, ?5)
+        ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1
+        RETURNING ref_count, created_at`, [hash, relativePath, dataLength, mimeType, now]);
+      conn.run(`UPDATE __file_deletion_journal
+          SET state = 'cancelled', cancelled_at = ?2,
+              last_error = 'blob recreated before deletion was published'
+        WHERE target_kind = 'blob' AND entity_key = ?1 AND state IN ('prepared', 'ready')`,
+      [hash, utcNow()]);
+      conn.run('DELETE FROM __blob_deletion_queue WHERE hash = ?1', [hash]);
+      if (row === undefined) throw new VfsRepositoryError('VFS_STORAGE', 'Database error: INSERT returned no row');
+      return row;
+    });
+
+    const blob: VfsBlob = {
+      hash, relativePath, size: dataLength, refCount: Number(stored.ref_count), createdAt: Number(stored.created_at),
+    };
+    if (mimeType !== null) blob.mimeType = mimeType;
+    return blob;
+  }
+
+  private publishSource(source: BlobSource, absolutePath: string, verifiedPath?: string): void {
     if (source.kind === 'staged') {
-      if (shouldWrite) {
-        const stagedPath = source.staged.path;
-        if (stagedPath === null) throw new VfsRepositoryError('VFS_INTERNAL', 'Internal error: staged blob already consumed');
-        try { localRuntime().rename(stagedPath, absolutePath); }
-        catch (error) {
-          logError('[VFS::BlobRepo] Failed to move staged blob into place:', error);
-          throw ioError('Failed to move staged blob into place', error);
-        }
-        source.staged.path = null;
+      const stagedPath = verifiedPath ?? source.staged.path;
+      if (stagedPath === null) throw new VfsRepositoryError('VFS_INTERNAL', 'Internal error: staged blob already consumed');
+      try { localRuntime().rename(stagedPath, absolutePath); }
+      catch (error) {
+        logError('[VFS::BlobRepo] Failed to move staged blob into place:', error);
+        throw ioError('Failed to move staged blob into place', error);
       }
-    } else if (shouldWrite) {
+      source.staged.path = null;
+    } else {
       const tempPath = blobTempPath(absolutePath, nanoid(8));
       const removeTemp = (): void => {
         try { localRuntime().removeForce(tempPath); }
@@ -452,29 +573,6 @@ export class BlobRepo implements BlobRepository {
         throw ioError('Failed to rename temp blob to final path', error);
       }
     }
-
-    const now = Date.now();
-    const stored = withSavepoint(conn, 'blob_store_metadata', () => {
-      const row = conn.get<{ ref_count: number; created_at: number }>(`INSERT INTO blobs
-          (hash, relative_path, size, mime_type, ref_count, created_at)
-        VALUES (?1, ?2, ?3, ?4, 1, ?5)
-        ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1
-        RETURNING ref_count, created_at`, [hash, relativePath, dataLength, mimeType, now]);
-      conn.run(`UPDATE __file_deletion_journal
-          SET state = 'cancelled', cancelled_at = ?2,
-              last_error = 'blob recreated before deletion was published'
-        WHERE target_kind = 'blob' AND entity_key = ?1 AND state IN ('prepared', 'ready')`,
-      [hash, utcNow()]);
-      conn.run('DELETE FROM __blob_deletion_queue WHERE hash = ?1', [hash]);
-      if (row === undefined) throw new VfsRepositoryError('VFS_STORAGE', 'Database error: INSERT returned no row');
-      return row;
-    });
-
-    const blob: VfsBlob = {
-      hash, relativePath, size: dataLength, refCount: Number(stored.ref_count), createdAt: Number(stored.created_at),
-    };
-    if (mimeType !== null) blob.mimeType = mimeType;
-    return blob;
   }
 
   getBlob(conn: SqlExecutor, hash: string): VfsBlob | null {

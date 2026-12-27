@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { isSameOriginRequest, SESSION_COOKIE_NAME } from '../auth.ts';
+import { sessionCookieName } from '../auth.ts';
 import { startWebServer, type RunningWebServer } from '../main.ts';
 
-describe('WebUI interactive form-POST login gate (A1-A4)', () => {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'dstu-webui-a4-'));
+describe('WebUI interactive form-POST login gate', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dstu-webui-login-'));
   const distDir = join(tempRoot, 'dist');
   const appDataDir = join(tempRoot, 'appdata');
-  const token = 'a4-login-secret-token-2026';
+  const token = 'login-form-test-token';
 
   let running: RunningWebServer;
   let baseOrigin = '';
@@ -43,7 +43,7 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     rmSync(tempRoot, { recursive: true, force: true });
   }, 30_000);
 
-  it('A1: serves uncached 401 login gate HTML with #ds-web-token-form and rejects unauthenticated API calls', async () => {
+  it('serves uncached 401 login gate HTML with #ds-web-token-form and rejects unauthenticated API calls', async () => {
     const htmlRes = await fetch(`${baseOrigin}/`, {
       headers: { Accept: 'text/html' },
     });
@@ -62,7 +62,7 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     expect(apiRes.headers.get('cache-control')).toBe('no-store');
   });
 
-  it('A2: rejects wrong token form-POST with 401 no-store and sets no session cookie', async () => {
+  it('rejects wrong token form-POST with 401 no-store and sets no session cookie', async () => {
     const res = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
       headers: {
@@ -80,7 +80,7 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     expect(html).toContain('访问令牌无效');
   });
 
-  it('A4: full form-POST /api/auth/session sets HttpOnly session cookie (no Secure on HTTP 127.0.0.1), redirects 303 -> / with no-store, and loads authenticated / cleanly', async () => {
+  it('full form-POST /api/auth/session sets HttpOnly session cookie (no Secure on HTTP 127.0.0.1), redirects 303 -> / with no-store, and loads authenticated / cleanly', async () => {
     const loginRes = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
       headers: {
@@ -98,7 +98,7 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     expect(loginRes.headers.get('cache-control')).toBe('no-store');
 
     const setCookie = loginRes.headers.get('set-cookie') ?? '';
-    expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(setCookie).toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(setCookie).toContain('Path=/');
     expect(setCookie).toContain('HttpOnly');
     expect(setCookie).toContain('SameSite=Strict');
@@ -124,72 +124,31 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     expect(await authedHealth.json()).toMatchObject({ ok: true, ready: true });
   });
 
-  it('A4: allows Chromium same-origin form-POST with Origin: null when Sec-Fetch-Site is same-origin, while blocking forged/cross-site Origin: null', async () => {
-    // Chromium same-origin login form POST emitting Origin: null + Sec-Fetch-Site: same-origin
-    const chromiumSameOrigin = await fetch(`${baseOrigin}/api/auth/session`, {
+  it.each(['same-origin', 'cross-site', undefined])('rejects null Origin regardless of Fetch Metadata (%s)', async (site) => {
+    const res = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Origin: 'null',
-        Referer: `${baseOrigin}/`,
-        'Sec-Fetch-Site': 'same-origin',
+        ...(site ? { Referer: `${baseOrigin}/`, 'Sec-Fetch-Site': site } : {}),
       },
       body: new URLSearchParams({ token, shortcut: 'chat' }).toString(),
       redirect: 'manual',
     });
-    expect(chromiumSameOrigin.status).toBe(303);
-    expect(chromiumSameOrigin.headers.get('location')).toBe('/?shortcut=chat');
-    expect(chromiumSameOrigin.headers.get('cache-control')).toBe('no-store');
-    expect(chromiumSameOrigin.headers.get('set-cookie') ?? '').toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(res.status).toBe(403);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('set-cookie')).toBeNull();
+  });
 
-    // Cross-site / sandboxed iframe with Origin: null + Sec-Fetch-Site: cross-site MUST be 403
-    const crossSiteNull = await fetch(`${baseOrigin}/api/auth/session`, {
+  it('keeps a valid shortcut after a same-origin form submission', async () => {
+    const res = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: 'null',
-        'Sec-Fetch-Site': 'cross-site',
-      },
-      body: new URLSearchParams({ token }).toString(),
+      headers: { Origin: baseOrigin },
+      body: new URLSearchParams({ token, shortcut: 'chat' }),
       redirect: 'manual',
     });
-    expect(crossSiteNull.status).toBe(403);
-    expect(crossSiteNull.headers.get('cache-control')).toBe('no-store');
-
-    // Bare Origin: null without Fetch Metadata or same-origin Referer MUST be 403
-    const bareNull = await fetch(`${baseOrigin}/api/auth/session`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: 'null',
-      },
-      body: new URLSearchParams({ token }).toString(),
-      redirect: 'manual',
-    });
-    expect(bareNull.status).toBe(403);
-
-    // Cross-origin Referer conflicting with Sec-Fetch-Site: same-origin MUST be 403
-    const fakeRequest = (headers: Record<string, string>) =>
-      ({ headers, socket: { remoteAddress: '127.0.0.1' } }) as unknown as Parameters<typeof isSameOriginRequest>[0];
-    expect(
-      isSameOriginRequest(
-        fakeRequest({
-          origin: 'null',
-          host: `127.0.0.1:${running.port}`,
-          'sec-fetch-site': 'same-origin',
-          referer: 'http://evil.example/phish',
-        }),
-      ),
-    ).toBe(false);
-    expect(
-      isSameOriginRequest(
-        fakeRequest({
-          origin: 'null',
-          host: `127.0.0.1:${running.port}`,
-          'sec-fetch-site': 'same-origin',
-        }),
-      ),
-    ).toBe(true);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('location')).toBe('/?shortcut=chat');
   });
 
   it('handles case-insensitive Application/JSON session exchange with no-store', async () => {
@@ -203,7 +162,7 @@ describe('WebUI interactive form-POST login gate (A1-A4)', () => {
     });
     expect(jsonRes.status).toBe(200);
     expect(jsonRes.headers.get('cache-control')).toBe('no-store');
-    expect(jsonRes.headers.get('set-cookie') ?? '').toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(jsonRes.headers.get('set-cookie') ?? '').toContain(`${sessionCookieName(new URL(baseOrigin))}=`);
     expect(await jsonRes.json()).toEqual({ ok: true });
   });
 });

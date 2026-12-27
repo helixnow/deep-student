@@ -61,7 +61,7 @@ host/ + electron/shell/             原样的 Host 与外壳运行时
 | `node web/server/main.ts --port 8080 --host 0.0.0.0` | 追加参数覆盖监听地址（另有 `--prod`、`--no-auth`） |
 
 启动成功会打印 `WebUI + PWA ready at http://<host>:<port>/?token=<token>`。首次访问用带 `token` 的地址，
-服务端把它换成会话 Cookie，客户端随后从地址栏抹掉该参数（`stripUrlAuthToken`）。
+服务端仅在 `GET /` 上将它换成会话 Cookie，通过 HTTP 303 跳转到移除 `token` 参数后的根地址。
 
 环境变量（`web/server/main.ts`、`web/server/gateway.ts`）：
 
@@ -78,6 +78,7 @@ host/ + electron/shell/             原样的 Host 与外壳运行时
 | `DS_WEB_SAFE_MODE` | 未设置 | `1` 时以安全模式启动 Host 网关 |
 | `DS_MIGRATIONS_DIR` | `resources/app/migrations` | Host 存储插件读取的迁移目录 |
 | `DS_HOST_PROFILE` | 由 `resolveHostProfile` 决定 | Host profile 覆盖 |
+| `DS_WEB_TRUSTED_HOSTS` | 未设置 | 额外允许的主机名或 `主机名:端口`，用逗号分隔。只写主机名时允许该主机的所有端口。无效配置会阻止启动 |
 | `DS_WEB_TRUST_PROXY` | 未设置 | `1` 时无条件采信反向代理写入的 `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-For`；未设置时只对回环来源采信（见 §3.2） |
 
 服务端与桥接自测：`npx vitest run -c vitest.host.config.ts web/tests/`（19 个测试文件 / 160 个用例，覆盖真实 Host RPC、
@@ -89,11 +90,12 @@ SQLite、二进制 `Uint8Array` IPC 与 `installTauriBridge` 链路，以及鉴�
 ### 3.1 访问令牌与会话 Cookie
 
 - 令牌来源：`DS_WEB_TOKEN`；未设置时每次启动随机生成并打印在终端。比对用 `timingSafeEqual` 常量时间。
-- 三种携带方式都接受：`?token=` 查询参数、`Authorization: Bearer …`、会话 Cookie。
-- Cookie 由 `POST /api/auth/session` 下发（也支持表单登录页）：`ds_web_session=<token>; Path=/; HttpOnly;
-  SameSite=Strict; Max-Age=2592000`（30 天）。`Secure` 由 `isSecureRequest` 自动判定：请求是 HTTPS，或
-  来自**受信代理**且 `X-Forwarded-Proto: https` 时带上 `Secure`；明文 HTTP 直连则不带（否则浏览器会
-  直接丢弃这个 Cookie，本机明文部署会永远登录不上）。
+- API 和 WebSocket 接受会话 Cookie 或 `Authorization: Bearer …`。启动链接的 `?token=` 仅用于根页面，不能附加到 API、静态资源或 WebSocket 地址。
+- 启动链接和 `POST /api/auth/session`（JSON 或登录表单）均可签发最长 30 天的会话。
+  服务端按端口命名 `ds_web_session_<port>`，浏览器仍会将 Cookie 发给同一主机的各端口，带有 `Path=/`、`HttpOnly`、`SameSite=Strict`，
+  在 HTTPS 下还带 `Secure`。签名绑定对外协议、主机和端口，因此切换地址后需重新登录。
+- 签名密钥和吊销记录由当前数据目录的 SecureStore 加密保存。正常重启时，随机访问令牌会变更，已签发的有效会话可以继续使用。
+  若需让已登录设备重新认证，请将 `DS_WEB_TOKEN` 改为新的强随机值后重启服务。
 - 令牌爆破限流（`AuthRateLimiter`）：服务端默认同一客户端 60 秒内失败 15 次后封禁到最早一次失败滑出窗口，响应带
   `Retry-After`；内存有界（最多 2048 个 key，每个 key 最多 15 个时间戳），成功登录后清除失败记录，
   封禁期间即使提交正确令牌也返回 429。客户端标识只在受信代理时才用 `X-Forwarded-For`，否则一律用 socket 地址。
@@ -108,17 +110,18 @@ SQLite、二进制 `Uint8Array` IPC 与 `installTauriBridge` 链路，以及鉴�
 
 ### 3.2 同源校验
 
-`isSameOriginRequest` 比较 `Origin` 的 host 与 `Host` 头；没有 `Origin` 头视为同源。该检查用在
-`POST /api/auth/session`、`POST /api/files/stage`、`POST /api/files/prepare-save` 与 `/api/ws`
-的升级请求上，其余请求依赖会话 Cookie。
+HTTP 请求和 WebSocket 升级先检查 `Host`。默认接受 `localhost`、`127.0.0.1`、`[::1]` 和接收连接的本机接口 IP。
+通过域名访问时，在启动前设置 `DS_WEB_TRUSTED_HOSTS=study.example.com:443`。填写主机或主机和端口即可，不要加协议、通配符或路径。
+即使关闭令牌校验，也会拒绝未知主机、`Sec-Fetch-Site: cross-site` 和 `Origin: null`。
+有 `Origin` 时须与规范化后的对外来源完全一致。缺少 `Origin` 仍需通过主机校验。
 
-反向代理部署（Nginx / Caddy / Traefik）因此有三条要求：`Host` 必须是对外域名（否则同源判定失败返回
-403），`/api/ws` 的 `Upgrade` 必须透传，`Range` 头必须透传（否则视频、PDF 与音频退化为整文件下载）。
+JSON POST 必须带 `Content-Type: application/json`，否则返回 HTTP 415。
+登录表单仍接受 `application/x-www-form-urlencoded`，文件暂存接口接收原始字节，安全模式切换允许无请求体的 POST。
 
-代理改写 `Host` 时需要额外配置 `DS_WEB_TRUST_PROXY=1`：这时 `isSameOriginRequest` 会接受
-`X-Forwarded-Host` 的第一个值，`isSecureRequest` 会接受 `X-Forwarded-Proto: https`（Cookie 因此带
-`Secure`），限流也会改用 `X-Forwarded-For`。未设置该变量时，这些头只有来自回环地址才采信——公网直连
-的客户端可以随便写它们，无条件采信等于让对方伪造「HTTPS」并把所有人算成同一个 IP。
+反向代理应透传含端口的真实 `Host`、WebSocket 的 `Upgrade` 和媒体请求的 `Range`。
+若代理将 `Host` 改为后端地址，须用 `X-Forwarded-Host` 传递对外主机，两个主机都要通过校验。
+在代理上覆盖客户端传入的 `X-Forwarded-*` 头，设置真实的 `X-Forwarded-Proto` 和客户端地址。
+默认只信任回环来源的代理头。远程反代仅在后端只接受该代理连接时才可设置 `DS_WEB_TRUST_PROXY=1`。
 
 ### 3.3 路径隔离
 
@@ -348,7 +351,7 @@ MP4 的 `filestream/<encodedPath>?mime=video%2Fmp4` 返回 `206 bytes 0-3406/340
 | 文件 | 内容 |
 |---|---|
 | `web/server/main.ts` | HTTP 服务、鉴权、静态资源（压缩 / 缓存 / 404）、Vite 中间件、CLI 与环境变量 |
-| `web/server/auth.ts` | 令牌、会话 Cookie（含 `Secure` 判定）、同源判定、爆破限流 |
+| `web/server/auth.ts`、`web/server/request-trust.ts` | 令牌、会话 Cookie、受信主机与同源判定、爆破限流 |
 | `web/server/gateway.ts` | Host 装配、多标签页复用、资源协议、文件暂存与导出 |
 | `web/server/ws.ts` | RFC 6455 握手与帧、RFC 7692 deflate、心跳 |
 | `web/shared/wire.ts` | WebSocket 编解码（文本帧 + 二进制帧） |
