@@ -693,3 +693,110 @@ it('never falls back to a descriptor when ordinary layout binding fails after a 
   expect(receipt.undoToken).toBeUndefined();
   expect(state().windows.a.frame.x).toBe(500);
 });
+
+async function relaunchBatch(
+  open: typeof launchChat | typeof openChat,
+  hide: boolean,
+  surrounded = false,
+) {
+  vi.mocked(invoke).mockImplementation(async name => (name === 'chat_v2_get_session' ? { id: 'temp' } : []) as never);
+  state().hydrate([state().windows.a, makeWin({ id: 'b' })], {});
+  if (!surrounded) workbenchBus.launch({ typeId: 'chat', instanceKey: 'temp', reason: 'api' });
+  const id = hide ? state().focusStack.at(-1)! : 'a';
+  const change = {
+    name: hide ? 'minimizeWindow' : 'focusWindow', args: { windowId: id }, targetRef: desktopWindowRef(id),
+  };
+  const receipt = await workbenchBus.actAgent({
+    typeId: 'desktop', observationRevision: (await workbenchBus.observeAgent({ typeId: 'desktop' })).revision,
+    actions: surrounded ? [open, move, change, open, moveAfterOpen] : [move, change, open],
+  }, session);
+  expect(receipt.status).toBe('completed');
+  expect(receipt.undoDurability).toBe('persistent');
+  const chat = Object.values(state().windows).find(win => win.typeId === 'chat')!;
+  expect(chat.minimized).toBe(false);
+  const token = receipt.undoToken!;
+  const expected = [hide ? 'restoreWindow' : 'focusWindow', 'moveWindow'];
+  if (surrounded) expected.unshift('moveWindow');
+  expect(getAgentUndo(token)?.inverse.map(item => item.name)).toEqual(expected);
+  return { token, chat };
+}
+
+for (const open of [launchChat, openChat]) {
+  for (const reload of [false, true]) {
+    const source = reload ? 'reloaded' : 'live';
+    it.each(['focus', 'two launches', 'restore', 'background restore'])(
+      `finishes a ${source} undo after ${open.name} has already satisfied %s`, async kind => {
+        const surrounded = kind === 'two launches';
+        const background = kind === 'background restore';
+        if (background) setAgentControlMode('background');
+        const { token, chat } = await relaunchBatch(open, kind.includes('restore'), surrounded);
+        const foreground = background && open === launchChat ? 'b' : chat.id;
+        expect(state().focusStack.at(-1)).toBe(foreground);
+        expect(state().windows.a.frame.x).toBe(surrounded ? 500 : 140);
+        if (reload) resetAgentUndoJournalForTests();
+        const changes: number[] = [];
+        const stop = useWindowStore.subscribe((next, previous) => {
+          if (next.windows !== previous.windows) changes.push(next.windows.a.frame.x);
+        });
+        const result = await workbenchBus.revertAgentAction(token, session).finally(stop);
+        expect(result.reverted).toBe(true);
+        expect(changes).toEqual(surrounded ? [140, 20] : [20]);
+        expect(state().windows.a.frame.x).toBe(20);
+        expect(state().windows[chat.id]).toBe(chat);
+        expect(state().focusStack.at(-1)).toBe(foreground);
+        resetAgentUndoJournalForTests();
+        expect(getAgentUndo(token)).toBeNull();
+      },
+    );
+  }
+}
+
+it('executes a focus inverse when a background launch left a different window focused', async () => {
+  setAgentControlMode('background');
+  const { token, chat } = await relaunchBatch(launchChat, false);
+  expect(state().focusStack.at(-1)).toBe('a');
+  expect((await workbenchBus.revertAgentAction(token, session)).reverted).toBe(true);
+  expect(state().focusStack.at(-1)).toBe(chat.id);
+  expect(state().windows.a.frame.x).toBe(20);
+});
+
+it.each(['before', 'synchronous', 'microtask'])('preserves an external edit around a satisfied inverse (%s)', async timing => {
+  const { token } = await relaunchBatch(openChat, false, true);
+  const edit = () => state().moveWindow('a', { ...state().windows.a.frame, x: 300 });
+  if (timing === 'before') edit();
+  const stop = useWindowStore.subscribe((next, previous) => {
+    if (next.windows === previous.windows) return;
+    stop();
+    if (timing === 'microtask') queueMicrotask(edit);
+    else edit();
+  });
+  const result = await workbenchBus.revertAgentAction(token, session).finally(stop);
+  expect(result).toMatchObject({ reverted: false, code: 'UNDO_CONFLICT' });
+  resetAgentUndoJournalForTests();
+  // A synchronous override prevents acknowledgement of the first move.
+  expect(getAgentUndo(token)?.inverse).toHaveLength(timing === 'microtask' ? 2 : 3);
+  expect((await workbenchBus.revertAgentAction(token, session)).code).toBe('UNDO_CONFLICT');
+  expect(state().windows.a.frame.x).toBe(300);
+});
+
+for (const hide of [false, true]) {
+  it.each(['target', 'postcondition', 'extra condition', 'missing condition', 'unknown action', 'approval', 'session'])(
+    `does not skip a ${hide ? 'restore' : 'focus'} inverse with the wrong %s`, async kind => {
+      const { token } = await relaunchBatch(launchChat, hide);
+      resetAgentUndoJournalForTests();
+      const action = getAgentUndo(token)!.inverse[0];
+      if (kind === 'target') action.targetRef = desktopWindowRef('b');
+      if (kind === 'postcondition') action.expect = [{ kind: 'state_equals', path: 'dockPinned', value: [] }];
+      if (kind === 'extra condition') action.expect!.push({ kind: 'state_equals', path: 'dockPinned', value: [] });
+      if (kind === 'missing condition') delete action.expect;
+      if (kind === 'unknown action') action.name = 'invalid';
+      const result = await workbenchBus.revertAgentAction(token, {
+        sessionId: kind === 'session' ? 'other' : session.sessionId,
+        approvalRiskCeiling: kind === 'approval' ? 'read' : 'medium',
+      });
+      expect(result.reverted).toBe(false);
+      expect(state().windows.a.frame.x).toBe(140);
+      expect(getAgentUndo(token)?.inverse).toHaveLength(2);
+    },
+  );
+}

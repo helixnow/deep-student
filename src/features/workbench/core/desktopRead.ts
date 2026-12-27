@@ -1,6 +1,7 @@
+import { actionArgs, stableAgentRef } from '../apps/agentManifestUtils';
 import { getDockPinned } from '../components/DockPinnedStore';
 import { getVirtualAgentManifest } from './agentRuntime';
-import type { AgentActionResult, AgentCapability } from './types';
+import type { AgentActionCall, AgentActionResult, AgentCapability } from './types';
 import { useWindowStore } from './windowStore';
 import { matchesLayout } from './workbenchOps';
 
@@ -40,4 +41,22 @@ export function captureDesktopAction(before: DesktopRead, capability: AgentCapab
     )) return before;
     return { ...before, ...update.next };
   };
+}
+
+/** A later launch can already have restored or focused the same window.
+ * Match only the precise inverse contracts emitted by those two actions. */
+export function hasRestoredWindow(read: DesktopRead, action: AgentActionCall, capability: AgentCapability): boolean {
+  if (!capability.idempotent || !capability.reversible || !capability.mutates ||
+      capability.targetIdPath !== 'windowId' || !capability.targetKinds?.includes('desktop-window')) return false;
+  const { windowId } = actionArgs(action);
+  if (typeof windowId !== 'string' || read.windows[windowId]?.minimized !== false ||
+      action.targetRef !== stableAgentRef('desktop', 'window', windowId)) return false;
+  if (!Array.isArray(action.expect) || action.expect.length !== 1) return false;
+  const [condition] = action.expect;
+  if (condition?.kind !== 'state_equals') return false;
+  if (action.name === 'focusWindow') {
+    return condition.path === 'focusedWindowId' && condition.value === windowId && read.focusStack.at(-1) === windowId;
+  }
+  return action.name === 'restoreWindow' && condition.path === `windowStates.${windowId}.minimized` &&
+    condition.value === false;
 }

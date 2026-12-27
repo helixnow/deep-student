@@ -1082,8 +1082,8 @@ function validateActionAgainstObservation(
   observation: AgentObservation,
   availability: 'current' | 'recorded' = 'current',
 ): AgentRuntimeError | null {
-  // In an atomic layout undo, intermediate actions were checked against their
-  // actual post-state while recording. Still validate the target and contract.
+  // Only actual dispatch requires an available action. A recorded step of
+  // atomic undo or an already satisfied inverse still needs a valid target.
   if (availability === 'current' && !observation.availableActions.includes(action.name)) {
     return new AgentRuntimeError(
       'ACTION_UNAVAILABLE',
@@ -1783,6 +1783,24 @@ async function revertAgentUndoLocked(
     };
   }
   const liveLayout = hasLiveLayoutUndo(entry);
+  const checkpoint = (): AgentUndoResult | null => {
+    remaining.shift();
+    const updated = updateAgentUndo(undoToken, remaining, {
+      revision: observation.revision,
+      state: observation.state,
+    });
+    if (!updated) {
+      return {
+        reverted: false,
+        undoToken,
+        durability: 'session',
+        observation,
+        message: 'inverse 已执行，但撤销进度日志更新失败；请先重新 observe 再决定是否重试',
+      };
+    }
+    durability = updated.durability;
+    return null;
+  };
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
     if (desktop && !reader?.isDesktopCurrent(desktop)) return conflict();
@@ -1819,11 +1837,13 @@ async function revertAgentUndoLocked(
         message: `inverse ${action.name} 参数已不兼容: ${schemaErrors.join('; ')}`,
       };
     }
+    const satisfied = !liveLayout && desktop && reader?.hasRestoredWindow(desktop, action, capability)
+      && evaluateAgentConditions(observation, action.expect).length === 0;
     const validationError = validateActionAgainstObservation(
       action,
       capability,
       observation,
-      liveLayout && remaining.length < entry.inverse.length ? 'recorded' : 'current',
+      satisfied || (liveLayout && remaining.length < entry.inverse.length) ? 'recorded' : 'current',
     );
     if (validationError) {
       return {
@@ -1836,6 +1856,11 @@ async function revertAgentUndoLocked(
     }
     if (liveLayout) {
       remaining.shift();
+      continue;
+    }
+    if (satisfied) {
+      const failure = checkpoint();
+      if (failure) return failure;
       continue;
     }
     const before = observation;
@@ -1891,21 +1916,8 @@ async function revertAgentUndoLocked(
           ?? `inverse ${action.name} 未通过验证`,
       };
     }
-    remaining.shift();
-    const updated = updateAgentUndo(undoToken, remaining, {
-      revision: observation.revision,
-      state: observation.state,
-    });
-    if (!updated) {
-      return {
-        reverted: false,
-        undoToken,
-        durability: 'session',
-        observation,
-        message: 'inverse 已执行，但撤销进度日志更新失败；请先重新 observe 再决定是否重试',
-      };
-    }
-    durability = updated.durability;
+    const failure = checkpoint();
+    if (failure) return failure;
   }
   if (liveLayout) {
     throwIfAgentOperationAborted(options);
