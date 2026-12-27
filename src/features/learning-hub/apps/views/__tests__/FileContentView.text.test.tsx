@@ -151,12 +151,25 @@ describe('FileContentView text loading and Markdown actions', () => {
     }
   });
 
+  it('preserves Markdown syntax and GFM autolinks after a long plain run', async () => {
+    const markdown = 'x'.repeat(65_000) + ' **bold** https://example.org/\n\nNext';
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce({ found: true, content: btoa(markdown) });
+    const { container } = render(<FileContentView node={file('file_a')} />);
+    await screen.findByText(convertLabel);
+    expect(container.querySelector('.prose strong')).toHaveTextContent('bold');
+    expect(container.querySelector('.prose a')).toHaveAttribute('href', 'https://example.org/');
+    expect(container.querySelectorAll('.prose p')).toHaveLength(2);
+  });
+
   it('copies the complete edited Markdown even when the rendered preview is truncated', async () => {
     const suffix = 'x'.repeat(500_000) + 'End';
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce({ found: true, content: btoa('Original' + suffix) });
-    render(<FileContentView node={file('file_a')} />);
+    const { container } = render(<FileContentView node={file('file_a')} />);
     await screen.findByText(convertLabel);
+    expect(screen.getByText('learningHub:filePreview.textTruncatedDetail')).toBeInTheDocument();
+    expect(container.querySelector('.prose p')?.textContent === ('Original' + suffix).slice(0, 500_000)).toBe(true);
     edit('file_a');
+    expect(container.querySelector('.prose p')?.textContent === ('Revised' + suffix).slice(0, 500_000)).toBe(true);
     fireEvent.click(screen.getByLabelText('learningHub:filePreview.copy'));
     expect(copy.mock.calls[0]?.[0] === 'Revised' + suffix).toBe(true);
   });
