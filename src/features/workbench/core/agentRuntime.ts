@@ -34,9 +34,10 @@ import {
   isNotesWorkspaceResourceType,
   resolveWorkbenchAppTypeId,
 } from '../apps/content/typeMap';
+import { getDockPinned } from '../components/DockPinnedStore';
 import { appRegistry } from './appRegistry';
 import { useWindowStore } from './windowStore';
-import type { LayoutStep } from './workbenchOps';
+import { matchesLayout, type LayoutStep } from './workbenchOps';
 import {
   consumeAgentUndo,
   getAgentUndo,
@@ -620,7 +621,9 @@ export async function observeAgentWindow(
   };
   if (manifest?.observe) {
     try {
-      patch = (await manifest.observe(appContext)) ?? {};
+      // Keep a synchronous projection and its legacy fields in the same turn.
+      const projection = manifest.observe(appContext) ?? {};
+      patch = 'then' in projection ? (await projection) ?? {} : projection;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       runtimeError(
@@ -1227,6 +1230,23 @@ function failedOutcome(
   };
 }
 
+/** Retain the exact desktop read across an await. A space can be selected
+ * before its windows are restored, or leave and return with identical ids. */
+function readDesktop(typeId: string) {
+  if (typeId !== 'desktop') return undefined;
+  const before = useWindowStore.getState();
+  const dock = getDockPinned();
+  const stillVisible = (current = useWindowStore.getState()) => before.layoutGeneration === current.layoutGeneration;
+  const ownsLayout = (current = useWindowStore.getState()) => !before.layoutRestoring &&
+    !current.layoutRestoring && before.spaceId === current.spaceId && stillVisible(current);
+  const unchanged = (allowRename = false) => {
+    const current = useWindowStore.getState();
+    return ownsLayout(current) && current.desktopSize === before.desktopSize && getDockPinned() === dock &&
+      (allowRename || current.windows === before.windows) && matchesLayout(current, before);
+  };
+  return { spaceId: before.spaceId, ownsLayout, stillVisible, unchanged };
+}
+
 export async function actOnAgentWindow(
   request: AgentActRequest,
   options: AgentRuntimeOptions = {},
@@ -1313,10 +1333,18 @@ export async function actOnAgentWindow(
 
   // Space ownership belongs to the desktop request, including Dock actions
   // and persisted descriptors without a process-local layout inverse.
-  const layoutSpace = resolved.win.typeId === 'desktop' ? useWindowStore.getState().spaceId : undefined;
-  const inSourceSpace = () => layoutSpace === undefined || layoutSpace === useWindowStore.getState().spaceId;
+  const desktop = readDesktop(resolved.win.typeId);
+  const layoutSpace = desktop?.spaceId;
+  let observed = desktop;
+  const validDesktop = () => !desktop || (desktop.ownsLayout() && observed?.unchanged());
+  const observe = () => {
+    observed = readDesktop(resolved.win.typeId);
+    return observeAgentWindow(request, options);
+  };
+  if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面空间正在切换', '完成切换后重新观察桌面', true);
   let current = await observeAgentWindow(request, options);
   throwIfAgentOperationAborted(options);
+  if (!validDesktop()) runtimeError('STALE_OBSERVATION', '桌面状态已变化', '重新观察桌面后再操作', true);
   const before = current;
   let rebasedFromRevision: string | undefined;
   if (current.revision !== request.observationRevision) {
@@ -1368,7 +1396,7 @@ export async function actOnAgentWindow(
     const action = request.actions[index];
     const capability = capabilities.get(action.name)!;
     currentActionRisk = capability.risk;
-    if (!inSourceSpace()) {
+    if (!validDesktop()) {
       outcomes.push(failedOutcome(action, index, new AgentRuntimeError(
         'STALE_OBSERVATION', '桌面空间已变化', '重新观察当前空间后再操作', true,
       )));
@@ -1406,7 +1434,11 @@ export async function actOnAgentWindow(
         options,
       );
       const after = prior && useWindowStore.getState().windows;
-      const result = await pending;
+      // Reversible desktop actions publish in this turn. Observe before
+      // yielding so later user edits never become the receipt's post-state.
+      const [result, published] = desktop && capability.reversible
+        ? await Promise.all([pending, observe()])
+        : [await pending, undefined] as const;
       const receiptIndex = persistentUndos.length;
       if (result.handled
         && result.undo?.inverse
@@ -1421,7 +1453,9 @@ export async function actOnAgentWindow(
           layout: prior && after && after !== prior ? { before: prior, after } : undefined,
         });
       }
-      current = await observeAgentWindow(request, options);
+      // A renamed window keeps its placement and its latest live title.
+      current = !published || (observed && !observed.unchanged() && observed.unchanged(true))
+        ? await observe() : published;
       const recorded = persistentUndos[receiptIndex];
       if (recorded?.layout) {
         layoutValidated &&= recorded.inverse.every(inverse => {
@@ -1503,7 +1537,7 @@ export async function actOnAgentWindow(
       useWindowStore.getState().bindAgentLayout(layoutSteps, { sessionId, token })
     : undefined;
   const inverseCapabilities = inverse.map((action) => capabilities.get(action.name));
-  const validInverse = inverse.length > 0 && inSourceSpace()
+  const validInverse = inverse.length > 0 && validDesktop()
     && inverseCapabilities.every(Boolean)
     && inverse.every((action, index) => {
       const capability = inverseCapabilities[index]!;
@@ -1714,7 +1748,15 @@ async function revertAgentUndoLocked(
   }
   const remaining = [...entry.inverse];
   let durability = entry.durability;
-  let observation = await observeAgentWindow({ windowId: resolved.win.id }, options);
+  let desktop = readDesktop(entry.typeId);
+  const conflict = (): AgentUndoResult => ({
+    reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false,
+    message: '桌面空间或布局已变化；撤销令牌已保留',
+  });
+  if (desktop && (!desktop.ownsLayout() || desktop.spaceId !== entry.layoutSpace)) return conflict();
+  const observe = () => observeAgentWindow({ windowId: resolved.win.id }, options);
+  let observation = await observe();
+  if (desktop && !desktop.unchanged()) return conflict();
   const revisionMismatch = storedWindowStillMatches
     && observation.revision !== entry.expectedRevision;
   if (
@@ -1734,14 +1776,7 @@ async function revertAgentUndoLocked(
   const liveLayout = hasLiveLayoutUndo(entry);
   while (remaining.length > 0) {
     throwIfAgentOperationAborted(options);
-    // Recheck after every await. Matching window ids and Dock contents do not
-    // establish ownership, including for old desktop receipts without a space.
-    if (entry.typeId === 'desktop' && entry.layoutSpace !== useWindowStore.getState().spaceId) {
-      return {
-        reverted: false, undoToken, durability, code: 'UNDO_CONFLICT', retryable: false, observation,
-        message: '撤销令牌不属于当前桌面空间',
-      };
-    }
+    if (desktop && !desktop.unchanged()) return conflict();
     const action = remaining[0];
     const capability = resolved.manifest.capabilities.find(
       (candidate) => candidate.name === action.name,
@@ -1797,7 +1832,7 @@ async function revertAgentUndoLocked(
     const before = observation;
     let result: AgentActionResult;
     try {
-      result = await executeManifestAction(
+      const pending = executeManifestAction(
         resolved.manifest,
         {
           windowId: resolved.win.id,
@@ -1811,7 +1846,22 @@ async function revertAgentUndoLocked(
         action,
         options,
       );
-      observation = await observeAgentWindow({ windowId: resolved.win.id }, options);
+      if (desktop) {
+        // Desktop inverses publish synchronously. Capture their post-state in
+        // this turn so a switch in a subscriber's microtask cannot replace it
+        // with another space's state in the retry journal.
+        // A synchronous subscriber may already have selected the next space.
+        // Only checkpoint while the outgoing generation is still on screen.
+        if (!desktop.stillVisible()) {
+          await pending;
+          return conflict();
+        }
+        desktop = readDesktop(entry.typeId);
+        [result, observation] = await Promise.all([pending, observe()]);
+      } else {
+        result = await pending;
+        observation = await observe();
+      }
     } catch (error) {
       return {
         reverted: false,

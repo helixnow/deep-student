@@ -222,7 +222,10 @@ function mergeHydratedWindows(
 
 interface WindowStore extends WorkbenchStoreState {
   spaceId: SpaceId;
-  setLayoutSpace: (key: string) => void;
+  /** The selected space may still display the outgoing generation until hydration. */
+  layoutGeneration: number;
+  layoutRestoring: boolean;
+  setLayoutSpace: (key: string, restoring?: boolean) => void;
   commitGesture: (id: string, frame: Frame, mode: DisplayMode | null, focus: boolean) => void;
   bindAgentLayout: (steps: readonly LayoutStep[], source: LayoutOwner) => boolean;
   undoLayout: (source?: LayoutOwner) => boolean;
@@ -279,11 +282,17 @@ export const useWindowStore = create<WindowStore>((set, get) => {
 
   return {
     spaceId: initialSpace,
-    setLayoutSpace(key) {
+    layoutGeneration: 0,
+    layoutRestoring: false,
+    setLayoutSpace(key, restoring = false) {
       const id = spaceId(key);
-      if (get().spaceId === id) return;
+      const current = get();
+      if (current.spaceId === id && current.layoutRestoring === restoring) return;
       history = new Sequencer(id);
-      set({ spaceId: id });
+      set({
+        spaceId: id, layoutRestoring: restoring,
+        layoutGeneration: restoring ? current.layoutGeneration : current.layoutGeneration + 1,
+      });
     },
     setPendingRestoreDesktopSize(size) {
       pendingRestoreDesktopSize =
@@ -295,7 +304,8 @@ export const useWindowStore = create<WindowStore>((set, get) => {
       history = new Sequencer(initialSpace);
       pendingRestoreDesktopSize = null;
       set({
-        spaceId: initialSpace, windows: {}, focusStack: [], lifecycles: {}, launchPayloads: {},
+        spaceId: initialSpace, layoutGeneration: get().layoutGeneration + 1, layoutRestoring: false,
+        windows: {}, focusStack: [], lifecycles: {}, launchPayloads: {},
         transientPhases: {}, tilingRatios: {}, desktopSize,
       });
     },
@@ -515,6 +525,7 @@ export const useWindowStore = create<WindowStore>((set, get) => {
       }
 
       set({
+        layoutGeneration: beforeHydrate.layoutGeneration + 1,
         windows: map,
         focusStack,
         tilingRatios: pruneTilingRatios(

@@ -69,6 +69,10 @@ function renamedWindows(state: WorkbenchLayout, expected: WorkbenchLayout): stri
   return changed;
 }
 
+export function matchesLayout(state: WorkbenchLayout, expected: WorkbenchLayout): boolean {
+  return renamedWindows(state, expected) !== null;
+}
+
 function preserveTitles(previous: WorkbenchLayout, current: WorkbenchLayout, ids: string[]): WorkbenchLayout {
   let next = previous;
   for (const id of ids) {
@@ -282,7 +286,7 @@ export class Sequencer {
       if (this.ownsToken(source)) throw new Error('Duplicate agent undo token');
     }
     const latest = this.past.at(-1) ?? this.future.at(-1);
-    if (latest && !renamedWindows(state, latest.inverse.expected)) throw new StaleLayoutError('Stale workbench layout');
+    if (latest && !matchesLayout(state, latest.inverse.expected)) throw new StaleLayoutError('Stale workbench layout');
     const { next, inverse } = applyWorkbenchOp(state, op);
     if (next === state) return state;
     const owner = source === 'user' ? source : { sessionId: source.sessionId, token: source.token };
@@ -303,7 +307,7 @@ export class Sequencer {
       const { source, inverse } = entries[i];
       return before === after || source !== 'user' || inverse.previous.windows !== before || inverse.expected.windows !== after;
     })) return false;
-    if (!renamedWindows(state, last.inverse.expected)) return false;
+    if (!matchesLayout(state, last.inverse.expected)) return false;
     // Titles edited between actions are already in the last post-state. Carry
     // them back to the start of the group before collapsing the intermediate edits.
     const start = entries[0].inverse.previous;

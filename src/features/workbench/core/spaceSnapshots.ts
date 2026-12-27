@@ -131,8 +131,10 @@ function makeSpaceRuntimeContext(spaceKey: string): ActiveSpaceRuntimeContext {
 export const useActiveSpaceContextStore = create<ActiveSpaceContextStore>((set) => ({
   context: makeSpaceRuntimeContext(readInitialActiveSpaceKey()),
   setContext: (context) => {
-    useWindowStore.getState().setLayoutSpace(context.spaceKey);
-    set({ context });
+    const generation = spaceSwitchGeneration;
+    useWindowStore.getState().setLayoutSpace(context.spaceKey, spaceSwitchPending);
+    // A window subscriber can synchronously select a different space.
+    if (generation === spaceSwitchGeneration) set({ context });
   },
 }));
 
@@ -367,6 +369,7 @@ export async function bootInitialSpaceWorkbench(
       : readInitialActiveSpaceKey();
 
   const generation = spaceSwitchGeneration;
+  if (!spaceSwitchPending) setSnapshotPersistencePaused(false);
   useActiveSpaceContextStore.getState().setContext(makeSpaceRuntimeContext(spaceKey));
 
   const envelope = await loadSpaceSnapshotsEnvelope();
@@ -568,10 +571,11 @@ export function handleStudySpaceChanged(
   options?: HandleStudySpaceChangedOptions,
 ): Promise<void> {
   const nextSpaceKey = normalizeSpaceSnapshotKey(detail.spaceId);
-  const currentCtx = getActiveSpaceContext();
-  const currentSpaceKey = currentCtx.spaceKey;
+  const { spaceId: currentSpaceKey, layoutRestoring } = useWindowStore.getState();
 
-  if (nextSpaceKey === currentSpaceKey) {
+  // A failed or disposed restore has no usable layout. Retrying the same
+  // selection must hydrate again instead of publishing metadata alone.
+  if (nextSpaceKey === currentSpaceKey && (spaceSwitchPending || !layoutRestoring)) {
     useActiveSpaceContextStore.getState().setContext({
       spaceKey: nextSpaceKey,
       spaceId: detail.spaceId,
@@ -584,7 +588,7 @@ export function handleStudySpaceChanged(
 
   // Step A: Synchronous Outgoing Capture (BEFORE any await!)
   cancelPendingSnapshotSave();
-  const outgoingSnapshot = spaceSwitchPending || options?.captureOutgoing === false
+  const outgoingSnapshot = layoutRestoring || options?.captureOutgoing === false
     ? null : sanitizeSnapshot(buildSnapshot());
   const { activeStagePreset: outgoingStage, sidecarMode: outgoingSidecar } = getStagePresetState();
   const outgoingSavePromise = outgoingSnapshot
@@ -597,7 +601,11 @@ export function handleStudySpaceChanged(
       })
     : Promise.resolve(null);
 
-  // Step B: Switch Active Key & Yield One Microtask
+  // Fence the transition before publishing the key to synchronous listeners.
+  const generation = ++spaceSwitchGeneration;
+  const isSpaceCurrent = () => generation === spaceSwitchGeneration && !options?.isDisposed?.();
+  spaceSwitchPending = true;
+  setSnapshotPersistencePaused(true);
   useActiveSpaceContextStore.getState().setContext({
     spaceKey: nextSpaceKey,
     spaceId: detail.spaceId,
@@ -605,10 +613,6 @@ export function handleStudySpaceChanged(
     defaultDeckId: detail.defaultDeckId ?? null,
     workbenchLayoutPreset: detail.workbenchLayoutPreset,
   });
-  const generation = ++spaceSwitchGeneration;
-  const isSpaceCurrent = () => generation === spaceSwitchGeneration && !options?.isDisposed?.();
-  spaceSwitchPending = true;
-  setSnapshotPersistencePaused(true);
 
   return (async () => {
     try {
@@ -642,13 +646,17 @@ export function handleStudySpaceChanged(
         useWindowStore
           .getState()
           .hydrate([...hydratedWindows, ...dirtySurvivors], hydratedTilingRatios);
+        if (!isSpaceCurrent()) return;
         setStagePresetState(targetEntry.activeStagePreset, targetEntry.sidecarMode ?? null);
+        if (!isSpaceCurrent()) return;
         options?.setDockPinned?.(targetEntry.snapshot.dockPinned);
+        if (!isSpaceCurrent()) return;
       } else {
         // A new space starts clean, except for unsaved windows which stay mounted.
         const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows);
         setPendingRestoreDesktopSize(null);
         useWindowStore.getState().hydrate(dirtySurvivors, {});
+        if (!isSpaceCurrent()) return;
 
         const mappedStage = mapStudySpacePresetToStagePreset(detail.workbenchLayoutPreset);
         await applyStudyFlowStagePreset(mappedStage, {
@@ -664,13 +672,14 @@ export function handleStudySpaceChanged(
 
       spaceSwitchPending = false;
       setSnapshotPersistencePaused(false);
+      useWindowStore.getState().setLayoutSpace(nextSpaceKey);
+      if (!isSpaceCurrent()) return;
       saveSnapshot('layout');
       options?.onApplied?.({ restoredFromSnapshot: !!targetEntry, spaceKey: nextSpaceKey });
     } finally {
-      if (generation === spaceSwitchGeneration) {
-        spaceSwitchPending = false;
-        setSnapshotPersistencePaused(false);
-      }
+      // An interrupted switch still displays outgoing data. Keep persistence
+      // paused until a successful retry or a new boot owns the layout.
+      if (generation === spaceSwitchGeneration) spaceSwitchPending = false;
     }
   })();
 }
