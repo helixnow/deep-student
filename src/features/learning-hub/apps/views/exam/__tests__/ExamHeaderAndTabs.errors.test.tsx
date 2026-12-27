@@ -1,18 +1,18 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
+import { extractAuthoringDraftAttribution } from '@/types/qbankGeneration';
 import { ExamHeaderAndTabs, type ExamHeaderAndTabsProps } from '../ExamHeaderAndTabs';
 
 vi.mock('@/components/practice/QBankAgentDiffBar', () => ({ QBankAgentDiffBar: () => null }));
 vi.mock('../ExamViewPrimitives', () => ({ StatsSummary: () => null }));
 
-it('keeps the full path focusable and actions independent of the error disclosure', () => {
-  const path = '/folder/' + 'abcdefgh'.repeat(45) + '-tail.pdf';
-  const props: ExamHeaderAndTabsProps = {
+function createProps(): ExamHeaderAndTabsProps {
+  return {
     sessionId: 'exam', readOnly: false, isSmallScreen: true, isCompactContainer: true,
     isLoading: false, hasQuestions: true, questionsCount: 123, viewMode: 'list',
     gradingMode: 'on_submit', practiceMode: 'sequential', modeOptions: [], secondaryTabs: [],
-    sm2DueCount: 0, isImportingSession: true, isResuming: false, resumeError: path, error: path,
+    sm2DueCount: 0, isImportingSession: false, isResuming: false, resumeError: null, error: null,
     isAdvancedRuntimeTimer: false, advancedTimerRemaining: null, elapsedTime: 0, isTimerRunning: false,
     activeQuestionId: null, activeDragQuestion: null, activeDragQuestionIndex: null, activeDragQuestionMeta: null,
     pendingReviewExitView: null, pendingPracticeExitView: null, pendingDraftNavigation: null,
@@ -25,6 +25,24 @@ it('keeps the full path focusable and actions independent of the error disclosur
     onOpenGenerationProgress: vi.fn(), onConfirmPendingDraft: vi.fn(), onReviewPendingDraft: vi.fn(),
     onRevertQuestions: vi.fn(), onFocusQuestionById: vi.fn(),
   };
+}
+
+it('reports the primary source and adds a batch count only for multiple drafts', () => {
+  const props = createProps();
+  const draft = {
+    job_id: 'first', ...extractAuthoringDraftAttribution({ sources: [{ name: 'Algebra.pdf' }] }),
+    status: 'ready', version: 1, question_count: 3,
+  };
+  const { rerender } = render(<ExamHeaderAndTabs {...props} pendingAuthoringDrafts={[draft]} />);
+  const message = '有 3 道待确认题目（来源：资料：Algebra.pdf）';
+  expect(screen.getByText(message)).toBeVisible();
+  rerender(<ExamHeaderAndTabs {...props} pendingAuthoringDrafts={[draft, { ...draft, job_id: 'second' }]} />);
+  expect(screen.getByText(message + ' · 共 2 批待确认')).toBeVisible();
+});
+
+it('keeps the full path focusable and actions independent of the error disclosure', () => {
+  const path = '/folder/' + 'abcdefgh'.repeat(45) + '-tail.pdf';
+  const props = { ...createProps(), isImportingSession: true, resumeError: path, error: path };
   const { rerender } = render(<ExamHeaderAndTabs {...props} />);
   const collapseError = (title: string) => {
     const message = screen.getByRole('alert');

@@ -20,7 +20,8 @@ import {
   MobileHeaderActiveViewSync,
   MobileAppNavigationProvider,
 } from '@/components/layout';
-import { CommandPaletteProvider, useCommandPalette } from '@/command-palette/CommandPaletteProvider';
+import { CommandPaletteProvider, useCommandPalette, useCommandShortcut } from '@/command-palette/CommandPaletteProvider';
+import { formatShortcut } from '@/command-palette/registry/shortcutUtils';
 import { TextContextMenuProvider } from '@/components/context-menu/TextContextMenu';
 import { GlobalPomodoroWidget } from '@/features/pomodoro/components/GlobalPomodoroWidget';
 import { DueMistakesReviewHost } from '@/features/learning-today/DueMistakesReviewHost';
@@ -765,7 +766,9 @@ function CommandPaletteButton({
 }) {
   const { open } = useCommandPalette();
   const { t } = useTranslation('common');
-  const isMac = isMacOS();
+  const label = t('common:command_palette_label');
+  const binding = useCommandShortcut('global.command-palette', 'mod+k');
+  const shortcut = formatShortcut(binding ?? '');
 
   useEffect(() => {
     onOpenReady?.(open);
@@ -783,14 +786,14 @@ function CommandPaletteButton({
           size="icon"
           data-no-drag
           onClick={open}
-          aria-label={t('common:command_palette_label')}
+          aria-label={label}
           className={cn('desktop-shell-toolbar-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg shrink-0', className)}
         >
           <Terminal size={16} />
         </DsButton>
       </TooltipTrigger>
       <TooltipContent side="bottom">
-        {`${t('common:command_palette_label')} (${isMac ? '⌘' : 'Ctrl'}+K)`}
+        {shortcut ? t('common:label_with_shortcut', { label, shortcut }) : label}
       </TooltipContent>
     </Tooltip>
   );

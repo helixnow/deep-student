@@ -1705,13 +1705,7 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
               )}
             >
               <span>
-                {feedbackEnvelope.status === 'correct'
-                  ? '回答正确'
-                  : feedbackEnvelope.status === 'incorrect'
-                    ? '回答错误'
-                    : feedbackEnvelope.status === 'partial'
-                      ? '部分正确'
-                      : '待核验'}
+                {t(`generativeUi:canvas.feedback.${feedbackEnvelope.status === 'review' ? 'pending' : feedbackEnvelope.status}`)}
               </span>
             </span>
           )}

@@ -1,3 +1,4 @@
+import { onboardingI18n } from '../../__tests__/onboardingI18n';
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -63,6 +64,56 @@ describe('quick setup requests and durable saves', () => {
       'save_vendor_configs', 'save_model_profiles', 'save_model_assignments',
     ]);
   });
+
+  it('refreshes the setup progress, role names and result on language changes without saving again', async () => {
+    start(async () => catalog());
+    const result = await screen.findByTestId('byok-chat-only-banner');
+    const roles = screen.getByTestId('byok-slots-grid');
+    const steps = screen.getByTestId('byok-progress-stepper');
+    expect(roles).toHaveTextContent('日常问答与解题');
+    expect(steps).toHaveTextContent('检查可用模型');
+    expect(result).toHaveTextContent('关键词搜索');
+    const saving = writes();
+    await act(async () => { await onboardingI18n.changeLanguage('en-US'); });
+    expect(roles).toHaveTextContent('Chat & Problem Solving');
+    expect(steps).toHaveTextContent('Check available models');
+    expect(result).toHaveTextContent('keyword search');
+    for (const node of [roles, steps, result]) expect(node).not.toHaveTextContent(/onboarding:|\{\{|[一-鿿]/);
+    expect(writes()).toEqual(saving);
+  });
+
+  it.each(['onboarding', 'settings'] as const)(
+    'retranslates a failed %s connection on language and resource changes without retrying',
+    async mode => {
+      const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 403 }));
+      render(<QuickByokProvisionerCard mode={mode} fetcher={fetcher} />);
+      fireEvent.change(input(), { target: { value: key } });
+      fireEvent.click(submit());
+      const alert = await screen.findByTestId('byok-error-alert');
+      expect(alert).toHaveTextContent('密钥');
+      const requests = fetcher.mock.calls.length;
+      await act(async () => { await onboardingI18n.changeLanguage('en-US'); });
+      expect(alert).toHaveTextContent(mode === 'settings' ? 'HTTP 403' : 'Could not verify');
+      expect(alert).not.toHaveTextContent(/[一-鿿]|onboarding:|\{\{/);
+      if (mode === 'onboarding') expect(alert).not.toHaveTextContent(/HTTP|403/);
+
+      const path = mode === 'settings' ? 'setup.errors.auth_failed' : 'setup.errors.keyRejected';
+      const original = onboardingI18n.getResource('en-US', 'onboarding', path);
+      const replace = (message: string) => act(() => {
+        onboardingI18n.addResource('en-US', 'onboarding', path, message);
+      });
+      try {
+        replace('Check the key and try again.');
+        expect(alert).toHaveTextContent('Check the key and try again.');
+      } finally {
+        replace(original);
+      }
+      await act(async () => { await onboardingI18n.changeLanguage('zh-CN'); });
+      expect(alert).toHaveTextContent('密钥');
+      expect(fetcher).toHaveBeenCalledTimes(requests);
+      expect(writes()).toHaveLength(0);
+    },
+  );
 
   it('switching entry mode cancels probes even if a mock transport later resolves', async () => {
     let finish!: (value: Response) => void;

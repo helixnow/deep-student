@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { writeBrowserClipboardText } from '@/platform/browser-clipboard';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   getLoadedPrismGrammar,
@@ -72,6 +74,51 @@ const CheckIconSvg = () => (
   </svg>
 );
 
+function CopyCodeButton({ codeText }: { codeText: string }) {
+  const { t } = useTranslation('chatV2');
+  const [feedback, setFeedback] = useState<'copied' | 'failed' | null>(null);
+  const requestRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setFeedback(null);
+    return () => {
+      requestRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, [codeText]);
+
+  const handleCopy = async () => {
+    const request = ++requestRef.current;
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setFeedback(null);
+    const copied = await writeBrowserClipboardText(codeText).catch(() => false);
+    if (request !== requestRef.current) return;
+    setFeedback(copied ? 'copied' : 'failed');
+    copyTimerRef.current = setTimeout(() => setFeedback(null), 2000);
+  };
+
+  return (
+    <>
+      {feedback === 'failed' && (
+        <span role="status" className="ml-auto px-2 text-xs text-destructive">
+          {t('codeBlock.copyFailed')}
+        </span>
+      )}
+      <DsButton
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="ft-copy-button [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+        onClick={handleCopy}
+        aria-label={feedback === 'copied' ? t('codeBlock.copied') : t('codeBlock.copyCode')}
+      >
+        {feedback === 'copied' ? <CheckIconSvg /> : <CopyIconSvg />}
+      </DsButton>
+    </>
+  );
+}
+
 /**
  * Lightweight drop-in replacement for `@nvq/flowtoken/dist/components/DefaultCode.js`.
  *
@@ -91,20 +138,13 @@ const FlowTokenDefaultCodeStub: React.FC<FlowTokenDefaultCodeStubProps> = ({
   animationTimingFunction: _animationTimingFunction,
   ...props
 }) => {
-  const [copied, setCopied] = useState(false);
   const [tokens, setTokens] = useState<PrismTokenStream | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const isFenced = Boolean(className && className.startsWith('language-'));
   const language = isFenced ? (className!.substring(9).trim() || 'text') : '';
   const codeText = useMemo(
     () => (Array.isArray(children) ? children.join('') : String(children ?? '')),
     [children],
   );
-
-  useEffect(() => () => {
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-  }, []);
 
   useEffect(() => {
     if (!isFenced || !resolvePrismLanguage(language)) {
@@ -137,29 +177,13 @@ const FlowTokenDefaultCodeStub: React.FC<FlowTokenDefaultCodeStubProps> = ({
     );
   }
 
-  const handleCopy = () => {
-    void navigator.clipboard?.writeText(codeText);
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
-  };
-
   return (
     <div {...props} className="ft-code-container" style={style}>
       <div className="ft-code-header">
         <div style={{ paddingLeft: '0.75rem' }}>
           <span className="ft-code-language">{language}</span>
         </div>
-        <DsButton
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="ft-copy-button [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
-          onClick={handleCopy}
-          aria-label={copied ? 'Copied!' : 'Copy code'}
-        >
-          {copied ? <CheckIconSvg /> : <CopyIconSvg />}
-        </DsButton>
+        <CopyCodeButton codeText={codeText} />
       </div>
       <div className="ft-code-content rsh-container">
         <pre

@@ -7,6 +7,7 @@ declare module 'react-i18next' {
       common: typeof import('../locales/zh-CN/common.json');
       sidebar: typeof import('../locales/zh-CN/sidebar.json');
       settings: typeof import('../locales/zh-CN/settings.json');
+      onboarding: typeof import('../locales/zh-CN/onboarding.json');
       analysis: typeof import('../locales/zh-CN/analysis.json');
       enhanced_rag: typeof import('../locales/zh-CN/enhanced_rag.json');
       anki: typeof import('../locales/zh-CN/anki.json');

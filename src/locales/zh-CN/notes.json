@@ -197,6 +197,7 @@
     "icon_group_symbols": "符号",
     "icon_group_nature": "自然与生活",
     "change_icon": "更换图标",
+    "font_sample": "永 Ag",
     "font_default": "默认",
     "font_serif": "衬线",
     "font_mono": "等宽",
@@ -795,6 +796,7 @@
     "irec_prefix": "@灵感"
   },
   "editingProfile": {
+    "blocks": "块编辑",
     "label": "输入习惯",
     "hint": "切换富文本笔记的输入规则、缩进及快捷键。Markdown 源文件格式保持不变。",
     "noParent": "当前笔记没有可打开的上级文件夹",

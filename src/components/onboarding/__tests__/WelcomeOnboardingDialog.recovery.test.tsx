@@ -1,7 +1,7 @@
+import { onboardingI18n as i18n } from './onboardingI18n';
 import React, { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { useTranslation } from 'react-i18next';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { addAppEventListener, addTypedEventListener, APP_EVENTS } from '@/events';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
@@ -235,7 +235,6 @@ describe('welcome check with the shell props', () => {
   });
 
   it.each(['zh', 'zh-Hans', ''])('keeps the language selector consistent with the displayed default (%s)', (lang) => {
-    const { i18n } = useTranslation();
     const previous = i18n.language;
     try {
       i18n.language = lang;
@@ -248,7 +247,6 @@ describe('welcome check with the shell props', () => {
   });
 
   it('accepts a return to the original language while the first language bundle is still loading', async () => {
-    const { i18n } = useTranslation();
     let finish!: () => void;
     const pending = new Promise<void>((done) => { finish = done; });
     const changeLanguage = vi.spyOn(i18n, 'changeLanguage').mockImplementationOnce(async () => {

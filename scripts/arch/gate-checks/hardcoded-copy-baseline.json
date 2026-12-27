@@ -7,11 +7,6 @@
       "count": 2
     },
     {
-      "rule": "jsx-text",
-      "file": "src/command-palette/CommandPalette.tsx",
-      "count": 1
-    },
-    {
       "rule": "jsx-attribute",
       "file": "src/components/dev/CrepeDemoPage.tsx",
       "count": 4

@@ -3880,6 +3880,11 @@
     "navigation_title": "Debug Navigation",
     "navigation_description": "Switched to chat page (target session: {{id}})"
   },
+  "fileFormats": {
+    "markdown": "Markdown",
+    "json": "JSON"
+  },
+  "label_with_shortcut": "{{label}} ({{shortcut}})",
   "command_palette_label": "Command Palette",
   "error_boundary": {
     "title": "Application encountered a critical error",

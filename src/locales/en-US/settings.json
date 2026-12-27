@@ -1323,7 +1323,7 @@
     "start_test": "Start Test",
     "engines_count": "engines",
     "upload_hint": "Click or drag to upload image",
-    "upload_formats": "Supports JPG, PNG, WebP, max 50MB",
+    "upload_formats": "JPG · PNG · WebP · GIF · BMP · HEIC · ≤ {{limit}} MB",
     "test_results": "Test Results Comparison",
     "free": "Free",
     "system_engine_name": "System OCR",

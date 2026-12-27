@@ -86,7 +86,6 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
 
     const baseOpts = {
       t: ((key: string) => key) as any,
-      isZh: true,
       sessionId: 'sess_typing_fixture',
       inputValue: '',
       onInputChange: vi.fn(),

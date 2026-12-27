@@ -42,11 +42,14 @@ export interface UseByokAutoProvisionerReturn {
 
 const DEFAULT_DEBOUNCE_MS = 250;
 
+interface SetupFailure extends Omit<ByokErrorInfo, 'message'> {
+  detail?: 'providerChanged' | 'vendorSaved' | 'profilesSaved';
+}
+
 export function useByokAutoProvisioner(
   options: UseByokAutoProvisionerOptions = {},
 ): UseByokAutoProvisionerReturn {
-  const { i18n } = useTranslation(['settings', 'common']);
-  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
+  const { t } = useTranslation('onboarding');
   const {
     fetcher,
     mode = 'settings',
@@ -60,7 +63,7 @@ export function useByokAutoProvisioner(
   const [customBaseUrl, setCustomBaseUrlState] = useState('');
   const [selectedPresetId, setSelectedPresetIdState] = useState<ByokPresetId | null>(null);
   const [summary, setSummary] = useState<ByokAutoProvisionSummary | null>(null);
-  const [error, setError] = useState<ByokErrorInfo | null>(null);
+  const [failure, setFailure] = useState<SetupFailure | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const pasteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -92,59 +95,13 @@ export function useByokAutoProvisioner(
     [rawApiKey, customBaseUrl, selectedPresetId],
   );
 
-  const formatProbeError = useCallback(
-    (err: unknown): ByokErrorInfo => {
-      if (err instanceof ByokProbeError) {
-        if (err.code === 'empty_key') {
-          return {
-            code: 'empty_key',
-            message: isZh
-              ? '请先粘贴有效的 API 密钥。'
-              : 'Please paste a valid API key first.',
-          };
-        }
-        if (err.code === 'auth_failed') {
-          const status = err.httpStatus ?? 401;
-          return {
-            code: 'auth_failed',
-            httpStatus: status,
-            message:
-              mode === 'onboarding'
-                ? isZh
-                  ? '密钥验证未通过，请确认 API 密钥是否正确、余额是否充足，或检查自定义服务地址。'
-                  : 'Could not verify this API key. Please check that the key is correct, has available credit, or verify the custom server address.'
-                : isZh
-                  ? `密钥校验未通过（HTTP ${status}），请检查 API 密钥或自定义服务地址。`
-                  : `Authentication failed (HTTP ${status}). Check your API key or custom server address.`,
-          };
-        }
-        if (err.code === 'no_models') {
-          return {
-            code: 'no_models',
-            message: isZh
-              ? '连接成功，但当前账号下暂无可用的对话模型，请检查账号权限或在设置中手动添加。'
-              : 'Connected, but no chat models are available on this account. Please check permissions or add a model in Settings.',
-          };
-        }
-        if (err.code === 'network_timeout') {
-          return {
-            code: 'network_timeout',
-            message: isZh
-              ? '连接服务商超时，请检查网络或填写自定义服务地址后重试。'
-              : 'Connection timed out. Please check your network or enter a custom server address and try again.',
-          };
-        }
-      }
-
-      return {
-        code: 'probe_failed',
-        message: isZh
-          ? '暂时无法连接或保存配置，请检查网络与密钥后重试。'
-          : 'Could not connect or save settings right now. Please check your connection and key, then try again.',
-      };
-    },
-    [isZh, mode],
-  );
+  // Keep display language out of request callbacks, including debounced pastes.
+  const error = useMemo<ByokErrorInfo | null>(() => {
+    if (!failure) return null;
+    const { code, httpStatus, detail } = failure;
+    const key = detail ?? (code === 'auth_failed' && mode === 'onboarding' ? 'keyRejected' : code);
+    return { code, httpStatus, message: t(`setup.errors.${key}`, { status: httpStatus }) };
+  }, [failure, mode, t]);
 
   const submitProvision = useCallback(
     async (overrideKey?: string): Promise<ByokAutoProvisionSummary | null> => {
@@ -162,15 +119,14 @@ export function useByokAutoProvisioner(
 
       if (activeDetection.sanitizedApiKey !== detection.sanitizedApiKey) partial.current = null;
       if (!activeDetection.sanitizedApiKey) {
-        const emptyErr = formatProbeError(new ByokProbeError('empty_key', 'Empty key'));
-        setError(emptyErr);
+        setFailure({ code: 'empty_key' });
         setState('error');
         return null;
       }
 
       const controller = new AbortController();
       abortRef.current = controller;
-      setError(null);
+      setFailure(null);
       setSummary(null);
       setState('probing');
 
@@ -230,35 +186,24 @@ export function useByokAutoProvisioner(
         if (err instanceof ByokProviderChangedError) {
           partial.current = null;
           setRawApiKeyState('');
-          setError({
+          setFailure({ code: 'probe_failed', detail: 'providerChanged' });
+        } else if (partial.current) {
+          setFailure({
             code: 'probe_failed',
-            message: isZh
-              ? '已保存的服务商或密钥已变更，已停止配置。请确认账号后重新输入密钥连接。'
-              : 'The saved provider or key changed. Setup stopped. Check the account and re-enter your key to reconnect.',
+            detail: partial.current.stage === 'vendor' ? 'vendorSaved' : 'profilesSaved',
           });
-          setState('error');
-          return null;
+        } else if (err instanceof ByokProbeError && err.code === 'auth_failed') {
+          setFailure({ code: err.code, httpStatus: err.httpStatus ?? 401 });
+        } else {
+          setFailure({ code: err instanceof ByokProbeError ? err.code : 'probe_failed' });
         }
-        const formatted: ByokErrorInfo = partial.current
-          ? {
-              code: 'probe_failed',
-              message: partial.current.stage === 'vendor'
-                ? isZh
-                  ? '服务商已保存，模型尚未配置。再次提交可继续配置该账号。'
-                  : 'Provider saved. Submit again to finish setting up models for this account.'
-                : isZh
-                  ? '模型已保存，配置尚未完成。再次提交可继续设置模型分配。'
-                  : 'Models saved. Submit again to finish configuring assignments.',
-            }
-          : formatProbeError(err);
-        setError(formatted);
         setState('error');
         return null;
       } finally {
         if (abortRef.current === controller) abortRef.current = null;
       }
     },
-    [clearPasteTimer, customBaseUrl, detection, fetcher, formatProbeError, isZh, selectedPresetId],
+    [clearPasteTimer, customBaseUrl, detection, fetcher, selectedPresetId],
   );
 
   const setRawApiKey = useCallback(
@@ -268,7 +213,7 @@ export function useByokAutoProvisioner(
       abortRef.current?.abort();
       setSummary(null);
       setRawApiKeyState(nextKey);
-      setError(null);
+      setFailure(null);
       setState(nextKey.trim() ? 'detecting' : 'idle');
     },
     [clearPasteTimer, detection.sanitizedApiKey],
@@ -310,7 +255,7 @@ export function useByokAutoProvisioner(
       abortRef.current?.abort();
       setSummary(null);
       setCustomBaseUrlState(nextUrl);
-      setError(null);
+      setFailure(null);
       if (rawApiKey.trim()) {
         setState('detecting');
       }
@@ -325,7 +270,7 @@ export function useByokAutoProvisioner(
       abortRef.current?.abort();
       setSummary(null);
       setSelectedPresetIdState(presetId);
-      setError(null);
+      setFailure(null);
       if (rawApiKey.trim()) {
         setState('detecting');
       }
@@ -347,7 +292,7 @@ export function useByokAutoProvisioner(
     setCustomBaseUrlState('');
     setSelectedPresetIdState(null);
     setSummary(null);
-    setError(null);
+    setFailure(null);
     setState('idle');
   }, [clearPasteTimer]);
 

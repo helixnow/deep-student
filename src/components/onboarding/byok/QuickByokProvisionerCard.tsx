@@ -28,21 +28,8 @@ import { BYOK_PRESETS } from './keyDetector';
 import type {
   ByokAutoProvisionSummary,
   ByokProviderPreset,
-  ByokProvisionerState,
-  ByokSlotRoleId,
 } from './types';
 import { useByokAutoProvisioner } from './useByokAutoProvisioner';
-
-const LEARNER_ROLE_LABELS: Readonly<Record<ByokSlotRoleId, { zh: string; en: string }>> = {
-  primary_chat: { zh: '日常问答与解题', en: 'Chat & Problem Solving' },
-  fast_utility: { zh: '快速摘要与标题', en: 'Quick Summaries & Titles' },
-  summary_memory: { zh: '笔记整理与回顾', en: 'Notes & Study Memory' },
-  coding_agent: { zh: '练习生成与辅助', en: 'Practice & Study Helper' },
-  vision_parse: { zh: '图片与拍题识别', en: 'Image & Problem Reading' },
-  document_ocr: { zh: 'PDF 与文档识别', en: 'PDF & Document Reading' },
-  text_embedding: { zh: '资料智能搜索', en: 'Smart Material Search' },
-  rag_reranker: { zh: '搜索结果精选', en: 'Search Result Ranking' },
-};
 
 export interface QuickByokProvisionerCardProps {
   mode?: 'onboarding' | 'settings';
@@ -59,25 +46,14 @@ export interface QuickByokProvisionerCardProps {
   className?: string;
 }
 
-type StepStatus = 'pending' | 'active' | 'done';
-
-function resolveStepStatuses(state: ByokProvisionerState): [StepStatus, StepStatus, StepStatus] {
-  switch (state) {
-    case 'idle':
-      return ['pending', 'pending', 'pending'];
-    case 'detecting':
-      return ['active', 'pending', 'pending'];
-    case 'probing':
-      return ['done', 'active', 'pending'];
-    case 'provisioning':
-      return ['done', 'done', 'active'];
-    case 'completed':
-    case 'partial_chat_only':
-      return ['done', 'done', 'done'];
-    case 'error':
-      return ['done', 'pending', 'pending'];
-  }
-}
+const SETUP_STEPS = ['detect', 'probe', 'assign'] as const;
+const SETUP_PROGRESS = {
+  probing: ['done', 'active', 'pending'],
+  provisioning: ['done', 'done', 'active'],
+  completed: ['done', 'done', 'done'],
+  partial_chat_only: ['done', 'done', 'done'],
+  error: ['done', 'pending', 'pending'],
+} as const;
 
 export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> = ({
   mode = 'settings',
@@ -92,8 +68,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
   onOpenFullSettings,
   className,
 }) => {
-  const { t, i18n } = useTranslation(['settings', 'common']);
-  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
+  const { t } = useTranslation(['settings', 'common', 'onboarding']);
   const [isCollapsed, setIsCollapsed] = useState<boolean>(
     mode === 'settings' ? defaultCollapsed : false,
   );
@@ -236,9 +211,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         )}
       >
         <p className="min-w-0 flex-1 basis-64 text-xs text-muted-foreground">
-          {isZh
-            ? '粘贴一个 API 密钥，几秒内自动配置对话、文档阅读与搜索所需的 AI 模型'
-            : 'Paste one API key to automatically set up AI models for chat, reading, and search'}
+          {t('onboarding:setup.collapsedPrompt')}
         </p>
         <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
           <DsButton
@@ -262,31 +235,12 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               setIsCollapsed(false);
             }}
           >
-            {isZh ? '快速连接' : 'Quick Setup'}
+            {t('onboarding:setup.expand')}
           </DsButton>
         </div>
       </div>
     );
   }
-
-  const [step1Status, step2Status, step3Status] = resolveStepStatuses(state);
-  const steps: Array<{ key: string; label: string; status: StepStatus }> = [
-    {
-      key: 'detect',
-      label: isZh ? '识别服务商' : 'Identify provider',
-      status: step1Status,
-    },
-    {
-      key: 'probe',
-      label: isZh ? '检查可用模型' : 'Check available models',
-      status: step2Status,
-    },
-    {
-      key: 'assign',
-      label: isZh ? '配置学习功能' : 'Set up study features',
-      status: step3Status,
-    },
-  ];
 
   const isFinished = isProvisionFinished || externalImportDone !== null;
   const showDisambiguationPills =
@@ -309,18 +263,16 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-foreground leading-snug">
             {isFinished
-              ? (isZh ? '模型配置结果' : 'Model setup results')
+              ? t('onboarding:setup.resultTitle')
               : mode === 'onboarding'
-                ? (isZh ? '连接 AI 模型服务（可选）' : 'Connect an AI service (optional)')
-                : (isZh ? '连接 AI 模型服务' : 'Connect an AI Service')}
+                ? t('onboarding:setup.optionalTitle')
+                : t('onboarding:setup.title')}
           </h2>
           {!isFinished && (
             <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
               {entryTab === 'import'
                 ? t('settings:external_import.description')
-                : isZh
-                  ? '粘贴一个服务商 API 密钥，自动识别服务商并配置日常对话、文档阅读与资料搜索。'
-                  : 'Paste a single provider API key to identify your provider and set up chat, reading, and material search.'}
+                : t('onboarding:setup.description')}
             </p>
           )}
         </div>
@@ -328,7 +280,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
           {!isFinished && (
             <SegmentedControl<'key' | 'import'>
-              ariaLabel={isZh ? 'AI 服务连接方式' : 'AI connection method'}
+              ariaLabel={t('onboarding:setup.method')}
               size="compact"
               value={entryTab}
               onValueChange={(next) => {
@@ -339,7 +291,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 }
               }}
               options={[
-                { value: 'key', label: isZh ? '粘贴密钥' : 'Paste Key', disabled: importing },
+                { value: 'key', label: t('onboarding:setup.pasteKey'), disabled: importing },
                 { value: 'import', label: t('settings:external_import.entry_short'), disabled: state === 'provisioning' },
               ]}
             />
@@ -359,7 +311,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 setIsCollapsed(true);
               }}
             >
-              {isZh ? '收起' : 'Collapse'}
+              {t('settings:byok.collapseAction')}
             </DsButton>
           )}
         </div>
@@ -405,7 +357,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 required
                 aria-invalid={error?.code === 'auth_failed' || undefined}
                 aria-describedby={error ? errorId : undefined}
-                aria-label={isZh ? 'API 密钥' : 'API Key'}
+                aria-label={t('settings:api.modal.fields.api_key')}
                 placeholder={t('settings:external_import.quick_input_placeholder')}
                 onChange={(event) => setRawApiKey(event.target.value)}
                 onPaste={(event) => {
@@ -426,11 +378,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 variant="ghost"
                 size="icon"
                 iconOnly
-                aria-label={
-                  revealed
-                    ? (isZh ? '隐藏密钥' : 'Hide API key')
-                    : (isZh ? '显示密钥' : 'Show API key')
-                }
+                aria-label={revealed ? t('settings:byok.hideKey') : t('settings:byok.showKey')}
                 onClick={() => setRevealed((prev) => !prev)}
                 className="absolute right-0.5 top-1/2 -translate-y-1/2 lg:h-8 lg:w-8 lg:min-h-8 lg:min-w-8 text-muted-foreground hover:text-foreground"
               >
@@ -451,11 +399,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               ) : (
                 <Lightning size={14} weight="fill" />
               )}
-              <span>
-                {isBusy
-                  ? (isZh ? '正在连接并配置…' : 'Connecting & setting up…')
-                  : (isZh ? '一键连接并配置' : 'Connect & Set Up')}
-              </span>
+              <span>{isBusy ? t('onboarding:setup.connecting') : t('onboarding:setup.connect')}</span>
             </DsButton>
           </div>
 
@@ -482,9 +426,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                       variant="color"
                     />
                     <span className="truncate">
-                      {isZh
-                        ? `已识别服务商：${getLocalizedPresetName(detection.preset)}`
-                        : `Provider detected: ${getLocalizedPresetName(detection.preset)}`}
+                      {t('onboarding:setup.detectedProvider', { provider: getLocalizedPresetName(detection.preset) })}
                     </span>
                   </div>
                 )}
@@ -494,11 +436,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                   data-testid="byok-ambiguous-chip"
                   className="inline-flex items-center gap-1.5 text-muted-foreground"
                 >
-                  <span>
-                    {isZh
-                      ? '请选择你的服务商，或让系统自动识别：'
-                      : 'Choose your provider, or let us detect it automatically:'}
-                  </span>
+                  <span>{t('onboarding:setup.chooseProvider')}</span>
                 </div>
               )}
             </div>
@@ -513,7 +451,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               className="!h-auto min-h-6 max-w-full min-w-0 !whitespace-normal !gap-[4px] border-0 bg-transparent !px-[4px] text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
             >
               <span className="min-w-0 break-words text-left leading-snug">
-                {isZh ? '自定义服务地址' : 'Custom server address'}
+                {t('onboarding:setup.customAddress')}
               </span>
               <CaretDown
                 size={12}
@@ -539,7 +477,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                     : 'border-border/35 bg-background/50 font-normal text-muted-foreground hover:text-foreground',
                 )}
               >
-                <span>{isZh ? '自动识别' : 'Auto-detect'}</span>
+                <span>{t('onboarding:setup.autoDetect')}</span>
               </DsButton>
 
               {detection.candidates.map((candidate) => {
@@ -581,7 +519,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 htmlFor={addressId}
                 className="block text-xs text-muted-foreground"
               >
-                {isZh ? '自定义服务地址（可选）' : 'Custom server address (optional)'}
+                {t('onboarding:setup.optionalAddress')}
               </label>
               <Input
                 {...TECHNICAL_INPUT_PROPS}
@@ -605,15 +543,15 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
           data-testid="byok-progress-stepper"
           className="grid grid-cols-1 divide-y divide-border/35 rounded-md border border-border/35 bg-background/60 @[410px]/byok:grid-cols-3 @[410px]/byok:divide-x @[410px]/byok:divide-y-0"
         >
-          {steps.map((step, index) => (
+          {SETUP_PROGRESS[state].map((status, index) => (
             <div
-              key={step.key}
-              aria-current={step.status === 'active' ? 'step' : undefined}
+              key={SETUP_STEPS[index]}
+              aria-current={status === 'active' ? 'step' : undefined}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs min-w-0"
             >
-              {step.status === 'done' ? (
+              {status === 'done' ? (
                 <Check size={12} weight="bold" className="shrink-0 text-success" />
-              ) : step.status === 'active' ? (
+              ) : status === 'active' ? (
                 <CircleNotch size={12} className="shrink-0 text-primary animate-spin motion-reduce:animate-none" />
               ) : <span aria-hidden="true" className="w-[12px] shrink-0" />}
               <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
@@ -622,10 +560,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               <span
                 className={cn(
                   'min-w-0 whitespace-normal leading-snug [overflow-wrap:anywhere]',
-                  step.status === 'pending' ? 'text-muted-foreground' : 'text-foreground',
+                  status === 'pending' ? 'text-muted-foreground' : 'text-foreground',
                 )}
               >
-                {step.label}
+                {t(`onboarding:setup.steps.${SETUP_STEPS[index]}`)}
               </span>
             </div>
           ))}
@@ -658,7 +596,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 variant="color"
               />
               <span className="text-xs font-medium text-foreground">
-                {isZh ? 'AI 学习助手已就绪' : 'Your AI study assistant is ready'}
+                {t('onboarding:setup.ready')}
               </span>
             </div>
 
@@ -671,22 +609,21 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 {summary.dimension !== null && (
                   <span className="font-mono tabular-nums">{summary.dimension}</span>
                 )}
-                <span>{isZh ? '资料智能搜索已就绪' : 'Smart search ready'}</span>
+                <span>{t('onboarding:setup.searchReady')}</span>
               </Badge>
             </div>
           </div>
 
           <p className="text-xs text-muted-foreground leading-relaxed">
-            {isZh
-              ? `已启用 ${summary.enabledModelCount} 个模型，完成 ${summary.assignedSlotCount} 项学习功能配置，并开启资料智能搜索。`
-              : `Enabled ${summary.enabledModelCount} models across ${summary.assignedSlotCount} study features, with smart material search ready.`}
+            {t('onboarding:setup.fullSummary', {
+              models: summary.enabledModelCount,
+              features: summary.assignedSlotCount,
+            })}
           </p>
 
           {summary.keptExistingDefaultDimension !== null && (
             <p className="text-xs text-muted-foreground">
-              {isZh
-                ? '已保留你现有的资料搜索配置，并关联了新的搜索模型。'
-                : 'Kept your existing material search setup and linked the new search model.'}
+              {t('onboarding:setup.searchPreserved')}
             </p>
           )}
         </div>
@@ -700,12 +637,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         >
           <div className="min-w-0 space-y-1">
             <AlertTitle className="text-xs font-medium text-foreground">
-              {isZh ? 'AI 对话与学习功能已就绪' : 'AI chat & study features are ready'}
+              {t('onboarding:setup.chatReady')}
             </AlertTitle>
             <AlertDescription className="text-xs text-muted-foreground leading-relaxed">
-              {isZh
-                ? `已为你配置 ${summary.assignedSlotCount} 项对话与学习功能。当前服务商暂未提供语义搜索模型，资料库将先使用关键词搜索；你随时可以在设置中补充支持语义搜索的服务。`
-                : `Set up ${summary.assignedSlotCount} chat and study features. This provider does not offer semantic search yet, so your library will use keyword search for now—you can add one anytime in Settings.`}
+              {t('onboarding:setup.chatSummary', { features: summary.assignedSlotCount })}
             </AlertDescription>
           </div>
         </Alert>
@@ -727,58 +662,20 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                   {slot.slotNumber}.
                 </span>
                 <span className={cn('truncate', slot.configId ? 'text-foreground/90' : 'text-muted-foreground')}>
-                  {isZh ? LEARNER_ROLE_LABELS[slot.roleId].zh : LEARNER_ROLE_LABELS[slot.roleId].en}
+                  {t(`onboarding:roles.${slot.roleId}`)}
                 </span>
               </div>
               <span className="max-w-[48%] truncate font-mono tabular-nums text-2xs text-muted-foreground">
                 {slot.modelLabel ??
                   (slot.preservedExisting && slot.configId
-                    ? (isZh ? '已配置' : 'Configured')
-                    : (isZh ? '暂未启用' : 'Optional'))}
+                    ? t('settings:config_status.configured')
+                    : t('onboarding:setup.inactive'))}
               </span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Post-Provision Actions */}
-      {isFinished && summary && (
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border/35">
-          <DsButton
-            variant="ghost"
-            size="sm"
-            data-testid="byok-reset-button"
-            onClick={() => returnToKey(true)}
-          >
-            <ArrowCounterClockwise size={14} />
-            <span>
-              {isZh ? '换一个密钥' : 'Use Another Key'}
-            </span>
-          </DsButton>
-
-          {mode === 'onboarding' && !hideFooterNavigationActions && (onOpenFullSettings || onCompleted) && (
-            <div className="flex items-center gap-2">
-              {onOpenFullSettings && (
-                <DsButton variant="ghost" size="sm" onClick={onOpenFullSettings}>
-                  {isZh ? '前往完整模型设置' : 'Open AI Settings'}
-                </DsButton>
-              )}
-              {onCompleted && (
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="byok-enter-app-button"
-                  onClick={() => onCompleted(summary)}
-                  className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background"
-                >
-                  {isZh ? '开始学习' : 'Start Learning'}
-                </DsButton>
-              )}
-            </div>
-          )}
-        </div>
-      )}
       {/* Onboarding External Import Completed State */}
       {externalImportDone !== null && !summary && (
         <div aria-live="polite" data-testid="byok-external-import-summary" className="space-y-3 pt-1">
@@ -799,55 +696,58 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
           {importedChatReady !== true && (
             <p role="status" className="text-xs leading-relaxed text-muted-foreground">
               {importedChatReady === null
-                ? (isZh ? '正在检查对话模型…' : 'Checking chat models…')
-                : (isZh
-                  ? '暂未确认有可用的对话模型。可以先在本地学习，稍后在模型设置中检查。'
-                  : 'No chat model confirmed yet. Start studying locally and check AI Settings later.')}
+                ? t('onboarding:setup.checkingModels')
+                : t('onboarding:setup.unconfirmed')}
             </p>
           )}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border/35">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => returnToKey(true)}
-            >
-              <ArrowCounterClockwise size={14} />
-              <span>{t('settings:external_import.actions.import_more_or_reset')}</span>
-            </DsButton>
-            {mode === 'onboarding' && !hideFooterNavigationActions && (onOpenFullSettings || onCompleted) && (
-              <div className="flex items-center gap-2">
-                {onOpenFullSettings && (
-                  <DsButton variant="ghost" size="sm" onClick={onOpenFullSettings}>
-                    {t('settings:byok.fullSettingsLink')}
-                  </DsButton>
-                )}
-                {onCompleted && (
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    data-testid="byok-external-enter-app-button"
-                    className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
-                    onClick={() =>
-                      onCompleted({
-                        status: 'completed',
-                        preset: BYOK_PRESETS.custom,
-                        baseUrl: '',
-                        probedModelCount: externalImportDone.importedModelCount,
-                        enabledModelCount: externalImportDone.importedModelCount,
-                        assignedSlotCount: externalImportDone.assignedSlotCount,
-                        slots: [],
-                        dimension: null,
-                        keptExistingDefaultDimension: null,
-                        latencyMs: 0,
-                      })
-                    }
-                  >
-                    {t('settings:byok.result.enterAppCta')}
-                  </DsButton>
-                )}
-              </div>
-            )}
-          </div>
+        </div>
+      )}
+      {isFinished && (summary || externalImportDone) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border/35">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid={summary ? 'byok-reset-button' : undefined}
+            onClick={() => returnToKey(true)}
+          >
+            <ArrowCounterClockwise size={14} />
+            <span>{summary ? t('onboarding:setup.anotherKey') : t('settings:external_import.actions.import_more_or_reset')}</span>
+          </DsButton>
+          {mode === 'onboarding' && !hideFooterNavigationActions && (onOpenFullSettings || onCompleted) && (
+            <div className="flex items-center gap-2">
+              {onOpenFullSettings && (
+                <DsButton variant="ghost" size="sm" onClick={onOpenFullSettings}>
+                  {t('onboarding:openSettings')}
+                </DsButton>
+              )}
+              {onCompleted && (
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid={summary ? 'byok-enter-app-button' : 'byok-external-enter-app-button'}
+                  className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
+                  onClick={() => {
+                    if (summary) onCompleted(summary);
+                    else if (externalImportDone) onCompleted({
+                      status: 'completed',
+                      preset: BYOK_PRESETS.custom,
+                      baseUrl: '',
+                      probedModelCount: externalImportDone.importedModelCount,
+                      enabledModelCount: externalImportDone.importedModelCount,
+                      assignedSlotCount: externalImportDone.assignedSlotCount,
+                      slots: [],
+                      dimension: null,
+                      keptExistingDefaultDimension: null,
+                      latencyMs: 0,
+                    });
+                  }}
+                >
+                  {t('onboarding:setup.startLearning')}
+                </DsButton>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

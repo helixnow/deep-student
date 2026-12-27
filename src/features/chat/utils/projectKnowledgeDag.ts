@@ -3,6 +3,9 @@
  * 消除跨出 `src/` 引用 `host/plugins` 的越界依赖，同时保持契约与行为完全一致。
  */
 
+export const MISSING_STEPS_WARNING = '计划缺少 ## Steps 章节或任务复选框，请在本轮补齐。';
+export const NOTE_BODY_LIMIT = 3000;
+
 export class KnowledgeError extends Error {
   code: string;
 
@@ -125,7 +128,7 @@ export function withStepsCheck<T extends { body: string }>(
     ...plan,
     progress: { done, total },
     ...(total === 0
-      ? { warning: '计划缺少 ## Steps 章节或任务复选框，请在本轮补齐。' }
+      ? { warning: MISSING_STEPS_WARNING }
       : {}),
   };
 }
@@ -165,7 +168,7 @@ export class ProjectKnowledgeStore implements ProjectKnowledgeStoreLike {
     const current =
       input.id === undefined ? undefined : this.require(this.notes, input.id);
     checkExpected(current?.body, input.expected);
-    const body = bodyOf(input.body, 3000);
+    const body = bodyOf(input.body, NOTE_BODY_LIMIT);
     const note: KnowledgeNote = {
       id: current?.id ?? this.id('note'),
       body,

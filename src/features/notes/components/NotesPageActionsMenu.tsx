@@ -105,7 +105,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
   saveStatus,
   lastSaved,
 }) => {
-  const { t, i18n } = useTranslation(['notes']);
+  const { t, i18n } = useTranslation(['notes', 'common']);
   const notion = React.useSyncExternalStore(subscribeEditingProfile, isNotionEditing, () => false);
   const menuItemRole = hasMobileResourceMenu ? 'menuitem' : undefined;
   const [internalMovingToTrash, setInternalMovingToTrash] = React.useState(false);
@@ -243,7 +243,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
           <Keyboard size={16} />
           <span>{t('notes:editingProfile.label')}</span>
           <span className="ml-auto text-xs text-muted-foreground">
-            {notion ? 'Notion' : 'Markdown'}
+            {notion ? t('notes:editingProfile.blocks') : t('common:fileFormats.markdown')}
           </span>
         </DsButton>
       )}
