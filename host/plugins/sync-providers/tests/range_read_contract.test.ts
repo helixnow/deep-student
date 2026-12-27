@@ -11,7 +11,7 @@ import { getFileWithOptionalResume } from '../src/resume.ts';
 import { filePropfindXml, spawnFakeDav } from './fake_dav.ts';
 import { s3ErrorXml, spawnFakeS3 } from './fake_s3.ts';
 import { MemoryStorage } from './memory_storage.ts';
-import { spawnFakeFtp } from './fake_ftp.ts';
+import { spawnFakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 
 const data = Uint8Array.from({ length: 256 * 1024 }, (_, i) => i % 251);
 const davStorage = (endpoint: string) => new WebDavStorage({ endpoint, username: 'user', password: 'pass' }, 'root', { rateLimitEnv: '0' });

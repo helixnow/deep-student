@@ -25,7 +25,7 @@ import { enclosedZipPath, zipUnixMode } from '../zip/core/format.ts';
  * previous default ports, so those commands keep their explicit degradation.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { FileError, type DirEntry, type FilesService, type FileKind, type LocalFileRef, type LocalFileSnapshot, type WalkEntry } from './api.ts';
+import { FileError, type DirEntry, type FilesService, type FileStat, type FileKind, type LocalFileRef, type LocalFileSnapshot, type RenameOptions, type WalkEntry } from './api.ts';
 import { isVirtualUri } from '../storage/file-names.ts';
 import type { LocalRuntime as VfsLocalRuntime, LocalStats as VfsLocalStats, LocalBigStats as VfsLocalBigStats,
   LocalDirent as VfsLocalDirent, LocalAsyncHandle as VfsLocalAsyncHandle, LocalPath as VfsLocalPath } from '../../plugins/vfs/src/local-runtime.ts';
@@ -46,6 +46,7 @@ import { mobileSyncFileTimes } from '../storage-mobile/sync-file-times.ts';
 import type { SqlExecutor } from '../storage/api.ts';
 import { decodeBase64Standard } from '../util/portable.ts';
 import { createHasherSync } from '../crypto/sync.ts';
+import { errnoCode } from '../paths/io-error.ts';
 import pako from 'pako';
 import { ZipArchiveReader } from '../../plugins/anki/src/apkg-zip.ts';
 
@@ -143,11 +144,13 @@ export interface MobileLocalRuntimeOptions {
 
 type Content = Uint8Array | LocalFileSnapshot;
 const contentSize = (content: Content) => content instanceof Uint8Array ? content.byteLength : content.size;
+const contentBytes = (content: Content) => content instanceof Uint8Array ? content : content.read();
 const readContent = (content: Content, start?: number, end?: number) =>
   content instanceof Uint8Array ? content.slice(start, end) : content.read(start, end);
 
 interface FileNode {
   readonly kind: 'file';
+  revision: symbol;
   data: Content;
   readers: number;
   mtimeMs: number;
@@ -156,6 +159,27 @@ interface FileNode {
   /** Atomic replacements can have the same byte length and physical millisecond. */
   sourceTimes?: Map<string, bigint>;
   untimedDownload?: string;
+}
+
+function matchesPersisted(stat: FileStat, node: FileNode): boolean {
+  return stat.kind === 'file' && stat.size === contentSize(node.data) && stat.modifiedMs === node.mtimeMs;
+}
+
+function contentDigest(data: Content): string {
+  const hash = createHasherSync('SHA-256'), size = contentSize(data);
+  for (let offset = 0; offset < size; offset += 65536) {
+    const end = Math.min(offset + 65536, size), chunk = readContent(data, offset, end);
+    if (chunk.length !== end - offset) throw ESTALE();
+    hash.update(chunk);
+  }
+  return hash.digestHex();
+}
+
+function downloadSnapshot(node: FileNode): LocalFileSnapshot {
+  const { data, mtimeMs } = node;
+  return data instanceof Uint8Array
+    ? { size: data.length, modifiedMs: mtimeMs, read: (start, end) => data.subarray(start, end) }
+    : data;
 }
 
 interface DirNode {
@@ -169,8 +193,7 @@ interface OpenHandle {
   readonly path: string;
   readonly mode: 'read' | 'write' | 'append';
   position: number;
-  readonly data?: Content;
-  readonly reader?: FileNode;
+  node?: FileNode;
 }
 
 function unavailable(operation: string): never {
@@ -187,7 +210,13 @@ const ENOENT = (path: string) => ioError('ENOENT', `ENOENT: no such file or dire
 const EISDIR = (path: string) => ioError('EISDIR', `EISDIR: illegal operation on a directory, '${path}'`);
 const ENOTDIR = (path: string) => ioError('ENOTDIR', `ENOTDIR: not a directory, '${path}'`);
 const ENOTEMPTY = (path: string) => ioError('ENOTEMPTY', `ENOTEMPTY: directory not empty, '${path}'`);
+const ESTALE = () => ioError('ESTALE', 'File changed after it was opened');
 const EEXIST = (path: string) => ioError('EEXIST', `EEXIST: file already exists, '${path}'`);
+
+function transientReadError(error: unknown): boolean {
+  if (error instanceof FileError) return error.kind === 'Other';
+  return ['EIO', 'EBUSY', 'EMFILE', 'ENFILE', 'EAGAIN'].includes(errnoCode(error) ?? '');
+}
 
 function decodeUtf8(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
@@ -253,6 +282,7 @@ export class MobileLocalRuntime {
   private scanError: Error | undefined;
   private syncTimes?: ReturnType<typeof mobileSyncFileTimes>;
   private syncPreparation?: Promise<void>;
+  private readonly pendingCopies = new Set<string>();
 
   constructor(dataDir: string, files: () => FilesService | undefined, options: MobileLocalRuntimeOptions = {}) {
     this.dataDir = dataDir.replace(/\/+$/, '') || '/';
@@ -311,26 +341,37 @@ export class MobileLocalRuntime {
     if (existing?.kind === 'directory') throw EISDIR(path);
     this.preserveReaders(existing);
     const mtimeMs = existing?.mtimeMs ?? Date.now();
-    const node: FileNode = { kind: 'file', readers: 0, data, mtimeMs: data instanceof Uint8Array ? mtimeMs : data.modifiedMs };
+    const node: FileNode = {
+      kind: 'file', revision: Symbol(), readers: 0, data, mtimeMs: data instanceof Uint8Array ? mtimeMs : data.modifiedMs,
+    };
     this.nodes.set(path, node);
     if (localMutation) this.markChanged(path);
     return node;
   }
 
-  private async releasePersistedBytes(path: string, node: FileNode, ref?: LocalFileRef): Promise<void> {
+  private async releasePersistedBytes(path: string, node: FileNode, ref?: LocalFileRef, written?: Uint8Array): Promise<void> {
     const files = this.service;
     if (this.nodes.get(path) !== node) return;
+    let snapshot: LocalFileSnapshot | undefined;
     try {
-      const snapshot = ref ? await ref.openSnapshot() : await files?.openLocalSnapshot?.(path);
-      if (!snapshot) return;
-      if (this.nodes.get(path) === node) {
-        node.data = snapshot;
-        node.mtimeMs = snapshot.modifiedMs;
-      }
+      snapshot = ref ? await ref.openSnapshot() : await files?.openLocalSnapshot?.(path);
     } catch (error) {
       // Persistence already succeeded. Retain the in-memory bytes if the optional snapshot fails.
       this.log?.warn(`mobile local runtime could not open snapshot for ${path}: ${String(error)}`);
     }
+    if (!snapshot || this.nodes.get(path) !== node) return;
+    if (written) {
+      // A fresh snapshot can already belong to a later writer. Keep the
+      // worker revision only when it still describes exactly what we wrote.
+      if (snapshot.size !== written.length || snapshot.modifiedMs !== node.mtimeMs) throw ESTALE();
+      for (let start = 0; start < written.length; start += 65536) {
+        const end = Math.min(start + 65536, written.length);
+        const chunk = snapshot.read(start, end);
+        if (chunk.length !== end - start || chunk.some((byte, i) => byte !== written[start + i])) throw ESTALE();
+      }
+    }
+    node.data = snapshot;
+    node.mtimeMs = snapshot.modifiedMs;
   }
 
   private node(path: string): Node {
@@ -519,8 +560,12 @@ export class MobileLocalRuntime {
     if (write) this.pendingWrites.set(node, write);
   }
 
-  private writeDurableFile(path: string, bytes: Uint8Array, sha256?: string, exclusive = false): Promise<void> {
+  private writeDurableFile(path: string, source: Uint8Array | {
+    node: FileNode; previous?: FileNode; committed(): void; failed(error: unknown): void;
+  }, sha256?: string, exclusive = false): Promise<void> {
     const target = this.resolvePath(path);
+    const opened = source instanceof Uint8Array ? undefined : source.node;
+    const bytes = source instanceof Uint8Array ? source : contentBytes(source.node.data);
     const operation = this.flushChain.then(async () => {
       const service = this.service;
       if (!service) throw new Error('Mobile asset storage is unavailable');
@@ -540,24 +585,60 @@ export class MobileLocalRuntime {
           matches = hash.digestHex() === sha256;
         } finally { reader.releaseLock(); }
       }
+      const recover = async (error: unknown): Promise<never> => {
+        if (!(source instanceof Uint8Array) && source.previous) {
+          // Never replay a completed replacement against its old prefix.
+          // Only a checked read of the exact bytes can advance the handle.
+          try {
+            const after = await service.stat(target);
+            await this.assertPersistedFile(target, { ...source.node, mtimeMs: after.modifiedMs });
+            if (this.nodes.get(target) !== source.node) throw ESTALE();
+            source.node.mtimeMs = after.modifiedMs;
+            source.committed();
+          } catch { source.failed(error); }
+        }
+        throw error;
+      };
       if (!matches) {
         // The old node is visible to synchronous open() until durable publication completes.
         const old = this.nodes.get(target);
+        if (opened && old !== opened) throw ESTALE();
+        if (!(source instanceof Uint8Array) && source.previous) {
+          await this.assertPersistedFile(target, source.previous);
+          if (this.nodes.get(target) !== opened) throw ESTALE();
+        }
         if (old?.kind === 'file' && !(old.data instanceof Uint8Array)) old.data = readContent(old.data);
+        let copyClosed = false;
         try {
-          await service.writeAtomic(target, bytes, { createParents: true });
+          const previous = source instanceof Uint8Array ? undefined : source.previous;
+          await service.writeAtomic(target, bytes, {
+            createParents: true,
+            webViewPrefix: previous && {
+              target: downloadSnapshot(previous),
+              closed: () => { copyClosed = true; },
+              beforeCommit: () => { if (this.nodes.get(target) !== opened) throw ESTALE(); },
+            },
+          });
         } catch (error) {
+          if (copyClosed) return recover(error);
           // Older WebViews can create a new file but cannot move a temporary file into
           // place. Never downgrade replacement, quota, permission or other I/O failures.
           if (existing || !(error instanceof FileError) || error.kind !== 'UnsupportedOnPlatform') throw error;
+          if (opened && this.nodes.get(target) !== opened) throw ESTALE();
           await service.writeBytes(target, bytes, { createParents: true, exclusive: true });
         }
       }
-      const persisted = await service.stat(target);
+      const persisted = await service.stat(target).catch(recover);
       if (persisted.kind !== 'file' || persisted.size !== bytes.byteLength) throw new Error(`Mobile asset was not completely persisted: ${target}`);
-      const node = this.setFile(target, bytes);
+      // Flushing a handle persists its existing version, even for an empty reservation.
+      const node = opened ?? this.setFile(target, bytes);
       node.mtimeMs = persisted.modifiedMs;
-      await this.releasePersistedBytes(target, node);
+      if (source instanceof Uint8Array) await this.releasePersistedBytes(target, node);
+      else {
+        try { await this.releasePersistedBytes(target, node, undefined, bytes); }
+        catch (error) { source.failed(error); throw error; }
+        source.committed();
+      }
     });
     // Other staged writes can proceed after a failed upload; the caller still sees the rejection.
     this.flushChain = operation.catch(() => undefined);
@@ -620,13 +701,31 @@ export class MobileLocalRuntime {
   }
 
   /** A failed hard delete must leave the session's existing files usable for a retry. */
-  private removeDurablePath(path: string, options: { recursive?: boolean; force?: boolean } = {}): Promise<void> {
+  private removeDurablePath(path: string, options: { recursive?: boolean; force?: boolean } = {}, expected?: FileNode): Promise<void> {
     const target = this.resolvePath(path);
     this.markChanged(target);
     const result = this.enqueue(async files => {
+      if (expected) {
+        // Only repeat the read, never the removal. Keep the same node even
+        // if another write was queued while the first read was pending.
+        try { await this.assertPersistedFile(target, expected); }
+        catch (error) {
+          if (!transientReadError(error) || this.nodes.get(target) !== expected) throw error;
+          await this.assertPersistedFile(target, expected);
+        }
+        if (this.nodes.get(target) !== expected) throw ESTALE();
+      }
       const entries = this.directoryEntries(target);
       for (const [, node] of entries) this.preserveReaders(node);
-      await files.rm(target, options);
+      try { await files.rm(target, options); }
+      catch (error) {
+        // Let the caller recheck ownership before retrying a locked file.
+        if (expected && error instanceof FileError && error.operation === 'rm' &&
+            error.kind === 'Other' && error.osCode === 'NoModificationAllowedError') {
+          throw Object.assign(ioError('EBUSY', error.message), { cause: error });
+        }
+        throw error;
+      }
       for (const [key, node] of entries) {
         if (this.nodes.get(key) === node) this.nodes.delete(key);
       }
@@ -668,7 +767,7 @@ export class MobileLocalRuntime {
     });
   }
 
-  rename(from: string, to: string): void {
+  rename(from: string, to: string, verifySource = false): void {
     const source = this.resolvePath(from);
     const target = this.resolvePath(to);
     const node = this.nodes.get(source);
@@ -701,24 +800,142 @@ export class MobileLocalRuntime {
     const sourceWrite = this.pendingWrites.get(node);
     const renamed = this.enqueue(async files => {
       await sourceWrite;
-      let webViewCopy;
-      if (node.kind === 'file' && node.sourceTimes && this.syncTimes) {
-        const physical = await files.stat(source);
-        for (const [sha256, sourceNs] of node.sourceTimes) {
-          this.syncTimes.remember(target, physical.modifiedMs, physical.size, sha256, sourceNs);
-          if (sha256) webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, sha256);
-        }
-      } else if (node.kind === 'file' && node.untimedDownload && this.syncTimes) {
-        const physical = await files.stat(source);
-        webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, node.untimedDownload, true);
+      if (verifySource && node.kind === 'file') {
+        await this.assertPersistedFile(source, node);
+        if (this.nodes.get(target) !== node || this.nodes.has(source)) throw ESTALE();
       }
-      await files.rename(source, target, { overwrite: true, createParents: true, webViewCopy });
-      if (node.kind === 'file') delete node.untimedDownload;
+      await this.movePersisted(files, source, target, node);
       for (const [key, value] of moved) if (value.kind === 'file') await this.releasePersistedBytes(key, value);
     });
     if (renamed) {
       for (const [, value] of moved) this.pendingWrites.set(value, renamed);
     }
+  }
+
+  private async movePersisted(
+    files: FilesService, source: string, target: string, node: Node,
+    download?: { previous?: FileNode; beforeCommit(): void; webViewGuard: NonNullable<RenameOptions['webViewGuard']> },
+  ): Promise<void> {
+    let webViewCopy;
+    if (node.kind === 'file' && (download || (this.syncTimes && (node.sourceTimes || node.untimedDownload)))) {
+      const physical = await files.stat(source);
+      if (download) {
+        // Reading the other file may have yielded to a change outside the Worker.
+        if (!matchesPersisted(physical, node)) throw ESTALE();
+        if (download.previous) {
+          if (!matchesPersisted(await files.stat(target), download.previous)) throw ESTALE();
+          this.preserveReaders(download.previous);
+        } else if (await files.exists(target)) throw ESTALE();
+        if (this.nodes.get(source) !== node || this.nodes.get(target) !== download.previous) throw ESTALE();
+        download.beforeCommit();
+      }
+      if (node.sourceTimes && this.syncTimes) {
+        for (const [digest, sourceNs] of node.sourceTimes) {
+          // Older downloads may lack a plaintext checksum. Bind their copy
+          // record to the same bytes the guarded writer will verify.
+          const sha256 = download && !digest ? contentDigest(node.data) : digest;
+          this.syncTimes.remember(target, physical.modifiedMs, physical.size, sha256, sourceNs);
+          if (sha256) webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, sha256);
+        }
+      } else if (this.syncTimes && (download || node.untimedDownload)) {
+        const sha256 = node.untimedDownload ?? contentDigest(node.data);
+        webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, sha256, true);
+      }
+    }
+    await files.rename(source, target, {
+      overwrite: !download || !!download.previous, createParents: true, webViewCopy, webViewGuard: download?.webViewGuard,
+    });
+    if (node.kind === 'file') delete node.untimedDownload;
+  }
+
+  private async loadVersion(files: FilesService, path: string, previous: Node | undefined): Promise<void> {
+    const snapshot = await files.openLocalSnapshot?.(path);
+    const modified = snapshot?.modifiedMs ?? (await files.stat(path)).modifiedMs;
+    const content = snapshot ?? await files.readBytes(path);
+    if (this.nodes.get(path) !== previous) throw ESTALE();
+    this.setFile(path, content).mtimeMs = modified;
+  }
+
+  // After a failed copy neither the old target nor the temporary source
+  // necessarily describes the disk. Keep a verified source's revision so
+  // its owner can still save a receipt or reclaim its decrypted output.
+  private async reconcileCopy(files: FilesService, path: string, previous?: FileNode): Promise<void> {
+    if (this.nodes.get(path) !== previous) return;
+    if (previous) {
+      try { await this.assertPersistedFile(path, previous); return; }
+      catch {
+        // Never refresh over an edit made while the disk check was pending.
+        if (this.nodes.get(path) !== previous) return;
+      }
+    }
+    try { await this.loadVersion(files, path, previous); }
+    catch (error) {
+      if (this.nodes.get(path) !== previous) return;
+      this.nodes.delete(path);
+      this.markChanged(path);
+      if (error instanceof FileError && error.kind === 'NotFound') return;
+      this.pendingCopies.add(path);
+      throw error;
+    }
+  }
+
+  // Keep both paths visible until the file service accepts the move. A failed
+  // check must leave the original file and the resumable source in place.
+  private async publishDownload(from: string, to: string, beforeCommit: () => void): Promise<void> {
+    const source = this.resolvePath(from), target = this.resolvePath(to);
+    const node = this.fileNode(source), previous = this.nodes.get(target);
+    if (previous?.kind === 'directory') throw EISDIR(target);
+    const sourceWrite = this.pendingWrites.get(node);
+    const operation = this.enqueue(async files => {
+      await sourceWrite;
+      beforeCommit();
+      this.preserveReaders(node);
+      await this.assertPersistedFile(source, node);
+      if (previous) await this.assertPersistedFile(target, previous);
+      let copying = false;
+      let copied: { modifiedMs: number; snapshot?: LocalFileSnapshot } | undefined;
+      const checkNodes = () => {
+        if (this.nodes.get(source) !== node || this.nodes.get(target) !== previous) throw ESTALE();
+      };
+      try {
+        await this.movePersisted(files, source, target, node, {
+          previous, beforeCommit,
+          webViewGuard: {
+            source: downloadSnapshot(node), target: previous && downloadSnapshot(previous),
+            beforeCommit() {
+              copying = true;
+              checkNodes();
+              beforeCommit();
+            },
+            committed(modifiedMs, snapshot) {
+              checkNodes();
+              copied = { modifiedMs, snapshot };
+            },
+          },
+        });
+      } catch (error) {
+        if (copying) {
+          // A readable target may be an empty reservation or an already
+          // committed download. Neither is a new edit at the local write time.
+          if (this.syncTimes) this.pendingCopies.add(target);
+          await Promise.allSettled([
+            this.reconcileCopy(files, source, node), this.reconcileCopy(files, target, previous),
+          ]);
+        }
+        throw error;
+      }
+      if (copied) {
+        node.mtimeMs = copied.modifiedMs;
+        if (copied.snapshot) node.data = copied.snapshot;
+      }
+      if (this.nodes.get(source) === node) this.nodes.delete(source);
+      if (this.nodes.get(target) === previous) this.nodes.set(target, node);
+      this.markChanged(source);
+      this.markChanged(target);
+      if (!copied) await this.releasePersistedBytes(target, node);
+    });
+    if (!operation) throw new Error('Mobile storage is unavailable');
+    await operation;
   }
 
   copyFile(from: string, to: string): void {
@@ -762,10 +979,8 @@ export class MobileLocalRuntime {
     }
   }
 
-  private async prepareSyncState(db: SqlExecutor, uploadRoot: string): Promise<void> {
-    // Successful access to sync_state requires the exclusive SQLite OPFS pool.
-    // A second Worker in locked recovery mode must not touch the first one's files.
-    const times = mobileSyncFileTimes(db);
+  private async restoreSyncTimes(times: ReturnType<typeof mobileSyncFileTimes>, target?: string): Promise<void> {
+    const conflicts: string[] = [];
     await times.restore((path, physicalMs, size, sha256, sourceNs) => {
       const node = this.nodes.get(path);
       if (node?.kind !== 'file' || Math.trunc(node.mtimeMs) !== physicalMs || contentSize(node.data) !== size) return false;
@@ -778,58 +993,75 @@ export class MobileLocalRuntime {
       const node = this.nodes.get(row.path);
       if (node?.kind !== 'file') return null;
       const size = contentSize(node.data), modified = Math.trunc(node.mtimeMs);
-      if (row.size_bytes === size) {
-        const hash = createHasherSync('SHA-256');
-        for (let offset = 0; offset < size; offset += 65536) {
-          hash.update(readContent(node.data, offset, Math.min(offset + 65536, size)));
-        }
-        if (hash.digestHex() === row.source_sha256) return modified;
-      }
+      if (row.size_bytes === size && contentDigest(node.data) === row.source_sha256) return modified;
       // createWritable leaves an existing file untouched until close(). A later
       // local edit must not be mistaken for a placeholder from an aborted copy.
       if (row.copy_origin !== 'new' || size !== 0 || row.size_bytes === 0) return null;
-      if (row.placeholder_ms === modified) {
-        await this.removeDurablePath(row.path, { force: true });
-      } else if (row.placeholder_ms === null) {
-        // Crash between creating a new handle and recording its physical time.
-        const stamp = new Date().toISOString().replace(/[-:TZ.]/gu, '');
-        const saved = row.path + '.conflict-' + globalThis.crypto.randomUUID() + '-' + stamp;
-        await this.writeDurableFile(saved, this.readBytes(row.path), undefined, true);
-        await this.removeDurablePath(row.path, { force: true });
-        throw new Error('已保留中断下载期间无法确认的本机文件，请检查后重试同步：' + saved);
+      if (row.placeholder_ms !== null && row.placeholder_ms !== modified) return null;
+      // Re-read on the next attempt if saving or removing a locked file fails.
+      // Guard the removal even when creating the conflict copy yielded to an edit.
+      this.pendingCopies.add(row.path);
+      if (row.placeholder_ms === null) {
+        // An interrupted first read left no proof of ownership. Preserve the
+        // file locally, but do not create a new backup on each locked retry.
+        const files = this.service;
+        if (!files) throw new Error('Mobile storage is unavailable');
+        const lock = await files.openFile(row.path, { mode: 'readWrite' });
+        try {
+          if (lock.size !== 0 || this.nodes.get(row.path) !== node) throw ESTALE();
+          const stamp = new Date().toISOString().replace(/[-:TZ.]/gu, '');
+          const saved = row.path + '.conflict-' + globalThis.crypto.randomUUID() + '-' + stamp;
+          await this.writeDurableFile(saved, this.readBytes(row.path), undefined, true);
+          conflicts.push(saved);
+        } finally { await lock.close(); }
       }
+      await this.removeDurablePath(row.path, { force: true }, node);
+      this.pendingCopies.delete(row.path);
       return null;
-    });
+    }, target);
+    if (conflicts.length) throw new Error('已保留中断下载期间无法确认的本机文件，请检查后重试同步：' + conflicts.join('、'));
+  }
+
+  private async prepareSyncState(syncState: (() => SqlExecutor) | undefined, uploadRoot: string): Promise<void> {
+    // Successful access to sync_state requires the exclusive SQLite OPFS pool.
+    // A second Worker in locked recovery mode must not touch the first one's files.
+    const times = this.syncTimes ?? (syncState && mobileSyncFileTimes(syncState()));
+    for (const path of this.pendingCopies) {
+      const files = this.service, current = this.nodes.get(path);
+      if (!files) throw new Error('Mobile storage is unavailable');
+      if (current?.kind === 'directory') throw EISDIR(path);
+      await this.reconcileCopy(files, path, current);
+      if (this.syncTimes) await this.restoreSyncTimes(this.syncTimes, path);
+      this.pendingCopies.delete(path);
+    }
+    if (!times || this.syncTimes) return;
+    await this.restoreSyncTimes(times);
     await this.clearInterruptedUploads(uploadRoot);
     this.syncTimes = times;
   }
 
   // ------------------------------------------------------------------ fd-based reads / writes
 
-  openFd(path: string, flags: string, mode?: { readonly exclusive?: boolean }): number {
+  openFd(path: string, flags: string, mode?: { readonly exclusive?: boolean; readonly provider?: boolean }): number {
     const target = this.resolvePath(path);
     const exclusive = flags.includes('x') || mode?.exclusive === true;
     if (exclusive && this.nodes.has(target)) throw EEXIST(target);
-    if (flags.includes('w')) this.setFile(target, new Uint8Array(0));
+    const append = flags.includes('a');
+    if (flags.includes('w') || (mode?.provider && append && !this.nodes.has(target))) this.setFile(target, new Uint8Array(0));
     const node = this.nodes.get(target);
-    if (node === undefined && !flags.includes('w') && !flags.includes('a')) throw ENOENT(target);
+    if (node === undefined && !append) throw ENOENT(target);
     if (node?.kind === 'directory') throw EISDIR(target);
     const fd = this.nextFd++;
-    const writing = flags.includes('w') || flags.includes('a');
-    const reader = !writing && node?.kind === 'file' ? node : undefined;
-    if (reader) reader.readers++;
-    this.handles.set(fd, {
-      reader,
-      path: target, mode: writing ? (flags.includes('a') ? 'append' : 'write') : 'read', position: 0,
-      data: writing ? (node?.kind === 'file' ? node.data : new Uint8Array(0)) : undefined,
-    });
+    const writing = flags.includes('w') || append || (mode?.provider && flags === 'r+');
+    if (!writing && node) node.readers++;
+    this.handles.set(fd, { node, path: target, mode: writing ? (append ? 'append' : 'write') : 'read', position: 0 });
     return fd;
   }
 
   readFd(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number {
     const handle = this.handles.get(fd);
     if (handle === undefined) throw ioError('EBADF', `EBADF: bad file descriptor, read`);
-    const data = handle.reader?.data ?? handle.data ?? new Uint8Array(0);
+    const data = handle.node?.data ?? new Uint8Array(0);
     const start = position ?? handle.position;
     if (start >= contentSize(data)) return 0;
     const count = Math.min(length, contentSize(data) - start);
@@ -843,7 +1075,7 @@ export class MobileLocalRuntime {
     if (handle === undefined) throw ioError('EBADF', `EBADF: bad file descriptor, write`);
     if (handle.mode === 'read') throw ioError('EBADF', 'EBADF: bad file descriptor, write');
     const chunk = buffer.slice(offset, offset + length);
-    const handleData = !handle.data ? new Uint8Array(0) : handle.data instanceof Uint8Array ? handle.data : handle.data.read();
+    const handleData = handle.node ? contentBytes(handle.node.data) : new Uint8Array(0);
     const next = handle.mode === 'append'
       ? concatenate([handleData, chunk], handleData.byteLength + chunk.byteLength)
       : (() => {
@@ -855,23 +1087,53 @@ export class MobileLocalRuntime {
         return out;
       })();
     if (handle.mode === 'write' && position === null) handle.position += chunk.byteLength;
-    this.setFile(handle.path, next);
-    this.handles.set(fd, { ...handle, data: next });
+    handle.node = this.setFile(handle.path, next);
     return length;
   }
 
   closeFd(fd: number): void {
     const handle = this.handles.get(fd);
     this.handles.delete(fd);
-    if (handle?.reader) handle.reader.readers--;
-    if (handle === undefined || handle.mode === 'read' || handle.data === undefined) return;
+    if (!handle) return;
+    if (handle.mode === 'read') {
+      if (handle.node) handle.node.readers--;
+      return;
+    }
     const target = handle.path;
-    const bytes = readContent(handle.data);
+    const bytes = handle.node ? readContent(handle.node.data) : new Uint8Array(0);
     const node = this.fileNode(target);
     this.enqueue(async () => {
       await this.service?.writeBytes(target, bytes, { createParents: true });
       await this.releasePersistedBytes(target, node);
     });
+  }
+
+  // The worker revision cannot observe writes made directly through the file
+  // service. Compare bounded reads even when size and modification time agree.
+  private async assertPersistedFile(path: string, node: FileNode): Promise<void> {
+    const files = this.service;
+    if (!files) throw new Error('Mobile storage is unavailable');
+    const before = await files.stat(path);
+    const size = contentSize(node.data);
+    if (!matchesPersisted(before, node)) throw ESTALE();
+    if (!size) return;
+    const reader = (await files.openRead(path, { end: size + 1 })).getReader();
+    let offset = 0;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        const end = offset + chunk.value.length;
+        const bytes = node.data instanceof Uint8Array ? node.data.subarray(offset, end) : node.data.read(offset, end);
+        if (end > size || chunk.value.some((byte, index) => byte !== bytes[index])) throw ESTALE();
+        offset = end;
+      }
+    } finally {
+      try { if (offset !== size) await reader.cancel(); }
+      finally { reader.releaseLock(); }
+    }
+    const after = await files.stat(path);
+    if (offset !== size || after.kind !== 'file' || after.size !== size || after.modifiedMs !== before.modifiedMs) throw ESTALE();
   }
 
   private publishExclusive(target: string, node: FileNode, bytes: Uint8Array): void {
@@ -898,7 +1160,7 @@ export class MobileLocalRuntime {
   statFd(fd: number) {
     const handle = this.handles.get(fd);
     if (handle === undefined) throw ioError('EBADF', 'EBADF: bad file descriptor, fstat');
-    return this.statShape(handle.path, undefined, handle.reader);
+    return this.statShape(handle.path, undefined, handle.mode === 'read' ? handle.node : undefined);
   }
 
   async openAsync(path: string, flags: string): Promise<VfsLocalAsyncHandle> {
@@ -941,6 +1203,7 @@ export class MobileLocalRuntime {
     const node = this.node(this.resolvePath(path));
     return {
       ...shape,
+      revision: node.kind === 'file' ? node.revision : undefined,
       size: BigInt(shape.size),
       mtimeNs: (node.kind === 'file' ? node.remoteModifiedNs : undefined) ?? BigInt(Math.trunc(shape.mtimeMs)) * 1_000_000n,
     };
@@ -1008,21 +1271,27 @@ export class MobileLocalRuntime {
       const service = tree.service;
       if (!service) throw new Error('Mobile storage is unavailable');
       const target = tree.resolvePath(path);
-      if (service.openLocalSnapshot) tree.setFile(target, await service.openLocalSnapshot(target));
-      else {
-        const physical = await service.stat(target);
-        tree.setFile(target, await service.readBytes(target)).mtimeMs = physical.modifiedMs;
+      const previous = tree.nodes.get(target);
+      const load = () => tree.loadVersion(service, target, previous);
+      try { await load(); }
+      catch (error) {
+        // The atomic writer may already have replaced its reservation. Make
+        // the result available for verified cleanup, but keep the read error.
+        if (previous?.kind === 'file' && !contentSize(previous.data) &&
+            tree.nodes.get(target) === previous && transientReadError(error)) await load();
+        throw error;
       }
     };
 
     // A failed OPFS rename must reject the sync command and leave the old target readable.
-    const renameDurableFile = async (from: string, to: string) => {
+    const renameDurableFile = async (from: string, to: string, verifySource = false) => {
       const source = tree.resolvePath(from), target = tree.resolvePath(to);
       const node = tree.node(source), previous = tree.nodes.get(target);
       const originalWrite = tree.pendingWrites.get(node);
-      tree.rename(source, target);
-      try { await waitForWrite(target); }
-      catch (error) {
+      try {
+        tree.rename(source, target, verifySource);
+        await waitForWrite(target);
+      } catch (error) {
         if (tree.nodes.get(target) === node) {
           if (previous) tree.nodes.set(target, previous);
           else tree.nodes.delete(target);
@@ -1176,11 +1445,82 @@ export class MobileLocalRuntime {
       probeTcp: async () => ({ message: 'local Anki desktop is unavailable on this platform' }),
     };
 
+    const verifiedFile = (path: string, expected: symbol) => {
+      const node = tree.fileNode(path);
+      if (node.revision !== expected) throw ESTALE();
+      return node;
+    };
+    const openExclusiveOutput = async (path: string): Promise<SyncLocalAsyncHandle> => {
+      const handle = await providerFiles.open(path, 'wx');
+      const target = tree.resolvePath(path);
+      const reserved = tree.fileNode(target);
+      const empty = bigStat(target);
+      return {
+        close: () => handle.close(),
+        async transformFrom(source, transform, written) {
+          const hash = createHasherSync('SHA-256');
+          const report = async () => {
+            if (tree.nodes.get(target) !== reserved) throw ESTALE();
+            // The caller compares the loaded version with the bytes accepted
+            // by the writer before authorizing publication or cleanup.
+            try { await bundle.loadPersistedFile(target); }
+            catch (error) {
+              // A transient read may have installed a verified retry. A
+              // displaced reservation must never report its replacement.
+              const current = tree.nodes.get(target);
+              if (transientReadError(error) && current?.kind === 'file' && current !== reserved) {
+                written(hash.digestHex(), bigStat(target));
+              }
+              throw error;
+            }
+            written(hash.digestHex(), bigStat(target));
+          };
+          let committed = false;
+          try {
+            await tree.flushChain;
+            const files = tree.service;
+            if (!files) throw new Error('Mobile storage is unavailable');
+            const input = await files.openRead(source);
+            const output = await files.openWrite(target, {
+              mode: 'atomic',
+              onWebViewCopyClosed: () => { committed = true; },
+            }).catch(async error => {
+              await input.cancel(error).catch(() => undefined);
+              throw error;
+            });
+            const writer = output.getWriter();
+            try {
+              await transform(input, new WritableStream<Uint8Array>({
+                write(bytes) { hash.update(bytes); return writer.write(bytes); },
+                async close() {
+                  try {
+                    await tree.assertPersistedFile(target, reserved);
+                    if (tree.nodes.get(target) !== reserved) throw ESTALE();
+                  } catch (error) {
+                    await writer.abort(error).catch(() => undefined);
+                    throw error;
+                  }
+                  await writer.close();
+                  committed = true;
+                },
+                abort: reason => writer.abort(reason),
+              }));
+            } finally { writer.releaseLock(); }
+          } catch (error) {
+            if (committed) await report().catch(() => undefined);
+            else written(createHasherSync('SHA-256').digestHex(), empty);
+            throw error;
+          }
+          await report();
+        },
+      };
+    };
     const sync: SyncLocalRuntime = {
       existsSync: path => tree.exists(path),
       statSync: path => stat(path) as SyncLocalStats,
       statBigSync: (path, sha256) => {
         if (sha256 !== undefined) {
+          if (tree.pendingCopies.has(tree.resolvePath(path))) throw ESTALE();
           const file = tree.fileNode(textPath(path));
           if (file.sourceTimes) {
             const source = file.sourceTimes.get(sha256) ?? file.sourceTimes.get('');
@@ -1206,8 +1546,13 @@ export class MobileLocalRuntime {
       mkdir: async path => { tree.mkdirp(path); await waitForWrite(path); return undefined; },
       stat: async path => stat(path) as SyncLocalStats,
       statBig: async path => bigStat(path) as SyncLocalBigStats,
-      rename: renameDurableFile,
-      rm: (path, options) => tree.removeDurablePath(path, options),
+      async rename(from, to, expected) {
+        if (expected) verifiedFile(from, expected);
+        await renameDurableFile(from, to, !!expected);
+      },
+      async rm(path, options, expected) {
+        await tree.removeDurablePath(path, options, expected && verifiedFile(path, expected));
+      },
       setModifiedTime: async (path, epochNanos, sha256 = '') => {
         const file = tree.fileNode(path);
         file.remoteModifiedNs = epochNanos;
@@ -1216,6 +1561,7 @@ export class MobileLocalRuntime {
       markUntimedDownload: (path, sha256) => { tree.fileNode(path).untimedDownload = sha256; },
       writeFile: (path, data) => tree.writeDurableFile(path, data),
       open: async (path, flags): Promise<SyncLocalAsyncHandle> => {
+        if (flags === 'wx') return openExclusiveOutput(path);
         const fd = tree.openFd(path, flags);
         return { close: async () => { tree.closeFd(fd); } };
       },
@@ -1324,6 +1670,7 @@ export class MobileLocalRuntime {
             bytes.set(chunk, written);
             written += chunk.length;
             node.data = bytes.subarray(0, written);
+            node.revision = Symbol();
           },
           close() {
             if (closed) return;
@@ -1372,16 +1719,42 @@ export class MobileLocalRuntime {
       removeDirForce: path => tree.removeDurablePath(path, { recursive: true, force: true }),
     };
 
+    const providerStat = (path: string, node = tree.node(path)) => node.kind === 'file'
+      ? { ...tree.statShape(path, undefined, node), revision: node.revision,
+        verifyPersisted: () => tree.assertPersistedFile(tree.resolvePath(path), node) }
+      : stat(path);
     const providerFiles: ProviderFiles = {
       constants: { O_APPEND: 1024, O_CREAT: 64, O_WRONLY: 1 },
-      tmpDir: sync.tmpDir, mkdtemp: sync.mkdtemp,
+      tmpDir: sync.tmpDir,
+      async mkdtemp(prefix) {
+        const first = tree.resolvePath(prefix + Math.random().toString(36).slice(2, 10));
+        let created: string | undefined;
+        await tree.enqueue(async files => {
+          await files.mkdir(dirname(first), { recursive: true });
+          for (const path of [first, first + '-' + globalThis.crypto.randomUUID()]) {
+            if (tree.nodes.has(path)) continue;
+            try { await files.mkdir(path, { recursive: false }); }
+            catch (error) {
+              if (error instanceof FileError && error.kind === 'AlreadyExists') continue;
+              throw error;
+            }
+            if (tree.nodes.has(path)) throw ESTALE();
+            tree.ensureDirs(path);
+            created = path;
+            return;
+          }
+          throw EEXIST(first);
+        });
+        if (!created) throw new Error('Mobile storage is unavailable');
+        return created;
+      },
       async prepareDownloadPartial(path) {
         const target = tree.resolvePath(path);
         if (!tree.exists(target) && await tree.service?.exists(target)) await loadPersistedFile(target);
       },
       async mkdir(path) { tree.mkdirp(path); return undefined; },
-      async stat(path) { return stat(path); },
-      async lstat(path) { return stat(path); },
+      async stat(path) { return providerStat(path); },
+      async lstat(path) { return providerStat(path); },
       async readFile(path) { return tree.readBytes(path); },
       writeFile: (path, bytes) => tree.writeDurableFile(path, bytes),
       async copyFile(from, to) { await tree.writeDurableFile(to, tree.readBytes(from)); },
@@ -1392,14 +1765,32 @@ export class MobileLocalRuntime {
         if (!files) throw new Error('Mobile storage is unavailable');
         await tree.flushChain;
         await files.writeBytes(to, bytes, { exclusive: true, createParents: true });
-        if ((await files.stat(to)).size !== bytes.length) throw new Error('Incomplete mobile file copy');
+        const persisted = await files.stat(to);
+        if (persisted.size !== bytes.length) throw new Error('Incomplete mobile file copy');
         const path = tree.resolvePath(to);
-        await tree.releasePersistedBytes(path, tree.setFile(path, bytes));
+        const node = tree.setFile(path, bytes);
+        node.mtimeMs = persisted.modifiedMs;
+        await tree.releasePersistedBytes(path, node);
       },
-      rename: renameDurableFile,
-      async unlink(path) { tree.unlink(path); await tree.flushChain; },
-      rm: (path, options) => tree.removeDurablePath(path, options),
-      async rmdir(path) { tree.removePath(path); await tree.flushChain; },
+      rename: (from, to, beforeCommit) => beforeCommit
+        ? tree.publishDownload(from, to, beforeCommit)
+        : renameDurableFile(from, to, true),
+      unlink: path => tree.removeDurablePath(path, {}, tree.fileNode(path)),
+      rm: (path, options) => {
+        const node = tree.nodes.get(tree.resolvePath(path));
+        return tree.removeDurablePath(path, options, node?.kind === 'file' ? node : undefined);
+      },
+      async rmdir(path) {
+        const target = tree.resolvePath(path), node = tree.dirNode(target);
+        const result = tree.enqueue(async files => {
+          if ((await files.stat(target)).kind !== 'directory' || tree.nodes.get(target) !== node) throw ESTALE();
+          if (tree.childNames(target).length) throw ENOTEMPTY(target);
+          await files.rm(target, { recursive: false });
+          if (tree.nodes.get(target) === node) tree.nodes.delete(target);
+        });
+        if (!result) throw new Error('Mobile storage is unavailable');
+        await result;
+      },
       async readdir(path) { return tree.readDirNames(path); },
       async *readChunks(path, chunkSize) {
         if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new RangeError('Invalid chunk size');
@@ -1415,25 +1806,91 @@ export class MobileLocalRuntime {
       },
       async open(path, flags = 'r') {
         const mode = typeof flags === 'number' ? (flags & 1024 ? 'a' : flags & 1 ? 'w' : 'r') : flags;
-        const fd = tree.openFd(path, mode);
-        const writable = mode.includes('w') || mode.includes('a');
-        let closed = false;
+        const exclusive = mode.includes('x');
+        if (exclusive) {
+          // Reserve on disk before returning a handle. A file may have been
+          // created outside this worker since its initial directory scan.
+          const target = tree.resolvePath(path);
+          const files = tree.service;
+          if (!files) throw new Error('Mobile storage is unavailable');
+          if (tree.exists(target) || await files.exists(target)) throw EEXIST(target);
+          tree.writeBytes(target, new Uint8Array(), { exclusive: true });
+          const reserved = tree.fileNode(target);
+          try { await waitForWrite(target); }
+          catch (error) {
+            if (error instanceof FileError && error.kind === 'AlreadyExists') throw EEXIST(target);
+            throw error;
+          }
+          const physical = await files.stat(target).catch(error => {
+            if (!transientReadError(error) || tree.nodes.get(target) !== reserved) throw error;
+            return files.stat(target);
+          });
+          if (tree.nodes.get(target) !== reserved || physical.kind !== 'file' || physical.size !== 0) throw ESTALE();
+          reserved.mtimeMs = physical.modifiedMs;
+        }
+        let dirty = !exclusive && (mode.includes('w') || (mode.includes('a') && !tree.exists(path)));
+        const fd = tree.openFd(path, exclusive ? 'r+' : mode, { provider: true });
+        // A failed final flush must not make uncommitted bytes visible to a
+        // subsequent open, including a retry that could skip a complete file.
+        let persisted = dirty ? undefined : tree.handles.get(fd)?.node;
+        const openedNode = (writing = false) => {
+          const handle = tree.handles.get(fd);
+          if (!handle?.node || (writing && handle.mode === 'read')) throw ioError('EBADF', 'Bad file descriptor');
+          if (writing && tree.nodes.get(handle.path) !== handle.node) throw ESTALE();
+          return handle.node;
+        };
+        const write = (bytes: Uint8Array, offset = 0, length = bytes.length - offset, position: number | null = null) => {
+          openedNode(true);
+          const bytesWritten = tree.writeFd(fd, bytes, offset, length, position);
+          dirty = true;
+          return { bytesWritten };
+        };
+        let failedCopy: { error: unknown } | undefined;
+        const sync = async () => {
+          if (failedCopy) throw failedCopy.error;
+          if (!dirty) return;
+          const node = openedNode(true);
+          const previous = exclusive || mode === 'r+' ? persisted : undefined;
+          await tree.writeDurableFile(path, {
+            node, previous,
+            failed(error) { failedCopy = { error }; },
+            committed() {
+              persisted = node;
+              if (tree.handles.get(fd)?.node === node) dirty = false;
+            },
+          });
+        };
         return {
-          stat: async () => tree.statFd(fd),
+          async stat() { return providerStat(path, openedNode()); },
           async read(buffer, offset = 0, length = buffer.length - offset, position = null) {
             return { bytesRead: tree.readFd(fd, buffer, offset, length, position) };
           },
-          async write(bytes, offset = 0, length = bytes.length - offset, position = null) {
-            return { bytesWritten: tree.writeFd(fd, bytes, offset, length, position) };
+          async truncate(size) {
+            const node = openedNode(true);
+            if (!Number.isSafeInteger(size) || size < 0) throw new RangeError('Invalid file size');
+            const bytes = new Uint8Array(size);
+            if (size) bytes.set(readContent(node.data, 0, size));
+            const handle = tree.handles.get(fd)!;
+            handle.node = tree.setFile(handle.path, bytes);
+            dirty = true;
           },
-          async writeFile(bytes) { tree.writeFd(fd, bytes, 0, bytes.length, null); },
-          async sync() { if (writable) await tree.writeDurableFile(path, tree.readBytes(path)); },
+          async write(...args) { return write(...args); },
+          async writeFile(bytes) { write(bytes); },
+          sync,
           async close() {
-            if (closed) return;
-            closed = true;
-            if (writable) tree.handles.delete(fd);
-            else tree.closeFd(fd);
-            if (writable) await tree.writeDurableFile(path, tree.readBytes(path));
+            const handle = tree.handles.get(fd);
+            if (!handle) return;
+            const pending = sync();
+            if (handle.mode === 'read') tree.closeFd(fd);
+            else tree.handles.delete(fd);
+            try { await pending; }
+            catch (error) {
+              if ((mode === 'r+' || mode.includes('x')) && tree.nodes.get(handle.path) === handle.node) {
+                if (persisted && !failedCopy) tree.nodes.set(handle.path, persisted);
+                else tree.nodes.delete(handle.path);
+              }
+              throw error;
+            }
           },
         };
       },
@@ -1447,17 +1904,16 @@ export class MobileLocalRuntime {
         };
       },
     };
-    return {
+    const bundle: MobileLocalRuntimeBundle = {
       vfs, notes, qbank, anki, sync, providerFiles, vfsRepos, chat,
       readyForSync: async () => {
         await tree.startHydration();
         await tree.flushChain;
         if (tree.scanError) throw tree.scanError;
         if (!tree.hydrated) throw new Error('Mobile storage is unavailable');
-        if (syncState && !tree.syncTimes) {
-          tree.syncPreparation ??= tree.prepareSyncState(syncState(), sync.tmpDir('upload')).catch(error => {
+        if (tree.syncPreparation || tree.pendingCopies.size || (syncState && !tree.syncTimes)) {
+          tree.syncPreparation ??= tree.prepareSyncState(syncState, sync.tmpDir('upload')).finally(() => {
             tree.syncPreparation = undefined;
-            throw error;
           });
           await tree.syncPreparation;
         }
@@ -1465,6 +1921,7 @@ export class MobileLocalRuntime {
       flushPending: () => tree.flushChain,
       loadPersistedFile,
     };
+    return bundle;
   }
 
   // ------------------------------------------------------------------ helpers exposed for tests

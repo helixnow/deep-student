@@ -5,14 +5,14 @@ import type { StorageService } from '../../../platform/storage/api.ts';
 import { decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
-import type { CloudStorage } from '../../sync-providers/api.ts';
+import { captureTransfer, type CloudStorage } from '../../sync-providers/api.ts';
 import { persistHlcFloorAcrossDatabases } from '../repository/apply-record.ts';
 import { markUploadedChanges, prepareUpsertPublication } from '../repository/sync-pass.ts';
 import { uploadLogKey, uploadReceiptStore } from '../repository/upload-receipts.ts';
 import { listAllChangeKeys, maxCloudSeqForDevice, parseChangeKey, pathIdMatchesDevice } from './change-keys.ts';
 import { recordDeletionState, serializeSyncChange, type EngineChange } from './change-payload.ts';
 import { parseChangesPayload } from './download-payload.ts';
-import { ensureRemoteInstanceId } from './manifest-upload.ts';
+import { ensureRemoteInstanceId, probeConditionalWrite } from './manifest-upload.ts';
 import { readRemoteInstanceId } from './change-availability.ts';
 import { readDeviceManifests } from './remote-manifest.ts';
 import { validateRemoteFormat } from './remote-format.ts';
@@ -184,40 +184,41 @@ function replacedPublications(rows: EngineChange[], publishedKeys: Set<string>) 
 /** S3-compatible services and WebDAV proxies can silently ignore If-None-Match.
  * Require a successful create, a rejected overwrite and the untouched bytes
  * on a disposable key in the same directory. Never fall back to a plain PUT. */
-async function verifyCreateOnly(storage: CloudStorage, key: string) {
+async function verifyCreateOnly(storage: CloudStorage, key: string, active: () => void) {
   const unsafe = () => cannotResume('云端无法保证仅在对象不存在时写入。请先分别备份各端，再在原目录启用条件写入后重试，或使用独立数据空间迁移');
   if (!storage.supportsConditionalPut() && !['webdav', 's3'].includes(storage.providerName().toLowerCase())) unsafe();
-  const probe = key + '.tmp-' + globalThis.crypto.randomUUID();
-  const marker = encodeUtf8(globalThis.crypto.randomUUID());
-  if (!await storage.putIfAbsent(probe, marker)) unsafe();
-  try {
-    if (await storage.putIfAbsent(probe, encodeUtf8(globalThis.crypto.randomUUID()))) unsafe();
-    const bytes = await storage.getBounded(probe, marker.byteLength);
-    if (!bytes || !timingSafeEqual(bytes, marker)) unsafe();
-  } finally { await storage.delete(probe); }
+  if (!await probeConditionalWrite(storage, key, active)) unsafe();
 }
 
 async function checkInstance(storage: CloudStorage, instance: string) {
   if (await readRemoteInstanceId(storage) !== instance) cannotResume('原云目录已更换或丢失');
 }
 
-async function writeAndVerify(storage: CloudStorage, key: string, bytes: Uint8Array, exactReplay = false) {
+async function writeAndVerify(storage: CloudStorage, key: string, bytes: Uint8Array, active: () => void, exactReplay = false) {
+  active();
   if (exactReplay) await storage.put(key, bytes);
   else if (!await storage.putIfAbsent(key, bytes)) cannotResume('原分片已存在，等待云端恢复可读');
+  active();
   const remote = await storage.getBounded(key, bytes.byteLength);
+  active();
   if (!remote || !timingSafeEqual(remote, bytes)) cannotResume('无法确认分片已写入');
 }
 
 /** A missing LIST, GET and STAT can still hide a committed PUT. */
 export async function retryOriginalShard(
   storage: CloudStorage, instance: string, key: string, bytes: Uint8Array, identical: boolean, beforePut: () => void,
+  active: () => void = captureTransfer(),
 ) {
   const exactFtpReplay = identical && storage.providerName().toLowerCase() === 'ftp' && !storage.supportsConditionalPut();
-  if (!exactFtpReplay) await verifyCreateOnly(storage, key);
+  if (!exactFtpReplay) await verifyCreateOnly(storage, key, active);
+  active();
   await checkInstance(storage, instance);
+  active();
   beforePut();
-  await writeAndVerify(storage, key, bytes, exactFtpReplay);
+  await writeAndVerify(storage, key, bytes, active, exactFtpReplay);
+  active();
   await checkInstance(storage, instance);
+  active();
 }
 
 /** The original bodies may have been edited, deleted or superseded by a pull.
@@ -225,8 +226,9 @@ export async function retryOriginalShard(
  * is acknowledged here. The current candidates get a new sequence as usual. */
 async function closeUnusedSequence(
   storage: CloudStorage, options: SyncPassOptions, recovery: UploadRecovery,
-  instance: string, intent: UploadIntent, raw: string,
+  instance: string, intent: UploadIntent, raw: string, active: () => void,
 ) {
+  active();
   const parsed = parseChangeKey(intent.key);
   if (!parsed || parsed.kind === 'legacy') cannotResume('待确认的分片序号无效');
   const { deviceId } = options;
@@ -236,17 +238,19 @@ async function closeUnusedSequence(
     .some(([id, value]) => pathIdMatchesDevice(id, deviceId) && BigInt(value) >= seq);
   const format = await validateRemoteFormat(storage, false, options);
   if (parsed.kind === 'v4Shard' && format.min_reader_version < 4) cannotResume('原云目录不再要求 v4 读取器');
+  active();
   const manifests = await readDeviceManifests(storage, { ...options, preserveAliases: true });
   if (observed(format.checkpoint?.shard_cursors ?? {}) || [...manifests.values()].some(m => observed(m.cursors)
     || (pathIdMatchesDevice(m.device_id, deviceId) && BigInt(m.published_max_seq) >= seq))) {
     cannotResume('云端已有设备引用该分片');
   }
   const checkTarget = async () => {
+    active();
     await checkInstance(storage, instance);
-    options.assertLeaseHealthy?.();
+    active();
   };
   await checkTarget();
-  await verifyCreateOnly(storage, intent.key);
+  await verifyCreateOnly(storage, intent.key, active);
   const v4 = parsed.kind === 'v4Shard';
   const json = stringifyJsonLossless({
     changes: [], total_count: 0, device_id: deviceId, format_version: v4 ? 4 : 3,
@@ -257,12 +261,12 @@ async function closeUnusedSequence(
   const bytes = await options.codec.encode(compressed);
   if (intent.empty && intent.empty.digest !== digest) cannotResume('无法重建空分片');
   const amended = JSON.stringify({ ...intent, empty: { digest, size: bytes.byteLength } });
-  if (state.nextUploadSeq(instance, deviceId, await maxCloudSeqForDevice(storage, deviceId)) !== seq) {
+  if (state.nextUploadSeq(instance, deviceId, await maxCloudSeqForDevice(storage, deviceId, active)) !== seq) {
     cannotResume('待确认的序号不再是下一个上传序号');
   }
   await checkTarget();
   if (!recovery.receipts.amend(raw, amended)) cannotResume('无法记录待核实的空分片');
-  await writeAndVerify(storage, intent.key, bytes);
+  await writeAndVerify(storage, intent.key, bytes, active);
   await checkTarget();
   state.markPublishedSeq(instance, deviceId, seq);
   recovery.receipts.verified(amended, []);
@@ -281,17 +285,21 @@ export async function resumeRecordUpload(
   const recovery: UploadRecovery = { receipts, insertFloors: new Map(), reviewUpdatedAt: new Map() };
   if (!receipts.saved.length) return { recovery, rows };
 
+  const active = captureTransfer(options.assertLeaseHealthy);
+  active();
   const instance = await readRemoteInstanceId(storage);
+  active();
   const saved = checkedIntents(receipts, deviceId, instance);
   // A pull can verify the observed prefix even when the final PUT failed.
   const through = await observe?.(saved.reduce((last, { seq }) => seq > last ? seq : last, 0n));
   const covered = through === undefined ? saved : saved.filter(({ seq }) => seq <= through);
   if (!covered.length) return { recovery, rows };
   if (!instance) cannotResume('无法识别原云目录');
+  active();
   recovery.instanceId = await ensureRemoteInstanceId(storage, options, options.openState, instance);
   const state = options.openState();
   const keys = new Map<bigint, string>();
-  for (const key of await listAllChangeKeys(storage)) {
+  for (const key of await listAllChangeKeys(storage, active)) {
     const parsed = parseChangeKey(key);
     if (!parsed || parsed.kind === 'legacy' || !pathIdMatchesDevice(parsed.deviceId, deviceId)) continue;
     if (keys.has(parsed.seq)) cannotResume('云端存在同一序号的多份分片');
@@ -301,13 +309,15 @@ export async function resumeRecordUpload(
   const publishedKeys = new Set<string>();
   const reviewClocks = new Map<string, DbJson>();
   for (const { intent, seq, raw } of covered) {
-    options.assertLeaseHealthy?.();
+    active();
     const remote = await storage.getBounded(intent.key, Math.max(intent.size, intent.empty?.size ?? 0));
+    active();
     if (!observe && remote === null && !keys.has(seq) && state.publishedMaxSeq(instance, deviceId) < seq
       && !recovery.retry && await storage.stat(intent.key) === null) {
       // There can only be one interrupted PUT at the tail. It must be
       // reconstructed under its original key, never rebased onto a new HLC.
-      recovery.retry = { intent, raw, close: () => closeUnusedSequence(storage, options, recovery, instance, intent, raw) };
+      active();
+      recovery.retry = { intent, raw, close: () => closeUnusedSequence(storage, options, recovery, instance, intent, raw, active) };
       continue;
     }
     if (!remote || keys.get(seq) !== intent.key) cannotResume('无法核实原分片的位置');
@@ -320,7 +330,7 @@ export async function resumeRecordUpload(
     if (payload.source_seq !== seq || payload.source_device_id !== deviceId || payload.changes.length !== (empty ? 0 : intent.source.length)) {
       cannotResume('云端分片与本机记录不一致');
     }
-    options.assertLeaseHealthy?.();
+    active();
     state.markPublishedSeq(instance, deviceId, seq);
     // Only an unmodified, fully recovered source can prove earlier resource writes.
     // A clock lift or an empty replacement is insufficient for this shortcut.
@@ -356,7 +366,7 @@ export async function resumeRecordUpload(
   const pending = outstanding.filter(row => !replaced.has(row));
   // Upload-only passes mark the original pending batch together with the
   // manifest. A verified shard alone must not retire its journal on retry.
-  options.assertLeaseHealthy?.();
+  active();
   if (options.uploadOnly) return { recovery, rows: pending };
   // Enrichment may emit several candidates for a single journal entry.
   const remaining = new Set(pending.map(uploadLogKey));

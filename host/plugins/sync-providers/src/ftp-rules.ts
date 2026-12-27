@@ -3,7 +3,7 @@
  * 不碰套接字与文件，`ftp.ts` 的会话与存储实现共用。
  */
 
-import { assertSyncNotCancelled, cancellableSleep, MEMORY_GET_BUDGET_EXCEEDED } from './traits.ts';
+import { captureTransfer, cancellableSleep, isTerminalTransferError, TransferRetriesExhausted, MEMORY_GET_BUDGET_EXCEEDED } from './traits.ts';
 import { CloudStorageError } from './errors.ts';
 import { VERIFIED_PUBLISH_UNCONFIRMED_CODE } from './verified_publish.ts';
 
@@ -96,30 +96,49 @@ export function isBudgetExceededError(error: unknown): boolean {
 
 /** The server may already have published the file before the connection closed. */
 export class UnconfirmedRenameError extends CloudStorageError {
-  constructor() {
+  constructor(cancelled = false) {
     // Sync wraps transport errors as text, so keep the recovery code in both forms.
-    super('Network', `[${VERIFIED_PUBLISH_UNCONFIRMED_CODE}] FTP RNTO 结果未确认，文件可能已发布，请保留本地数据并先核对远端内容`,
+    super('Network', `[${VERIFIED_PUBLISH_UNCONFIRMED_CODE}] FTP RNTO 结果未确认，${cancelled ? '云同步已取消，' : ''}文件可能已发布，请保留本地数据并先核对远端内容`,
       { code: VERIFIED_PUBLISH_UNCONFIRMED_CODE });
   }
 }
 
+/** Classify the actual control reply before it is wrapped or translated. */
+export class FtpReplyError extends CloudStorageError {
+  readonly temporary: boolean;
+  readonly status: number;
+  constructor(code: number, message: string, permanent: 'FileSystem' | 'Configuration' = 'FileSystem') {
+    const temporary = code >= 400 && code < 500;
+    super(temporary ? 'Network' : permanent, message, { ftpStatusCode: code });
+    this.temporary = temporary;
+    this.status = code;
+  }
+}
+
+export function ftpLoginError(code: number): CloudStorageError {
+  return new FtpReplyError(code, `FTP 登录失败：${code}`, 'Configuration');
+}
+
 /** ftp.rs:444: three attempts with 1 s / 2 s backoff. */
 export async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
+  const active = captureTransfer();
   let lastError: unknown = null;
   for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt++) {
-    if (attempt > 0) await cancellableSleep(500 * (1 << attempt));
-    assertSyncNotCancelled();
+    if (attempt > 0) await cancellableSleep(500 * (1 << attempt), active());
+    active();
     try {
-      return await operation();
+      const result = await operation();
+      active();
+      return result;
     } catch (error) {
-      assertSyncNotCancelled();
-      if (error instanceof UnconfirmedRenameError || isBudgetExceededError(error)
-          || (error instanceof CloudStorageError && error.value.error_type === 'Validation')) throw error;
+      if (error instanceof UnconfirmedRenameError) throw error;
+      active();
+      if (error instanceof FtpReplyError ? !error.temporary : isTerminalTransferError(error)) throw error;
       lastError = error;
       if (attempt === RETRY_ATTEMPTS - 1) break;
     }
   }
-  throw lastError;
+  throw new TransferRetriesExhausted(lastError);
 }
 
 /** ftp.rs:560: 120 s base plus the transfer time at a floor of 64 KiB/s. */

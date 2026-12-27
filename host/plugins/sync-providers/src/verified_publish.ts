@@ -50,11 +50,6 @@ export interface PublishSpec {
 
 /** Optional atomic conditional-write extension supported by CAS-capable providers. */
 export interface ConditionalCasStorage extends CloudStorage {
-  /** A final check on an existing transfer session narrows the race before
-   * an unconditional rename. It does not provide atomic compare-and-swap. */
-  putWithFinalCheck?(
-    key: string, data: Uint8Array, maxBytes: number, check: (current: Uint8Array | null) => Promise<void>,
-  ): Promise<void>;
   /**
    * Atomic conditional PUT matching an existing strong ETag/generation (`If-Match`).
    * Returns `true` if written, or `false` if the server rejected with 412 / generation mismatch.

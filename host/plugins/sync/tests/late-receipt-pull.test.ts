@@ -33,7 +33,14 @@ async function loseReply(device: DeviceSpec, command: string, prior: boolean) {
   else expect(before).toBeNull();
   const put = cloud.put.bind(cloud);
   const attempted = new Set<string>();
-  // The write reaches storage, but even a retry loses its response.
+  // Keep the reply and its readback unavailable until the writer restarts.
+  const get = cloud.get.bind(cloud);
+  const readbacks: string[] = [];
+  cloud.get = async key => {
+    if (!attempted.has(key)) return get(key);
+    readbacks.push(key);
+    throw new Error('timeout after storing the shard during readback');
+  };
   cloud.put = async (key, bytes) => {
     await put(key, bytes);
     if (parseChangeKey(key)) {
@@ -51,8 +58,11 @@ async function loseReply(device: DeviceSpec, command: string, prior: boolean) {
       expect(logs(db)).toHaveLength(1);
       expect(receipts(storage.database('sync_state'))).toBe(1);
     });
-  } finally { cloud.put = put; }
+  } finally { cloud.put = put; cloud.get = get; }
   expect(attempted.size).toBe(1);
+  const [key] = attempted;
+  expect(readbacks).toEqual(command === plain ? [key] : [key, key]);
+  expect(cloud.putLog.filter(path => path === key)).toEqual([key]);
   expect(shards(device)).toHaveLength(prior ? 2 : 1);
   expect(cloud.bytes(manifest)).toEqual(before);
   return [...attempted][0]!;
@@ -141,4 +151,34 @@ it('does not acknowledge a changed shard on the strength of a peer cursor', asyn
     expect(title(db)).toBe('initial');
   });
   expect(cloud.putLog.slice(mark).filter(key => parseChangeKey(key))).toEqual([]);
+});
+
+it.each([plain, progress])('confirms a readable shard once after a lost reply (%s)', async command => {
+  const cloud = new MemoryStorage('webdav');
+  const writer = await initDevice('writer', cloud);
+  const put = cloud.put.bind(cloud);
+  const writes: string[] = [];
+  cloud.put = async (key, bytes) => {
+    await put(key, bytes);
+    if (!parseChangeKey(key)) return;
+    writes.push(key);
+    throw new Error('timeout after storing the shard');
+  };
+  try {
+    await onDevice(writer, async ({ host, storage }) => {
+      const db = storage.database('vfs');
+      db.run("INSERT INTO todo_lists(id,title,created_at,updated_at) VALUES ('target','initial','2025-01-02T00:00:00Z','2025-01-02T00:00:00Z')");
+      const result = await host.invoke<SyncResponse>(command, { direction: 'upload' });
+      expect(result).toMatchObject({ success: true, changes_uploaded: 1 });
+      expect(logs(db)).toEqual([]);
+      expect(receipts(storage.database('sync_state'))).toBe(0);
+    });
+  } finally { cloud.put = put; }
+  expect(writes).toHaveLength(1);
+  expect(shards(writer)).toEqual(writes);
+  expect(parseSyncManifest(cloud.text(deviceManifestKey(writer.deviceId))!).published_max_seq).toBe(1);
+  await onDevice(writer, async ({ host }) => {
+    expect((await syncDevice(host, 'upload')).changes_uploaded).toBe(0);
+  });
+  expect(cloud.putLog.filter(key => parseChangeKey(key))).toEqual(writes);
 });

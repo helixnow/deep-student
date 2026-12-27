@@ -1,5 +1,5 @@
 export class SyncError extends Error {
-  constructor(message: string) { super(message); this.name = 'SyncError'; }
+  constructor(message: string, options?: ErrorOptions) { super(message, options); this.name = 'SyncError'; }
 }
 
 export class ManualResolutionRequiredError extends SyncError {

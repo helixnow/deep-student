@@ -207,8 +207,34 @@ it('download_skips_own_hashed_change_and_manifest', async () => {
   expect(peerResult.conflicts_detected).toBe(1);
 });
 
+class VersionedMemoryCloud extends MemoryCloud {
+  private tag(key: string): string | undefined {
+    const bytes = this.files.get(key)?.data;
+    return bytes ? `"${Buffer.from(bytes).toString('hex')}"` : undefined;
+  }
+
+  override supportsConditionalPut(): boolean { return true; }
+
+  async getWithEtag(key: string): Promise<{ bytes: Uint8Array; etag?: string } | null> {
+    const bytes = await this.get(key);
+    return bytes ? { bytes, etag: this.tag(key) } : null;
+  }
+
+  async putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
+    if (this.tag(key) !== etag) return false;
+    await this.put(key, data);
+    return true;
+  }
+
+  async deleteIfMatch(key: string, etag: string): Promise<boolean> {
+    if (this.tag(key) !== etag) return false;
+    await this.delete(key);
+    return true;
+  }
+}
+
 it('upload_manifest_migrates_legacy_raw_name', async () => {
-  const storage = new MemoryCloud();
+  const storage = new VersionedMemoryCloud();
   const device = uniqueDevice('r12-rec-migrate');
   storage.insertRaw(legacyManifestKey(device), JSON.stringify(sampleManifest(device, 2, 0)));
 

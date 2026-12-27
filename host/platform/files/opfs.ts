@@ -27,8 +27,10 @@ import {
   type FileRoot,
   type FileScope,
   type FilesService,
+  type AtomicWriteOptions,
   type FileStat,
   type LocalFileRef,
+  type LocalFileSnapshot,
   type OpenFileMode,
   type RandomAccessFile,
   type RenameOptions,
@@ -418,6 +420,54 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     }
   }
 
+  const changed = () => new Error('File changed after it was opened');
+
+  function checkVersion(file: OpfsFile, expected: Pick<LocalFileSnapshot, 'size' | 'modifiedMs'>): void {
+    if (file.size !== expected.size || file.lastModified !== expected.modifiedMs) throw changed();
+  }
+
+  async function currentFile(parent: OpfsDirectoryHandle, name: string): Promise<OpfsFile> {
+    return (await parent.getFileHandle(name)).getFile();
+  }
+
+  type CopyVersion = Pick<LocalFileSnapshot, 'size' | 'modifiedMs'> & {
+    read(start: number, end: number): Uint8Array | Promise<Uint8Array>;
+  };
+
+  async function verifyVersion(parent: OpfsDirectoryHandle, name: string, expected: CopyVersion) {
+    const current = await currentFile(parent, name);
+    checkVersion(current, expected);
+    await copyChunks(current, expected);
+  }
+
+  // The staged name can change even after the destination has closed.
+  // Retain an unverified entry and preserve the original operation's error.
+  async function discardStaged(parent: OpfsDirectoryHandle, name: string, version: CopyVersion) {
+    try {
+      await verifyVersion(parent, name, version);
+      checkVersion(await currentFile(parent, name), version);
+      return await removeQuietly(parent, name);
+    } catch {
+      return false;
+    }
+  }
+
+  // Check the very slices going into the writer. A prior read of the path
+  // cannot vouch for a later File or for a short read from its snapshot.
+  async function copyChunks(file: OpfsFile, expected?: CopyVersion, writer?: { write(data: Uint8Array): Promise<void> }) {
+    if (expected && file.size !== expected.size) throw changed();
+    for (let pos = 0; pos < file.size; pos += DEFAULT_CHUNK) {
+      const end = Math.min(pos + DEFAULT_CHUNK, file.size);
+      const chunk = new Uint8Array(await file.slice(pos, end).arrayBuffer());
+      if (expected) {
+        const bytes = await expected.read(pos, end);
+        if (chunk.length !== end - pos || bytes.length !== chunk.length ||
+            chunk.some((value, index) => value !== bytes[index])) throw changed();
+      }
+      if (writer) await writer.write(chunk);
+    }
+  }
+
   /**
    * Android System WebView (Chromium) exposes `FileSystemFileHandle.prototype.move`,
    * but `StoragePartitionImpl::GetFileSystemAccessPermissionContext()` returns nullptr,
@@ -432,8 +482,25 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     destName: string,
     operation: FileOperation,
     path: string,
-    copy?: RenameOptions['webViewCopy'],
+    options?: RenameOptions,
+    staged?: CopyVersion,
+    closed?: () => void,
   ): Promise<void> {
+    const copy = options?.webViewCopy, guard = options?.webViewGuard;
+    // Resolve both names again after opening the handles. Either path can
+    // change while resolving the other or while staging the fallback copy.
+    const verifyMove = async (expected: NonNullable<RenameOptions['webViewGuard']>, placeholderMs?: number) => {
+      await verifyVersion(sourceParent, sourceName, expected.source);
+      if (expected.target) await verifyVersion(destParent, destName, expected.target);
+      checkVersion(await currentFile(sourceParent, sourceName), expected.source);
+      if (expected.target || placeholderMs !== undefined) {
+        checkVersion(await currentFile(destParent, destName), expected.target ?? { size: 0, modifiedMs: placeholderMs! });
+      } else if (await child(destParent, destName, operation, path)) throw changed();
+    };
+    if (guard) {
+      await verifyMove(guard);
+      guard.beforeCommit();
+    }
     try {
       await sourceHandle.move!(destParent, destName);
       return;
@@ -441,8 +508,14 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       if ((error as { name?: unknown } | null)?.name !== 'NotAllowedError') throw error;
     }
     if (!sourceHandle.createWritable) throw unsupported(operation, path, 'atomic copy', 'createWritable() is missing');
+    guard?.beforeCommit();
     const file = await sourceHandle.getFile();
     const existing = await child(destParent, destName, operation, path);
+    if (guard) {
+      checkVersion(file, guard.source);
+      if (!!existing !== !!guard.target) throw changed();
+      guard.beforeCommit();
+    }
     if (existing?.kind === 'directory') throw fault('IsADirectory', operation, path);
     copy?.begin(existing !== null);
     const destHandle = existing?.handle ?? await destParent.getFileHandle(destName, { create: true });
@@ -456,9 +529,10 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       }
       if (!destHandle.createWritable) throw unsupported(operation, path, 'atomic copy', 'createWritable() is missing');
       writer = await destHandle.createWritable({ mode: 'exclusive' });
-      for (let pos = 0; pos < file.size; pos += DEFAULT_CHUNK) {
-        const chunk = new Uint8Array(await file.slice(pos, pos + DEFAULT_CHUNK).arrayBuffer());
-        await writer.write(chunk);
+      await copyChunks(file, guard?.source ?? staged, writer);
+      if (guard) {
+        await verifyMove(guard, placeholderMs);
+        guard.beforeCommit();
       }
       await writer.close();
     } catch (error) {
@@ -471,20 +545,49 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       }
       throw error;
     }
-    const committed = await destHandle.getFile();
+    // Notify this writer before any fallible observation. Error identity
+    // (including AbortError) must not decide whether a copy was published.
+    closed?.();
+    const readBack = async () => {
+      const result = guard ? await currentFile(destParent, destName) : await destHandle.getFile();
+      if (guard) await copyChunks(result, guard.source);
+      return result;
+    };
+    const committed = await readBack().catch(async error => {
+      // close() has already published. Retry only the observation, never
+      // the write. A mismatch must not authorize removal of either entry.
+      const name = (error as { name?: unknown })?.name;
+      // Atomic writes reconcile a closed copy in the worker, which also
+      // preserves the original read failure for the caller.
+      if (operation === 'rename' && guard && (name === 'NotReadableError' || name === 'NotFoundError')) {
+        const [retry] = await Promise.allSettled([readBack()]);
+        if (retry.status === 'fulfilled') return retry.value;
+      }
+      throw error;
+    });
     if (committed.size !== file.size) throw new Error('Incomplete OPFS copy');
+    if (guard) {
+      await verifyVersion(sourceParent, sourceName, guard.source);
+      checkVersion(await currentFile(destParent, destName), { size: committed.size, modifiedMs: committed.lastModified });
+      checkVersion(await currentFile(sourceParent, sourceName), guard.source);
+      guard.committed(committed.lastModified, localSnapshot(committed));
+    } else if (staged) {
+      await verifyVersion(sourceParent, sourceName, staged);
+      checkVersion(await currentFile(sourceParent, sourceName), staged);
+    }
     copy?.committed(committed.lastModified);
     await sourceParent.removeEntry(sourceName);
   }
 
   /** 写同目录临时文件后 `move()` 覆盖目标；失败删除临时文件，目标保持原样。 */
-  async function atomicReplace(target: Target, operation: FileOperation, createParents: boolean, expectedSize: number, write: (handle: OpfsSyncAccessHandle) => Promise<void>): Promise<void> {
+  async function atomicReplace(target: Target, operation: FileOperation, createParents: boolean, bytes: Uint8Array, prefix: AtomicWriteOptions['webViewPrefix']): Promise<void> {
     const name = lastName(target);
     if (name === undefined) throw fault('IsADirectory', operation, target.input);
     const parent = await parentDir(target, createParents, operation);
     if ((await child(parent, name, operation, target.input))?.kind === 'directory') throw fault('IsADirectory', operation, target.input);
     const tempName = `${name.startsWith('.') ? name : `.${name}`}.${randomSuffix()}.tmp`;
     let temp: OpfsFileHandle;
+    let version: LocalFileSnapshot | undefined;
     try {
       temp = await parent.getFileHandle(tempName, { create: true });
     } catch (error) {
@@ -494,15 +597,23 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       if (typeof temp.move !== 'function') throw unsupported(operation, target.input, 'atomic replace', 'FileSystemFileHandle.move() is missing');
       const sah = await openSah(temp, operation, target.input);
       try {
-        await write(sah);
+        writeAll(sah, bytes, 0);
         sah.flush();
       } finally {
         sah.close();
       }
-      if ((await temp.getFile()).size !== expectedSize) throw new Error('Incomplete OPFS write');
-      await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, operation, target.input);
+      const staged = await temp.getFile();
+      if (staged.size !== bytes.length) throw new Error('Incomplete OPFS write');
+      version = { size: bytes.length, modifiedMs: staged.lastModified, read: (start, end) => bytes.subarray(start, end) };
+      const guard: RenameOptions['webViewGuard'] = prefix && {
+        ...prefix,
+        source: version,
+        committed() { /* The caller records the persisted revision after reading its metadata. */ },
+      };
+      await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, operation, target.input, { webViewGuard: guard }, version, prefix?.closed);
     } catch (error) {
-      await removeQuietly(parent, tempName);
+      if (version) await discardStaged(parent, tempName, version);
+      else if (!prefix) await removeQuietly(parent, tempName);
       throw toFileError(operation, target.input, error, 'file');
     }
   }
@@ -560,15 +671,13 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
   type Display = (parsed: ParsedPath) => string;
 
   const Reader = (globalThis as { FileReaderSync?: new () => { readAsArrayBuffer(blob: ReturnType<OpfsFile['slice']>): ArrayBuffer } }).FileReaderSync;
+  const localSnapshot = (file: OpfsFile): LocalFileSnapshot | undefined => Reader && ({
+    size: file.size,
+    modifiedMs: file.lastModified,
+    read: (start, end) => new Uint8Array(new Reader().readAsArrayBuffer(file.slice(start, end))),
+  });
   const localRef = Reader && ((handle: OpfsFileHandle): LocalFileRef => ({
-    async openSnapshot() {
-      const file = await handle.getFile();
-      return {
-        size: file.size,
-        modifiedMs: file.lastModified,
-        read: (start?: number, end?: number) => new Uint8Array(new Reader().readAsArrayBuffer(file.slice(start, end))),
-      };
-    },
+    async openSnapshot() { return localSnapshot(await handle.getFile())!; },
   }));
 
   // OPFS iteration already yields handles. Reuse them for recursion and, only in the
@@ -666,9 +775,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
 
       async writeAtomic(path, data, options = {}) {
         const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-        await atomicReplace(resolve(path, 'writeAtomic'), 'writeAtomic', options.createParents ?? false, bytes.length, async (sah) => {
-          writeAll(sah, bytes, 0);
-        });
+        await atomicReplace(resolve(path, 'writeAtomic'), 'writeAtomic', options.createParents ?? false, bytes, options.webViewPrefix);
       },
 
       async openRead(path, options = {}) {
@@ -726,12 +833,19 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
             await removeQuietly(parent, tempName);
             throw toFileError('openWrite', target.input, error, 'file');
           }
+          let version: CopyVersion | undefined;
           return writeStream(sah, target.input, 0, {
             async publish(size) {
-              if ((await temp.getFile()).size !== size) throw new Error('Incomplete OPFS write');
-              await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, 'openWrite', target.input);
+              const staged = await temp.getFile();
+              if (staged.size !== size) throw new Error('Incomplete OPFS write');
+              version = {
+                size, modifiedMs: staged.lastModified,
+                read: async (start, end) => new Uint8Array(await staged.slice(start, end).arrayBuffer()),
+              };
+              await moveFileWithWebViewFallback(parent, tempName, temp, parent, name, 'openWrite', target.input,
+                undefined, version, options.onWebViewCopyClosed);
             },
-            discard: () => removeQuietly(parent, tempName),
+            discard: () => version ? discardStaged(parent, tempName, version) : removeQuietly(parent, tempName),
           });
         }
         const { sah } = await writableFile(target, 'openWrite', createParents, mode === 'exclusive');
@@ -831,7 +945,9 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       async rename(from, to, options = {}) {
         const source = resolve(from, 'rename');
         const destination = resolve(to, 'rename');
+        options.webViewGuard?.beforeCommit();
         const entry = await entryAt(source, 'rename');
+        if (options.webViewGuard && entry.kind !== 'file') throw changed();
         const destName = lastName(destination);
         if (entry.parent === null || destName === undefined) throw new FileError('InvalidPath', 'rename', source.input, 'cannot rename the OPFS root');
         if (samePath(source.parsed, destination.parsed, flavor)) return;
@@ -845,7 +961,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
         if (occupant?.kind === 'file' && entry.kind === 'directory') throw fault('NotADirectory', 'rename', destination.input);
         try {
           if (entry.kind === 'file') {
-            await moveFileWithWebViewFallback(entry.parent, entry.handle.name, entry.handle, destParent, destName, 'rename', source.input, options.webViewCopy);
+            await moveFileWithWebViewFallback(entry.parent, entry.handle.name, entry.handle, destParent, destName, 'rename', source.input, options);
           } else {
             await entry.handle.move(destParent, destName);
           }

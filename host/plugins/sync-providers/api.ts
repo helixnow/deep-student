@@ -1,3 +1,4 @@
+import type { LocalFileStats } from './src/local-fs.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { CloudStorageConfig } from '../../../contracts/ipc/generated/_shared.ts';
 import type { FileInfo } from '../../../contracts/ipc/generated/L23-sync-providers.ts';
@@ -8,7 +9,23 @@ export type { BackupVersion, DownloadResult, RecoveredObject, UploadResult, Sync
 
 export type UploadProgressCallback = (done: number, total: number) => void;
 export type DownloadProgressCallback = (done: number, total: number) => void;
+/** A managed download may write an existing private file in place only after
+ * the owner has verified the opened handle, before any bytes are truncated. */
+export interface VerifyDownloadReservation {
+  (opened: LocalFileStats, start: number): Promise<DownloadWriter | void>;
+  /** Recheck the path before requesting another stream after a lost reply. */
+  beforeRetry?(): Promise<void>;
+}
+export interface DownloadWriter {
+  /** The owner may recheck an open file before each physical write. */
+  beforeWrite?(last: LocalFileStats, current: LocalFileStats): void | Promise<void>;
+  write(bytes: Uint8Array): void;
+  finish(written: LocalFileStats, synced: boolean): void;
+}
 export type StatusHook = (message: string) => void;
+/** Skip a confirmed write, or require If-None-Match: * when retrying a create.
+ * Supply current only when checked on the same session (null means confirmed absent). */
+export type PutRetryCheck = (current?: Uint8Array | null) => Promise<'already-written' | 'create-only' | void>;
 export interface ListOutcome { files: FileInfo[]; truncated: boolean }
 
 /** `ListOutcome::complete`: a non-truncated listing. */
@@ -21,31 +38,57 @@ export interface PlatformStorageCapabilities { ftpSupported: boolean; s3Supporte
 export const insecureTransportAuthorized: unique symbol = Symbol('insecureTransportAuthorized');
 export type RuntimeCloudStorageConfig = CloudStorageConfig & { [insecureTransportAuthorized]?: boolean };
 
+export interface FileUploadCheck { size: bigint; sha256: string; check?: () => void }
+
 /** traits.rs:293–664. Paths are local filesystem paths; bytes never cross IPC as this interface. */
 export interface CloudStorage {
   providerName(): string;
   instanceBindingHint(): string;
   /** Inspection must never provision a missing WebDAV or FTP directory. */
   checkConnection(mode?: 'read-only'): Promise<void>;
-  put(key: string, data: Uint8Array): Promise<void>;
+  /** Revalidate a mutable target after transport backoff, before resending the body. */
+  put(key: string, data: Uint8Array, beforeRetry?: PutRetryCheck): Promise<void>;
+  /** A final check on an existing transfer session narrows the race before
+   * an unconditional rename. It does not provide atomic compare-and-swap. */
+  putWithFinalCheck?(
+    key: string, data: Uint8Array, maxBytes: number, check: (current: Uint8Array | null) => Promise<void>,
+  ): Promise<void>;
   get(key: string): Promise<Uint8Array | null>;
+  /** A strong validator and the bytes it identifies must come from one response. */
+  getWithEtag?(key: string, maxBytes?: number): Promise<{ bytes: Uint8Array; etag?: string } | null>;
+  putIfMatch?(key: string, data: Uint8Array, etag: string): Promise<boolean>;
+  deleteIfMatch?(key: string, etag: string): Promise<boolean>;
+  putFileIfAbsent?(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string>;
   getBounded(key: string, maxBytes: number): Promise<Uint8Array | null>;
   /** Recursive, lastModified descending. */
   list(prefix: string): Promise<FileInfo[]>;
   listOutcome(prefix: string): Promise<ListOutcome>;
   delete(key: string): Promise<void>;
-  stat(key: string): Promise<FileInfo | null>;
+  /** Compare the remote body without buffering it. A missing response alone cannot authorize a retry. */
+  matchesFile?(key: string, size: bigint, sha256: string, check: () => void): Promise<boolean | null>;
+  /** During file publication, transports that require a readback can verify
+   * the uploaded bytes on the metadata session. The caller still checks size. */
+  stat(key: string, upload?: FileUploadCheck): Promise<FileInfo | null>;
   exists(key: string): Promise<boolean>;
-  putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string>;
+  putFile(key: string, localPath: string, progress?: UploadProgressCallback | null, beforeRetry?: PutRetryCheck): Promise<string>;
   verifyRemoteObjectSize(key: string, expectedSize: number): Promise<void>;
   supportsConditionalPut(): boolean;
   putIfAbsent(key: string, data: Uint8Array): Promise<boolean>;
   supportsResumableDownload(): boolean;
+  /** Opt in only when the selected download method passes verifyReservation
+   * to openDownloadFile before any write. Older providers get a private path. */
+  supportsManagedDownload?(): boolean;
   /** Returns the actual starting offset; interrupted calls preserve a correct prefix. */
-  getFileResumable(key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null): Promise<number>;
+  getFileResumable(
+    key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null,
+    verifyReservation?: VerifyDownloadReservation,
+  ): Promise<number>;
   supportsPrefixRead(): boolean;
   getPrefix(key: string, prefixLen: number): Promise<Uint8Array | null>;
-  getFile(key: string, localPath: string, expectedChecksum?: string | null, progress?: DownloadProgressCallback | null): Promise<string>;
+  getFile(
+    key: string, localPath: string, expectedChecksum?: string | null, progress?: DownloadProgressCallback | null,
+    verifyReservation?: VerifyDownloadReservation,
+  ): Promise<string>;
 }
 
 /** Versioned provider factory. Configuration is already hydrated by the caller (L21). */
@@ -75,15 +118,19 @@ export {
   isCloudRateLimited,
   syncE2eeError,
 } from './src/mod.ts';
+export { MIN_MULTIPART_SIZE, assertSyncNotCancelled, cancellableSleep, captureTransfer, isTerminalTransferError, isUnconfirmedPublication } from './src/traits.ts';
 export type { DowngradeDecision } from './src/mod.ts';
 export {
   calculateFileHash,
   cleanupStaleParts,
+  downloadPartOwner,
+  reserveDownloadPart,
   contentKeyedPartPath,
   destResumeLen,
   getFileWithOptionalResume,
   persistDownload,
 } from './src/resume.ts';
+export { openDownloadFile } from './src/fsutil.ts';
 export { deviceIdShortHash, normalizeDeviceId } from './src/device_id.ts';
 export { CloudSyncManager } from './src/sync_manager.ts';
 export type { CloudSyncManagerOptions } from './src/sync_manager.ts';

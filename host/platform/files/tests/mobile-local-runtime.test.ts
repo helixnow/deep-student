@@ -52,6 +52,14 @@ function fakeFiles(store: Map<string, Uint8Array>): Partial<FilesService> {
     stat: async (path: string) => ({
       kind: 'file', size: store.get(path)!.byteLength, modifiedMs: 1, createdMs: null, unixMode: null,
     }),
+    openRead: async path => new ReadableStream({
+      start(controller) {
+        const data = store.get(path)!;
+        controller.enqueue(data.slice(0, 1));
+        controller.enqueue(data.slice(1));
+        controller.close();
+      },
+    }),
     readBytes: async (path: string) => {
       const bytes = store.get(path);
       if (bytes === undefined) throw new Error(`missing ${path}`);
@@ -199,6 +207,186 @@ describe('mobile local runtime', () => {
     expect(r.isHydrated).toBe(true);
     expect(r.readText('/deep-student/slots/slotA/vfs_blobs/abc.pdf')).toBe('pdf');
     expect(r.readDirNames('/deep-student/slots/slotA/vfs_blobs')).toEqual(['abc.pdf']);
+  });
+});
+
+describe('mobile download handles', () => {
+  function download() {
+    const disk = new Map<string, Uint8Array>();
+    const files = fakeFiles(disk) as FilesService;
+    files.writeAtomic = files.writeBytes;
+    const tree = new MobileLocalRuntime('/app', () => files);
+    return { disk, files, fs: tree.views().providerFiles, path: tree.resolvePath('slots/book.part') };
+  }
+
+  it.each(['same', 'edited', 'short read'])('checks a download snapshot before reusing the worker revision (%s)', async mode => {
+    const { disk, files, fs, path } = download();
+    await (await fs.open(path, 'wx')).close();
+    const handle = await fs.open(path, 'r+');
+    const original = Uint8Array.of(1, 2), replacement = Uint8Array.of(9, 2);
+    await handle.write(original);
+    files.openLocalSnapshot = async name => {
+      if (mode === 'edited') disk.set(name, replacement);
+      const saved = disk.get(name)!;
+      return { size: saved.length, modifiedMs: 1, read(start, end = saved.length) {
+        return saved.slice(start, mode === 'short read' ? end - 1 : end);
+      } };
+    };
+    if (mode === 'same') {
+      await handle.sync();
+      await handle.close();
+      expect(await fs.readFile(path)).toEqual(original);
+    } else {
+      await expect(handle.sync()).rejects.toMatchObject({ code: 'ESTALE' });
+      await expect(handle.close()).rejects.toMatchObject({ code: 'ESTALE' });
+      expect(disk.get(path)).toEqual(mode === 'edited' ? replacement : original);
+    }
+  });
+
+  it.each([false, true])('rechecks a newly persisted reservation after a transient read error (edited %s)', async edited => {
+    const { disk, files, fs, path } = download();
+    const stat = files.stat.bind(files);
+    let reads = 0;
+    files.stat = async name => {
+      if (name === path && ++reads === 1) {
+        if (edited) disk.set(path, Uint8Array.of(9));
+        throw Object.assign(new Error('temporarily unavailable'), { code: 'EIO' });
+      }
+      return stat(name);
+    };
+    if (edited) {
+      await expect(fs.open(path, 'wx')).rejects.toMatchObject({ code: 'ESTALE' });
+      expect(disk.get(path)).toEqual(Uint8Array.of(9));
+    } else {
+      const handle = await fs.open(path, 'wx');
+      await handle.close();
+      expect(disk.get(path)).toEqual(new Uint8Array());
+      expect(reads).toBe(2);
+      await fs.rm(path);
+      expect(disk.has(path)).toBe(false);
+    }
+  });
+
+  it('reserves the physical entry even if the worker did not index it', async () => {
+    const { disk, fs, path } = download();
+    const note = Uint8Array.of(8, 9);
+    disk.set(path, note);
+    await expect(fs.open(path, 'wx')).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(disk.get(path)).toBe(note);
+    disk.delete(path);
+    await (await fs.open(path, 'wx')).close();
+    expect(disk.get(path)).toEqual(new Uint8Array());
+  });
+
+  it.each(['remove', 'write', 'rename'])('refuses to %s a replaced physical download with a stale worker view', async action => {
+    const { disk, fs, path } = download();
+    const target = path + '.target';
+    await fs.writeFile(target, Uint8Array.of(5));
+    await (await fs.open(path, 'wx')).close();
+    if (action !== 'remove') await fs.writeFile(path, Uint8Array.of(1, 2));
+    const handle = action === 'write' ? await fs.open(path, 'r+') : undefined;
+    await handle?.write(Uint8Array.of(3, 4));
+    const note = Uint8Array.of(8, 9);
+    disk.set(path, note);
+    const operation = handle ? handle.close() : action === 'remove' ? fs.rm(path) : fs.rename(path, target);
+    await expect(operation).rejects.toMatchObject({ code: 'ESTALE' });
+    expect(disk.get(path)).toBe(note);
+    expect(disk.get(target)).toEqual(Uint8Array.of(5));
+    expect(await fs.readFile(target)).toEqual(Uint8Array.of(5));
+  });
+
+  it('keeps a reservation stable through close and opens only existing files for update', async () => {
+    const { disk, fs, path } = download();
+    await expect(fs.open(path, 'r+')).rejects.toMatchObject({ code: 'ENOENT' });
+    const reserved = await fs.open(path, 'wx');
+    const { revision } = await reserved.stat();
+    await reserved.close();
+    expect(typeof revision).toBe('symbol');
+    expect((await fs.lstat(path)).revision).toBe(revision);
+    const saved = disk.get(path);
+    expect(saved).toEqual(new Uint8Array());
+    const opened = await fs.open(path, 'r+');
+    expect((await opened.stat()).revision).toBe(revision);
+    await opened.close();
+    expect(disk.get(path)).toBe(saved);
+  });
+
+  it('resumes at the verified offset and restarts only on explicit truncation', async () => {
+    const { disk, fs, path } = download();
+    await fs.writeFile(path, Uint8Array.of(1, 2));
+    const { revision } = await fs.stat(path);
+    const handle = await fs.open(path, 'r+');
+    expect(await handle.stat()).toMatchObject({ size: 2, revision });
+    await handle.write(Uint8Array.of(0, 3, 4), 1, 2, 2);
+    const appended = await handle.stat();
+    expect(appended.revision).not.toBe(revision);
+    expect((await fs.lstat(path)).revision).toBe(appended.revision);
+    await handle.sync();
+    expect(disk.get(path)).toEqual(Uint8Array.of(1, 2, 3, 4));
+    expect((await fs.stat(path)).revision).toBe(appended.revision);
+    await handle.truncate!(0);
+    expect((await handle.stat()).size).toBe(0);
+    await handle.writeFile(Uint8Array.of(9));
+    const restarted = await handle.stat();
+    await handle.close();
+    expect((await fs.stat(path)).revision).toBe(restarted.revision);
+    expect(disk.get(path)).toEqual(Uint8Array.of(9));
+  });
+
+  it('restores only the persisted prefix when sync and close both fail', async () => {
+    const { disk, files, fs, path } = download();
+    const prefix = Uint8Array.of(1, 2);
+    await fs.writeFile(path, prefix);
+    const saved = await fs.stat(path);
+    const handle = await fs.open(path, 'r+');
+    await handle.write(Uint8Array.of(3), 0, 1, 2);
+    files.writeAtomic = async () => { throw new Error('disk full'); };
+    await expect(handle.sync()).rejects.toThrow('disk full');
+    await expect(handle.close()).rejects.toThrow('disk full');
+    expect((await fs.stat(path)).revision).toBe(saved.revision);
+    expect(await fs.readFile(path)).toEqual(prefix);
+    expect(disk.get(path)).toEqual(prefix);
+    files.writeAtomic = files.writeBytes;
+    const retry = await fs.open(path, 'r+');
+    await retry.write(Uint8Array.of(4), 0, 1, 2);
+    await retry.close();
+    expect(disk.get(path)).toEqual(Uint8Array.of(1, 2, 4));
+  });
+
+  it('keeps the opened revision and refuses to modify a same-size replacement', async () => {
+    const { disk, fs, path } = download();
+    await fs.writeFile(path, Uint8Array.of(1, 2));
+    const reader = await fs.open(path, 'r');
+    const handle = await fs.open(path, 'r+');
+    const { revision } = await fs.lstat(path);
+    await fs.writeFile(path, Uint8Array.of(8, 9));
+    const replacement = await fs.stat(path);
+    const saved = disk.get(path);
+    expect(replacement.revision).not.toBe(revision);
+    expect((await reader.stat()).revision).toBe(revision);
+    expect((await handle.stat()).revision).toBe(revision);
+    await reader.close();
+    await expect(handle.truncate!(0)).rejects.toMatchObject({ code: 'ESTALE' });
+    await expect(handle.write(Uint8Array.of(7), 0, 1, 2)).rejects.toMatchObject({ code: 'ESTALE' });
+    await handle.close();
+    expect((await fs.stat(path)).revision).toBe(replacement.revision);
+    expect(await fs.readFile(path)).toEqual(Uint8Array.of(8, 9));
+    expect(disk.get(path)).toBe(saved);
+  });
+
+  it('checks the opened version again when a queued flush runs', async () => {
+    const { disk, fs, path } = download();
+    const handle = await fs.open(path, 'wx');
+    await handle.writeFile(Uint8Array.of(1, 2));
+    const replacing = fs.writeFile(path, Uint8Array.of(8, 9));
+    const flushing = handle.sync();
+    await replacing;
+    const saved = disk.get(path);
+    await expect(flushing).rejects.toMatchObject({ code: 'ESTALE' });
+    await expect(handle.close()).rejects.toMatchObject({ code: 'ESTALE' });
+    expect(await fs.readFile(path)).toEqual(Uint8Array.of(8, 9));
+    expect(disk.get(path)).toBe(saved);
+    expect(disk.get(path)).toEqual(Uint8Array.of(8, 9));
   });
 });
 

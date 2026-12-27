@@ -27,8 +27,12 @@ export function mobileSyncFileTimes(db: SqlExecutor) {
     async restore(
       apply: (path: string, physicalMs: number, size: number, sha256: string, sourceNs: bigint) => boolean,
       recoverCopy: (row: StoredTime) => Promise<number | null>,
+      path?: string,
     ): Promise<void> {
-      const rows = db.all<StoredTime>('SELECT * FROM mobile_file_times');
+      // Removing the source can fail after committed() cleared copy_origin.
+      // Reconcile every version of this destination, including committed rows.
+      const rows = path === undefined ? db.all<StoredTime>('SELECT * FROM mobile_file_times')
+        : db.all<StoredTime>('SELECT * FROM mobile_file_times WHERE path=?', [path]);
       for (const row of rows) {
         const source = row.source_ns === null ? null : BigInt(row.source_ns);
         if (source !== null && source <= 0n) throw new Error('Invalid source time in mobile sync metadata');

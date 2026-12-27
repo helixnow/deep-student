@@ -7,6 +7,7 @@ import { join } from '../../../../platform/util/path.ts';
 import { syncGovernance } from '../../../backup/api.ts';
 import {
   acquireSyncTargetLease,
+  isUnconfirmedPublication,
   providerKey,
   type AcquireLeaseOptions,
   type CloudStorage,
@@ -358,6 +359,15 @@ function leaseHeartbeatError(lease: SyncTargetLeaseGuard | null): Error | null {
   return failure == null ? null : new Error(`同步租约心跳已失效，已中止本轮远端写入以防盲写云端: ${message(failure)}`);
 }
 
+function syncFailureDetail(error: unknown, leaseError: Error | null, cancelled = false): string {
+  const detail = message(error);
+  const reason = leaseError?.message ?? (cancelled ? '同步已取消' : null);
+  if (!reason) return detail;
+  // Stopping a sync cannot retract a rename already sent to the server.
+  if (!isUnconfirmedPublication(detail)) return reason;
+  return detail.includes(reason) ? detail : detail + (detail.endsWith('。') ? '' : '。') + reason;
+}
+
 function assertLeaseHeartbeatHealthy(lease: SyncTargetLeaseGuard | null): void {
   const error = leaseHeartbeatError(lease);
   if (error) throw error;
@@ -380,7 +390,8 @@ function guardSyncStorage<T extends CloudStorage>(storage: T, assertHealthy: () 
         case 'get': case 'getBounded': case 'getPrefix': case 'getRange':
         case 'getFile': case 'getFileResumable': case 'list': case 'listOutcome':
         case 'stat': case 'exists': case 'verifyRemoteObjectSize':
-        case 'put': case 'putFile': case 'putIfAbsent': case 'delete':
+        case 'getWithEtag': case 'putIfMatch': case 'deleteIfMatch': case 'putFileIfAbsent':
+        case 'put': case 'putWithFinalCheck': case 'putFile': case 'putIfAbsent': case 'delete':
           return async (...args: unknown[]) => {
             assertHealthy();
             const result = await Reflect.apply(value, target, args);
@@ -844,7 +855,7 @@ export async function runSync(
     });
     return { ...result, direction: result.direction.toLowerCase(), device_id: deviceId, skipped_changes: skipped };
   } catch (error) {
-    const detail = message(leaseHeartbeatError(lease) ?? error);
+    const detail = syncFailureDetail(error, leaseHeartbeatError(lease));
     const duration = Math.floor(performance.now() - start);
     ports.saveSyncAudit({
       direction: parsed,
@@ -896,7 +907,7 @@ export async function runSyncWithProgress(
   const fail = async (error: unknown): Promise<never> => {
     const leaseError = leaseHeartbeatError(lease);
     const cancelled = !leaseError && cancelTokenInstalled && ctx.syncProvider.isSyncCancelled();
-    const detail = cancelled ? '同步已取消' : message(leaseError ?? error);
+    const detail = syncFailureDetail(error, leaseError, cancelled);
     await emitter.emitFailed(detail);
     if (!auditRecorded && auditParsed !== null) {
       auditRecorded = true;
@@ -1059,7 +1070,7 @@ export async function runSyncWithProgress(
     } catch (error) {
       const leaseError = leaseHeartbeatError(lease);
       const cancelled = !leaseError && ctx.syncProvider.isSyncCancelled();
-      const detail = cancelled ? '同步已取消' : message(leaseError ?? error);
+      const detail = syncFailureDetail(error, leaseError, cancelled);
       const durationMs = Math.max(0, Math.floor(performance.now() - start));
       await emitter.emitFailed(detail);
       logger.error(`[data_governance] 带进度同步失败: ${detail}`);

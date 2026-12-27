@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { RealisticSyncHarness, type RealisticDevice } from './realistic_sync_harness.ts';
 import { spawnFakeDav, filePropfindXml } from './fake_dav.ts';
 import { spawnFakeS3 } from './fake_s3.ts';
-import { spawnFakeFtp } from './fake_ftp.ts';
+import { spawnFakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 import { WebDavStorage } from '../src/webdav.ts';
 import { S3Storage } from '../src/s3.ts';
 import { FtpStorage } from '../src/ftp.ts';

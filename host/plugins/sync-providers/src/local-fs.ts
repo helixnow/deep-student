@@ -11,6 +11,17 @@
 import type { ZipByteSink, ZipByteSource } from '../../../platform/zip/core/index.ts';
 
 export interface LocalFileStats {
+  /** Identity of one in-memory revision, never serialized into a receipt. */
+  readonly revision?: symbol;
+  /** A cached worker view must match the physical bytes before ownership transfers. */
+  verifyPersisted?(): Promise<void>;
+  /** Physical identity when available. OPFS does not expose stable inodes. */
+  readonly dev?: number;
+  readonly ino?: number;
+  readonly birthtimeMs?: number;
+  readonly ctimeMs?: number;
+  readonly mtimeMs?: number;
+  readonly nlink?: number;
   readonly size: number;
   isFile(): boolean;
   isDirectory(): boolean;
@@ -21,6 +32,9 @@ export interface LocalFileStats {
 export interface LocalFileHandle {
   write(data: Uint8Array, offset?: number, length?: number, position?: number | null): Promise<{ bytesWritten: number }>;
   read(buffer: Uint8Array, offset?: number, length?: number, position?: number | null): Promise<{ bytesRead: number }>;
+  truncate?(size: number): Promise<void>;
+  /** Mark only an open, managed scratch file. Restore normal write time before flushing. */
+  markDownloadWrite?(): Promise<{ mtimeMs: number; restore(): Promise<LocalFileStats | undefined> }>;
   writeFile(data: Uint8Array): Promise<void>;
   sync(): Promise<void>;
   stat(): Promise<LocalFileStats>;
@@ -46,7 +60,8 @@ export interface LocalFs {
   copyFile(from: string, to: string): Promise<void>;
   /** `fs.link`：硬链接（恢复时把验证过的文件挂到目标名）。 */
   link(from: string, to: string): Promise<void>;
-  rename(from: string, to: string): Promise<void>;
+  /** Run the download guard after any asynchronous preparation, immediately before replacement. */
+  rename(from: string, to: string, beforeCommit?: () => void): Promise<void>;
   unlink(path: string): Promise<void>;
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
   /** `fs.rmdir`：只删空目录。 */
@@ -123,7 +138,7 @@ export const fs: LocalFs = {
   writeFile: (path, data) => active.writeFile(path, data),
   copyFile: (from, to) => active.copyFile(from, to),
   link: (from, to) => active.link(from, to),
-  rename: (from, to) => active.rename(from, to),
+  rename: (...args) => active.rename(...args),
   unlink: (path) => active.unlink(path),
   rm: (path, options) => active.rm(path, options),
   rmdir: (path) => active.rmdir(path),
@@ -155,14 +170,18 @@ export async function writeAllBytes(
   handle: Pick<LocalFileHandle, 'write'>,
   data: Uint8Array,
   position: number | null = null,
+  accepted?: (bytes: Uint8Array) => Promise<void>,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
   let written = 0;
   while (written < data.length) {
     const remaining = data.length - written;
+    if (beforeWrite) await beforeWrite();
     const { bytesWritten } = await handle.write(data, written, remaining, position === null ? null : position + written);
     if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining) {
       throw new Error('File write made no progress or returned an invalid byte count');
     }
+    if (accepted) await accepted(data.subarray(written, written + bytesWritten));
     written += bytesWritten;
   }
 }

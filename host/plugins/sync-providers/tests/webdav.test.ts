@@ -21,7 +21,7 @@ import {
 } from '../src/webdav.ts';
 import { getFileWithOptionalResume } from '../src/resume.ts';
 import { isCloudRateLimited } from '../src/mod.ts';
-import { clearCancelToken, isSyncCancelled, setCancelToken, MEMORY_GET_DEFAULT_BUDGET_BYTES } from '../src/traits.ts';
+import { clearCancelToken, clearStatusHook, setStatusHook, isTerminalTransferError, isSyncCancelled, setCancelToken, MEMORY_GET_DEFAULT_BUDGET_BYTES } from '../src/traits.ts';
 import { countMethod, filePropfindXml, multistatusXml, spawnFakeDav, type Responder } from './fake_dav.ts';
 
 const tempDirs: string[] = [];
@@ -416,6 +416,22 @@ describe('webdav.rs', () => {
     }
   });
 
+  it('reports an exhausted streaming PUT budget to the outer uploader', async () => {
+    const server = await spawnFakeDav((method, path) => {
+      if (method === 'MKCOL') return { status: 405 };
+      if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, 4) };
+      return { status: 502, headers: { 'Retry-After': '0' } };
+    });
+    try {
+      const local = await tempFile('upload.bin', 'data');
+      const error = await failure(storageFor(server.endpoint, 'sync').putFile('objects/upload.bin', local));
+      expect(error.message).toContain('HTTP 502');
+      expect(error).toMatchObject({ value: { details: { httpStatusCode: 502, attempts: 3 } } });
+      expect(countMethod(server.log, 'PUT')).toBe(3);
+      expect(isTerminalTransferError(error)).toBe(true);
+    } finally { await server.close(); }
+  });
+
   it('put_file_retries_on_503_with_retry_after', async () => {
     let putHits = 0;
     const responder: Responder = (method, path) => {
@@ -472,7 +488,7 @@ describe('webdav.rs', () => {
       const local = await tempFile('upload.bin', 'streaming payload');
       const error = await failure(storageFor(server.endpoint, 'sync').putFile('objects/upload.bin', local, null));
       expect(error.message).toContain('云端对象上传后大小不一致');
-      expect(deleteHits).toBeGreaterThanOrEqual(1);
+      expect(deleteHits).toBe(0);
     } finally {
       await server.close();
     }
@@ -864,3 +880,130 @@ describe('webdav.rs', () => {
     }
   });
 });
+
+it.each([403, 416, 503])('uses the WebDAV response status for resumable GET after HTTP %i', async status => {
+  let gets = 0;
+  const server = await spawnFakeDav((method, path): ReturnType<Responder> => {
+    if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, 4) };
+    if (++gets === 1) return { status, headers: { 'Retry-After': '0' } };
+    return { status: 206, headers: { 'Content-Range': 'bytes 1-3/4' }, body: 'ata' };
+  });
+  try {
+    const part = await tempFile('partial', 'd');
+    const hash = createHash('sha256').update('data').digest('hex');
+    const transfer = getFileWithOptionalResume(storageFor(server.endpoint, 'sync'), 'object', part, hash);
+    if (status === 503) await expect(transfer).resolves.toBe(hash);
+    else await expect(transfer).rejects.toMatchObject({ value: { details: { httpStatusCode: status } } });
+    expect(gets).toBe(status === 503 ? 2 : 1);
+  } finally { await server.close(); }
+});
+
+it.each(['response', 'body'])('charges a failed WebDAV resume %s to the cumulative time budget', async stage => {
+  const server = await spawnFakeDav((method, path): ReturnType<Responder> => {
+    if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, 4) };
+    if (stage === 'body') return { status: 206, headers: { 'Content-Range': 'bytes 1-3/4' }, body: 'a' };
+    return { status: 503, headers: { 'Retry-After': '0' } };
+  });
+  try {
+    const part = await tempFile('partial', 'd');
+    const storage = new WebDavStorage({ endpoint: server.endpoint, username: 'user', password: 'pass' }, '',
+      { rateLimitEnv: '0', retryBudgetMs: 0 });
+    const error = await failure(getFileWithOptionalResume(storage, 'object', part));
+    expect(server.rangeRequests).toHaveLength(1);
+    expect(error.message).toContain('重试时间上限');
+    expect(isTerminalTransferError(error)).toBe(true);
+  } finally { await server.close(); }
+});
+
+it.each(['resume', 'retry'])('keeps the original WebDAV owner across %s notifications', async stage => {
+  const cancel = new AbortController();
+  const replace = () => { cancel.abort(); setCancelToken(new AbortController().signal); };
+  const server = await spawnFakeDav((method, path): ReturnType<Responder> => {
+    if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, 4) };
+    if (method === 'PUT') return { status: 502, headers: { 'Retry-After': '0' } };
+    return { status: 206, headers: { 'Content-Range': 'bytes 1-3/4' }, body: 'ata' };
+  });
+  try {
+    const part = await tempFile('partial', 'd');
+    const storage = storageFor(server.endpoint, '');
+    setCancelToken(cancel.signal);
+    if (stage === 'retry') setStatusHook(replace);
+    const run = stage === 'retry' ? storage.putFile('object', part)
+      : getFileWithOptionalResume(storage, 'object', part, null, replace);
+    await expect(run).rejects.toThrow('已取消');
+    expect(server.requests.map(r => r.method)).toEqual(stage === 'retry' ? ['PUT'] : ['PROPFIND', 'PROPFIND']);
+  } finally { clearCancelToken(); clearStatusHook(); await server.close(); }
+});
+
+it.each([false, true])('retries an ordinary WebDAV PUT without downloading it (streaming=%s)', async streaming => {
+  const methods: string[] = [];
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method === 'MKCOL') return new Response(null, { status: 201 });
+    if (init?.method === 'PROPFIND') return new Response(filePropfindXml('/sync/plain', 4), { status: 207 });
+    methods.push(init!.method!);
+    await new Response(init?.body).arrayBuffer();
+    return new Response(null, { status: methods.length === 1 ? 502 : 204, headers: { 'Retry-After': '0' } });
+  });
+  try {
+    const storage = testStorage('sync');
+    if (streaming) await storage.putFile('plain', await tempFile('plain', 'data'));
+    else await storage.put('plain', Buffer.from('data'));
+    expect(methods).toEqual(['PUT', 'PUT']);
+  } finally { request.mockRestore(); }
+});
+
+it('passes the retry check through a buffered WebDAV upload', async () => {
+  const storage = new WebDavStorage(
+    { endpoint: 'http://localhost/', username: 'test', password: 'test' }, 'sync', { bufferedUploads: true },
+  );
+  const beforeRetry = vi.fn(async () => 'already-written' as const);
+  const progress = vi.fn();
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method === 'MKCOL') return new Response(null, { status: 201 });
+    return new Response(null, { status: 502, headers: { 'Retry-After': '0' } });
+  });
+  try {
+    const checksum = await storage.putFile('shard', await tempFile('shard', 'data'), progress, beforeRetry);
+    expect(checksum).toBe(createHash('sha256').update('data').digest('hex'));
+    expect(beforeRetry).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+    expect(progress).toHaveBeenLastCalledWith(4, 4);
+  } finally { request.mockRestore(); }
+});
+
+it.each(['matches', 'short', 'declared too large', 'overrun', 'partial response', 'cancel', 'lease loss'])(
+  'WebDAV file comparison streams only the expected body (%s)', async mode => {
+    const chunk = new Uint8Array(64 * 1024).fill(7);
+    const checksum = createHash('sha256').update(chunk).update(chunk).digest('hex');
+    const size = BigInt(chunk.length * 2);
+    const closed = vi.fn();
+    const stop = new AbortController();
+    let pulls = 0;
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(new ReadableStream({
+      pull(controller) {
+        ++pulls;
+        controller.enqueue(chunk);
+        if (mode === 'cancel') stop.abort();
+        if (mode === 'short' || (mode === 'matches' && pulls === 2) || pulls === 6) controller.close();
+      },
+      cancel: closed,
+    }, { highWaterMark: 0 }), {
+      status: mode === 'partial response' ? 206 : 200,
+      headers: mode === 'declared too large' ? { 'Content-Length': String(size + 1n) } : {},
+    }));
+    setCancelToken(stop.signal);
+    try {
+      const run = testStorage('sync').matchesFile('object', size, checksum, () => {
+        if (mode === 'lease loss' && pulls === 1) throw new Error('lease expired');
+      });
+      if (mode === 'lease loss') await expect(run).rejects.toThrow('lease expired');
+      else if (mode === 'cancel') await expect(run).rejects.toThrow('已取消');
+      else if (mode === 'partial response') await expect(run).rejects.toThrow('206');
+      else expect(await run).toBe(mode === 'matches');
+      expect(request).toHaveBeenCalledOnce();
+      expect(pulls).toBe(mode === 'matches' ? 2 : mode === 'overrun' ? 3
+        : mode === 'declared too large' || mode === 'partial response' ? 0 : 1);
+      if (mode !== 'matches' && mode !== 'short') expect(closed).toHaveBeenCalledOnce();
+    } finally { clearCancelToken(); request.mockRestore(); }
+  },
+);

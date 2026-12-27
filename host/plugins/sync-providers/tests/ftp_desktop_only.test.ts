@@ -33,7 +33,7 @@ import {
   type SyncProvidersPluginConfig,
 } from '../src/entry.ts';
 import { CloudStorageError } from '../src/errors.ts';
-import { spawnFakeFtp, type FakeFtp } from './fake_ftp.ts';
+import { spawnFakeFtp, type FakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 import { createSyncHost } from './host_fixture.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..', '..');

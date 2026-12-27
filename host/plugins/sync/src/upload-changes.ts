@@ -2,8 +2,7 @@
 import { join } from '../../../platform/util/path.ts';
 import type { StorageService } from '../../../platform/storage/api.ts';
 import { isJsonObject, type DbJson } from '../../../platform/util/lossless-json.ts';
-import type { CloudStorage, UploadProgressCallback } from '../../sync-providers/api.ts';
-import { isCloudRateLimited } from '../../sync-providers/api.ts';
+import { captureTransfer, isUnconfirmedPublication, MIN_MULTIPART_SIZE, type CloudStorage, type UploadProgressCallback } from '../../sync-providers/api.ts';
 import type { SyncStateStore } from '../../sync-support/api.ts';
 import type { NativeCompression } from '../../../platform/native/api.ts';
 import { nowEpochNanos } from '../../../platform/time/index.ts';
@@ -16,11 +15,12 @@ import { persistHlcFloorAcrossDatabases, readMaxPersistedHlcFloorMs } from '../r
 import { mayBeSqliteDeleteCeiling } from '../repository/record-data.ts';
 import { projectFilePlacementsForUpload } from '../repository/apply-id-aliases.ts';
 import { prepareUpsertPublication } from '../repository/sync-pass.ts';
+import { probeConditionalWrite, publicationRetry } from './publication-retry.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { checkManifestPublication, ensureRemoteInstanceId } from './manifest-upload.ts';
 import { fs } from './local-runtime.ts';
 import { maxCloudSeqForDevice, buildChangeKeyV3, buildChangeKeyV4, parseChangeKey } from './change-keys.ts';
-import { retryRemote } from './remote-retry.ts';
+import { PublicationConflict, retryRemote, shouldStopRetry } from './remote-retry.ts';
 import { SyncError } from './errors.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
@@ -31,51 +31,22 @@ import {
 } from './upload-recovery.ts';
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
-function network(detail: string): never { throw new SyncError(`Network error: ${detail}`); }
+function network(detail: string, cause?: unknown): never { throw new SyncError(`Network error: ${detail}`, { cause }); }
 
-async function verifyStreamed(storage: CloudStorage, key: string, bytes: Uint8Array, options: ValidateRemoteFormatOptions): Promise<boolean> {
+async function verifyUpload(storage: CloudStorage, key: string, bytes: Uint8Array, active: () => void): Promise<void> {
+  active();
   let info;
   try { info = await storage.stat(key); }
-  catch (error) {
-    if (isCloudRateLimited(message(error))) network(message(error));
-    options.logger?.warn(`[sync] 上传 size 回验 stat 失败: key=${key}, err=${message(error)}`);
-    return false;
-  }
-  if (info === null) {
-    options.logger?.warn(`[sync] 上传后对象不存在（回验失败）: key=${key}`);
-    return false;
-  }
-  if (BigInt(info.size) !== BigInt(bytes.length)) {
-    options.logger?.warn(`[sync] 上传 size 回验不符: key=${key}, 期望=${bytes.length}, 实际=${info.size}`);
-    return false;
-  }
+  catch (error) { network(`上传后回验失败: ${message(error)}`, error); }
+  if (info === null) network(`上传后对象不存在: key=${key}`);
+  if (BigInt(info.size) !== BigInt(bytes.length)) throw new PublicationConflict(`上传后 size 校验失败: key=${key}, 期望=${bytes.length}, 实际=${info.size}`);
+  active();
   let readback;
   try { readback = await storage.get(key); }
-  catch (error) {
-    if (isCloudRateLimited(message(error))) network(message(error));
-    options.logger?.warn(`[sync] 上传后回读失败: key=${key}, err=${message(error)}`);
-    return false;
-  }
-  if (readback === null) { options.logger?.warn(`[sync] 上传后回读对象不存在: key=${key}`); return false; }
-  if (!timingSafeEqual(readback, bytes)) { options.logger?.warn(`[sync] 上传后回读不一致: key=${key}`); return false; }
-  return true;
-}
-
-async function putVerified(storage: CloudStorage, key: string, bytes: Uint8Array, options: ValidateRemoteFormatOptions): Promise<void> {
-  await retryRemote('上传变更数据', 2, async () => {
-    try { await storage.put(key, bytes); }
-    catch (error) { network(`上传变更数据失败: ${message(error)}`); }
-    let info;
-    try { info = await storage.stat(key); }
-    catch (error) { network(`上传后回验失败: ${message(error)}`); }
-    if (info === null) network(`上传后对象不存在: key=${key}`);
-    if (BigInt(info.size) !== BigInt(bytes.length)) network(`上传后 size 校验失败: key=${key}, 期望=${bytes.length}, 实际=${info.size}`);
-    let readback;
-    try { readback = await storage.get(key); }
-    catch (error) { network(`上传后回读失败: ${message(error)}`); }
-    if (readback === null) network(`上传后对象不存在: key=${key}`);
-    if (!timingSafeEqual(readback, bytes)) network('记录级变更 上传后回读不一致，已停止并不得推进水位');
-  }, options.logger);
+  catch (error) { network(`上传后回读失败: ${message(error)}`, error); }
+  active();
+  if (readback === null) network(`上传后对象不存在: key=${key}`);
+  if (!timingSafeEqual(readback, bytes)) throw new PublicationConflict('记录级变更 上传后回读不一致，已停止并不得推进水位');
 }
 
 export interface UploadChangesOptions extends ValidateRemoteFormatOptions {
@@ -181,9 +152,12 @@ export async function uploadEnrichedChanges(
   storage: CloudStorage, changes: readonly EngineChange[], options: UploadChangesOptions,
   openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
 ): Promise<void> {
-  options.assertLeaseHealthy?.();
+  const active = captureTransfer(options.assertLeaseHealthy);
+  active();
   for (const batch of await planUploadBatches(changes, options.recovery)) {
+    active();
     await uploadShard(storage, batch, options, openState, compression, progress);
+    active();
   }
 }
 
@@ -191,21 +165,24 @@ export async function uploadShard(
   storage: CloudStorage, changes: readonly EngineChange[], options: UploadChangesOptions,
   openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
 ): Promise<void> {
-  options.assertLeaseHealthy?.();
+  const active = captureTransfer(options.assertLeaseHealthy);
+  active();
   const { recovery } = options;
   const retry = recovery?.retry?.intent;
   if (recovery?.pendingInserts) for (const row of changes) recovery.pendingInserts.delete(row);
   const negotiated = await validateRemoteFormat(storage, true, options);
+  active();
   const instanceId = await ensureRemoteInstanceId(storage, options, openState, recovery?.instanceId);
+  active();
   if (recovery) recovery.instanceId = instanceId;
   const state = openState();
   // Allocating a fresh sequence must not hide an already visible gap between
   // this writer's verified progress and its manifest on the server.
   if (recovery && !retry) {
-    const blocked = await checkManifestPublication(storage, options, state.publishedMaxSeq(instanceId, options.deviceId));
-    if (blocked) throw blocked;
+    await checkManifestPublication(storage, options, state.publishedMaxSeq(instanceId, options.deviceId));
   }
-  const maxSeq = await maxCloudSeqForDevice(storage, options.deviceId);
+  const maxSeq = await maxCloudSeqForDevice(storage, options.deviceId, active);
+  active();
   const seq = state.nextUploadSeq(instanceId, options.deviceId, maxSeq);
   const version = nowEpochNanos() / 1_000_000_000n;
   const negotiatedV4 = negotiated.min_reader_version >= 4;
@@ -269,7 +246,7 @@ export async function uploadShard(
     receipt = recovery.retry?.raw ?? JSON.stringify(intent);
   }
   const beforePut = () => {
-    options.assertLeaseHealthy?.();
+    active();
     if (!recovery || !receipt) return;
     if (!retry) state.markLegacyProcessed(recovery.receipts.scope, receipt);
     if (!state.isLegacyProcessed(recovery.receipts.scope, receipt)) cannotResume('本机无法保存待上传的分片记录');
@@ -280,35 +257,88 @@ export async function uploadShard(
   if (retry) {
     if (!receipt || bytes.byteLength !== retry.size) cannotResume('无法安全重建原分片的上传内容');
     const identical = !options.codec.encrypted && timingSafeEqual(bytes, compressed);
-    options.assertLeaseHealthy?.();
-    await retryOriginalShard(storage, instanceId, key, bytes, identical, beforePut);
+    active();
+    await retryOriginalShard(storage, instanceId, key, bytes, identical, beforePut, active);
+    active();
     progress?.(bytes.byteLength, bytes.byteLength);
-  } else if (progress != null) {
-    let dir: string;
-    try { dir = await fs.mkdtemp(join(fs.tmpDir(), 'sync-upload-')); }
-    catch (error) { throw new SyncError(`Database error: 创建临时上传文件失败: ${ioMessage(error)}`); }
-    try {
-      const path = join(dir, 'payload');
-      try { await fs.writeFile(path, bytes); }
-      catch (error) { throw new SyncError(`Database error: 写入临时上传文件失败: ${ioMessage(error)}`); }
-      beforePut();
-      let uploaded = false;
-      try { await storage.putFile(key, path, progress); uploaded = true; }
-      catch (error) {
-        options.logger?.warn(`[sync] 变更流式上传失败，将回退重试: key=${key}, err=${message(error)}`);
-        if (isCloudRateLimited(message(error))) network(message(error));
-      }
-      if (!uploaded || !await verifyStreamed(storage, key, bytes, options)) await putVerified(storage, key, bytes, options);
-    } finally {
-      try { await fs.rm(dir, { recursive: true, force: true }); }
-      catch { // boundary-allow empty-catch: Rust NamedTempFile Drop ignores temporary-file removal failures.
-      }
-    }
   } else {
-    beforePut();
-    await putVerified(storage, key, bytes, options);
+    const provider = storage.providerName().toLowerCase();
+    const conditional = !!storage.putFileIfAbsent || provider === 's3';
+    if (conditional && !await probeConditionalWrite(storage, key, active)) {
+      throw new PublicationConflict('云端未确认仅在变更分片不存在时写入，已停止上传');
+    }
+    // Only PutObject was probed. CompleteMultipartUpload is independent.
+    // The encoded shard is already in memory, so keep large conditional
+    // writes on that same verified request even when reporting progress.
+    const buffered = conditional && (!storage.putFileIfAbsent || bytes.byteLength >= MIN_MULTIPART_SIZE);
+    let attempted = false;
+    let written = false;
+    const publication = publicationRetry(storage, key, bytes, active);
+    if (progress != null && !buffered) {
+      let dir: string;
+      try { dir = await fs.mkdtemp(join(fs.tmpDir(), 'sync-upload-')); }
+      catch (error) { throw new SyncError(`Database error: 创建临时上传文件失败: ${ioMessage(error)}`); }
+      try {
+        const path = join(dir, 'payload');
+        try { await fs.writeFile(path, bytes); }
+        catch (error) { throw new SyncError(`Database error: 写入临时上传文件失败: ${ioMessage(error)}`); }
+        beforePut();
+        try {
+          if (storage.putFileIfAbsent) await storage.putFileIfAbsent(key, path, progress);
+          else {
+            attempted = true;
+            await publication.put(check => storage.putFile(key, path, progress, check));
+          }
+          written = true;
+        } catch (error) {
+          // Stopping the transfer cannot retract an RNTO already sent.
+          if (isUnconfirmedPublication(message(error))) throw error;
+          active();
+          // A later size check failure must not reopen a confirmed PUT.
+          written = publication.confirmed;
+          if (shouldStopRetry(error)) throw error;
+          options.logger?.warn(`[sync] 变更流式上传失败，将回退重试: key=${key}, err=${message(error)}`);
+        }
+      } finally {
+        try { await fs.rm(dir, { recursive: true, force: true }); }
+        catch { // boundary-allow empty-catch: Rust NamedTempFile Drop ignores temporary-file removal failures.
+        }
+      }
+    } else {
+      if (progress) {
+        active();
+        progress(0, bytes.byteLength);
+      }
+      beforePut();
+    }
+
+    // A confirmed write spends the remaining attempts on verification only.
+    await retryRemote('上传变更数据', 2, async () => {
+      // A transport error can also reach the stream fallback or the outer retry.
+      if (!written && attempted && provider === 'webdav') {
+        await publication.resumeCreation();
+        written = true;
+      }
+      if (!written) {
+        try {
+          if (conditional) written = await storage.putIfAbsent(key, bytes);
+          else {
+            attempted = true;
+            await publication.put();
+            written = true;
+          }
+        } catch (error) {
+          if (error instanceof PublicationConflict) throw error;
+          network(`上传变更数据失败: ${message(error)}`, error);
+        }
+        if (!written) throw new PublicationConflict('云端变更分片已存在，已停止上传');
+        active();
+        if (buffered) progress?.(bytes.byteLength, bytes.byteLength);
+      }
+      await verifyUpload(storage, key, bytes, active);
+    }, options.logger, active);
   }
-  options.assertLeaseHealthy?.();
+  active();
   state.markPublishedSeq(instanceId, options.deviceId, seq);
   if (advanced && options.localStorage && nextFloorMs > persistedFloorMs) {
     const affectedDbs = [...new Set(outgoingChanges
@@ -317,6 +347,7 @@ export async function uploadShard(
     persistHlcFloorAcrossDatabases(options.localStorage, nextFloorMs, affectedDbs);
   }
   await rememberPublication?.();
+  active();
   if (recovery && receipt && intent) {
     rememberNextInserts(recovery, intent);
     recovery.receipts.verified(receipt, changes);

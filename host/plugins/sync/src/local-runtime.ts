@@ -25,13 +25,20 @@ export interface LocalBigStats {
   readonly dev?: number | bigint;
   readonly ino?: number | bigint;
   readonly ctimeNs?: bigint;
+  readonly revision?: symbol;
   isFile(): boolean;
   isDirectory(): boolean;
   isSymbolicLink(): boolean;
 }
 
-/** `open(path, 'wx', 0o600)` 的句柄（下载解密临时文件只创建、关闭）。 */
+/** Exclusive output. Desktop can keep writing to the original handle. */
 export interface LocalAsyncHandle {
+  /** Report the accepted prefix and its handle identity even on a failed write. */
+  transformFrom?(
+    path: string,
+    transform: (input: ReadableStream<Uint8Array>, output: WritableStream<Uint8Array>) => Promise<void>,
+    written: (sha256: string, version: LocalBigStats) => void,
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -69,14 +76,15 @@ export interface LocalRuntime {
   mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   stat(path: string): Promise<LocalStats>;
   statBig(path: string): Promise<LocalBigStats>;
-  /** Workspace recovery supplies the exact file version whose timestamp may be restored. */
-  setModifiedTime?(path: string, epochNanos: bigint, contentSha256?: string, expected?: LocalBigStats): Promise<void>;
+  /** A null result means the open file did not match the expected version. */
+  setModifiedTime?(path: string, epochNanos: bigint, contentSha256?: string, expected?: LocalBigStats): Promise<void | LocalBigStats | null>;
   /** Some legacy assets have a verified digest but no source timestamp. */
   markUntimedDownload?(path: string, contentSha256: string): void;
   /** A synchronous in-memory copy is insufficient when publication is backed by OPFS. */
   copyFileDurably(from: string, to: string): Promise<void>;
-  rename(from: string, to: string): Promise<void>;
-  rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  /** Pin the verified worker revision for queued publication or cleanup. */
+  rename(from: string, to: string, expectedRevision?: symbol): Promise<void>;
+  rm(path: string, options?: { recursive?: boolean; force?: boolean }, expectedRevision?: symbol): Promise<void>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
   open(path: string, flags: string, mode?: number): Promise<LocalAsyncHandle>;
 }
@@ -152,8 +160,8 @@ export const fs: LocalRuntime = {
   statBig: (path) => active.statBig(path),
   setModifiedTime: async (...args) => active.setModifiedTime?.(...args),
   markUntimedDownload: (path, contentSha256) => active.markUntimedDownload?.(path, contentSha256),
-  rename: (from, to) => active.rename(from, to),
-  rm: (path, options) => active.rm(path, options),
+  rename: (...args) => active.rename(...args),
+  rm: (...args) => active.rm(...args),
   writeFile: (path, data) => active.writeFile(path, data),
   open: (path, flags, mode) => active.open(path, flags, mode),
 };

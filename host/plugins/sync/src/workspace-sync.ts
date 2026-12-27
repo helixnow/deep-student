@@ -398,6 +398,8 @@ export async function syncWorkspaceDatabases(
             await backup?.recheck();
             if (options.isCancelled()) throw new SyncError('Sync cancelled by user');
             settle = await guard.finish(localStorage, id, false);
+            // Checkpointing and retaining the verified database change its timestamps.
+            if (settle) return fs.statBigSync(dest);
           }, entry.updated_at);
         const finish = settle;
         settle = undefined;

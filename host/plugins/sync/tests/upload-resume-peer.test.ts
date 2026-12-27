@@ -61,7 +61,7 @@ async function interrupt(device: DeviceSpec, command: string, failure: 'second' 
       if (command === plain) await expect(run).rejects.toContain(detail);
       else expect(await run).toMatchObject({ success: false, changes_uploaded: 0, error_message: expect.stringContaining(detail) });
       if (failure === 'manifest') {
-        expect(writes).toBe(2);
+        expect(writes).toBe(1);
         expect(parseSyncManifest(cloud.text(manifest)!).published_max_seq).toBe(1);
       }
     });

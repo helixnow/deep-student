@@ -8,8 +8,11 @@
 import { afterAll, beforeAll } from 'vitest';
 import { setLocalFs } from '../../sync-providers/src/local-fs.ts'; // boundary-allow cross-plugin-impl: test fixture wires desktop localFs runtime port directly
 import { nodeLocalFs } from '../../sync-providers/src/local-fs.node.ts'; // boundary-allow cross-plugin-impl: test fixture wires desktop localFs runtime port directly
+import { openDownloadFile, type VerifyDownloadReservation } from '../../sync-providers/api.ts';
 import { setLocalRuntime } from '../src/local-runtime.ts';
 import { nodeLocalRuntime } from '../src/local-runtime.node.ts';
+
+export { nodeLocalFs };
 
 beforeAll(() => {
   setLocalRuntime(nodeLocalRuntime);
@@ -19,3 +22,9 @@ afterAll(() => {
   setLocalRuntime(null);
   setLocalFs(null);
 });
+
+export async function writeDownload(path: string, bytes: string | Uint8Array, verify: VerifyDownloadReservation, start = 0) {
+  const file = await openDownloadFile(path, start, verify);
+  try { await file.write(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes); }
+  finally { await file.close(); }
+}

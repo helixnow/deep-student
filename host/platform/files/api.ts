@@ -138,6 +138,12 @@ export interface AppendOptions {
 }
 
 export interface AtomicWriteOptions {
+  /** Revalidate the previous download prefix just before OPFS replaces it. */
+  readonly webViewPrefix?: {
+    readonly target: LocalFileSnapshot;
+    beforeCommit(): void;
+    closed?(): void;
+  };
   readonly createParents?: boolean;
   /** 默认 0o600（`tempfile` 语义，与平台既有 `atomicWriteFile` 一致）；显式给出时精确设置，不受 umask 影响。 */
   readonly unixMode?: number;
@@ -155,6 +161,8 @@ export interface ReadStreamOptions {
 }
 
 export interface WriteStreamOptions {
+  /** Local Worker notification before readback or cleanup can fail. */
+  readonly onWebViewCopyClosed?: () => void;
   /**
    * `overwrite`（默认，截断）| `append` | `exclusive`（已存在抛 `AlreadyExists`）|
    * `atomic`（写同目录临时文件，`close()` 时 fsync + rename，`abort()` 时删除临时文件）。
@@ -221,6 +229,14 @@ export interface RenameOptions {
   /** 默认 true；false 时目标已存在抛 `AlreadyExists`（先检查后改名，非原子）。 */
   readonly overwrite?: boolean;
   readonly createParents?: boolean;
+  /** Check the download and destination before moving the file and again
+   * if a WebView must publish it through a separate, abortable copy. */
+  readonly webViewGuard?: {
+    readonly source: LocalFileSnapshot;
+    readonly target?: LocalFileSnapshot;
+    beforeCommit(): void;
+    committed(modifiedMs: number, snapshot?: LocalFileSnapshot): void;
+  };
   /** The OPFS WebView copy fallback changes the file's physical time.
    * A new handle can exist before its first atomic write commits. */
   readonly webViewCopy?: {

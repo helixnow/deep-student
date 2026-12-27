@@ -25,7 +25,7 @@ import { decodeV5Json, encodeV5Json, MAX_V5_PACK_PLAINTEXT_BYTES, type V5Runtime
 import { opCanonicalHashV5 } from '../src/sync/push-pipeline.ts';
 import { MemoryStorage } from '../../sync-providers/tests/memory_storage.ts'; // boundary-allow cross-plugin-impl: bridge integration tests use shared MemoryStorage fake
 import { FtpStorage, FTP_RANGE_MAX_OBJECT_BYTES } from '../../sync-providers/src/ftp.ts'; // boundary-allow cross-plugin-impl: bridge integration tests exercise real FtpStorage adapter
-import { spawnFakeFtp } from '../../sync-providers/tests/fake_ftp.ts'; // boundary-allow cross-plugin-impl: bridge integration tests run against local fake FTP server
+import { spawnFakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 import { SqliteSyncStateStore } from '../../sync-support/src/state.ts'; // boundary-allow cross-plugin-impl: exercises the restore finalizer’s device rotation
 import { decodeShardedIndex } from '../../sync-providers/api.ts';
 import { openTestDatabase, type TestDatabase } from './test-db.ts';

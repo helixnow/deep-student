@@ -15,9 +15,8 @@
  *   before constructing the client, so the SDK never doubles the bucket.
  *
  * Application-level behaviour that is *not* the SDK's job is preserved:
- * 10 000-part planning, stale multipart cleanup, per-part retry inside one
- * put_file, `Content-Range` fail-closed resume/prefix reads and remote-size
- * verification after every upload.
+ * 10 000-part planning, stale multipart cleanup, `Content-Range` validation
+ * and remote-size verification after every upload.
  */
 
 import { sha256Hasher, sha256Hex } from './hashing.ts';
@@ -35,32 +34,38 @@ import {
   UploadPartCommand,
   type CompletedPart,
   type S3ClientConfig,
+  type S3ClientResolvedConfig,
+  type ServiceInputTypes,
+  type ServiceOutputTypes,
+  type $Command,
 } from '@aws-sdk/client-s3';
+import type { FinalizeRequestMiddleware, HttpRequest, RetryStrategyV2 } from '@smithy/types';
 import { createS3RequestHandler } from './s3_http.ts';
-import type { FileInfo, DownloadProgressCallback, UploadProgressCallback, S3Config } from '../api.ts';
+import type {
+  VerifyDownloadReservation, FileInfo, DownloadProgressCallback, UploadProgressCallback, FileUploadCheck, PutRetryCheck, S3Config,
+} from '../api.ts';
 import { concatBytes } from './bytes.ts';
+import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
 import { CloudStorageError, ioError } from './errors.ts';
-import { canReuseCompleteDownload, openFile, randomTempName, renameOver, statFile, type OpenFile } from './fsutil.ts';
+import { openDownloadFile, canReuseCompleteDownload, openFile, randomTempName, renameOver, statFile, type OpenFile } from './fsutil.ts';
 import { fs } from './local-fs.ts';
 import { defaultLogSink, type LogSink } from './logging.ts';
 import {
   BoundedMemoryBody,
   CHUNK_SIZE,
   CloudStorageBase,
+  HttpTransferError,
   MEMORY_GET_DEFAULT_BUDGET_BYTES,
   MEMORY_GET_STALL_SECS,
   MIN_MULTIPART_SIZE,
-  assertSyncNotCancelled,
-  cancellableSleep,
+  captureTransfer, reportProgress, type TransferCheck,
   ensureDeclaredLenWithinBudget,
   ensureMemoryGetMatchesDeclaredLen,
-  syncCancelSignal,
 } from './traits.ts';
 import { chronoAutoSiZ } from './time.ts';
 import { parseContentRangeStart } from './webdav.ts';
 
 export const MAX_MULTIPART_PARTS = 10_000;
-export const MULTIPART_PART_ATTEMPTS = 3;
 export const MULTIPART_STALE_SECS = 6 * 3600;
 export const MAX_PART_SIZE = 5 * 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
@@ -134,7 +139,7 @@ export function resumeActualStart(resumeFrom: number, contentRange: string | nul
   if (contentRange === null) return 0;
   const start = parseContentRangeStart(contentRange);
   if (start === resumeFrom) return start;
-  throw new CloudStorageError('Network', `S3 服务端返回的续传起点与请求不一致（fail-closed，拒绝错位追加）：请求 bytes=${resumeFrom}-，Content-Range=${JSON.stringify(contentRange)}`);
+  throw new CloudStorageError('Validation', `S3 服务端返回的续传起点与请求不一致（fail-closed，拒绝错位追加）：请求 bytes=${resumeFrom}-，Content-Range=${JSON.stringify(contentRange)}`);
 }
 
 /** s3.rs:279: a missing `Initiated` is not stale, so in-flight uploads are never aborted. */
@@ -173,6 +178,47 @@ export function s3ErrorDetail(error: unknown): string {
   return status === undefined ? String(error) : `HTTP ${status}`;
 }
 
+// A failed SDK command has already passed the standard retry policy. Body
+// interruptions after a successful GET can still resume from the saved prefix.
+function requestFailure(context: string, error: unknown): CloudStorageError {
+  if (error instanceof CloudStorageError) return error;
+  const { Code, code, name, $metadata } = awsErrorShape(error);
+  return new HttpTransferError(`${context}: ${s3ErrorDetail(error)}`, {
+    serviceCode: Code ?? code ?? name ?? null,
+    httpStatusCode: $metadata?.httpStatusCode ?? null,
+    attempts: $metadata?.attempts ?? null,
+    cause: error,
+  });
+}
+
+// The SDK waits inside retry token acquisition, outside the HTTP handler's abort scope.
+// Interrupt only that wait. The SDK still owns classification, delays and attempt limits.
+function interruptBackoff(client: S3Client, failures: WeakMap<object, AbortSignal>): void {
+  const load = client.config.retryStrategy;
+  client.config.retryStrategy = async () => {
+    const sdk = await load();
+    if (!('refreshRetryTokenForRetry' in sdk)) return sdk;
+    return {
+      acquireInitialRetryToken: sdk.acquireInitialRetryToken.bind(sdk),
+      recordSuccess: sdk.recordSuccess.bind(sdk),
+      async refreshRetryTokenForRetry(token, info) {
+        const signal = info.error && failures.get(info.error);
+        if (!info.error || !signal) return sdk.refreshRetryTokenForRetry(token, info);
+        failures.delete(info.error);
+        if (signal.aborted) throw signal.reason;
+        let abort!: () => void;
+        const stopped = new Promise<never>((_, reject) => { abort = () => reject(signal.reason); });
+        signal.addEventListener('abort', abort, { once: true });
+        try {
+          return await Promise.race([sdk.refreshRetryTokenForRetry(token, info), stopped]);
+        } finally {
+          signal.removeEventListener('abort', abort);
+        }
+      },
+    } satisfies RetryStrategyV2;
+  };
+}
+
 function isNoSuchKey(error: unknown): boolean {
   const shape = awsErrorShape(error);
   return shape.name === 'NoSuchKey' || shape.Code === 'NoSuchKey';
@@ -186,11 +232,12 @@ function isNotFound(error: unknown): boolean {
 /** GetObject `Body` from `createS3RequestHandler` (a Node stream when a test installs another handler). */
 type ObjectBody = AsyncIterable<Uint8Array> & { destroy(): void };
 
-function bodyOf(output: { Body?: unknown }): ObjectBody {
+function bodyOf(output: { Body?: unknown }, active: TransferCheck): ObjectBody {
   const body = output.Body as Partial<ObjectBody> | null | undefined;
   if (body === null || body === undefined || typeof body[Symbol.asyncIterator] !== 'function' || typeof body.destroy !== 'function') {
     throw new CloudStorageError('Network', 'S3 响应缺少响应体');
   }
+  try { active(); } catch (error) { body.destroy(); throw error; }
   return body as ObjectBody;
 }
 
@@ -226,12 +273,30 @@ async function* readChunks(body: ObjectBody, stallMs: number | null, stallMessag
   }
 }
 
+function strongEtag(value?: string): string | undefined {
+  return value && /^"[\x21\x23-\x7e]+"$/.test(value) ? value : undefined;
+}
+
+// Keep errors raised by the publication check out of the SDK's retry classifier.
+// In particular a failed verification GET must not trigger another write.
+class PublicationStopped extends Error {
+  readonly result: 'confirmed' | { error: unknown };
+  constructor(result: PublicationStopped['result']) {
+    super('S3 publication retry stopped');
+    this.result = result;
+  }
+}
+
+// An old initiation date alone cannot identify a stalled upload in this process.
+const activeUploads = new Set<string>();
+
 export class S3Storage extends CloudStorageBase {
   private readonly endpoint: string;
   private readonly bucket: string;
   private readonly root: string;
   private readonly region: string;
   private readonly client: S3Client;
+  private readonly retrySignals = new WeakMap<object, AbortSignal>();
   private readonly log: LogSink;
 
   constructor(config: S3Config, root: string, options: S3StorageOptions = {}) {
@@ -258,6 +323,90 @@ export class S3Storage extends CloudStorageBase {
       requestHandler: createS3RequestHandler({ connectionTimeoutMs: CONNECT_TIMEOUT_MS, requestTimeoutMs: ATTEMPT_TIMEOUT_MS }),
       ...options.clientConfig,
     });
+    interruptBackoff(this.client, this.retrySignals);
+  }
+
+  // Only ordinary commands inherit cancellation. Cleanup of an owned upload ID
+  // must still be sent when its initiating task has stopped.
+  private async send<I extends ServiceInputTypes, O extends ServiceOutputTypes>(
+    command: $Command<I, O, S3ClientResolvedConfig, ServiceInputTypes, ServiceOutputTypes>,
+    active: TransferCheck,
+  ): Promise<O> {
+    const signal = active();
+    if (signal) command.middlewareStack.add(next => async args => {
+      active();
+      try { return await next(args); }
+      catch (error) {
+        if (error instanceof Error) this.retrySignals.set(error, signal);
+        throw error;
+      }
+    }, { step: 'deserialize', priority: 'high' });
+    try { return await this.client.send(command, { abortSignal: signal }); }
+    catch (error) {
+      active();
+      throw error;
+    }
+  }
+
+  private async publish<I extends ServiceInputTypes, O extends ServiceOutputTypes>(
+    command: $Command<I, O, S3ClientResolvedConfig, ServiceInputTypes, ServiceOutputTypes>,
+    active: TransferCheck, context: string, beforeRetry?: PutRetryCheck, conditional = false,
+  ): Promise<boolean> {
+    let attempted = false;
+    let retried = false;
+    // The SDK owns the retry budget and backoff. Recheck after the delay and
+    // before signing so a conditional retry includes the precondition in SigV4.
+    if (beforeRetry) {
+      const checkPublication: FinalizeRequestMiddleware<I, O> = next => async args => {
+        active();
+        if (attempted) {
+          let result;
+          try {
+            result = await beforeRetry();
+            active();
+          } catch (error) {
+            throw new PublicationStopped({ error });
+          }
+          if (result === 'already-written') throw new PublicationStopped('confirmed');
+          // A conditional command retains its original precondition on replay.
+          if (conditional && result === undefined) return next(args);
+          // A successful PutObject precondition probe says nothing about
+          // CompleteMultipartUpload on a compatible service.
+          if (result !== 'create-only' || !(command instanceof PutObjectCommand)) {
+            const error = new CloudStorageError('Conflict', '[E_SYNC_UPLOAD_UNCONFIRMED] S3 无法确认上传结果或安全补写，已停止上传');
+            throw new PublicationStopped({ error });
+          }
+          (args.request as HttpRequest).headers['if-none-match'] = '*';
+          retried = true;
+        }
+        attempted = true;
+        return next(args);
+      };
+      command.middlewareStack.addRelativeTo(checkPublication, {
+        name: 'checkPublication', relation: 'before', toMiddleware: 'httpSigningMiddleware',
+      });
+    }
+
+    try {
+      await this.send(command, active);
+      return true;
+    } catch (error) {
+      active();
+      if (error instanceof PublicationStopped) {
+        if (error.result === 'confirmed') return true;
+        throw error.result.error;
+      }
+      // A precondition failure after a lost acknowledgement is ambiguous.
+      // Verify the final bytes without starting a new write or retry budget.
+      if (retried && beforeRetry) {
+        const result = await beforeRetry();
+        active();
+        if (result === 'already-written') return true;
+      }
+      const metadata = awsErrorShape(error).$metadata;
+      if (conditional && metadata?.httpStatusCode === 412 && metadata.attempts === 1) return false;
+      throw requestFailure(context, error);
+    }
   }
 
   override providerName(): string { return 'S3'; }
@@ -288,13 +437,33 @@ export class S3Storage extends CloudStorageBase {
     await this.listObjects('', true);
   }
 
-  override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
-    assertSyncNotCancelled();
+  putFileIfAbsent(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
+    return this.uploadFile(key, localPath, progress, true);
+  }
+
+  override putFile(
+    key: string, localPath: string, progress?: UploadProgressCallback | null, beforeRetry?: PutRetryCheck,
+  ): Promise<string> {
+    return this.uploadFile(key, localPath, progress, false, beforeRetry);
+  }
+
+  private async uploadFile(
+    key: string, localPath: string, progress: UploadProgressCallback | null | undefined, createOnly: boolean,
+    beforeRetry?: PutRetryCheck,
+  ): Promise<string> {
+    const active = captureTransfer();
+    active();
     let fileSize: number;
     try { fileSize = (await statFile(localPath)).size; }
     catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败: ${ioError(error)}`); }
     const fullKey = this.fullKey(key);
-    progress?.(0, fileSize);
+    reportProgress(active, progress, 0, fileSize);
+    const finish = async (checksum: string) => {
+      reportProgress(active, progress, fileSize, fileSize);
+      await this.verifyRemoteObjectSize(key, fileSize);
+      active();
+      return checksum;
+    };
 
     if (fileSize < MIN_MULTIPART_SIZE) {
       let body: Uint8Array;
@@ -304,43 +473,36 @@ export class S3Storage extends CloudStorageBase {
         throw new CloudStorageError('Validation', '本地文件大小在 S3 上传期间已变化，请重试');
       }
       const checksum = sha256Hex(body);
-      assertSyncNotCancelled();
-      try {
-        await this.client.send(new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: fullKey,
-          Body: body,
-          ContentLength: body.byteLength,
-        }), { abortSignal: syncCancelSignal() });
-      } catch (error) {
-        throw new CloudStorageError('Network', `S3 上传失败: ${s3ErrorDetail(error)}`);
+      active();
+      if (!await this.putObject(key, body, createOnly ? { IfNoneMatch: '*' } : undefined, beforeRetry)) {
+        throw new CloudStorageError('Conflict', '云端对象已存在，已停止上传');
       }
-      progress?.(fileSize, fileSize);
-      await this.verifyRemoteObjectSize(key, fileSize);
-      return checksum;
+      return finish(checksum);
     }
 
     const partSize = planMultipartPartSize(fileSize);
     const plannedParts = plannedPartCount(fileSize, partSize);
     this.logTarget().debug(`[CloudStorage::S3] multipart 上传 ${fullKey}: ${fileSize} 字节，计划 ${plannedParts} 块 × ${partSize} 字节`);
+    active();
     await this.abortStaleMultipartUploads(fullKey);
-    assertSyncNotCancelled();
+    active();
 
     let uploadId: string;
     try {
-      const created = await this.client.send(new CreateMultipartUploadCommand({
+      const created = await this.send(new CreateMultipartUploadCommand({
         Bucket: this.bucket,
         Key: fullKey,
-      }), { abortSignal: syncCancelSignal() });
+      }), active);
       if (!created.UploadId) throw new CloudStorageError('Unknown', 'S3 分块上传未返回 upload_id');
       uploadId = created.UploadId;
     } catch (error) {
-      if (error instanceof CloudStorageError) throw error;
-      throw new CloudStorageError('Network', `S3 创建分块上传失败: ${s3ErrorDetail(error)}`);
+      throw requestFailure('S3 创建分块上传失败', error);
     }
 
     let checksum: string;
+    activeUploads.add(uploadId);
     try {
+      active();
       const handle = await openFile(localPath, 'r');
       const hasher = sha256Hasher();
       const completed: CompletedPart[] = [];
@@ -349,7 +511,7 @@ export class S3Storage extends CloudStorageBase {
       let uploaded = 0;
       try {
         for (;;) {
-          assertSyncNotCancelled();
+          active();
           let bytesRead = 0;
           for (;;) {
             if (bytesRead >= partSize) break;
@@ -363,28 +525,25 @@ export class S3Storage extends CloudStorageBase {
           }
           const part = buffer.subarray(0, bytesRead);
           hasher.update(part);
-          const etag = await this.uploadPartWithRetry(fullKey, uploadId, partNumber, part);
+          const etag = await this.uploadPart(fullKey, uploadId, partNumber, part, active);
           completed.push({ PartNumber: partNumber, ETag: etag });
           uploaded += bytesRead;
-          progress?.(uploaded, fileSize);
+          reportProgress(active, progress, uploaded, fileSize);
           partNumber += 1;
         }
       } finally { await handle.close(); }
 
-      assertSyncNotCancelled();
+      active();
       if (uploaded !== fileSize) {
         throw new CloudStorageError('Validation', '本地文件大小在 S3 分块上传期间已变化，请重试');
       }
-      try {
-        await this.client.send(new CompleteMultipartUploadCommand({
-          Bucket: this.bucket,
-          Key: fullKey,
-          UploadId: uploadId,
-          MultipartUpload: { Parts: completed },
-        }), { abortSignal: syncCancelSignal() });
-      } catch (error) {
-        throw new CloudStorageError('Network', `S3 完成分块上传失败: ${s3ErrorDetail(error)}`);
-      }
+      await this.publish(new CompleteMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: fullKey,
+        UploadId: uploadId,
+        MultipartUpload: { Parts: completed },
+        ...(createOnly ? { IfNoneMatch: '*' } : {}),
+      }), active, 'S3 完成分块上传失败', beforeRetry);
       checksum = hasher.digestHex();
     } catch (error) {
       // Rust s3.rs:560: abort failures are ignored, the original upload error wins.
@@ -395,47 +554,50 @@ export class S3Storage extends CloudStorageBase {
         UploadId: uploadId,
       })).catch(() => undefined);
       throw error;
-    }
+    } finally { activeUploads.delete(uploadId); }
 
-    progress?.(fileSize, fileSize);
-    await this.verifyRemoteObjectSize(key, fileSize);
-    return checksum;
+    return finish(checksum);
   }
 
   /** s3.rs:286: stale in-progress uploads are aborted; listing/abort failures never block. */
   async abortStaleMultipartUploads(fullKey: string): Promise<void> {
+    const active = captureTransfer();
     const nowEpochSecs = Math.floor(Date.now() / 1000);
     let keyMarker: string | null = null;
     let uploadIdMarker: string | null = null;
     for (;;) {
       let output;
       try {
-        output = await this.client.send(new ListMultipartUploadsCommand({
+        output = await this.send(new ListMultipartUploadsCommand({
           Bucket: this.bucket,
           Prefix: fullKey,
           ...(keyMarker === null ? {} : { KeyMarker: keyMarker }),
           ...(uploadIdMarker === null ? {} : { UploadIdMarker: uploadIdMarker }),
-        }), { abortSignal: syncCancelSignal() });
+        }), active);
       } catch (error) {
+        active();
         this.logTarget().warn(`[CloudStorage::S3] 列举未完成 multipart 失败（不阻断本次上传）: ${s3ErrorDetail(error)}`);
         return;
       }
 
+      active();
       for (const upload of output.Uploads ?? []) {
         if (upload.Key !== fullKey) continue;
         const uploadId = upload.UploadId;
-        if (!uploadId) continue;
+        if (!uploadId || activeUploads.has(uploadId)) continue;
         const initiated = upload.Initiated ? Math.floor(upload.Initiated.getTime() / 1000) : null;
         const initiatedEpoch = initiated === null || Number.isNaN(initiated) ? null : initiated;
         if (!multipartUploadIsStale(initiatedEpoch, nowEpochSecs)) continue;
         try {
-          await this.client.send(new AbortMultipartUploadCommand({
+          await this.send(new AbortMultipartUploadCommand({
             Bucket: this.bucket,
             Key: fullKey,
             UploadId: uploadId,
-          }), { abortSignal: syncCancelSignal() });
+          }), active);
+          active();
           this.logTarget().info(`[CloudStorage::S3] 已中止陈旧 multipart key=${fullKey} upload_id=${uploadId}`);
         } catch (error) {
+          active();
           this.logTarget().warn(`[CloudStorage::S3] 中止陈旧 multipart 失败 key=${fullKey}: ${s3ErrorDetail(error)}`);
         }
       }
@@ -447,50 +609,44 @@ export class S3Storage extends CloudStorageBase {
     }
   }
 
-  /** s3.rs:355: per-part retry inside one put_file; a new upload_id is never reused. */
-  private async uploadPartWithRetry(fullKey: string, uploadId: string, partNumber: number, chunk: Uint8Array): Promise<string> {
-    let lastError: string | null = null;
-    for (let attempt = 1; attempt <= MULTIPART_PART_ATTEMPTS; attempt++) {
-      assertSyncNotCancelled();
-      try {
-        const output = await this.client.send(new UploadPartCommand({
-          Bucket: this.bucket,
-          Key: fullKey,
-          UploadId: uploadId,
-          PartNumber: partNumber,
-          Body: chunk,
-          ContentLength: chunk.byteLength,
-        }), { abortSignal: syncCancelSignal() });
-        if (!output.ETag) throw new CloudStorageError('Unknown', 'S3 分块上传未返回 ETag');
-        return output.ETag;
-      } catch (error) {
-        if (syncCancelSignal()?.aborted) throw new CloudStorageError('Unknown', '云同步已取消');
-        if (error instanceof CloudStorageError) throw error;
-        lastError = s3ErrorDetail(error);
-        if (attempt < MULTIPART_PART_ATTEMPTS) {
-          this.logTarget().warn(`[CloudStorage::S3] 分块 ${partNumber} 第 ${attempt}/${MULTIPART_PART_ATTEMPTS} 次失败，将重试同一分块: ${lastError}`);
-          await cancellableSleep(1000 * 2 ** (attempt - 1));
-        }
-      }
+  private async uploadPart(
+    fullKey: string, uploadId: string, partNumber: number, chunk: Uint8Array, active: TransferCheck,
+  ): Promise<string> {
+    const command = new UploadPartCommand({
+      Bucket: this.bucket,
+      Key: fullKey,
+      UploadId: uploadId,
+      PartNumber: partNumber,
+      Body: chunk,
+      ContentLength: chunk.byteLength,
+    });
+    let output;
+    try {
+      output = await this.send(command, active);
+    } catch (error) {
+      throw requestFailure('S3 分块上传失败', error);
     }
-    throw new CloudStorageError('Network', `S3 分块上传失败（已重试 ${MULTIPART_PART_ATTEMPTS} 次）: ${lastError ?? ''}`);
+    if (!output.ETag) throw new CloudStorageError('Unknown', 'S3 分块上传未返回 ETag');
+    return output.ETag;
   }
 
   override async getFile(key: string, localPath: string, expectedChecksum?: string | null, progress?: DownloadProgressCallback | null): Promise<string> {
+    const active = captureTransfer();
     const info = await this.stat(key);
+    active();
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
-    progress?.(0, totalSize);
+    reportProgress(active, progress, 0, totalSize);
 
     let body: ObjectBody;
     try {
-      const output = await this.client.send(new GetObjectCommand({
+      const output = await this.send(new GetObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
-      }), { abortSignal: syncCancelSignal() });
-      body = bodyOf(output);
+      }), active);
+      body = bodyOf(output, active);
     } catch (error) {
-      throw new CloudStorageError('Network', `S3 下载失败: ${s3ErrorDetail(error)}`);
+      throw requestFailure('S3 下载失败', error);
     }
 
     const tempPath = await randomTempName(localPath, '.download-', '');
@@ -501,10 +657,11 @@ export class S3Storage extends CloudStorageBase {
     let downloaded = 0;
     try {
       for await (const chunk of readChunks(body, null, '')) {
+        active();
         await handle.write(chunk);
         hasher.update(chunk);
         downloaded += chunk.byteLength;
-        progress?.(downloaded, totalSize);
+        reportProgress(active, progress, downloaded, totalSize);
       }
       await handle.sync();
     } catch (error) {
@@ -523,32 +680,41 @@ export class S3Storage extends CloudStorageBase {
       await handle.remove();
       throw new CloudStorageError('Validation', `校验失败：期望 ${expectedChecksum}, 实际 ${checksum}`);
     }
+    try { active(); } catch (error) { await handle.remove(); throw error; }
     await renameOver(tempPath, localPath);
+    active();
     return checksum;
   }
 
+  supportsManagedDownload(): boolean { return true; }
+
   override supportsResumableDownload(): boolean { return true; }
 
-  override async getFileResumable(key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null): Promise<number> {
+  override async getFileResumable(
+    key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null,
+    verifyReservation?: VerifyDownloadReservation,
+  ): Promise<number> {
+    const active = captureTransfer();
     const info = await this.stat(key);
+    active();
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
     const complete = await canReuseCompleteDownload(dest, resumeFrom, totalSize);
-    progress?.(resumeFrom, totalSize);
+    reportProgress(active, progress, resumeFrom, totalSize);
     if (complete) return resumeFrom;
 
     let body: ObjectBody;
     let contentRange: string | null;
     try {
-      const output = await this.client.send(new GetObjectCommand({
+      const output = await this.send(new GetObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
         ...(resumeFrom > 0 ? { Range: `bytes=${resumeFrom}-` } : {}),
-      }), { abortSignal: syncCancelSignal() });
-      body = bodyOf(output);
+      }), active);
+      body = bodyOf(output, active);
       contentRange = output.ContentRange ?? null;
     } catch (error) {
-      throw new CloudStorageError('Network', `S3 续传下载失败: ${s3ErrorDetail(error)}`);
+      throw requestFailure('S3 续传下载失败', error);
     }
     let actualStart: number;
     try { actualStart = resumeActualStart(resumeFrom, contentRange); }
@@ -557,17 +723,10 @@ export class S3Storage extends CloudStorageBase {
       this.logTarget().warn(`S3 服务端未按 Range 续传（无匹配 Content-Range），已丢弃本地断点从零重下: ${key}`);
     }
 
-    let handle: OpenFile;
-    try { handle = await openFile(dest, actualStart > 0 ? 'a' : 'w'); }
-    catch (error) { body.destroy(); throw error; }
-    if (actualStart > 0) {
-      const existing = await handle.stat();
-      if (existing.size !== actualStart) {
-        await handle.close();
-        body.destroy();
-        throw new CloudStorageError('FileSystem', `断点文件大小（${existing.size} 字节）与续传起点（${actualStart} 字节）不一致，拒绝错位追加`);
-      }
-    }
+    const handle = await openDownloadFile(dest, actualStart, verifyReservation).catch(error => {
+      body.destroy();
+      throw error;
+    });
     let written = actualStart;
     const interrupted = () => new CloudStorageError('Network', `S3 下载在 ${written}/${totalSize} 字节处中断（已写入的断点保留，可重试续传）`);
     try {
@@ -575,16 +734,19 @@ export class S3Storage extends CloudStorageBase {
         if (written + chunk.byteLength > totalSize) {
           throw new CloudStorageError('Validation', `云端对象返回超过声明大小（${totalSize} 字节）的数据，拒绝写入（对象可能已被并发修改）`);
         }
+        active();
         await handle.write(chunk);
         written += chunk.byteLength;
-        progress?.(written, totalSize);
+        reportProgress(active, progress, written, totalSize);
       }
       await handle.sync();
     } catch (error) {
-      if (error instanceof CloudStorageError || syncCancelSignal()?.aborted) throw error;
+      active();
+      if (error instanceof CloudStorageError) throw error;
       throw interrupted();
     } finally { await handle.close(); }
 
+    active();
     if (written !== totalSize) throw interrupted();
     return actualStart;
   }
@@ -592,20 +754,21 @@ export class S3Storage extends CloudStorageBase {
   override supportsPrefixRead(): boolean { return true; }
 
   override async getPrefix(key: string, prefixLen: number): Promise<Uint8Array | null> {
+    const active = captureTransfer();
     if (prefixLen === 0) return new Uint8Array();
     let body: ObjectBody;
     let contentRange: string | null;
     try {
-      const output = await this.client.send(new GetObjectCommand({
+      const output = await this.send(new GetObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
         Range: `bytes=0-${prefixLen - 1}`,
-      }), { abortSignal: syncCancelSignal() });
-      body = bodyOf(output);
+      }), active);
+      body = bodyOf(output, active);
       contentRange = output.ContentRange ?? null;
     } catch (error) {
       if (isNoSuchKey(error)) return null;
-      throw new CloudStorageError('Network', `S3 前缀读取失败: ${s3ErrorDetail(error)}`);
+      throw requestFailure('S3 前缀读取失败', error);
     }
 
     if (contentRange !== null && parseContentRangeStart(contentRange) !== 0) {
@@ -626,43 +789,45 @@ export class S3Storage extends CloudStorageBase {
       if (error instanceof CloudStorageError) throw error;
       throw new CloudStorageError('Network', `读取 S3 响应失败: ${s3ErrorDetail(error)}`);
     }
+    active();
     return concatBytes(parts, length);
   }
 
-  override async put(key: string, data: Uint8Array): Promise<void> {
-    await this.putObject(key, data);
+  override async put(key: string, data: Uint8Array, beforeRetry?: PutRetryCheck): Promise<void> {
+    await this.putObject(key, data, undefined, beforeRetry);
   }
 
-  // S3-compatible services vary. Keep the global unconditional capability
-  // default. Verified manifest publication probes the requested precondition
-  // on a staging key before using these methods on a live index.
+  // Compatible services vary. Manifest publishers probe preconditions on
+  // a staging key instead of assuming support for every bucket.
   override putIfAbsent(key: string, data: Uint8Array): Promise<boolean> {
     return this.putObject(key, data, { IfNoneMatch: '*' });
   }
 
-  putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
+  async putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
+    if (!strongEtag(etag)) throw new CloudStorageError('Validation', 'S3 条件写入需要有效的强 ETag');
     return this.putObject(key, data, { IfMatch: etag });
   }
 
   private async putObject(
-    key: string, data: Uint8Array, condition?: { IfMatch: string } | { IfNoneMatch: '*' },
+    key: string, data: Uint8Array, condition?: { IfMatch: string } | { IfNoneMatch: '*' }, beforeRetry?: PutRetryCheck,
   ): Promise<boolean> {
-    try {
-      await this.client.send(new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: this.fullKey(key),
-        Body: data,
-        ContentLength: data.byteLength,
-        ...condition,
-      }), { abortSignal: syncCancelSignal() });
-      return true;
-    } catch (error) {
-      const metadata = awsErrorShape(error).$metadata;
-      // A retried conditional request can return 412 after the first attempt
-      // actually committed and only its response was lost. Keep that ambiguous.
-      if (condition && metadata?.httpStatusCode === 412 && metadata.attempts === 1) return false;
-      throw new CloudStorageError('Network', `S3 上传失败: ${s3ErrorDetail(error)}`);
-    }
+    const active = captureTransfer();
+    // A successful conditional replacement may lose its acknowledgement. Confirm
+    // identical bytes before the SDK turns that success into a conflict.
+    const confirm = condition && 'IfMatch' in condition && !beforeRetry ? async () => {
+      const current = await this.getBounded(key, data.byteLength);
+      active();
+      if (current && timingSafeEqual(current, data)) return 'already-written' as const;
+    } : beforeRetry;
+    const written = await this.publish(new PutObjectCommand({
+      Bucket: this.bucket,
+      Key: this.fullKey(key),
+      Body: data,
+      ContentLength: data.byteLength,
+      ...condition,
+    }), active, 'S3 上传失败', confirm, !!condition);
+    active();
+    return written;
   }
 
   override async get(key: string): Promise<Uint8Array | null> {
@@ -670,15 +835,16 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async getRange(key: string, offset: number, length: number): Promise<Uint8Array> {
+    const active = captureTransfer();
     this.validateRange(offset, length);
     if (length === 0) return new Uint8Array(0);
     let body: ObjectBody | undefined;
     try {
       const end = offset + length - 1;
-      const output = await this.client.send(new GetObjectCommand({
+      const output = await this.send(new GetObjectCommand({
         Bucket: this.bucket, Key: this.fullKey(key), Range: `bytes=${offset}-${end}`,
-      }), { abortSignal: syncCancelSignal() });
-      body = bodyOf(output);
+      }), active);
+      body = bodyOf(output, active);
       const status = output.$metadata?.httpStatusCode ?? (output.ContentRange ? 206 : 200);
       if (status === 206) {
         const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(output.ContentRange ?? '');
@@ -691,6 +857,7 @@ export class S3Storage extends CloudStorageBase {
       ensureDeclaredLenWithinBudget('S3 Range', key, output.ContentLength ?? null, budget);
       const bounded = new BoundedMemoryBody('S3 Range', key, budget);
       for await (const chunk of readChunks(body, MEMORY_GET_STALL_SECS * 1000, 'S3 Range 读取停滞')) bounded.push(chunk);
+      active();
       const bytes = bounded.intoBytes();
       if (status === 206) {
         if (bytes.byteLength !== length) throw new CloudStorageError('Network', 'S3 Range 返回长度不匹配或请求越界');
@@ -706,34 +873,69 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async getBounded(key: string, maxBytes: number): Promise<Uint8Array | null> {
-    let body: ObjectBody;
-    let declared: number | null;
-    try {
-      const output = await this.client.send(new GetObjectCommand({
-        Bucket: this.bucket,
-        Key: this.fullKey(key),
-      }), { abortSignal: syncCancelSignal() });
-      body = bodyOf(output);
-      declared = output.ContentLength ?? null;
-    } catch (error) {
-      if (isNoSuchKey(error)) return null;
-      throw new CloudStorageError('Network', `S3 下载失败: ${s3ErrorDetail(error)}`);
-    }
+    return (await this.getWithEtag(key, maxBytes))?.bytes ?? null;
+  }
 
-    try { ensureDeclaredLenWithinBudget('S3', key, declared, maxBytes); }
-    catch (error) { body.destroy(); throw error; }
-    const bounded = new BoundedMemoryBody('S3', key, maxBytes);
+  private async readObject<T>(
+    key: string, active: TransferCheck, consume: (body: ObjectBody, declared: number | null, etag?: string) => Promise<T>,
+  ): Promise<T | null> {
+    const signal = active();
+    let output;
     try {
-      for await (const chunk of readChunks(body, MEMORY_GET_STALL_SECS * 1000, 'S3 内存对象下载停滞超过 90 秒，连接可能已断开')) {
-        bounded.push(chunk);
-      }
+      output = await this.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }), active);
     } catch (error) {
-      body.destroy();
-      if (error instanceof CloudStorageError) throw error;
-      throw new CloudStorageError('Network', `S3 读取响应体失败: ${s3ErrorDetail(error)}`);
+      active();
+      if (isNoSuchKey(error) && awsErrorShape(error).$metadata?.httpStatusCode === 404) return null;
+      throw requestFailure('S3 下载失败', error);
     }
-    ensureMemoryGetMatchesDeclaredLen('S3', key, bounded.len(), declared);
-    return bounded.intoBytes();
+    const body = bodyOf(output, active);
+    const abort = () => body.destroy();
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      if (output.$metadata.httpStatusCode !== 200 || output.ContentRange !== undefined) {
+        throw new CloudStorageError('Network', 'S3 未返回完整对象，已停止回验');
+      }
+      return await consume(body, output.ContentLength ?? null, strongEtag(output.ETag));
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      body.destroy();
+      active();
+    }
+  }
+
+  async getWithEtag(key: string, maxBytes = MEMORY_GET_DEFAULT_BUDGET_BYTES) {
+    const active = captureTransfer();
+    return this.readObject(key, active, async (body, declared, etag) => {
+      ensureDeclaredLenWithinBudget('S3', key, declared, maxBytes);
+      const bounded = new BoundedMemoryBody('S3', key, maxBytes);
+      try {
+        for await (const chunk of readChunks(body, MEMORY_GET_STALL_SECS * 1000, 'S3 内存对象下载停滞超过 90 秒，连接可能已断开')) {
+          active();
+          bounded.push(chunk);
+        }
+      } catch (error) {
+        if (error instanceof CloudStorageError) throw error;
+        throw new CloudStorageError('Network', `S3 读取响应体失败: ${s3ErrorDetail(error)}`);
+      }
+      ensureMemoryGetMatchesDeclaredLen('S3', key, bounded.len(), declared);
+      return { bytes: bounded.intoBytes(), etag };
+    });
+  }
+
+  async matchesFile(key: string, size: bigint, sha256: string, check: () => void): Promise<boolean | null> {
+    const active = captureTransfer(check);
+    return this.readObject(key, active, async (body, declared) => {
+      if (declared !== null && BigInt(declared) !== size) return false;
+      const hash = sha256Hasher();
+      let received = 0n;
+      for await (const chunk of readChunks(body, MEMORY_GET_STALL_SECS * 1000, 'S3 上传回验停滞超过 90 秒')) {
+        active();
+        received += BigInt(chunk.byteLength);
+        if (received > size) return false;
+        hash.update(chunk);
+      }
+      return received === size && hash.digestHex() === sha256.toLowerCase();
+    });
   }
 
   override async list(prefix: string): Promise<FileInfo[]> {
@@ -741,6 +943,7 @@ export class S3Storage extends CloudStorageBase {
   }
 
   private async listObjects(prefix: string, probe: boolean): Promise<FileInfo[]> {
+    const active = captureTransfer();
     const fullPrefix = this.fullKey(prefix);
     const files: FileInfo[] = [];
     const seenTokens = new Set<string>();
@@ -748,16 +951,17 @@ export class S3Storage extends CloudStorageBase {
     for (;;) {
       let output;
       try {
-        output = await this.client.send(new ListObjectsV2Command({
+        output = await this.send(new ListObjectsV2Command({
           Bucket: this.bucket,
           Prefix: fullPrefix,
           ...(probe ? { MaxKeys: 1 } : {}),
           ...(continuationToken === null ? {} : { ContinuationToken: continuationToken }),
-        }), { abortSignal: syncCancelSignal() });
+        }), active);
       } catch (error) {
-        throw new CloudStorageError('Network', `S3 列出文件失败: ${s3ErrorDetail(error)}`);
+        throw requestFailure('S3 列出文件失败', error);
       }
 
+      active();
       // Some gateways return a login page with HTTP 200. The SDK can decode
       // that into an object with no list fields. It is not an empty root.
       const objects = output.Contents ?? [];
@@ -813,29 +1017,48 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async delete(key: string): Promise<void> {
+    await this.deleteObject(key);
+  }
+
+  async deleteIfMatch(key: string, etag: string): Promise<boolean> {
+    if (!strongEtag(etag)) throw new CloudStorageError('Validation', 'S3 条件删除需要有效的强 ETag');
+    return this.deleteObject(key, etag);
+  }
+
+  private async deleteObject(key: string, etag?: string): Promise<boolean> {
+    const active = captureTransfer();
     try {
-      await this.client.send(new DeleteObjectCommand({
+      await this.send(new DeleteObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
-      }), { abortSignal: syncCancelSignal() });
+        IfMatch: etag,
+      }), active);
+      active();
+      return true;
     } catch (error) {
-      throw new CloudStorageError('Network', `S3 删除失败: ${s3ErrorDetail(error)}`);
+      if (etag && awsErrorShape(error).$metadata?.httpStatusCode === 412) return false;
+      throw requestFailure('S3 删除失败', error);
     }
   }
 
-  override async stat(key: string): Promise<FileInfo | null> {
+  override async stat(key: string, upload?: FileUploadCheck): Promise<FileInfo | null> {
+    const active = captureTransfer(upload?.check);
     let output;
     try {
-      output = await this.client.send(new HeadObjectCommand({
+      output = await this.send(new HeadObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
-      }), { abortSignal: syncCancelSignal() });
+      }), active);
     } catch (error) {
       if (isNotFound(error)) return null;
-      throw new CloudStorageError('Network', `S3 获取文件信息失败: ${s3ErrorDetail(error)}`);
+      throw requestFailure('S3 获取文件信息失败', error);
     }
 
+    active();
     const size = output.ContentLength ?? 0;
+    if (upload && BigInt(size) === upload.size && !await this.matchesFile(key, upload.size, upload.sha256, active)) {
+      throw new CloudStorageError('Conflict', 'S3 正式对象回读不一致或不可读，已停止发布并保留远端文件');
+    }
     const lastModified = output.LastModified;
     let epochMs = 0;
     if (lastModified === undefined || Number.isNaN(lastModified.getTime())) {

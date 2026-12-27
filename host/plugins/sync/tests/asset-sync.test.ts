@@ -23,6 +23,7 @@ it('file_e2ee_asset_roundtrip_and_legacy_rejection', async () => {
   const backup = { ...real, createFileCipherSession: (pw: string) => real.createFileCipherSession(pw, { mCost: 8, tCost: 1, pCost: 1 }) };
   const files = new Map<string, Uint8Array>();
   const cloud = {
+    providerName: () => 'memory',
     get: async (key: string) => files.get(key) ?? null,
     put: async (key: string, bytes: Uint8Array) => { files.set(key, bytes.slice()); },
     listOutcome: async (prefix: string) => ({ files: [...files].filter(([key]) => key.startsWith(prefix)).map(([key, bytes]) => ({ key, size: bytes.length })), truncated: false }),

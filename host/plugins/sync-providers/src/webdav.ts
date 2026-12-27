@@ -8,15 +8,19 @@
 import { sha256Hasher, sha256Hex } from './hashing.ts';
 import { decodeUtf8Lossy } from '../../../platform/util/portable.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
-import { canReuseCompleteDownload, createDirAll, openFile, randomTempName, renameOver, statFile } from './fsutil.ts';
-import type { FileInfo, ListOutcome, UploadProgressCallback, DownloadProgressCallback, WebDavConfig } from '../api.ts';
+import { openDownloadFile, canReuseCompleteDownload, createDirAll, openFile, randomTempName, renameOver, statFile } from './fsutil.ts';
+import type { VerifyDownloadReservation, FileInfo, FileUploadCheck, ListOutcome, PutRetryCheck, UploadProgressCallback, DownloadProgressCallback, WebDavConfig } from '../api.ts';
 import { concatBytes, utf8Encode } from './bytes.ts';
 import { CloudStorageError, ioError } from './errors.ts';
 import { fs } from './local-fs.ts';
 import { defaultLogSink } from './logging.ts';
 import { chronoAutoSiZ } from './time.ts';
-import { BODY_STALL_TIMEOUT_MS, CONTROL_PLANE_HEADER_TIMEOUT_MS, HEADER_TIMEOUT_MS, send, type HttpResponse } from './http.ts';
-import { BoundedMemoryBody, CloudStorageBase, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, assertSyncNotCancelled, cancellableSleep, ensureDeclaredLenWithinBudget, ensureMemoryGetMatchesDeclaredLen, reportStatus, syncCancelSignal } from './traits.ts';
+import { BODY_STALL_TIMEOUT_MS, CONTROL_PLANE_HEADER_TIMEOUT_MS, HEADER_TIMEOUT_MS, send, type RequestOptions, type HttpResponse } from './http.ts';
+import {
+  BoundedMemoryBody, CloudStorageBase, HttpTransferError, TransferRetriesExhausted,
+  MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, captureTransfer, cancellableSleep, reportProgress, type TransferCheck,
+  ensureDeclaredLenWithinBudget, ensureMemoryGetMatchesDeclaredLen, isTerminalTransferError, reportStatus,
+} from './traits.ts';
 import { documentDescendants, type XmlElement } from './xml.ts';
 import { CLOUD_RATE_LIMITED_CODE } from './mod.ts';
 import {
@@ -36,6 +40,7 @@ export const MAX_ERROR_BODY_BYTES = 16 * 1024;
 export const ERROR_BODY_READ_TIMEOUT_MS = 3_000;
 export const RATE_WINDOW_MS = 30 * 60_000;
 const MAX_RETRIES = 3;
+const CREATE_ONLY = { 'if-none-match': '*' };
 const PROPFIND_BODY = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>';
 
 const providerRequestWindows = new Map<string, number[]>();
@@ -110,8 +115,14 @@ function fileUploadStream(localPath: string, onChunk: (chunk: Uint8Array) => voi
       source ??= fs.readChunks(localPath, 64 * 1024)[Symbol.asyncIterator]();
       const next = await source.next();
       if (next.done) { controller.close(); return; }
-      onChunk(next.value);
-      controller.enqueue(next.value);
+      try {
+        onChunk(next.value);
+        controller.enqueue(next.value);
+      } catch (error) {
+        // An errored stream does not invoke cancel. Release the open file here.
+        await source.return?.();
+        throw error;
+      }
     },
     async cancel() { await source?.return?.(); },
   }, { highWaterMark: 0 });
@@ -148,6 +159,12 @@ export interface WebDavStorageOptions {
   consecutive503Threshold?: number;
   /** Override cumulative HTTP 503 ceiling per storage instance (defaults to `WEBDAV_MAX_503_PER_SYNC`). */
   maxTotal503s?: number;
+}
+
+async function sendActive(active: TransferCheck, request: RequestOptions): Promise<HttpResponse> {
+  const response = await send({ ...request, signal: active() });
+  try { active(); } catch (error) { response.discard(); throw error; }
+  return response;
 }
 
 export class WebDavStorage extends CloudStorageBase {
@@ -198,7 +215,7 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   /** webdav.rs:132: sliding-window limiter; waits are cancellable. */
-  private async acquireRequestSlot(): Promise<void> {
+  private async acquireRequestSlot(active = captureTransfer()): Promise<void> {
     if (this.requestsPerWindow === 0) return;
     for (;;) {
       const now = performance.now();
@@ -209,7 +226,7 @@ export class WebDavStorage extends CloudStorageBase {
       }
       const delay = Math.max(0, RATE_WINDOW_MS - (now - this.requestWindow[0]!));
       if (delay >= 2000) reportStatus(`云端限流保护，约 ${Math.floor(delay / 1000)} 秒后自动继续…`);
-      await cancellableSleep(Math.min(delay, 60_000));
+      await cancellableSleep(Math.min(delay, 60_000), active());
     }
   }
 
@@ -279,15 +296,13 @@ export class WebDavStorage extends CloudStorageBase {
     this.retryBudgetUsedMs += Math.max(wallElapsed, timeoutFloor);
   }
 
-  private consumeRetryWait(delayMs: number, operation: string, attemptsSoFar: number, lastError: string | null): number {
+  private consumeRetryWait(delayMs: number, operation: string, attemptsSoFar: number, lastError: Error | string | null): number {
     this.assertCircuitHealthy(operation);
     const boundedDelay = Math.min(Math.max(0, delayMs), MAX_RETRY_WAIT_MS);
     if (this.retryBudgetUsedMs >= this.retryBudgetMs || this.retryBudgetUsedMs + boundedDelay > this.retryBudgetMs) {
-      const detail = lastError ? `: ${lastError}` : '';
-      throw new CloudStorageError(
-        'Network',
-        `${operation} 失败（已重试 ${attemptsSoFar} 次，超出本次同步重试时间上限）${detail}`,
-      );
+      const detail = lastError ? `: ${lastError instanceof Error ? lastError.message : lastError}` : '';
+      const attempts = attemptsSoFar ? `已重试 ${attemptsSoFar} 次，` : '';
+      throw new TransferRetriesExhausted(lastError, `${operation} 失败（${attempts}超出本次同步重试时间上限）${detail}`);
     }
     this.retryBudgetUsedMs += boundedDelay;
     return boundedDelay;
@@ -318,56 +333,75 @@ export class WebDavStorage extends CloudStorageBase {
     }
   }
 
-  private async responseError(operation: string, res: HttpResponse): Promise<CloudStorageError> {
+  private async responseError(operation: string, res: HttpResponse, resumable = false): Promise<CloudStorageError> {
     const body = await WebDavStorage.readErrorBody(res);
-    if (isRateLimitResponse(res.status, body)) {
-      return new CloudStorageError('Network', this.formatRateLimitError(operation, res, body));
+    const httpStatusCode = res.status;
+    if (isRateLimitResponse(httpStatusCode, body)) {
+      return new HttpTransferError(this.formatRateLimitError(operation, res, body), { httpStatusCode });
     }
     const message = this.formatHttpError(operation, res, body);
-    if (res.status === 503) this.record503(message);
-    return new CloudStorageError('Network', message);
+    const tripped = httpStatusCode === 503 && this.record503(message);
+    // The resume loop retries immediately. Never replay ahead of a server delay.
+    const retryable = resumable && !tripped && isRetryableStatus(httpStatusCode) && !cappedRetryAfter(res);
+    return new HttpTransferError(message, { httpStatusCode, retryable });
   }
 
   /** webdav.rs:454: bounded retries with Retry-After support; 429/rate-limited 503 return immediately. */
+  private requestWithPath(
+    method: 'PUT', path: string, body: Uint8Array, headers: Record<string, string> | undefined, options: { beforeRetry?: PutRetryCheck },
+  ): Promise<HttpResponse | 'already-written'>;
+  private requestWithPath(
+    method: string, path: string, body: Uint8Array | null, headers?: Record<string, string>, options?: { headerTimeoutMsOverride?: number },
+  ): Promise<HttpResponse>;
   private async requestWithPath(
     method: string,
     path: string,
     body: Uint8Array | null,
     headers: Record<string, string> = {},
-    headerTimeoutMsOverride?: number,
-  ): Promise<HttpResponse> {
+    options: { headerTimeoutMsOverride?: number; beforeRetry?: PutRetryCheck } = {},
+  ): Promise<HttpResponse | 'already-written'> {
+    const active = captureTransfer();
     const url = this.buildPathUrl(path);
     const operation = `WebDAV ${method} ${path}`;
     this.assertCircuitHealthy(operation);
-    const headerTimeoutMs = this.headerTimeoutFor(method, body?.byteLength ?? null, headerTimeoutMsOverride);
+    const headerTimeoutMs = this.headerTimeoutFor(method, body?.byteLength ?? null, options.headerTimeoutMsOverride);
     let lastError: string | null = null;
     let pendingDelay: number | null = null;
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-      assertSyncNotCancelled();
+      active();
       if (attempt > 0) {
         const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError);
         if (delay > 0) {
           reportStatus(`云端请求暂不可用，${Math.ceil(delay / 1000)} 秒后自动重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
-          await cancellableSleep(delay);
+          await cancellableSleep(delay, active());
         }
         reportStatus(`正在重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
       }
       this.assertCircuitHealthy(operation);
-      await this.acquireRequestSlot();
+      await this.acquireRequestSlot(active);
+      // A revision conflict must escape the request retry loop.
+      let createOnly = false;
+      if (attempt > 0 && options.beforeRetry) {
+        active();
+        const result = await options.beforeRetry();
+        active();
+        if (result === 'already-written') return result;
+        createOnly = result === 'create-only';
+      }
       const attemptStartedAt = performance.now();
       let res: HttpResponse;
       try {
-        res = await send({
+        res = await sendActive(active, {
           method,
           url,
-          headers: { ...headers, authorization: this.authHeader() },
+          headers: { ...headers, ...(createOnly && CREATE_ONLY), authorization: this.authHeader() },
           body,
           headerTimeoutMs,
-          signal: syncCancelSignal(),
         });
       } catch (error) {
-        if (syncCancelSignal()?.aborted) throw error;
+        active();
+        if (isTerminalTransferError(error)) throw error;
         lastError = error instanceof CloudStorageError ? error.message : String(error);
         this.recordRetryableAttemptElapsed(attemptStartedAt, lastError, headerTimeoutMs);
         pendingDelay = null;
@@ -377,22 +411,22 @@ export class WebDavStorage extends CloudStorageBase {
 
       if (res.status === 429) {
         const errorBody = await WebDavStorage.readErrorBody(res);
-        throw new CloudStorageError('Network', this.formatRateLimitError(operation, res, errorBody));
+        throw new HttpTransferError(this.formatRateLimitError(operation, res, errorBody), { httpStatusCode: res.status });
       }
       if (res.status === 503) {
         const errorBody = await WebDavStorage.readErrorBody(res);
         if (isRateLimitResponse(res.status, errorBody)) {
-          throw new CloudStorageError('Network', this.formatRateLimitError(operation, res, errorBody));
+          throw new HttpTransferError(this.formatRateLimitError(operation, res, errorBody), { httpStatusCode: res.status });
         }
         const detail = this.formatHttpError(operation, res, errorBody);
         const tripped = this.record503(detail);
         this.recordRetryableAttemptElapsed(attemptStartedAt);
         if (attempt === MAX_RETRIES - 1) {
           if (method === 'MKCOL') return res;
-          throw new CloudStorageError('Network', detail);
+          throw new HttpTransferError(detail, { httpStatusCode: res.status, attempts: attempt + 1 });
         }
         if (tripped) {
-          throw new CloudStorageError('Network', detail);
+          throw new HttpTransferError(detail, { httpStatusCode: res.status, attempts: attempt + 1 });
         }
         pendingDelay = cappedRetryAfter(res);
         lastError = detail;
@@ -419,11 +453,12 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   private request(method: string, key: string, body: Uint8Array | null, headerTimeoutMsOverride?: number): Promise<HttpResponse> {
-    return this.requestWithPath(method, this.remotePath(key), body, {}, headerTimeoutMsOverride);
+    return this.requestWithPath(method, this.remotePath(key), body, {}, { headerTimeoutMsOverride });
   }
 
   /** webdav.rs:578. */
   private async propfindWithRetry(url: URL, depth: string, context: string): Promise<string | null> {
+    const active = captureTransfer();
     const operation = `WebDAV PROPFIND ${context}`;
     this.assertCircuitHealthy(operation);
     let lastError: string | null = null;
@@ -434,26 +469,26 @@ export class WebDavStorage extends CloudStorageBase {
         const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError);
         if (delay > 0) {
           reportStatus(`云端目录查询暂不可用，${Math.ceil(delay / 1000)} 秒后自动重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
-          await cancellableSleep(delay);
+          await cancellableSleep(delay, active());
         }
         reportStatus(`正在重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
       }
       this.assertCircuitHealthy(operation);
-      await this.acquireRequestSlot();
+      await this.acquireRequestSlot(active);
 
       const attemptStartedAt = performance.now();
       let res: HttpResponse;
       try {
-        res = await send({
+        res = await sendActive(active, {
           method: 'PROPFIND',
           url,
           headers: { authorization: this.authHeader(), depth, 'content-type': 'application/xml' },
           body: utf8Encode(PROPFIND_BODY),
           headerTimeoutMs: this.controlPlaneHeaderTimeoutMs,
-          signal: syncCancelSignal(),
         });
       } catch (error) {
-        if (syncCancelSignal()?.aborted) throw error;
+        active();
+        if (isTerminalTransferError(error)) throw error;
         lastError = error instanceof CloudStorageError ? error.message : String(error);
         this.recordRetryableAttemptElapsed(attemptStartedAt, lastError, this.controlPlaneHeaderTimeoutMs);
         pendingDelay = null;
@@ -464,18 +499,18 @@ export class WebDavStorage extends CloudStorageBase {
       if (res.status === 404) { this.recordHealthyResponse(res.status); res.discard(); return null; }
       if (res.status === 429) {
         const errorBody = await WebDavStorage.readErrorBody(res);
-        throw new CloudStorageError('Network', this.formatRateLimitError(operation, res, errorBody));
+        throw new HttpTransferError(this.formatRateLimitError(operation, res, errorBody), { httpStatusCode: res.status });
       }
       if (res.status === 503) {
         const errorBody = await WebDavStorage.readErrorBody(res);
         if (isRateLimitResponse(res.status, errorBody)) {
-          throw new CloudStorageError('Network', this.formatRateLimitError(operation, res, errorBody));
+          throw new HttpTransferError(this.formatRateLimitError(operation, res, errorBody), { httpStatusCode: res.status });
         }
         pendingDelay = cappedRetryAfter(res);
         lastError = this.formatHttpError(operation, res, errorBody);
         const tripped = this.record503(lastError);
         this.recordRetryableAttemptElapsed(attemptStartedAt);
-        if (attempt === MAX_RETRIES - 1 || tripped) throw new CloudStorageError('Network', lastError);
+        if (attempt === MAX_RETRIES - 1 || tripped) throw new HttpTransferError(lastError, { httpStatusCode: res.status, attempts: attempt + 1 });
         continue;
       }
       if (isRetryableStatus(res.status)) {
@@ -489,13 +524,16 @@ export class WebDavStorage extends CloudStorageBase {
       if (res.status < 200 || res.status >= 300) {
         this.recordHealthyResponse(res.status);
         res.discard();
-        throw new CloudStorageError('Network', `WebDAV PROPFIND 失败: ${res.status} ${res.statusText}`);
+        throw new HttpTransferError(`WebDAV PROPFIND 失败: ${res.status} ${res.statusText}`, { httpStatusCode: res.status });
       }
       this.recordHealthyResponse(res.status);
       try {
-        return await res.text(MAX_ERROR_BODY_BYTES * 4096);
+        const xml = await res.text(MAX_ERROR_BODY_BYTES * 4096);
+        active();
+        return xml;
       } catch (error) {
-        if (syncCancelSignal()?.aborted) throw error;
+        active();
+        if (isTerminalTransferError(error)) throw error;
         this.recordRetryableAttemptElapsed(attemptStartedAt);
         pendingDelay = null;
         lastError = `读取 PROPFIND 响应失败: ${error instanceof Error ? error.message : String(error)}`;
@@ -511,12 +549,14 @@ export class WebDavStorage extends CloudStorageBase {
 
   /** webdav.rs:740: returns the last still-unrecovered MKCOL failure status, if any. */
   async ensureDirectoryTracked(path: string): Promise<number | null> {
+    const active = captureTransfer();
     const parts = path.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
     let mkcolFailure: number | null = null;
     let current = '';
     for (const part of parts) {
       current = current ? `${current}/${part}` : part;
       if (this.createdDirs.has(current)) continue;
+      active();
       const res = await this.requestWithPath('MKCOL', `${current}/`, null);
       if (res.status === 200 || res.status === 201 || res.status === 405) {
         this.createdDirs.add(current);
@@ -647,14 +687,18 @@ export class WebDavStorage extends CloudStorageBase {
     if (mode === 'read-only') throw new CloudStorageError('NotFound', 'WebDAV 同步目录不存在或无法读取');
   }
 
-  override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
+  override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null, beforeRetry?: PutRetryCheck): Promise<string> {
+    const active = captureTransfer();
+    active();
     if (this.bufferedUploads) {
       const bytes = await fs.readFile(localPath);
-      await this.put(key, bytes);
-      progress?.(bytes.length, bytes.length);
+      active();
+      await this.put(key, bytes, beforeRetry);
+      reportProgress(active, progress, bytes.length, bytes.length);
       return sha256Hex(bytes);
     }
     await this.ensureDirectory(this.root);
+    active();
     const slash = key.lastIndexOf('/');
     if (slash >= 0) {
       const parentPath = key.slice(0, slash);
@@ -664,7 +708,7 @@ export class WebDavStorage extends CloudStorageBase {
     let fileSize: number;
     try { fileSize = (await statFile(localPath)).size; }
     catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败: ${ioError(error)}`); }
-    progress?.(0, fileSize);
+    reportProgress(active, progress, 0, fileSize);
 
     const url = this.buildUrl(key);
     const operation = `WebDAV 上传 ${key}`;
@@ -674,45 +718,62 @@ export class WebDavStorage extends CloudStorageBase {
     let lastError: CloudStorageError | null = null;
     let pendingDelay: number | null = null;
     let reportedMax = 0;
+    let finishAttempt: (() => Promise<string>) | undefined;
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-      assertSyncNotCancelled();
+      active();
       if (attempt > 0) {
-        const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError?.message ?? null);
+        const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError);
         if (delay > 0) {
           reportStatus(`云端上传暂不可用，${Math.ceil(delay / 1000)} 秒后自动重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
-          await cancellableSleep(delay);
+          await cancellableSleep(delay, active());
         }
         reportStatus(`正在重试（第 ${attempt + 1}/${MAX_RETRIES} 次）…`);
       }
 
       this.assertCircuitHealthy(operation);
+      await this.acquireRequestSlot(active);
+      let createOnly = false;
+      if (finishAttempt && beforeRetry) {
+        active();
+        const result = await beforeRetry();
+        active();
+        if (result === 'already-written') return finishAttempt();
+        createOnly = result === 'create-only';
+      }
+      // Preserve the hash of the actual attempt until it is safe to reopen the file.
       let uploaded = 0;
-      // Each attempt reopens the file. The manifest must describe the bytes
-      // from the successful attempt even when a local export was replaced.
       const hasher = sha256Hasher();
-      await this.acquireRequestSlot();
+      finishAttempt = async () => {
+        if (uploaded !== fileSize) {
+          throw new CloudStorageError('Validation', 'WebDAV 上传字节数与原文件大小不一致，请重试');
+        }
+        reportProgress(active, progress, fileSize, fileSize);
+        await this.verifyRemoteObjectSize(key, fileSize);
+        active();
+        return hasher.digestHex();
+      };
       const attemptStartedAt = performance.now();
       let res: HttpResponse;
       try {
-        res = await send({
+        res = await sendActive(active, {
           method: 'PUT',
           url,
-          headers: { authorization: this.authHeader(), 'content-length': String(fileSize) },
+          headers: { authorization: this.authHeader(), 'content-length': String(fileSize), ...(createOnly && CREATE_ONLY) },
           bodyFactory: () => fileUploadStream(localPath, (chunk) => {
             hasher.update(chunk);
             uploaded += chunk.byteLength;
-            if (uploaded > reportedMax) { reportedMax = uploaded; progress?.(uploaded, fileSize); }
+            if (uploaded > reportedMax) { reportedMax = uploaded; reportProgress(active, progress, uploaded, fileSize); }
           }),
           bodyLength: fileSize,
           headerTimeoutMs,
           totalTimeoutMs: uploadTimeoutMs,
-          signal: syncCancelSignal(),
         });
       } catch (error) {
-        if (syncCancelSignal()?.aborted) throw error;
+        active();
+        if (isTerminalTransferError(error)) throw error;
         const text = error instanceof Error ? error.message : String(error);
-        lastError = new CloudStorageError('Network', `WebDAV 上传失败: ${text}`);
+        lastError = new HttpTransferError(`WebDAV 上传失败: ${text}`, { httpStatusCode: null, attempts: attempt + 1, cause: error });
         this.recordRetryableAttemptElapsed(attemptStartedAt, text, headerTimeoutMs);
         pendingDelay = null;
         if (attempt === MAX_RETRIES - 1) break;
@@ -722,25 +783,20 @@ export class WebDavStorage extends CloudStorageBase {
       if (res.status >= 200 && res.status < 300) {
         this.recordHealthyResponse(res.status);
         res.discard();
-        if (uploaded !== fileSize) {
-          throw new CloudStorageError('Validation', 'WebDAV 上传字节数与原文件大小不一致，请重试');
-        }
-        progress?.(fileSize, fileSize);
-        await this.verifyRemoteObjectSize(key, fileSize);
-        return hasher.digestHex();
+        return finishAttempt();
       }
 
       const errorBody = res.status === 429 || res.status === 503 ? await WebDavStorage.readErrorBody(res) : '';
       if (isRateLimitResponse(res.status, errorBody)) {
-        throw new CloudStorageError('Network', this.formatRateLimitError(operation, res, errorBody));
+        throw new HttpTransferError(this.formatRateLimitError(operation, res, errorBody), { httpStatusCode: res.status });
       }
       if (!isRetryableStatus(res.status)) {
         this.recordHealthyResponse(res.status);
         res.discard();
-        throw new CloudStorageError('Network', this.formatHttpError(operation, res, errorBody));
+        throw new HttpTransferError(this.formatHttpError(operation, res, errorBody), { httpStatusCode: res.status });
       }
       const detail = this.formatHttpError(operation, res, errorBody);
-      lastError = new CloudStorageError('Network', detail);
+      lastError = new HttpTransferError(detail, { httpStatusCode: res.status, attempts: attempt + 1 });
       this.recordRetryableAttemptElapsed(attemptStartedAt);
       if (res.status === 503 && this.record503(detail)) {
         res.discard();
@@ -750,14 +806,16 @@ export class WebDavStorage extends CloudStorageBase {
       res.discard();
     }
 
-    throw lastError ?? new CloudStorageError('Network', `WebDAV 上传失败（已重试 ${MAX_RETRIES} 次）`);
+    throw new TransferRetriesExhausted(lastError ?? 'WebDAV 上传失败');
   }
 
   override async getFile(key: string, localPath: string, expectedChecksum?: string | null, progress?: DownloadProgressCallback | null): Promise<string> {
+    const active = captureTransfer();
     const info = await this.stat(key);
+    active();
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
-    progress?.(0, totalSize);
+    reportProgress(active, progress, 0, totalSize);
 
     const headerTimeoutMs = totalSize > WEBDAV_CONTROL_PLANE_MAX_BODY_BYTES ? HEADER_TIMEOUT_MS : this.controlPlaneHeaderTimeoutMs;
     const res = await this.request('GET', key, null, headerTimeoutMs);
@@ -765,15 +823,16 @@ export class WebDavStorage extends CloudStorageBase {
     if (res.status < 200 || res.status >= 300) throw await this.responseError('WebDAV 下载', res);
 
     const tempPath = await randomTempName(localPath, '.download-', '');
-    const handle = await openFile(tempPath, 'w');
+    const handle = await openFile(tempPath, 'w').catch(error => { res.discard(); throw error; });
     const hasher = sha256Hasher();
     let downloaded = 0;
     try {
       for await (const chunk of res.chunks(BODY_STALL_TIMEOUT_MS, 'WebDAV 下载停滞超过 90 秒，连接可能已断开')) {
+        active();
         await handle.write(chunk);
         hasher.update(chunk);
         downloaded += chunk.byteLength;
-        progress?.(downloaded, totalSize);
+        reportProgress(active, progress, downloaded, totalSize);
       }
       await handle.sync();
     } catch (error) {
@@ -791,29 +850,63 @@ export class WebDavStorage extends CloudStorageBase {
       await handle.remove().catch(() => undefined);
       throw new CloudStorageError('Validation', `校验失败：期望 ${expectedChecksum}, 实际 ${checksum}`);
     }
+    try { active(); } catch (error) { await handle.remove(); throw error; }
     await renameOver(tempPath, localPath);
+    active();
     return checksum;
   }
 
+  supportsManagedDownload(): boolean { return true; }
+
   override supportsResumableDownload(): boolean { return true; }
 
-  override async getFileResumable(key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null): Promise<number> {
+  override async getFileResumable(
+    key: string, dest: string, resumeFrom: number, progress?: DownloadProgressCallback | null,
+    verifyReservation?: VerifyDownloadReservation,
+  ): Promise<number> {
+    const active = captureTransfer();
     const info = await this.stat(key);
+    active();
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
     const complete = await canReuseCompleteDownload(dest, resumeFrom, totalSize);
-    progress?.(resumeFrom, totalSize);
+    reportProgress(active, progress, resumeFrom, totalSize);
     if (complete) return resumeFrom;
 
-    const url = this.buildUrl(key);
-    this.assertCircuitHealthy(`WebDAV 续传下载 ${key}`);
-    await this.acquireRequestSlot();
+    const operation = `WebDAV 续传下载 ${key}`;
+    this.assertCircuitHealthy(operation);
+    await this.acquireRequestSlot(active);
+    const started = performance.now();
+    const headerTimeoutMs = totalSize > WEBDAV_CONTROL_PLANE_MAX_BODY_BYTES ? HEADER_TIMEOUT_MS : this.controlPlaneHeaderTimeoutMs;
+    try {
+      const offset = await this.downloadRange(key, dest, resumeFrom, totalSize, headerTimeoutMs, active, progress, verifyReservation);
+      active();
+      return offset;
+    } catch (error) {
+      active();
+      if (isTerminalTransferError(error)) throw error;
+      // The resume loop owns the attempts. Charge even a truncated body before
+      // allowing it to start another request, without adding a second retry loop.
+      const detail = error instanceof Error ? error.message : String(error);
+      this.recordRetryableAttemptElapsed(started, detail, headerTimeoutMs);
+      this.consumeRetryWait(0, operation, 0, error instanceof Error ? error : detail);
+      throw error;
+    }
+  }
+
+  private async downloadRange(
+    key: string, dest: string, resumeFrom: number, totalSize: number, headerTimeoutMs: number,
+    active: TransferCheck, progress?: DownloadProgressCallback | null, verifyReservation?: VerifyDownloadReservation,
+  ): Promise<number> {
     const headers: Record<string, string> = { authorization: this.authHeader() };
     if (resumeFrom > 0) headers.range = `bytes=${resumeFrom}-`;
-    const headerTimeoutMs = totalSize > WEBDAV_CONTROL_PLANE_MAX_BODY_BYTES ? HEADER_TIMEOUT_MS : this.controlPlaneHeaderTimeoutMs;
     let res: HttpResponse;
-    try { res = await send({ method: 'GET', url, headers, headerTimeoutMs, signal: syncCancelSignal() }); }
-    catch (error) { throw new CloudStorageError('Network', `WebDAV 续传下载请求失败: ${error instanceof Error ? error.message : String(error)}`); }
+    try { res = await sendActive(active, { method: 'GET', url: this.buildUrl(key), headers, headerTimeoutMs }); }
+    catch (error) {
+      if (isTerminalTransferError(error)) throw error;
+      throw new HttpTransferError(`WebDAV 续传下载请求失败: ${error instanceof Error ? error.message : String(error)}`,
+        { httpStatusCode: null, retryable: true, cause: error });
+    }
 
     if (res.status === 404) { this.recordHealthyResponse(res.status); res.discard(); throw new CloudStorageError('NotFound', '云端文件不存在'); }
     let actualStart: number;
@@ -823,14 +916,14 @@ export class WebDavStorage extends CloudStorageBase {
       const servedStart = contentRange === null ? null : parseContentRangeStart(contentRange);
       if (servedStart !== resumeFrom) {
         res.discard();
-        throw new CloudStorageError('Network', `WebDAV 服务端返回的续传起点与请求不一致（fail-closed，拒绝错位追加）：请求 bytes=${resumeFrom}-，Content-Range=${contentRange === null ? 'None' : `Some("${contentRange}")`}`);
+        throw new CloudStorageError('Validation', `WebDAV 服务端返回的续传起点与请求不一致（fail-closed，拒绝错位追加）：请求 bytes=${resumeFrom}-，Content-Range=${contentRange === null ? 'None' : `Some("${contentRange}")`}`);
       }
       actualStart = resumeFrom;
     } else if (res.status === 200) {
       this.recordHealthyResponse(res.status);
       actualStart = 0;
     } else {
-      throw await this.responseError('WebDAV 续传下载', res);
+      throw await this.responseError('WebDAV 续传下载', res, true);
     }
     if (actualStart === 0 && resumeFrom > 0) {
       defaultLogSink().warn(
@@ -838,23 +931,20 @@ export class WebDavStorage extends CloudStorageBase {
       );
     }
 
-    const handle = await openFile(dest, actualStart > 0 ? 'a' : 'w');
-    if (actualStart > 0) {
-      const existing = await handle.stat();
-      if (existing.size !== actualStart) {
-        await handle.close();
-        throw new CloudStorageError('FileSystem', `断点文件大小（${existing.size} 字节）与续传起点（${actualStart} 字节）不一致，拒绝错位追加`);
-      }
-    }
+    const handle = await openDownloadFile(dest, actualStart, verifyReservation).catch(error => {
+      res.discard();
+      throw error;
+    });
     let written = actualStart;
     try {
       for await (const chunk of res.chunks(BODY_STALL_TIMEOUT_MS, 'WebDAV 续传下载停滞超过 90 秒，连接可能已断开（已写入的断点保留，可重试续传）')) {
         if (written + chunk.byteLength > totalSize) {
           throw new CloudStorageError('Validation', `云端对象返回超过声明大小（${totalSize} 字节）的数据，拒绝写入（对象可能已被并发修改）`);
         }
+        active();
         await handle.write(chunk);
         written += chunk.byteLength;
-        progress?.(written, totalSize);
+        reportProgress(active, progress, written, totalSize);
       }
       await handle.sync();
     } catch (error) {
@@ -873,17 +963,17 @@ export class WebDavStorage extends CloudStorageBase {
   override supportsPrefixRead(): boolean { return true; }
 
   override async getPrefix(key: string, prefixLen: number): Promise<Uint8Array | null> {
+    const active = captureTransfer();
     if (prefixLen === 0) return new Uint8Array();
     const url = this.buildUrl(key);
     this.assertCircuitHealthy(`WebDAV 前缀读取 ${key}`);
     let res: HttpResponse;
     try {
-      res = await send({
+      res = await sendActive(active, {
         method: 'GET',
         url,
         headers: { authorization: this.authHeader(), range: `bytes=0-${prefixLen - 1}` },
         headerTimeoutMs: this.controlPlaneHeaderTimeoutMs,
-        signal: syncCancelSignal(),
       });
     } catch (error) {
       throw new CloudStorageError('Network', `WebDAV 前缀读取请求失败: ${error instanceof Error ? error.message : String(error)}`);
@@ -914,17 +1004,18 @@ export class WebDavStorage extends CloudStorageBase {
       if (length >= prefixLen) break;
     }
     res.discard();
+    active();
     return concatBytes(parts, length);
   }
 
-  async put(key: string, data: Uint8Array): Promise<void> {
-    await this.putObject(key, data);
+  async put(key: string, data: Uint8Array, beforeRetry?: PutRetryCheck): Promise<void> {
+    await this.putObject(key, data, undefined, beforeRetry);
   }
 
   // Some proxies ignore these headers. Leave supportsConditionalPut() false:
   // verifiedPublish probes each header on its own staging object first.
   override putIfAbsent(key: string, data: Uint8Array): Promise<boolean> {
-    return this.putObject(key, data, { 'if-none-match': '*' });
+    return this.putObject(key, data, CREATE_ONLY);
   }
 
   async putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
@@ -933,18 +1024,24 @@ export class WebDavStorage extends CloudStorageBase {
     return this.putObject(key, data, { 'if-match': revision });
   }
 
-  private async putObject(key: string, data: Uint8Array, condition?: Record<string, string>): Promise<boolean> {
+  private async putObject(
+    key: string, data: Uint8Array, condition?: Record<string, string>, beforeRetry?: PutRetryCheck,
+  ): Promise<boolean> {
+    const active = captureTransfer();
     await this.ensureDirectory(this.root);
+    active();
     const slash = key.lastIndexOf('/');
     if (slash >= 0) {
       const parentPath = key.slice(0, slash);
       if (parentPath) await this.ensureDirectory(this.remotePath(parentPath));
     }
-    const res = await this.requestWithPath('PUT', this.remotePath(key), data, condition);
+    active();
+    const res = await this.requestWithPath('PUT', this.remotePath(key), data, condition, { beforeRetry });
+    if (res === 'already-written') return true;
     try {
       if (res.status >= 200 && res.status < 300) return true;
       if (condition && res.status === 412) return false;
-      throw new CloudStorageError('Network', `WebDAV 上传失败: ${res.status} ${res.statusText}`);
+      throw new HttpTransferError(`WebDAV 上传失败: ${res.status} ${res.statusText}`, { httpStatusCode: res.status });
     } finally { res.discard(); }
   }
 
@@ -953,6 +1050,7 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   override async getRange(key: string, offset: number, length: number): Promise<Uint8Array> {
+    const active = captureTransfer();
     this.validateRange(offset, length);
     if (length === 0) return new Uint8Array(0);
     const end = offset + length - 1;
@@ -973,6 +1071,7 @@ export class WebDavStorage extends CloudStorageBase {
       ensureDeclaredLenWithinBudget('WebDAV', key, res.contentLength, budget);
       const body = new BoundedMemoryBody('WebDAV', key, budget);
       for await (const chunk of res.chunks(BODY_STALL_TIMEOUT_MS, 'WebDAV Range 读取停滞')) body.push(chunk);
+      active();
       ensureMemoryGetMatchesDeclaredLen('WebDAV', key, body.len(), res.contentLength);
       if ((res.status === 206 && body.len() !== length) || body.len() < (res.status === 206 ? length : offset + length)) {
         throw new CloudStorageError('Network', 'WebDAV Range 返回长度不匹配或请求越界');
@@ -983,10 +1082,11 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   override async getBounded(key: string, maxBytes: number): Promise<Uint8Array | null> {
+    const active = captureTransfer();
     const res = await this.request('GET', key, null);
     if (res.status === 404) { res.discard(); return null; }
     if (res.status < 200 || res.status >= 300) {
-      try { throw new CloudStorageError('Network', `WebDAV 下载失败: ${res.status} ${res.statusText}`); }
+      try { throw new HttpTransferError(`WebDAV 下载失败: ${res.status} ${res.statusText}`, { httpStatusCode: res.status }); }
       finally { res.discard(); }
     }
     const declared = res.contentLength;
@@ -994,6 +1094,7 @@ export class WebDavStorage extends CloudStorageBase {
       ensureDeclaredLenWithinBudget('WebDAV', key, declared, maxBytes);
       const body = new BoundedMemoryBody('WebDAV', key, maxBytes);
       for await (const chunk of res.chunks(MEMORY_GET_STALL_SECS * 1000, 'WebDAV 内存对象下载停滞超过 90 秒，连接可能已断开')) body.push(chunk);
+      active();
       ensureMemoryGetMatchesDeclaredLen('WebDAV', key, body.len(), declared);
       return body.intoBytes();
     } finally { res.discard(); }
@@ -1004,6 +1105,7 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   override async listOutcome(prefix: string): Promise<ListOutcome> {
+    const active = captureTransfer();
     const startPath = prefix ? prefix.replace(/^\/+|\/+$/g, '') : '';
     const allFiles: FileInfo[] = [];
     const dirsToVisit: string[] = [startPath];
@@ -1022,6 +1124,7 @@ export class WebDavStorage extends CloudStorageBase {
       const dirWithSlash = !dir || dir.endsWith('/') ? dir : `${dir}/`;
       const url = this.buildUrl(dirWithSlash);
       const xml = await this.propfindWithRetry(url, '1', dirWithSlash);
+      active();
       if (xml === null) continue;
       const { files, subdirs, responseCount } = this.parsePropfindEntries(xml, prefix, dir);
       if (isSuspiciousResponseCount(responseCount)) {
@@ -1047,7 +1150,33 @@ export class WebDavStorage extends CloudStorageBase {
     } finally { res.discard(); }
   }
 
-  async stat(key: string): Promise<FileInfo | null> {
+  async matchesFile(key: string, size: bigint, sha256: string, check: () => void): Promise<boolean | null> {
+    const active = captureTransfer(check);
+    active();
+    const timeout = size > WEBDAV_CONTROL_PLANE_MAX_BODY_BYTES ? HEADER_TIMEOUT_MS : this.controlPlaneHeaderTimeoutMs;
+    const res = await this.request('GET', key, null, timeout);
+    try {
+      active();
+      if (res.status === 404) return null;
+      if (res.status !== 200 || res.headers['content-range'] !== undefined) {
+        throw new HttpTransferError(`WebDAV 上传回验失败: HTTP ${res.status}`, { httpStatusCode: res.status });
+      }
+      if (res.contentLength !== null && BigInt(res.contentLength) !== size) return false;
+      const hash = sha256Hasher();
+      let received = 0n;
+      for await (const chunk of res.chunks(BODY_STALL_TIMEOUT_MS, 'WebDAV 上传回验停滞超过 90 秒')) {
+        active();
+        received += BigInt(chunk.byteLength);
+        if (received > size) return false;
+        hash.update(chunk);
+      }
+      active();
+      return received === size && hash.digestHex() === sha256.toLowerCase();
+    } finally { res.discard(); }
+  }
+
+  async stat(key: string, upload?: FileUploadCheck): Promise<FileInfo | null> {
+    const active = captureTransfer(upload?.check);
     const url = this.buildUrl(key);
     const xml = await this.propfindWithRetry(url, '0', key);
     if (xml === null) return null;
@@ -1055,6 +1184,10 @@ export class WebDavStorage extends CloudStorageBase {
     if (files.some(file => file.key !== key.replace(/^\/+/, ''))) {
       throw new CloudStorageError('Network', 'WebDAV PROPFIND 返回的文件路径与请求不一致，请检查同步目录');
     }
-    return files[0] ?? null;
+    const file = files[0];
+    if (file && upload && BigInt(file.size) === upload.size && !await this.matchesFile(key, upload.size, upload.sha256, active)) {
+      throw new CloudStorageError('Conflict', 'WebDAV 正式对象回读不一致或不可读，已停止发布并保留远端文件');
+    }
+    return file ?? null;
   }
 }

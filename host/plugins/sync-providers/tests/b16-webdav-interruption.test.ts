@@ -1,6 +1,7 @@
 import './local-fs-fixture.ts';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -46,7 +47,7 @@ describe('B16 WebDAV interruption and rejected bodies', () => {
   it.each(['upload', 'prefix'] as const)('cancels a pending %s request', async operation => {
     const requested = deferred<void>();
     const storage = await setup((_method, _res) => requested.resolve());
-    const directory = await mkdtemp('/tmp/opencode/b16-dav-');
+    const directory = await mkdtemp(join(tmpdir(), 'dav-interruption-'));
     directories.push(directory);
     const source = join(directory, 'upload.zip');
     await writeFile(source, 'abcdef');
@@ -91,7 +92,7 @@ describe('B16 WebDAV interruption and rejected bodies', () => {
         res.end('def');
       }
     });
-    const directory = await mkdtemp('/tmp/opencode/b16-dav-');
+    const directory = await mkdtemp(join(tmpdir(), 'dav-interruption-'));
     directories.push(directory);
     const dest = join(directory, 'backup.part');
     const written = deferred<void>();

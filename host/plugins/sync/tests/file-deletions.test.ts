@@ -1,14 +1,15 @@
-import './local-runtime-fixture.ts';
+import { writeDownload } from './local-runtime-fixture.ts';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { CloudStorage } from '../../sync-providers/api.ts';
+import { contentKeyedPartPath, reserveDownloadPart, type CloudStorage } from '../../sync-providers/api.ts';
 import type { AssetTombstones, SyncStateStore } from '../../sync-support/api.ts';
 import type { AsyncAssetTombstones, AsyncTombstoneWriter } from '../src/tombstone-needs.ts';
 import { createPayloadCodec } from '../src/payload.ts';
 import { syncAssetDirectories } from '../src/asset-sync.ts';
+import { sanitizeAssetKey } from '../src/asset-filenames.ts';
 import { syncAssetsWithTombstones } from '../src/file-tombstone-sync.ts';
 import { downloadAssetsManifest } from '../src/asset-manifest.ts';
 import { markAssetDeleted, markBlobDeletions, markWorkspaceDeletions } from '../src/file-deletions.ts';
@@ -20,7 +21,7 @@ const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('h
 
 async function assetTombstoneScenario(pathModifiedAfter: AsyncAssetTombstones['pathModifiedAfter'],
   check: (result: { outcome: Awaited<ReturnType<typeof syncAssetsWithTombstones>>; target: string; rel: string; object: string;
-    files: Map<string, Uint8Array>; setWatermark: ReturnType<typeof vi.fn> }) => void) {
+    files: Map<string, Uint8Array>; setWatermark: ReturnType<typeof vi.fn> }) => void, prepare?: (dest: string) => void | Promise<void>, name = 'diagram.bin') {
   const files = new Map<string, Uint8Array>(); let deleted: AssetTombstones = { entries: {}, updated_at: '' };
   const cloud = {
     providerName: () => 'memory', instanceBindingHint: () => 'deletion-tests',
@@ -52,13 +53,15 @@ async function assetTombstoneScenario(pathModifiedAfter: AsyncAssetTombstones['p
   const codec = await createPayloadCodec(undefined, null);
   const options = { deviceId: 'source', codec, tombstones: reader, isCancelled: () => false, openState: () => state,
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
-  const source = directory(), target = directory(), rel = 'images/contract/diagram.bin', key = 'active/images/contract/diagram.bin';
+  const source = directory(), target = directory(), rel = 'images/contract/' + name;
+  const key = sanitizeAssetKey('active/' + rel)!;
   const bytes = Buffer.from(Array.from({ length: 12 * 1024 + 19 }, (_, i) => (i * 31 + Math.floor(i / 7)) % 251));
   mkdirSync(dirname(join(source, rel)), { recursive: true }); writeFileSync(join(source, rel), bytes);
   try {
     expect((await syncAssetDirectories(cloud, source, source, 'Bidirectional', options)).uploaded).toBe(1);
     const object = (await downloadAssetsManifest(cloud, options)).entries.get(key)!.object_key!;
     expect((await syncAssetDirectories(cloud, target, target, 'Bidirectional', options)).downloaded).toBe(1);
+    await prepare?.(join(target, key.slice('active/'.length)));
     rmSync(join(source, rel));
     await markAssetDeleted(cloud, key, BigInt(bytes.length), { ...options, tombstones: writer });
     const outcome = await syncAssetsWithTombstones(cloud, target, target, 'Bidirectional', options);
@@ -93,4 +96,76 @@ it('empty deletion batches perform no format, state or cloud access', async () =
     await markBlobDeletions(storage, [], options);
     await markWorkspaceDeletions(storage, [], options);
   } finally { codec.dispose(); }
+});
+
+async function interrupt(dest: string, checksum: string) {
+  const part = await reserveDownloadPart(dest, contentKeyedPartPath(dest, checksum), 'asset', checksum);
+  await writeDownload(part.path, 'partial', part.verify);
+  await part.pause();
+  return part.path;
+}
+
+it('retires an interrupted asset without removing a similarly named download or local note', async () => {
+  const partial = '.diagram.bin.abcdef0123456789.ds-dl.part';
+  const sibling = '.diagram.bin.other.abcdef0123456789.ds-dl.part';
+  const notes = ['.diagram.bin.notes.ds-dl.part', '.diagram.bin.deadbeef.ds-dl.part', '.diagram.bin.unknown.ds-dl.part'];
+  const identity = new Map<string, bigint>();
+  await assetTombstoneScenario(() => false, ({ target, rel, setWatermark }) => {
+    const folder = dirname(join(target, rel));
+    expect(existsSync(join(folder, partial))).toBe(false);
+    for (const name of [sibling, ...notes]) {
+      expect(readFileSync(join(folder, name), 'utf8')).toBe(name);
+      expect(statSync(join(folder, name), { bigint: true }).ino).toBe(identity.get(name));
+    }
+    expect(setWatermark).toHaveBeenCalled();
+  }, async dest => {
+    rmSync(dest);
+    expect(basename(await interrupt(dest, 'abcdef0123456789'))).toBe(partial);
+    for (const name of [sibling, ...notes]) {
+      const path = join(dirname(dest), name);
+      writeFileSync(path, name);
+      identity.set(name, statSync(path, { bigint: true }).ino);
+    }
+  });
+});
+
+it.each(process.platform === 'win32' ? ['lesson：1.pdf'] : ['lesson:1.pdf', 'lesson：1.pdf'])(
+  'retires a local checkpoint whose cloud name required escaping for %s', async name => {
+    expect(sanitizeAssetKey('active/images/contract/' + name)).not.toBe('active/images/contract/' + name);
+    const partial = '.' + name + '.12345678.ds-dl.part';
+    await assetTombstoneScenario(() => false, ({ target, rel, setWatermark }) => {
+      expect(existsSync(join(dirname(join(target, rel)), partial))).toBe(false);
+      expect(setWatermark).toHaveBeenCalled();
+    }, async dest => {
+      rmSync(dest);
+      expect(basename(await interrupt(join(dirname(dest), name), '12345678'))).toBe(partial);
+    }, name);
+  },
+);
+
+it('keeps ambiguous checkpoint spellings for local inspection', async () => {
+  const name = 'lesson：1.pdf';
+  const parts: string[] = [];
+  await assetTombstoneScenario(() => false, () => {
+    for (const part of parts) expect(readFileSync(part, 'utf8')).toBe('partial');
+  }, async dest => {
+    rmSync(dest);
+    parts.push(await interrupt(join(dirname(dest), name), 'abcdefab12345678'));
+    parts.push(await interrupt(dest, '12345678'));
+    expect(new Set(parts).size).toBe(2);
+  }, name);
+});
+
+it.each(['diagram.bin', 'lesson：1.pdf'])('finishes a previous receipt removal before acknowledging %s', async name => {
+  let receipt = '';
+  await assetTombstoneScenario(() => false, ({ setWatermark }) => {
+    expect(existsSync(receipt)).toBe(false);
+    expect(setWatermark).toHaveBeenCalled();
+  }, async dest => {
+    rmSync(dest);
+    const part = await interrupt(join(dirname(dest), name), 'abcdeabc12345678');
+    rmSync(part);
+    receipt = join(dirname(dest), readdirSync(dirname(dest)).find(entry => entry.startsWith('.download-'))!);
+    expect(existsSync(receipt)).toBe(true);
+  }, name);
 });
