@@ -401,9 +401,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         onBreadcrumbClick?.(item);
     };
 
-    // 切换 noteId 或组件卸载时：若有尚未失焦提交的标题草稿，用原笔记回调做单次最终提交，
-    // 随后重置新笔记本地状态。
-    useEffect(() => {
+    // A first edit can arrive before passive effects. Only reset on a real
+    // note switch, before the new title accepts input.
+    useLayoutEffect(() => {
+        if (activeNoteIdRef.current === noteId) return;
         activeNoteIdRef.current = noteId;
         setTitleSaveFailed(false);
         isEditingRef.current = false;
@@ -414,11 +415,17 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         lastCommittedTitleRef.current = null;
         queuedTargetTitleRef.current = null;
         setTitleInput(displayTitleValueRef.current);
+    }, [noteId]);
 
+    // 切换或卸载时，用原笔记的回调提交尚未失焦的标题草稿。
+    useEffect(() => {
         const currentNoteId = noteId;
         const snapshots = noteSnapshotsRef.current;
+        // Strict Mode replays effects with the same editor still attached.
+        // A real unmount clears the ref, and a switch changes the active ID.
+        const isCurrentEditor = () => activeNoteIdRef.current === currentNoteId && titleRef.current !== null;
         return () => {
-            if (!currentNoteId) return;
+            if (!currentNoteId || isCurrentEditor()) return;
             const snap = snapshots.get(currentNoteId);
             snapshots.delete(currentNoteId);
             if (!snap || snap.readOnly || !snap.isEditing || snap.committed || snap.escaped) return;
@@ -446,8 +453,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
     }, [displayTitle]);
 
-    useEffect(() => {
-        if (!isEditing) {
+    useLayoutEffect(() => {
+        // A layout replay can still see the render from before the first input.
+        if (!isEditing && !isEditingRef.current) {
             if (pendingTitleRef.current !== null) {
                 if (displayTitle === pendingTitleRef.current) {
                     pendingTitleRef.current = null;

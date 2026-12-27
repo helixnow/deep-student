@@ -6,10 +6,11 @@ import { normalizeBase64, ZOOM_MAX, ZOOM_MIN } from '../previewUtils';
 import { PreviewStatus } from '../PreviewStatus';
 import type { OfficeClient, OfficeInfo, OfficeInput, OfficeRect, OfficeState } from './officeClient';
 import {
-  intersects, officeInputArea, officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea,
+  intersects, officeInputArea, officeLayout, officePages, officeRects, twipPoint, visibleArea,
   type OfficeScroll,
 } from './officeViewportGeometry';
 import { officeModifiers, useOfficeInput } from './officeViewportInput';
+import { useOfficeWindow } from './officeViewportWindow';
 import { createOfficePainter } from './officeViewportPaint';
 import { officeSheetHeight } from './officeViewportSheet';
 
@@ -99,14 +100,13 @@ export function OfficeViewport({
   [client, extent, nativeInfo, sheetName]);
   const ready = view.width > 0 && view.height > 0;
   const pages = useMemo(() => officePages(info), [info]);
-  const { layout, area, tiles, visiblePages } = useMemo(() => {
-    const layout = officeLayout(info, zoom, view);
-    const area = ready ? visibleArea(info, layout, view) : null;
-    const grid = area
-      ? officeTiles(writer ? pages : [pages[activePart] ?? pages[0]], area, activePart)
-      : { tiles: [], visiblePages: [] };
-    return { layout, area: area && officeInputArea(info, area), ...grid };
-  }, [info, zoom, view, ready, writer, pages, activePart]);
+  const layout = useMemo(() => officeLayout(info, zoom, view), [info, zoom, view]);
+  const visible = useMemo(() => ready ? visibleArea(info, layout, view) : null, [info, ready, layout, view]);
+  const area = useMemo(() => visible && officeInputArea(info, visible), [info, visible]);
+  const surfaces = useMemo(() => writer ? pages : [pages[activePart] ?? pages[0]], [writer, pages, activePart]);
+  const { tiles, visiblePages } = useOfficeWindow(
+    surfaces, visible, activePart, zoom, view.width, !editing && !sheet, info.documentType === 'presentation',
+  );
   const inputProps = useOfficeInput({
     client, viewport, input, cell: feedback.cell, info, part, zoom, editing, onError: onInputError, onZoomChange, onPartChange,
   });
@@ -207,7 +207,8 @@ export function OfficeViewport({
 
   useLayoutEffect(() => {
     setPainted(false);
-    const renderer = createOfficePainter(client, error => errorHandler.current(error), () => setPainted(true));
+    const renderer = createOfficePainter(client, error => errorHandler.current(error), setPainted,
+      nativeInfo.documentType === 'presentation' ? activePart : undefined);
     painter.current = renderer;
     let selected = Boolean(client.state.selection);
     const initial = { ...initialFeedback, ...readFeedback(client.state, renderer.invalidate) };
@@ -227,12 +228,12 @@ export function OfficeViewport({
       painter.current = null;
       releaseDrag.current?.();
     };
-  }, [client, activePart, selectionRect]);
+  }, [client, activePart, selectionRect, nativeInfo.documentType]);
 
   useLayoutEffect(() => {
     if (viewport.current && (viewport.current.scrollTop !== view.y || viewport.current.scrollLeft !== view.x)) return;
     painter.current?.update(area, tiles, canvases.current, refresh);
-  }, [area, tiles, refresh, view, client, activePart]);
+  }, [area, tiles, refresh, view, client, activePart, selectionRect]);
 
   const caret = feedback.visible ? feedback.caret : undefined;
   const target = caret ?? feedback.cell;
@@ -383,7 +384,8 @@ export function OfficeViewport({
                 else canvases.current.delete(tile.key);
               }}
               aria-hidden="true"
-              className="absolute"
+              data-office-preview={tile.preview ? '' : undefined}
+              className={tile.preview ? 'absolute pointer-events-none' : 'absolute'}
               style={position(tile.rect)}
               width={tile.pixelWidth}
               height={tile.pixelHeight}

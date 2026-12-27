@@ -12,6 +12,7 @@ export type {
   VendorConfig, VendorConfig__De, OpenCodeGoUsage,
 } from '../../../contracts/ipc/generated/L02-llm-manager.ts';
 export type { Context };
+export { loadAllBuiltins, normalizeVendorProtocolConfig, normalizeModelProfileProtocolConfig } from './portable.ts';
 export type { EssayGradingService } from './src/essay_grading/api.ts';
 export const essayGradingService = { name: 'essayGrading', version: '1.0.0' } as const;
 export type { GradingMode, ScoreDimension } from './src/essay_grading/types.ts';

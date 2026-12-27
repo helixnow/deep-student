@@ -180,7 +180,6 @@ export function getDailyPractice(host: StatisticsServiceHost, examId: string, co
       Math.max(1, Math.floor(count / 2)));
     selected.push(...mistakes);
     exclude.push(...mistakes);
-    const mistakeCount = selected.length;
 
     if (selected.length < count) {
       const newFilters: QuestionFilters = { status: ['new'] };
@@ -188,7 +187,6 @@ export function getDailyPractice(host: StatisticsServiceHost, examId: string, co
       selected.push(...found);
       exclude.push(...found);
     }
-    const newCount = saturatingSub(selected.length, mistakeCount);
 
     if (selected.length < count) {
       const sevenDaysAgo = rfc3339FromMillis((Math.floor(Date.now() / 1000) - 7 * 86_400) * 1000);
@@ -198,7 +196,6 @@ export function getDailyPractice(host: StatisticsServiceHost, examId: string, co
       selected.push(...found);
       exclude.push(...found);
     }
-    const reviewCount = saturatingSub(saturatingSub(selected.length, mistakeCount), newCount);
 
     if (selected.length < count) {
       const found = host.questions.randomQuestionIds(host.db, examId, vfsFilters({}), exclude, null, count - selected.length);
@@ -213,7 +210,7 @@ export function getDailyPractice(host: StatisticsServiceHost, examId: string, co
     return {
       date: today, exam_id: examId, question_ids: selected, daily_target: count,
       completed_count: answeredToday.length, correct_count: progress.correct,
-      source_distribution: { mistake_count: mistakeCount, new_count: newCount, review_count: reviewCount },
+      source_distribution: stats.dailySources(host.db, selected),
       is_completed: answeredToday.length >= count,
     };
   });

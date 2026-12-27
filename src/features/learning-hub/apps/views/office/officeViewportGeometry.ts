@@ -49,6 +49,7 @@ export interface OfficeTile {
   rect: OfficeRect;
   pixelWidth: number;
   pixelHeight: number;
+  preview?: boolean;
 }
 
 export function intersects(a: OfficeRect, b: OfficeRect) {
@@ -101,21 +102,24 @@ export function officeInputArea(info: OfficeInfo, area: ReturnType<typeof visibl
 
 /** Stable twip grid. Paint the visible tiles first and retain a small scrolling margin. */
 export function officeTiles(
-  pages: OfficeRect[], area: ReturnType<typeof visibleArea>, part: number,
+  pages: OfficeRect[], area: ReturnType<typeof visibleArea>, part: number, bounds?: OfficeRect, shiftColumns = false,
 ) {
   const { pixelSize, twipSize } = area;
   const pad = Math.ceil(twipSize / 3);
-  const frame = { x: area.x - pad, y: area.y - pad, width: area.width + pad * 2, height: area.height + pad * 2 };
+  const frame = bounds ?? { x: area.x - pad, y: area.y - pad, width: area.width + pad * 2, height: area.height + pad * 2 };
   const visiblePages = pages.filter(page => intersects(page, frame));
   const tiles: OfficeTile[] = [];
   for (const page of visiblePages) {
-    const firstX = page.x + Math.max(0, Math.floor((frame.x - page.x) / twipSize)) * twipSize;
+    // A shifted slide grid has a short first column. Clip both outer edges.
+    const origin = page.x + (shiftColumns ? Math.floor(twipSize / 2) : 0);
+    const firstX = origin + Math.floor((Math.max(page.x, frame.x) - origin) / twipSize) * twipSize;
     const firstY = page.y + Math.max(0, Math.floor((frame.y - page.y) / twipSize)) * twipSize;
     const endX = Math.min(page.x + page.width, frame.x + frame.width);
     const endY = Math.min(page.y + page.height, frame.y + frame.height);
     for (let y = firstY; y < endY; y += twipSize) {
-      for (let x = firstX; x < endX; x += twipSize) {
-        const width = Math.min(page.x + page.width - x, twipSize);
+      for (let column = firstX; column < endX; column += twipSize) {
+        const x = Math.max(column, page.x);
+        const width = Math.min(page.x + page.width, column + twipSize) - x;
         const height = Math.min(page.y + page.height - y, twipSize);
         tiles.push({
           key: [part, x, y, width, height, twipSize].join(':'),

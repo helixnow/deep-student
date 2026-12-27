@@ -169,6 +169,54 @@ describe('question_bank_service.rs statistics', () => {
     } finally { await f.dispose(); }
   });
 
+  it('counts mistakes and reviews when the next round draws from questions already answered today', async () => {
+    const f = await fixture();
+    try {
+      const questions = await createQuestions(f, 5);
+      for (const [index, question] of questions.entries()) {
+        await submit(f, question.id, index < 2 ? 'B' : 'A', index >= 2, `repeat-${index}`);
+      }
+      const daily = await f.host.invoke<DailyPracticeResult>('qbank_get_daily_practice', {
+        request: { exam_id: 'exam_1', count: 8 },
+      });
+      expect(new Set(daily.question_ids)).toEqual(new Set(questions.map(q => q.id)));
+      expect(daily.question_ids).toHaveLength(5);
+      expect(daily.source_distribution).toEqual({ mistake_count: 2, new_count: 0, review_count: 3 });
+    } finally { await f.dispose(); }
+  });
+
+  it('counts missing and unrecognized stored statuses as new questions on a fallback draw', async () => {
+    const f = await fixture();
+    try {
+      const statuses = [null, 'legacy', 'new', 'review', 'mastered', 'in_progress'];
+      const questions = await createQuestions(f, statuses.length);
+      for (const [index, status] of statuses.entries()) {
+        f.db.run('UPDATE questions SET status = ?1 WHERE id = ?2', [status, questions[index]!.id]);
+      }
+      const daily = await f.host.invoke<DailyPracticeResult>('qbank_get_daily_practice', {
+        request: { exam_id: 'exam_1', count: statuses.length },
+      });
+      expect(new Set(daily.question_ids)).toEqual(new Set(questions.map(q => q.id)));
+      expect(daily.source_distribution).toEqual({ mistake_count: 1, new_count: 3, review_count: 2 });
+    } finally { await f.dispose(); }
+  });
+
+  it('includes fallback questions beyond the mistake quota in the daily breakdown', async () => {
+    const f = await fixture();
+    try {
+      const questions = await createQuestions(f, 6);
+      for (const question of questions.slice(0, 4)) {
+        f.db.run("UPDATE questions SET status = 'review' WHERE id = ?1", [question.id]);
+      }
+      f.db.run("UPDATE questions SET status = 'in_progress' WHERE id = ?1", [questions[4]!.id]);
+      const daily = await f.host.invoke<DailyPracticeResult>('qbank_get_daily_practice', {
+        request: { exam_id: 'exam_1', count: 6 },
+      });
+      expect(daily.completed_count).toBe(0);
+      expect(daily.source_distribution).toEqual({ mistake_count: 4, new_count: 1, review_count: 1 });
+    } finally { await f.dispose(); }
+  });
+
   it('check_in_calendar_target_follows_user_goal', async () => {
     const f = await fixture();
     try {

@@ -180,3 +180,16 @@ describe('QuestionBankListView group materials', () => {
     }
   });
 });
+
+it('marks question figures and source references without counting answer pictures', () => {
+  const stem = { id: 'att_stem', name: 'stem.png', hash: '', mime: 'image/png' };
+  const answer = { ...stem, id: 'att_answer', role: 'answer' as const };
+  render(<QuestionBankListView questions={[
+    { ...question('q1', 0), images: [stem, answer] },
+    { ...question('q2', 1), images: [answer] },
+    { ...question('q3', 2), sourceRefs: [{ source_id: 'src', page: 2 }] },
+  ]} />);
+  expect(screen.getByRole('img', { name: '配图 1 张' })).toBeVisible();
+  expect(screen.getByRole('img', { name: '原题来源' })).toBeVisible();
+  expect(screen.queryByAltText('stem.png')).toBeNull();
+});

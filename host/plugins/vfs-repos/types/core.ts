@@ -182,11 +182,11 @@ export interface VfsBlob {
 }
 export interface StagedBlob { readonly hash: string; readonly size: number; path: string | null; dispose(): void }
 export interface BlobRepository {
-  /** Persist bytes before a synchronous transaction; desktop stores directly inside the transaction. */
+  /** Prepare a new upload or verify a registered blob before its file is reused. */
   persistBlob(conn: SqlExecutor, blobsDir: string, data: Uint8Array, extension?: string | null, expectedHash?: string): Promise<string | undefined>;
   storeBlob(conn: SqlExecutor, blobsDir: string, data: Uint8Array, mimeType?: string | null, extension?: string | null, persistedPath?: string): VfsBlob;
   stageStream(blobsDir: string, chunks: Iterable<Uint8Array>, maxBytes: number): StagedBlob;
-  persistStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, extension?: string | null): Promise<string | undefined>;
+  persistStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, extension?: string | null, expectedHash?: string): Promise<string | undefined>;
   storeStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, mimeType?: string | null, extension?: string | null, persistedPath?: string): VfsBlob;
   getBlob(conn: SqlExecutor, hash: string): VfsBlob | null;
   blobExists(conn: SqlExecutor, hash: string): boolean;

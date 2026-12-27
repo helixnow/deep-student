@@ -25,6 +25,7 @@ import {
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { DsDialog } from '@/components/ui/DsDialog';
+import { fetchQuestionImageContent } from './questionImageLoader';
 import {
   SourceImageViewer,
   buildSourceImageHref,
@@ -168,6 +169,16 @@ export async function loadSourceBlobDataUrl(
   return `data:${mime};base64,${result.base64}`;
 }
 
+// A VFS image can be stored inline without a rasterized page blob. Never substitute
+// the original file for a document page, a missing version or a page-less ref.
+function inlineSourceMime(page: SourcePageResult): string | null {
+  if (page.page !== 1 || page.page_count !== 1 || page.available_pages?.length !== 1 ||
+      page.available_pages[0] !== 1 || !/^(att|res|file)_/.test(page.source_id)) return null;
+  const format = page.source_format?.toLowerCase().replace(/^image\//, '');
+  if (!format || !/^(png|jpeg|jpg|gif|webp|bmp|avif|heic|heif|tiff?)$/.test(format)) return null;
+  return 'image/' + (format === 'jpg' ? 'jpeg' : format === 'tif' ? 'tiff' : format);
+}
+
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type ErrorKind = 'legacy' | 'missing-exam' | 'load';
 
@@ -177,6 +188,8 @@ export interface QuestionSourceViewerProps {
   examId?: string | null;
   sourceRefs?: readonly QuestionSourceRef[] | null;
   answerSourceRefs?: readonly QuestionSourceRef[] | null;
+  /** During practice only pages explicitly linked to the stem may be opened. */
+  questionPagesOnly?: boolean;
   initialRefIndex?: number;
   className?: string;
 }
@@ -456,6 +469,7 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
   examId,
   sourceRefs,
   answerSourceRefs,
+  questionPagesOnly = false,
   initialRefIndex = 0,
   className,
 }) => {
@@ -463,12 +477,14 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
   const isMobile = useIsMobile();
 
   const refs = useMemo(
-    () => buildViewerSourceRefs(sourceRefs, answerSourceRefs),
-    [sourceRefs, answerSourceRefs],
+    () => buildViewerSourceRefs(sourceRefs, questionPagesOnly ? undefined : answerSourceRefs),
+    [sourceRefs, answerSourceRefs, questionPagesOnly],
   );
 
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [viewPage, setViewPage] = useState<number | null>(null);
+  const [activeIndex, setActiveIndex] = useState(() =>
+    Math.min(Math.max(initialRefIndex, 0), Math.max(0, refs.length - 1)));
+  const [selectedPage, setSelectedPage] = useState<{ ref: string; page: number }>();
+  const [retry, setRetry] = useState(0);
   const [data, setData] = useState<SourcePageResult | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [zoomInspectorOpen, setZoomInspectorOpen] = useState(false);
@@ -481,6 +497,14 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
   const activeRef = refs[activeIndex] ?? null;
   const activeRefKey = activeRef ? refKey(activeRef) : '';
   const activeSourceId = activeRef?.source_id ?? '';
+  const allowedPages = useMemo(() => questionPagesOnly
+    ? new Set(refs.filter(ref => ref.source_id === activeSourceId && ref.page !== null).map(ref => ref.page))
+    : null, [questionPagesOnly, refs, activeSourceId]);
+  const viewPage = selectedPage?.ref === activeRefKey && (!allowedPages || allowedPages.has(selectedPage.page))
+    ? selectedPage.page : activeRef?.page ?? null;
+  const setViewPage = (page: number) => {
+    if (!allowedPages || allowedPages.has(page)) setSelectedPage({ ref: activeRefKey, page });
+  };
   const hasActiveRef = activeRef != null;
 
   // Opening (or changing the supplied ref set) starts at the requested ref.
@@ -495,16 +519,11 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
     setActiveIndex(Math.min(Math.max(initialRefIndex, 0), lastIndex));
   }, [isOpen, initialRefIndex, refs.length]);
 
-  // A ref change selects its real page. `null` stays null (no page 1 fallback).
-  useEffect(() => {
-    if (!isOpen) return;
-    setViewPage(activeRef?.page ?? null);
-  }, [isOpen, activeRefKey, activeRef?.page]);
-
   // Reset immediately when switching refs so stale page images cannot flash.
   useEffect(() => {
     if (!isOpen) return;
     requestTokenRef.current += 1;
+    setSelectedPage(undefined);
     setData(null);
     setImageUrl(null);
     setError(null);
@@ -538,11 +557,31 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
       try {
         const pageResult = await fetchQuestionSourcePage(examId, activeSourceId, viewPage);
         if (token !== requestTokenRef.current) return;
-        setData(pageResult);
-        if (pageResult.blob_hash) {
+        if (pageResult.source_id !== activeSourceId || (pageResult.page ?? null) !== viewPage) {
+          setErrorKind('load');
+          setLoadState('error');
+          return;
+        }
+        setData(allowedPages ? {
+          ...pageResult,
+          available_pages: pageResult.available_pages?.filter(page => allowedPages.has(page)),
+        } : pageResult);
+        if (viewPage !== null && pageResult.blob_hash) {
           const url = await loadSourceBlobDataUrl(pageResult.blob_hash);
           if (token !== requestTokenRef.current) return;
           setImageUrl(url);
+        } else {
+          const mime = inlineSourceMime(pageResult);
+          if (mime) {
+            const image = await fetchQuestionImageContent(activeSourceId);
+            if (token !== requestTokenRef.current) return;
+            if (!image.found || !image.content) {
+              setErrorKind('load');
+              setLoadState('error');
+              return;
+            }
+            setImageUrl(`data:${mime};base64,${image.content}`);
+          }
         }
         setLoadState('ready');
       } catch (caught: unknown) {
@@ -554,7 +593,8 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
         setLoadState('error');
       }
     })();
-  }, [isOpen, examId, activeSourceId, hasActiveRef, viewPage]);
+    return () => { requestTokenRef.current += 1; };
+  }, [isOpen, examId, activeRefKey, activeSourceId, hasActiveRef, viewPage, allowedPages, retry]);
 
   const moveRef = useCallback((delta: number) => {
     setActiveIndex((current) => {
@@ -634,6 +674,16 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
       );
     }
     if (loadState === 'error') {
+      if (errorKind === 'load') {
+        return (
+          <div role="alert" className="space-y-2 text-center">
+            <p className="text-sm">{t('image.load_failed')}</p>
+            <DsButton variant="outline" className="min-h-[44px]" onClick={() => setRetry(n => n + 1)}>
+              {t('common:retry')}
+            </DsButton>
+          </div>
+        );
+      }
       const title = errorKind === 'missing-exam'
         ? t('questionBank.sourceViewer.missingExam', { defaultValue: '缺少题目集上下文，无法读取原题来源' })
         : t('questionBank.sourceViewer.legacyUnavailable', {
@@ -645,6 +695,11 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
           <p className="text-sm font-medium text-foreground">{title}</p>
           <p className="break-all font-mono text-caption text-muted-foreground">{legacyDetail}</p>
           {error && <p className="break-words text-2xs text-muted-foreground/80">{error}</p>}
+          {examId && activeSourceId && (
+            <DsButton variant="outline" className="min-h-[44px]" onClick={() => setRetry(n => n + 1)}>
+              {t('common:retry')}
+            </DsButton>
+          )}
         </div>
       );
     }
@@ -667,7 +722,7 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
       );
     }
     if (loadState === 'ready') {
-      if (availablePages.length === 0) {
+      if (availablePages.length === 0 || pageIndex >= 0) {
         return (
           <div className="max-w-md space-y-2 px-4 text-center" data-testid="source-viewer-page-image-unavailable">
             <FileText size={24} className="mx-auto text-muted-foreground" />
@@ -808,6 +863,11 @@ export const QuestionSourceViewer: React.FC<QuestionSourceViewerProps> = ({
                 >
                   <img
                     src={imageUrl}
+                    onError={() => {
+                      setImageUrl(null);
+                      setErrorKind('load');
+                      setLoadState('error');
+                    }}
                     alt={t('questionBank.sourceViewer.pageImageAlt', {
                       defaultValue: '{{source}} {{page}} 原题页面',
                       source: sourceTitle,

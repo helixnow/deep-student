@@ -581,6 +581,9 @@
       "material": "Material",
       "option": "Option"
     },
+    "open_paper": "View original paper",
+    "paper_hint": "May include other questions and answers",
+    "figure_count": "Images: {{count}}",
     "source_images_bubble": "Original exam images ({{count}})"
   },
   "uploader": {

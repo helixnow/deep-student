@@ -180,6 +180,8 @@ export interface UnifiedDragDropZoneProps {
   acceptedFileTypes?: FileTypeDefinition[];
   maxFiles?: number;
   maxFileSize?: number;
+  /** A path-backed library can validate staged files beyond the in-memory limit. */
+  validateLibraryFileSize?: (name: string, size: number) => string | null;
   showOverlay?: boolean;
   customOverlayText?: string;
   className?: string;
@@ -199,6 +201,7 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
   acceptedFileTypes = [FILE_TYPES.IMAGE, FILE_TYPES.DOCUMENT],
   maxFiles = 10,
   maxFileSize = DEFAULT_MAX_UPLOAD_FILE_SIZE,
+  validateLibraryFileSize,
   showOverlay = true,
   customOverlayText,
   className = '',
@@ -285,10 +288,14 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
     [acceptedFileTypes],
   );
 
-  const validateFileSize = useCallback(
-    (size: number, fileName: string) => size <= getAttachmentSizeLimitForFile(fileName, maxFileSize),
-    [maxFileSize],
-  );
+  const librarySizeCheck = library && validateLibraryFileSize;
+  const fileSizeError = (name: string, size: number) => {
+    if (librarySizeCheck) return librarySizeCheck(name, size);
+    const limit = getAttachmentSizeLimitForFile(name, maxFileSize);
+    return size <= limit ? null : String(t('drag_drop:errors.file_too_large', {
+      size: (limit / (1024 * 1024)).toFixed(1),
+    }));
+  };
 
   useLayoutEffect(() => {
     setIsProcessing(false);
@@ -353,7 +360,7 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
       emitDebugEvent(zoneId, 'drop_received', 'info', `接收到 ${paths.length} 个文件路径`, {
         filePaths: paths,
         maxFiles,
-        maxFileSize: `${(maxFileSize / (1024 * 1024)).toFixed(1)}MB`,
+        maxFileSize: librarySizeCheck ? 'per file' : `${(maxFileSize / (1024 * 1024)).toFixed(1)}MB`,
       });
 
       const uniquePaths = [...new Set(paths)];
@@ -419,14 +426,12 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
 
         try {
           const fileSize = await invoke<number>('get_file_size', { path: p });
-          if (!validateFileSize(fileSize, name)) {
-            const sizeMB = (getAttachmentSizeLimitForFile(name, maxFileSize) / (1024 * 1024)).toFixed(1);
-            const reason = `${name}: ${String(t('drag_drop:errors.file_too_large', { size: sizeMB }))}`;
-            rejected.push(reason);
-            emitDebugEvent(zoneId, 'validation_failed', 'warning', `文件过大: ${name}`, {
+          const reason = fileSizeError(name, fileSize);
+          if (reason) {
+            rejected.push(`${name}: ${reason}`);
+            emitDebugEvent(zoneId, 'validation_failed', 'warning', reason, {
               fileName: name,
               fileSize: `${(fileSize / (1024 * 1024)).toFixed(2)}MB`,
-              maxSize: `${sizeMB}MB`,
             });
             continue;
           }
@@ -540,8 +545,14 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
         : { files: Array.from(data.files), directories: [], rejected: [] as string[] };
       if (!active()) return;
       const files: File[] = [];
+      const fits = (file: File) => {
+        const reason = fileSizeError(file.name, file.size);
+        if (reason) rejected.push(`${file.name}: ${reason}`);
+        return !reason;
+      };
       for (const { dirName, files: children } of directories) {
         for (const { file, relativePath } of children) {
+          if (librarySizeCheck && !fits(file)) continue;
           // Keep the browser's original File unmodified, including if it was
           // also dropped loose. Blob-backed File construction shares bytes.
           const nested = new File([file], file.name, { type: file.type, lastModified: file.lastModified });
@@ -550,13 +561,7 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
         }
       }
       for (const file of incoming) {
-        const limit = getAttachmentSizeLimitForFile(file.name, maxFileSize);
-        if (file.size > limit) {
-          const size = (limit / (1024 * 1024)).toFixed(1);
-          rejected.push(`${file.name}: ${String(t('drag_drop:errors.file_too_large', { size }))}`);
-        } else {
-          files.push(file);
-        }
+        if (fits(file)) files.push(file);
       }
       reportRejected(rejected);
       if (files.length) await onFilesDropped(files);

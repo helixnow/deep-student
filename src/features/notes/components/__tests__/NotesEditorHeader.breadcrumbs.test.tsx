@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { NotesEditorHeader, type NoteBreadcrumbItem, type NoteTitleSaveHandle } from '../NotesEditorHeader';
@@ -94,6 +94,40 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
     mockAppearance.reload.mockClear();
     mockNotify.mockClear();
     mockTagSuggestions.suggestions = [];
+  });
+
+  it.each([
+    { strict: false, commit: 'blur' },
+    { strict: true, commit: 'blur' },
+    { strict: true, commit: 'unmount' },
+  ])('keeps a first edit through a remote rename until $commit (strict: $strict)', async ({ strict, commit }) => {
+    const rename = vi.fn(async () => {});
+    const Wrapper = strict ? React.StrictMode : React.Fragment;
+    function Editor({ title }: { title: string }) {
+      const entered = React.useRef(false);
+      React.useLayoutEffect(() => {
+        if (entered.current) return;
+        entered.current = true;
+        const input = screen.getByRole('textbox');
+        input.dispatchEvent(createEvent.input(input, { target: { value: 'Local' } }));
+      }, []);
+      return <NotesEditorHeader noteId="first-edit" initialTitle={title} lastSaved={null} onTitleChange={rename} />;
+    }
+
+    const editor = (title: string) => <Wrapper><Editor title={title} /></Wrapper>;
+    const { rerender, unmount } = render(editor('Original'));
+    const input = screen.getByRole('textbox');
+    expect(input).toHaveValue('Local');
+    expect(rename).not.toHaveBeenCalled();
+    rerender(editor('Remote'));
+    expect(input).toHaveValue('Local');
+    expect(rename).not.toHaveBeenCalled();
+    if (commit === 'blur') {
+      await act(async () => { fireEvent.blur(input); });
+      expect(rename).toHaveBeenCalledExactlyOnceWith('Local');
+    }
+    unmount();
+    expect(rename).toHaveBeenCalledExactlyOnceWith('Local');
   });
 
   it('keeps newer text and focus while keyboard save waits for the original rename', async () => {

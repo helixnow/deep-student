@@ -1420,6 +1420,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               {/* 完成庆祝（内联） */}
               {completionCelebrationNode}
               <QuestionEditorStage
+                examId={sessionId}
                 variant="mobile"
                 currentQuestion={currentQuestion}
                 currentIndex={currentIndex}
@@ -1547,6 +1548,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
           {completionCelebrationNode}
 
           <QuestionEditorStage
+            examId={sessionId}
             variant="desktop"
             currentQuestion={currentQuestion}
             currentIndex={currentIndex}

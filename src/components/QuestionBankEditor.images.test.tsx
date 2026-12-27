@@ -83,3 +83,72 @@ describe('QuestionBankEditor question images', () => {
     expect(screen.queryByAltText('answer.jpg')).toBeNull();
   });
 });
+
+it('retries just the failed image in place after read and decode errors, retaining the requested hash', async () => {
+  const hash = 'f'.repeat(64);
+  let reads = 0;
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== 'vfs_get_attachment_content') return [];
+    if (args.attachmentId !== photo.id) return { found: true, content: 'b2s=' };
+    if (++reads === 1) return { found: false };
+    return { found: true, content: 'cGhvdG8=' };
+  });
+  render(editor([{ ...photo, hash }, { ...photo, id: 'att_other', name: 'other.jpg' }]));
+  await screen.findByAltText('other.jpg');
+  fireEvent.click(await screen.findByRole('button', { name: '重试 photo.jpg' }));
+  fireEvent.error(await screen.findByAltText(photo.name));
+  fireEvent.click(await screen.findByRole('button', { name: '重试 photo.jpg' }));
+  expect(await screen.findByAltText(photo.name)).toHaveAttribute('src', 'data:image/jpeg;base64,cGhvdG8=');
+  expect(reads).toBe(3);
+  const photos = invoke.mock.calls.filter(([, args]) => args?.attachmentId === photo.id);
+  expect(photos.every(([, args]) => args.expectedImageHash === hash)).toBe(true);
+  expect(invoke.mock.calls.filter(([, args]) => args?.attachmentId === 'att_other')).toHaveLength(1);
+});
+
+it.each([360, 1280])('keeps whole papers opt-in and discards stale responses at width %i', async width => {
+  let resolve!: (value: unknown) => void;
+  const pending = new Promise(res => { resolve = res; });
+  const read = vi.fn()
+    .mockReturnValueOnce(pending)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce([
+      { pageIndex: 1, dataUrl: 'data:image/png;base64,YQ==' },
+      { pageIndex: 3, dataUrl: 'data:image/png;base64,Yg==' },
+    ])
+    .mockResolvedValueOnce([]);
+  invoke.mockImplementation(async (cmd, args) => cmd === 'qbank_get_source_images' ? read(args) : []);
+  const view = render(editor([], width));
+  const open = () => fireEvent.click(screen.getByRole('button', { name: /查看整卷图片/ }));
+  expect(read).not.toHaveBeenCalled();
+  open();
+  expect(read).toHaveBeenCalledWith({ examId: 'exam_1' });
+  view.rerender(editor([], width, 'q2'));
+  resolve([{ pageIndex: 0, dataUrl: 'data:image/png;base64,c3RhbGU=' }]);
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: '重试' }));
+  await screen.findByAltText('第 2 页');
+  expect(screen.queryByAltText('第 1 页')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+  expect(screen.getByAltText('第 4 页')).toBeInTheDocument();
+  expect(screen.queryByAltText('第 2 页')).toBeNull();
+  open();
+  expect(screen.queryByAltText('第 4 页')).toBeNull();
+  open();
+  expect(await screen.findByText('该题目集没有原始导入图片')).toBeInTheDocument();
+});
+
+it('keeps two versions of a reused crop id separate in one question and after navigation', async () => {
+  const first = { ...photo, id: 'img_crop', name: 'first.png', hash: 'a'.repeat(64) };
+  const second = { ...first, name: 'second.png', hash: 'b'.repeat(64) };
+  invoke.mockImplementation(async (command, args) => command === 'vfs_get_attachment_content'
+    ? { found: true, content: args.expectedImageHash === first.hash ? 'YQ==' : 'Yg==' }
+    : []);
+  const view = render(editor([first, second]));
+  expect(await screen.findByAltText(first.name)).toHaveAttribute('src', 'data:image/jpeg;base64,YQ==');
+  expect(screen.getByAltText(second.name)).toHaveAttribute('src', 'data:image/jpeg;base64,Yg==');
+  view.rerender(editor([second], 1280, 'q2'));
+  expect(screen.getByAltText(second.name)).toHaveAttribute('src', 'data:image/jpeg;base64,Yg==');
+  view.rerender(editor([first], 1280, 'q3'));
+  expect(screen.getByAltText(first.name)).toHaveAttribute('src', 'data:image/jpeg;base64,YQ==');
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === 'vfs_get_attachment_content')).toHaveLength(2);
+});

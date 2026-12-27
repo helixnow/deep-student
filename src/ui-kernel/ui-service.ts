@@ -10,6 +10,7 @@ import { pluginNamespace, type NormalizedUiPluginMeta } from './meta';
 import { UiPluginDisposedError, type UiPluginScope } from './scope';
 import { UiPluginScopeProvider } from './react';
 import type { UiPlatformService } from './services/platform';
+import type { UiResourceService, UiResourcesHandle } from './services/resources';
 import type { UiNavigationService, UiNavigator } from './services/navigation';
 import type { PluginStorage, UiStorageService } from './services/storage';
 import { createScopedStore, type PluginStore, type PluginStoreInit, type PluginStoreOptions } from './services/store';
@@ -59,6 +60,7 @@ export interface UiRuntime {
   readonly adapters: UiAdapters;
   readonly platform: UiPlatformService;
   readonly navigation: UiNavigationService;
+  readonly resources: UiResourceService;
   readonly storage: UiStorageService;
   readonly i18n: UiI18nService;
   readonly errors: UiErrorBudget;
@@ -469,6 +471,43 @@ export class UiService extends Service {
     /** typeId 冲突时抛错。返回的句柄只撤销这一个应用。 */
     registerApp: (def: UiWorkbenchApp): UiDisposer =>
       this._viaAdapter('workbenchApps', `app(${def.typeId})`, (a) => a.register(def as UiWorkbenchApp & Record<string, unknown>)),
+    };
+  }
+
+  /** 公开资源的提供者与跨组件保留的订阅都登记在调用方 fiber 上。 */
+  get resources(): UiResourcesHandle {
+    const resources = this._runtime.resources;
+    const scope = this._scope();
+    return {
+      provide: (protocol, provider) => {
+        scope?.assertActive('resources.provide');
+        if (scope?.origin === 'community' && protocol !== scope.id) {
+          throw new Error('Community resource protocol must match the plugin id');
+        }
+        return this._revocable('ui.resources.provide', () => resources.provide(protocol, provider));
+      },
+      refresh: (uri) => {
+        scope?.assertActive('resources.refresh');
+        resources.refresh(uri);
+      },
+      pin: (uri, signal) => {
+        scope?.assertActive('resources.pin');
+        if (!signal || typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function') {
+          throw new TypeError('Resource pin requires an AbortSignal');
+        }
+        if (signal.aborted || resources.signal.aborted) return () => {};
+        const release = this._revocable('ui.resources.pin', () => {
+          const off = resources.subscribe(uri, () => {});
+          return () => {
+            signal.removeEventListener('abort', release);
+            resources.signal.removeEventListener('abort', release);
+            off();
+          };
+        });
+        signal.addEventListener('abort', release, { once: true });
+        resources.signal.addEventListener('abort', release, { once: true });
+        return release;
+      },
     };
   }
 

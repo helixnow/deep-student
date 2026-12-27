@@ -402,10 +402,14 @@ export function formatShellRequestError(error: unknown): { error: string; errorD
   return { error: String(error) };
 }
 
+interface HttpProtocolSink extends ProtocolSink {
+  ready(): boolean | Promise<boolean>;
+}
+
 class InProcessHostBridge {
   private readonly listeners: Array<(message: unknown) => void> = [];
   private readonly pendingInvokes = new Map<string, PendingInvoke>();
-  private readonly pendingProtocols = new Map<string, ProtocolSink>();
+  private readonly pendingProtocols = new Map<string, HttpProtocolSink>();
   private queue: MainToHostMessage[] = [];
   private isReady = false;
   private nextSeq = 1;
@@ -457,6 +461,7 @@ class InProcessHostBridge {
   createTransport(): HostTransport {
     return {
       send: (message: HostToMain) => this.handleFromHost(message),
+      protocolReady: (id) => this.pendingProtocols.get(id)?.ready() ?? false,
       onMessage: (listener: (message: unknown) => void) => {
         this.listeners.push(listener);
       },
@@ -513,7 +518,7 @@ class InProcessHostBridge {
 
   protocol(
     req: { scheme: string; url: string; method: string; headers: Record<string, string>; body?: Uint8Array },
-    sink: ProtocolSink,
+    sink: HttpProtocolSink,
   ): () => void {
     const id = `web-proto-${this.nextSeq++}`;
     this.pendingProtocols.set(id, sink);
@@ -1510,52 +1515,60 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
 
       if (scheme === 'pdfstream' || scheme === 'filestream' || scheme === 'bilistream') {
         await new Promise<void>((resolveDone) => {
+          if (req.aborted || res.destroyed) return resolveDone();
           let settled = false;
-          let headWritten = false;
-          // 客户端中途关页/切歌后，Host 仍会继续把整段文件分块推过来；继续 write 只会
-          // 在已销毁的 socket 上堆 ERROR 并占用 CPU，所以立刻停止写入并回收挂起协议槽位。
-          let clientClosed = false;
-          let cancelProtocol: (() => void) | null = null;
+          let resume: ((ready: boolean) => void) | undefined;
+          let cancelProtocol: (() => void) | undefined;
+          const onDrain = () => {
+            const resolve = resume;
+            resume = undefined;
+            resolve?.(true);
+          };
           const settle = () => {
             if (settled) return;
             settled = true;
-            req.removeListener('aborted', onClientAbort);
-            res.removeListener('close', onResponseClose);
+            req.off('aborted', abort);
+            res.off('close', abort);
+            res.off('error', abort);
+            res.off('drain', onDrain);
+            resume?.(false);
             resolveDone();
           };
-          const abortPendingProtocol = () => {
-            clientClosed = true;
-            if (!settled) {
-              cancelProtocol?.();
+          const abort = () => {
+            cancelProtocol?.();
+            settle();
+          };
+          req.once('aborted', abort);
+          res.once('close', abort);
+          res.once('error', abort);
+          const write = (body: Uint8Array, final: boolean) => {
+            if (settled) return;
+            if (res.destroyed || res.writableEnded) return abort();
+            if (method === 'HEAD' || final) {
+              // Final replies already own the bytes. Avoid copying an entire large range.
+              if (method === 'HEAD') res.end();
+              else res.end(body);
+              if (!final) cancelProtocol?.();
               settle();
+            } else if (body.byteLength > 0) {
+              // Streaming producers can reuse the same backing buffer on their next pull.
+              res.write(Buffer.from(body));
             }
           };
-          const onClientAbort = () => {
-            abortPendingProtocol();
-          };
-          const onResponseClose = () => {
-            abortPendingProtocol();
-          };
-          req.once('aborted', onClientAbort);
-          res.once('close', onResponseClose);
           cancelProtocol = activeBridge.protocol(
             { scheme, url: protocolUrl, method, headers },
             {
+              ready() {
+                if (settled || res.destroyed || res.writableEnded) return false;
+                if (!res.writableNeedDrain) return true;
+                return new Promise<boolean>((resolve) => {
+                  resume = resolve;
+                  res.once('drain', onDrain);
+                });
+              },
               head(response) {
-                headWritten = true;
-                if (clientClosed) {
-                  cancelProtocol?.();
-                  settle();
-                  return;
-                }
                 res.writeHead(response.status, response.headers);
-                if (method !== 'HEAD' && response.body.byteLength > 0) {
-                  res.write(Buffer.from(response.body));
-                }
-                if (response.final || method === 'HEAD') {
-                  res.end();
-                  settle();
-                }
+                write(response.body, response.final);
               },
               chunk(chunk) {
                 if (chunk.error) {
@@ -1563,16 +1576,10 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
                   settle();
                   return;
                 }
-                if (!clientClosed && !res.writableEnded && chunk.body.byteLength > 0 && method !== 'HEAD') {
-                  res.write(Buffer.from(chunk.body));
-                }
-                if (chunk.final) {
-                  if (!clientClosed && !res.writableEnded) res.end();
-                  settle();
-                }
+                write(chunk.body, chunk.final);
               },
               fail(message) {
-                if (!headWritten && !res.headersSent && !clientClosed) {
+                if (!res.headersSent && !res.destroyed) {
                   res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
                   res.end(message);
                 } else if (!res.writableEnded) {
@@ -1582,9 +1589,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
               },
             },
           );
-          if (req.aborted || res.destroyed) {
-            abortPendingProtocol();
-          }
+          if (settled || req.aborted || res.destroyed) abort();
         });
         return;
       }

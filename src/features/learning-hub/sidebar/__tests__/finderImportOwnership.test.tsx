@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useLearningHubSidebarController } from '../../useLearningHubSidebarController';
 import { UnifiedDragDropZone, FILE_TYPES } from '@/components/shared/UnifiedDragDropZone';
+import { libraryFileSizeError } from '../libraryImportSize';
 import { captureBrowserDrop } from '../../../../../web/shared/browserFileDrop';
 
 type Payload = {
@@ -37,7 +38,8 @@ vi.mock('@/debug-panel/hooks/usePageLifecycle', () => ({ usePageMount: vi.fn() }
 vi.mock('@/debug-panel/debugMasterSwitch', () => ({ debugLog: { log: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('@/i18n', () => ({ default: { language: 'en-US', t: (key: string) => key } }));
 vi.mock('react-i18next', () => {
-  const t = (key: string) => key;
+  const t = (key: string, options?: { size?: string; names?: string }) =>
+    options?.size ? key + ' ' + options.size : options?.names ?? key;
   return { useTranslation: () => ({ t }) };
 });
 vi.mock('@/hooks/useViewVisibility', () => ({ useViewVisibility: () => ({ isActive: true }) }));
@@ -80,6 +82,7 @@ function Finder({ hostId = 'finder', visible = true, open = mocks.open }: { host
     <button onClick={state.handleNewTextbook}>Import</button>
     <input type="file" ref={state.finderFileInputRef} multiple data-testid="input" onChange={state.handleWebFileInputChange} />
     <UnifiedDragDropZone zoneId="learning-hub-finder" enabled={state.isDragDropEnabled}
+      validateLibraryFileSize={(name, size) => libraryFileSizeError(name, size, state.t)}
       onFilesDropped={state.handleFilesDrop} onPathsDropped={state.handlePathsDrop}
       acceptedFileTypes={[FILE_TYPES.IMAGE, FILE_TYPES.DOCUMENT, FILE_TYPES.CODE]} />
   </>;
@@ -284,5 +287,123 @@ describe('Finder bridge handoff', () => {
     expect(mocks.staged.mock.calls[0][2]).toEqual({ folderId: 'fld_a' });
     expect(mocks.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('read_file_bytes');
     expect(mocks.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('Finder media size limits', () => {
+  const MiB = 1024 ** 2;
+  const mediaLimit = 4096 * MiB;
+
+  function file(name: string, size: number, type = '') {
+    const input = new File([], name, { type });
+    Object.defineProperties(input, {
+      size: { value: size },
+      arrayBuffer: { value: vi.fn().mockRejectedValue(new Error('unexpected full read')) },
+    });
+    return input;
+  }
+
+  it.each(['pick', 'drop'])('admits only supported media above the attachment limit on Web %s', async mode => {
+    render(<Finder />);
+    const files = [
+      file('lecture.MP4', 200 * MiB + 1),
+      file('book.m4b', mediaLimit),
+      file('oversize.mp4', mediaLimit + 1),
+      file('notes.pdf', 200 * MiB + 1, 'video/mp4'),
+      file('photo.png', 50 * MiB + 1, 'audio/mpeg'),
+    ];
+    if (mode === 'pick') {
+      pick();
+      fireEvent.change(input(), { target: { files } });
+    } else {
+      fireEvent.drop(document.querySelector('[data-zone-id]')!, { dataTransfer: { files, items: [] } });
+    }
+    await waitFor(() => expect(mocks.finder.refresh).toHaveBeenCalledOnce());
+    expect(mocks.create.mock.calls.map(([f, , meta]) => [f.name, meta.mimeType])).toEqual([
+      ['lecture.MP4', 'video/mp4'], ['book.m4b', 'audio/mp4'],
+    ]);
+    for (const f of files) expect(f.arrayBuffer).not.toHaveBeenCalled();
+    const messages = mocks.notify.mock.calls.flat().join(' ');
+    for (const text of ['oversize.mp4', '4096.0', 'notes.pdf', '200.0', 'photo.png', '50.0']) {
+      expect(messages).toContain(text);
+    }
+  });
+
+  it('checks selected notes before reading their text and bounds nested media before staging', async () => {
+    render(<Finder />);
+    const note = file('lesson.md', 200 * MiB + 1, 'video/mp4');
+    pick();
+    fireEvent.change(input(), { target: { files: [note] } });
+    await waitFor(() => expect(mocks.notify).toHaveBeenCalledWith('error', 'finder.dragDrop.importFailed',
+      expect.stringContaining('200.0')));
+    const video = file('large.mp4', mediaLimit + 1);
+    const tree = { name: 'Clips', isDirectory: true, createReader: () => ({
+      readEntries: vi.fn().mockImplementationOnce(read => read([
+        { name: video.name, isFile: true, file: (resolve: (item: File) => void) => resolve(video) },
+      ])).mockImplementation(read => read([])),
+    }) };
+    fireEvent.drop(document.querySelector('[data-zone-id]')!, { dataTransfer: {
+      files: [], items: [{ kind: 'file', webkitGetAsEntry: () => tree }],
+    } });
+    await waitFor(() => expect(mocks.notify).toHaveBeenCalledWith('warning', expect.stringContaining('4096.0')));
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(['pick', 'drop'])('preflights native %s once per path and stages only the accepted file', async mode => {
+    const sizes = new Map([
+      ['lesson.Mp4', mediaLimit], ['oversize.webm', mediaLimit + 1],
+      ['document.pdf', 200 * MiB + 1], ['photo.jpg', 50 * MiB + 1],
+    ]);
+    mocks.native = true;
+    mocks.invoke.mockImplementation(async (cmd, { path }) => {
+      if (cmd === 'get_file_size') return sizes.get(path);
+      if (cmd === 'staged_upload_from_path') return { uploadId: 'media', size: sizes.get(path) };
+      throw new Error(cmd);
+    });
+    render(<Finder />);
+    await ready();
+    if (mode === 'pick') {
+      mocks.dialog.mockResolvedValueOnce([...sizes.keys()]);
+      pick();
+    } else {
+      await act(async () => { emit([...sizes.keys()]); });
+    }
+    await waitFor(() => expect(mocks.finder.refresh).toHaveBeenCalledOnce());
+    expect(mocks.staged).toHaveBeenCalledExactlyOnceWith(
+      { uploadId: 'media', name: 'lesson.Mp4', mimeType: 'video/mp4', size: mediaLimit },
+      'file', { folderId: 'fld_a' },
+    );
+    expect(mocks.invoke.mock.calls.map(([cmd]) => cmd)).toEqual([
+      ...Array(sizes.size).fill('get_file_size'), 'staged_upload_from_path',
+    ]);
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.notify.mock.calls.flat().join(' ')).toContain('4096.0');
+  });
+
+  it('rejects known empty native media before staging', async () => {
+    render(<Finder />);
+    await ready();
+    mocks.invoke.mockResolvedValueOnce(0);
+    await act(async () => { emit(['empty.mp4']); });
+    expect(mocks.notify).toHaveBeenCalledWith('warning', expect.stringContaining('emptyFileReason'));
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('get_file_size', { path: 'empty.mp4' });
+    expect(mocks.staged).not.toHaveBeenCalled();
+  });
+
+  it.each([0, mediaLimit + 1])('discards staged media of invalid size %s when the picker has no metadata', async size => {
+    mocks.native = true;
+    mocks.dialog.mockResolvedValueOnce(['talk.weba']);
+    mocks.invoke.mockImplementation(async cmd => {
+      if (cmd === 'get_file_size') throw new Error('size unavailable');
+      if (cmd === 'staged_upload_from_path') return { uploadId: 'staged', size };
+      if (cmd !== 'staged_upload_abort') throw new Error(cmd);
+    });
+    render(<Finder />);
+    pick();
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('staged_upload_abort', { uploadId: 'staged' }));
+    expect(mocks.staged).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith('error', 'finder.dragDrop.importFailed',
+      expect.stringContaining(size ? '4096.0' : 'emptyFileReason'));
   });
 });

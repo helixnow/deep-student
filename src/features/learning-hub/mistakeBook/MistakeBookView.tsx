@@ -14,7 +14,10 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { QuestionFollowUpBar } from '@/components/practice/QuestionFollowUpBar';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
-import { AnswerImageStrip, ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
+import { QuestionOriginal } from '@/components/question-bank/QuestionOriginal';
+import { QuestionImagesSection, QuestionAnswerImagesBlock } from '@/components/question-bank/QuestionImages';
+import { useQuestionBankImages } from '@/components/QuestionBankImageCache';
+import { ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
 import { paperAnswer } from '@/components/practice/paperDocument';
 import { practiceAnswerText } from '@/components/practice/practiceAnswerText';
 import { isAnswerQuestionImage, parseImageAnswerEnvelope } from '@/api/questionBankApi';
@@ -53,6 +56,28 @@ function relativeDay(iso: string | undefined, locale: string): string | null {
   return new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(-Math.max(0, days), 'day');
 }
 
+// Mount the image cache with the expanded row so closing it releases the decoded content.
+function MistakeFigures({ item, answers = false }: { item: MistakeItem; answers?: boolean }) {
+  const { question, examId } = item;
+  const images = useMemo(() => question.images?.filter(image => isAnswerQuestionImage(image) === answers),
+    [question.images, answers]);
+  const { urls } = useQuestionBankImages(question.id, images, answers);
+  if (answers) return <QuestionAnswerImagesBlock images={images ?? []} imageUrls={urls} />;
+  return (
+    <>
+      <QuestionImagesSection
+        images={images ?? []}
+        imageUrls={urls}
+        collapsedClassName="max-h-64"
+        placeholderClassName="h-24"
+        iconSize={16}
+        singleGridClassName="grid-cols-1 max-w-md"
+      />
+      <QuestionOriginal key={examId} examId={examId} question={question} canRevealAnswer />
+    </>
+  );
+}
+
 const MistakeRow: React.FC<{
   item: MistakeItem;
   expanded: boolean;
@@ -77,8 +102,7 @@ const MistakeRow: React.FC<{
   const correct = expanded ? paperAnswer({
     question_type: question.questionType, answer: question.answer, structured_data: question.structured_data,
   }) : '';
-  const stemImages = question.images?.filter(image => !isAnswerQuestionImage(image));
-  const answerImages = question.images?.filter(isAnswerQuestionImage);
+  const hasAnswerImages = question.images?.some(isAnswerQuestionImage);
 
   return (
     <li className="mb-item" data-expanded={expanded ? 'true' : undefined}>
@@ -114,7 +138,7 @@ const MistakeRow: React.FC<{
             <QuestionMaterialView materials={question.materials} compact canRevealAnswer />
           ) : null}
           <p className="mb-detail-stem"><CardMathText text={question.content} /></p>
-          {stemImages?.length ? <AnswerImageStrip images={stemImages} readOnly /> : null}
+          <MistakeFigures item={item} />
           {question.options?.length ? (
             <ul className="mb-detail-options">
               {question.options.map((option) => (
@@ -132,12 +156,12 @@ const MistakeRow: React.FC<{
                   : mine.trim() ? <CardMathText text={mine} /> : t('learningHub:mistakeBook.noAnswer')}
               </dd>
             </div>
-            {correct.trim() || answerImages?.length ? (
+            {correct.trim() || hasAnswerImages ? (
               <div data-tone="correct">
                 <dt>{t('learningHub:mistakeBook.correctAnswer')}</dt>
                 <dd>
                   {correct.trim() ? <CardMathText text={correct} /> : null}
-                  {answerImages?.length ? <AnswerImageStrip images={answerImages} readOnly /> : null}
+                  {hasAnswerImages ? <MistakeFigures item={item} answers /> : null}
                 </dd>
               </div>
             ) : null}

@@ -59,3 +59,75 @@ it.skipIf(process.platform === 'win32')('writeState succeeds when the slots dire
   vi.restoreAllMocks();
   expect(space.readState()).toEqual({ active: 'slotB', pending: null });
 });
+
+const restored = {
+  active: 'slotA', pending: 'slotB',
+  restore_cutover_pending: {
+    target_slot: 'slotB', backup_id: '笔记📚', created_at: '2026-01-02', activation_committed: false,
+  },
+};
+
+it('completes short writes even when a restore lease spans a multibyte character', () => {
+  const space = new DataSpace(base);
+  const write = fs.writeSync;
+  const writes = vi.spyOn(fs, 'writeSync').mockImplementation(((fd: number, data: Uint8Array | string) =>
+    write(fd, (typeof data === 'string' ? Buffer.from(data) : data).subarray(0, 2))) as typeof fs.writeSync);
+  space.writeState(restored);
+  expect(writes.mock.calls.length).toBeGreaterThan(1);
+  vi.restoreAllMocks();
+  expect(fs.readFileSync(space.statePath, 'utf8')).toEqual(JSON.stringify(restored, null, 2));
+  expect(space.readState()).toEqual(restored);
+});
+
+it.each(['stall', 'write', 'flush', 'close', 'rename'])('preserves the last complete state on %s failure and allows retry', phase => {
+  const space = new DataSpace(base);
+  space.writeState(restored);
+  const original = fs.readFileSync(space.statePath);
+  const next = { active: 'slotB', pending: null };
+  const failure = new Error('state update failed');
+  const fail = () => { throw failure; };
+  if (phase === 'stall') vi.spyOn(fs, 'writeSync').mockReturnValueOnce(0);
+  if (phase === 'write') vi.spyOn(fs, 'writeSync').mockImplementationOnce(fail);
+  if (phase === 'flush') vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(fail);
+  if (phase === 'close') {
+    const close = fs.closeSync;
+    vi.spyOn(fs, 'closeSync').mockImplementationOnce(fd => { close(fd); fail(); });
+  }
+  if (phase === 'rename') vi.spyOn(fs, 'renameSync').mockImplementationOnce(fail);
+  expect(() => space.writeState(next)).toThrow(phase === 'stall' ? /progress/ : failure);
+  vi.restoreAllMocks();
+  expect(fs.readFileSync(space.statePath)).toEqual(original);
+  expect(fs.readdirSync(space.slotsDir)).toEqual(['state.json']);
+  space.writeState(next);
+  expect(space.readState()).toEqual(next);
+});
+
+it('never unlinks a file it could not create exclusively', () => {
+  const space = new DataSpace(base);
+  space.writeState(restored);
+  const open = fs.openSync;
+  let occupied = '';
+  vi.spyOn(fs, 'openSync').mockImplementationOnce((file, flags, mode) => {
+    occupied = String(file);
+    fs.writeFileSync(file, 'existing');
+    return open(file, flags, mode);
+  });
+  expect(() => space.writeState(restored)).toThrow(/EEXIST/);
+  vi.restoreAllMocks();
+  expect(fs.readFileSync(occupied, 'utf8')).toBe('existing');
+  expect(space.readState()).toEqual(restored);
+});
+
+it('preserves a write error when closing the failed temporary file also fails', () => {
+  const space = new DataSpace(base);
+  const close = fs.closeSync;
+  const failure = new Error('write failed');
+  vi.spyOn(fs, 'writeSync').mockImplementationOnce(() => { throw failure; });
+  vi.spyOn(fs, 'closeSync').mockImplementationOnce(fd => {
+    close(fd);
+    throw new Error('close failed');
+  });
+  expect(() => space.writeState(restored)).toThrow(failure);
+  vi.restoreAllMocks();
+  expect(fs.readdirSync(space.slotsDir)).toEqual([]);
+});

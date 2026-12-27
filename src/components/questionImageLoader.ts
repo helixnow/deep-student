@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { questionImageKey } from '@/api/questionBankApi';
 
 /** 加载失败哨兵：渲染为错误占位；题目切换回来时会重试（不当作已缓存） */
 export const QUESTION_IMAGE_LOAD_ERROR = 'error';
@@ -16,14 +17,31 @@ interface AttachmentContentResult {
 
 type FetchAttachmentContent = (attachmentId: string, hash?: string) => Promise<AttachmentContentResult>;
 
-export const fetchQuestionImageContent: FetchAttachmentContent = (attachmentId, hash) =>
-  invoke<AttachmentContentResult>('vfs_get_attachment_content', {
+const contentHash = /^[0-9a-f]{64}$/i;
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+
+export const fetchQuestionImageContent: FetchAttachmentContent = async (attachmentId, hash) => {
+  // 裁剪图的局部 ID 可跨题重复，单独使用 ID 可能读到另一题的配图。
+  const verifiedHash = hash && contentHash.test(hash) ? hash : undefined;
+  if (attachmentId.startsWith('img_') && !verifiedHash) return { found: false, content: null };
+  const read = (expectedImageHash?: string) => invoke<AttachmentContentResult>('vfs_get_attachment_content', {
     attachmentId,
-    ...(hash && /^[0-9a-f]{64}$/i.test(hash) ? { expectedImageHash: hash } : {}),
+    ...(expectedImageHash ? { expectedImageHash } : { maxBytes: MAX_IMAGE_BYTES }),
   });
+  const result = await read(verifiedHash);
+  if (result.found || hash || !/^(att|file)_/.test(attachmentId)) return result;
+
+  // 旧附件可能只保留内容指纹，文件路径已失效。仅用同一附件的指纹恢复无版本引用。
+  const attachment = await invoke<{ id: string; contentHash?: string } | null>(
+    'vfs_get_attachment', { attachmentId },
+  );
+  return attachment?.id === attachmentId && attachment.contentHash && contentHash.test(attachment.contentHash)
+    ? read(attachment.contentHash)
+    : result;
+};
 
 /**
- * 按题目 images_json 批量取图，返回 id → data URL / 失败哨兵。
+ * 按题目 images_json 批量取图，默认以 ID 索引。需要区分同一 ID 的多个版本时以完整引用索引。
  *
  * 每张图都会得到结果：取不到（found=false）或调用被拒绝（如 ID 无法解析）
  * 一律记为 QUESTION_IMAGE_LOAD_ERROR，避免占位永远停在加载动画（#465）。
@@ -31,6 +49,7 @@ export const fetchQuestionImageContent: FetchAttachmentContent = (attachmentId, 
 export async function loadQuestionImageUrls(
   images: readonly QuestionImageRef[],
   fetchContent: FetchAttachmentContent = fetchQuestionImageContent,
+  keyBy: 'id' | 'version' = 'id',
 ): Promise<Record<string, string>> {
   const results = await Promise.allSettled(
     images.map(async (img) => {
@@ -42,7 +61,9 @@ export async function loadQuestionImageUrls(
   );
   const urls: Record<string, string> = {};
   results.forEach((result, index) => {
-    urls[images[index].id] = result.status === 'fulfilled' ? result.value : QUESTION_IMAGE_LOAD_ERROR;
+    const image = images[index];
+    const key = keyBy === 'version' ? questionImageKey(image) : image.id;
+    urls[key] = result.status === 'fulfilled' ? result.value : QUESTION_IMAGE_LOAD_ERROR;
   });
   return urls;
 }

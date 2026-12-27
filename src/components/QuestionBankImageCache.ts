@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { normalizeQuestionImageRole, type QuestionImage } from '@/api/questionBankApi';
+import { normalizeQuestionImageRole, questionImageKey, type QuestionImage } from '@/api/questionBankApi';
 import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from './questionImageLoader';
 
 const CACHE_LIMIT = 50;
@@ -14,17 +14,12 @@ interface ImageCache {
   urls: ReadonlyMap<string, string>;
 }
 
-// 同步或补齐指纹后，相同的附件 ID 可能指向不同版本。
-function imageKey(image: QuestionImage): string {
-  return JSON.stringify([image.id, image.hash, image.mime]);
-}
-
 function mergeImages(cache: ImageCache, request: ImageRequest, loaded: Record<string, string>): ImageCache {
   const urls = new Map(cache.urls);
   // 当前题复用的图片也移到末尾，避免加入新图时把正在展示的旧图淘汰。
   for (const image of request.images) {
-    const key = imageKey(image);
-    const url = loaded[image.id] ?? urls.get(key) ?? QUESTION_IMAGE_LOAD_ERROR;
+    const key = questionImageKey(image);
+    const url = loaded[key] ?? urls.get(key) ?? QUESTION_IMAGE_LOAD_ERROR;
     urls.delete(key);
     urls.set(key, url);
   }
@@ -53,10 +48,10 @@ export function useQuestionBankImages(
     const urls: Record<string, string> = {};
     const missing: QuestionImage[] = [];
     for (const image of request.images) {
-      const url = cache.urls.get(imageKey(image));
+      const url = cache.urls.get(questionImageKey(image));
       // 失败占位只对本次请求有效。切题返回或更换图片后允许重新加载。
       if (!url || (url === QUESTION_IMAGE_LOAD_ERROR && cache.request !== request)) missing.push(image);
-      else urls[image.id] = url;
+      else urls[questionImageKey(image)] = url;
     }
     return { urls, missing };
   }, [cache, request]);
@@ -64,7 +59,7 @@ export function useQuestionBankImages(
   useEffect(() => {
     if (!missing.length) return;
     let cancelled = false;
-    void loadQuestionImageUrls(missing).then(loaded => {
+    void loadQuestionImageUrls(missing, undefined, 'version').then(loaded => {
       if (!cancelled) setCache(previous => mergeImages(previous, request, loaded));
     });
     return () => { cancelled = true; };

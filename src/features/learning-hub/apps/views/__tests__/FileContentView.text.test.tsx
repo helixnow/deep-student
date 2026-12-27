@@ -88,7 +88,8 @@ describe('FileContentView text loading and Markdown actions', () => {
   it('does not request oversized raw text through a fallback without a byte limit', async () => {
     render(<FileContentView node={{ ...file('file_big'), size: LARGE_FILE_THRESHOLD + 1 }} />);
     expect(await screen.findByText('learningHub:file.previewTooLarge')).toBeInTheDocument();
-    expect(screen.getByText('learningHub:file.saveToDevice')).toBeInTheDocument();
+    expect(screen.getByText('common:saveAs')).toBeInTheDocument();
+    expect(screen.queryByText('common:retry')).toBeNull();
     expect(invoke).not.toHaveBeenCalled();
   });
 

@@ -21,16 +21,14 @@ import {
   AuthRateLimiter,
   clientAddressForRequest,
   constantTimeEquals,
-  createSessionToken,
-  createWebAuth,
   extractBearerToken,
   isRequestAuthenticated,
-  isSameOriginRequest,
-  isTrustedProxyRequest,
+  openWebAuth,
   setSessionCookie,
   type WebAuthConfig,
 } from './auth.ts';
 import { createWebHostGateway, type WebHostGateway } from './gateway.ts';
+import { parseTrustedHosts, requestOrigin } from './request-trust.ts';
 import { acceptWebSocketUpgrade, rejectUpgrade } from './ws.ts';
 
 const STATIC_MIME: Record<string, string> = {
@@ -90,6 +88,8 @@ export interface StartWebServerOptions {
   maxStageUploadBytes?: number;
   /** 是否信任反代写入的 `X-Forwarded-*` 头（默认只看本机回环来源）。 */
   trustProxy?: boolean;
+  /** Comma-separated public hostnames or host:port pairs. */
+  trustedHosts?: string;
   /** 每分钟允许的认证失败次数，超过后封禁该客户端，默认 15。 */
   maxAuthFailuresPerMinute?: number;
   log?: (message: string) => void;
@@ -332,21 +332,23 @@ function renderLoginGateHtml(errorText = '', shortcut: string | null = null): st
 </html>`;
 }
 
-/**
- * Session cookie 是否必须带 `Secure`：TLS 终止在反向代理时（`X-Forwarded-Proto: https`）浏览器侧就是 HTTPS。
- * 也识别直连 TLS 的 `socket.encrypted`。前端口可能携带逗号分隔列表（多级代理），取第一段。
- *
- * `X-Forwarded-Proto` 只在请求来自受信代理时采信：公网直连的客户端可以随便写这个头，
- * 采信它等于允许把 `Secure` cookie 从 HTTPS 降级拿到 HTTP 上重放。
- */
-function isSecureRequest(req: IncomingMessage, trustProxy = false): boolean {
-  if (isTrustedProxyRequest(req, trustProxy)) {
-    const forwarded = req.headers['x-forwarded-proto'];
-    const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    const proto = raw?.split(',')[0]?.trim().toLowerCase();
-    if (proto === 'https') return true;
-  }
-  return (req.socket as { encrypted?: boolean }).encrypted === true;
+function rejectRequest(res: ServerResponse, status: number, error: string, retryAfterSec?: number): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...(retryAfterSec === undefined ? {} : { 'Retry-After': String(retryAfterSec) }),
+  });
+  res.end(JSON.stringify({ error, retryAfterSec }));
+}
+
+/** Only the login form, raw file uploads and empty safe-mode actions are non-JSON. */
+function acceptsPostBody(req: IncomingMessage, pathname: string, mediaType: string): boolean {
+  if ((req.headersDistinct['content-type']?.length ?? 0) > 1) return false;
+  if (pathname === '/api/files/stage' || mediaType === 'application/json') return true;
+  if (pathname === '/api/auth/session') return mediaType === 'application/x-www-form-urlencoded';
+  return (pathname === '/api/safe-mode/enter' || pathname === '/api/safe-mode/exit') &&
+    req.headers['content-type'] === undefined && req.headers['transfer-encoding'] === undefined &&
+    (req.headers['content-length'] ?? '0') === '0';
 }
 
 async function readSmallTextBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<string> {
@@ -581,8 +583,6 @@ interface StaticServeContext {
   /** `/assets/*` 的 Cache-Control（令牌模式下是 `private`）。 */
   immutableCacheControl: string;
   revalidatedCacheControl: string;
-  /** 本次响应会 `Set-Cookie`（`?token=` 换取会话）时，一律不落缓存。 */
-  noStore: boolean;
 }
 
 async function serveStaticFromDist(ctx: StaticServeContext): Promise<void> {
@@ -593,8 +593,7 @@ async function serveStaticFromDist(ctx: StaticServeContext): Promise<void> {
   // 回落到 `/index.html` 会把缺失的 `main-abc123.js` 以 200 + `immutable` 缓存成一份 HTML，
   // 之后一年内该 URL 永远返回 HTML —— 整站白屏且无法自愈（P0 缓存污染）。
   const isAssetRequest = pathname.startsWith('/assets/') || (reqExt !== '' && !isHtml);
-  const immutableCacheControl = ctx.noStore ? 'private, no-store' : ctx.immutableCacheControl;
-  const revalidatedCacheControl = ctx.noStore ? 'private, no-store' : ctx.revalidatedCacheControl;
+  const { immutableCacheControl, revalidatedCacheControl } = ctx;
 
   if (pathname === '/manifest.webmanifest' || pathname === '/sw.js') {
     const fileName = pathname.slice(1);
@@ -689,18 +688,20 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
   const webPublicDir = join(repoRoot, 'web', 'public');
   const log = options.log ?? ((msg: string) => process.stdout.write(`[dstu-web] ${msg}\n`));
 
-  const auth: WebAuthConfig = createWebAuth({
-    token: options.token ?? process.env.DS_WEB_TOKEN ?? null,
-    disableAuth: options.disableAuth ?? process.env.DS_WEB_NO_AUTH === '1',
-  });
-  const trustProxy = options.trustProxy ?? process.env.DS_WEB_TRUST_PROXY === '1';
+  const proxyOptions = {
+    trustProxy: options.trustProxy ?? process.env.DS_WEB_TRUST_PROXY === '1',
+    trustedHosts: parseTrustedHosts(options.trustedHosts ?? process.env.DS_WEB_TRUSTED_HOSTS),
+  };
   const rateLimiter = new AuthRateLimiter({
     maxFailures: options.maxAuthFailuresPerMinute ?? 15,
     windowMs: 60_000,
   });
-  const proxyOptions = { trustProxy };
 
-  const httpServer = createHttpServer();
+  const starting = (_req: IncomingMessage, res: ServerResponse) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+    rejectRequest(res, 503, 'Server starting');
+  };
+  const httpServer = createHttpServer(starting);
   await new Promise<void>((resolveListen, rejectListen) => {
     httpServer.once('error', rejectListen);
     httpServer.listen(requestedPort, host, () => {
@@ -711,75 +712,90 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 
   const addr = httpServer.address() as AddressInfo;
   const actualPort = addr.port;
-  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host.includes(':') ? `[${host}]` : host;
   const localOrigin = `http://${displayHost}:${actualPort}`;
 
-  const gateway = createWebHostGateway({
-    repoRoot,
-    appDataDir: options.appDataDir ?? (process.env.DS_WEB_DATA_DIR || undefined),
-    localOrigin,
-    debug: !prod,
-    safeMode: options.safeMode ?? (process.env.DS_WEB_SAFE_MODE === '1' ? true : undefined),
-    ...(options.maxStageUploadBytes === undefined ? {} : { maxStageUploadBytes: options.maxStageUploadBytes }),
-    log,
-  });
-
+  let initializing: WebHostGateway | undefined;
+  let auth: WebAuthConfig;
   let viteServer: Awaited<ReturnType<typeof import('vite').createServer>> | null = null;
-  if (!prod) {
-    const { createServer: createViteServer } = await import('vite');
-    viteServer = await createViteServer({
-      configFile: join(repoRoot, 'web', 'vite.config.ts'),
-      server: {
-        middlewareMode: true,
-        hmr: { server: httpServer },
-      },
-      appType: 'custom',
+  // Route development upgrades through the same trust check before Vite sees them.
+  const hmrServer = prod ? null : createHttpServer();
+  try {
+    initializing = createWebHostGateway({
+      repoRoot,
+      appDataDir: options.appDataDir ?? (process.env.DS_WEB_DATA_DIR || undefined),
+      localOrigin,
+      debug: !prod,
+      safeMode: options.safeMode ?? (process.env.DS_WEB_SAFE_MODE === '1' ? true : undefined),
+      ...(options.maxStageUploadBytes === undefined ? {} : { maxStageUploadBytes: options.maxStageUploadBytes }),
+      log,
     });
+    await initializing.ready;
+    auth = await openWebAuth({
+      token: options.token ?? process.env.DS_WEB_TOKEN ?? null,
+      disableAuth: options.disableAuth ?? process.env.DS_WEB_NO_AUTH === '1',
+    }, initializing.appDataDir, log);
+    if (hmrServer) {
+      const { createServer: createViteServer } = await import('vite');
+      viteServer = await createViteServer({
+        configFile: join(repoRoot, 'web', 'vite.config.ts'),
+        server: {
+          middlewareMode: true,
+          allowedHosts: Array.from(proxyOptions.trustedHosts, (host) => new URL(`http://${host}`).hostname),
+          hmr: { server: hmrServer },
+        },
+        appType: 'custom',
+      });
+    }
+  } catch (error) {
+    httpServer.close();
+    httpServer.closeAllConnections();
+    await initializing?.shutdown();
+    throw error;
   }
 
+  const gateway = initializing;
+  httpServer.off('request', starting);
   httpServer.on('request', (req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       // 基线安全头：所有响应（含 401/403/404、静态文件、API）统一带上。
       for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
         res.setHeader(name, value);
       }
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${displayHost}:${actualPort}`}`);
+      const origin = requestOrigin(req, proxyOptions);
+      if (typeof origin === 'number') {
+        return rejectRequest(res, origin, origin === 400 ? 'Invalid Host' : 'Untrusted request origin');
+      }
+      const raw = req.url ?? '/';
+      if (!raw.startsWith('/')) return rejectRequest(res, 400, 'Invalid request target');
+      const url = new URL(origin.origin + raw);
       const pathname = safeDecodePathname(url.pathname);
       const clientAddress = clientAddressForRequest(req, proxyOptions);
+      const queryToken = url.searchParams.get('token');
+      if (queryToken !== null && (req.method !== 'GET' || raw.split('?')[0] !== '/' ||
+        url.searchParams.getAll('token').length !== 1 || auth.token === null)) {
+        return rejectRequest(res, 401, 'Query token only accepted on the launch URL');
+      }
+      const isApi = pathname === '/api' || pathname.startsWith('/api/');
+      const mediaType = (req.headers['content-type'] ?? '').split(';', 1)[0]!.trim().toLowerCase();
+      if (isApi && req.method === 'POST' && !acceptsPostBody(req, pathname, mediaType)) {
+        return rejectRequest(res, 415, 'Unsupported media type');
+      }
 
-      // Auth session exchange endpoint (`POST /api/auth/session`)
-      if (pathname === '/api/auth/session' && req.method === 'POST') {
-        if (!isSameOriginRequest(req, proxyOptions)) {
-          res.writeHead(403, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(JSON.stringify({ error: 'Cross-origin session request rejected' }));
-          return;
-        }
-        const blockedStatus = rateLimiter.isBlocked(clientAddress);
-        if (blockedStatus.blocked) {
-          res.writeHead(429, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'Retry-After': String(blockedStatus.retryAfterSec),
-          });
-          res.end(JSON.stringify({ error: 'Too many failed authentication attempts', retryAfterSec: blockedStatus.retryAfterSec }));
-          return;
-        }
+      const sessionPost = pathname === '/api/auth/session' && req.method === 'POST';
+      const suppliedToken = queryToken !== null || extractBearerToken(req.headers.authorization) !== null;
+      if (sessionPost || suppliedToken) {
+        const status = rateLimiter.isBlocked(clientAddress);
+        if (status.blocked) return rejectRequest(res, 429, 'Too many failed authentication attempts', status.retryAfterSec);
+      }
+      if (sessionPost) {
         let rawBody = '';
         try {
           rawBody = await readSmallTextBody(req);
         } catch {
-          res.writeHead(413, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(JSON.stringify({ error: 'Request body too large' }));
-          return;
+          return rejectRequest(res, 413, 'Request body too large');
         }
-        const contentType = (req.headers['content-type'] ?? '').toLowerCase();
-        const isJsonRequest = contentType.includes('application/json');
+        const isJsonRequest = mediaType === 'application/json';
         let submitted = '';
         let submittedShortcut: string | null = sanitizeShortcutParam(url.searchParams.get('shortcut'));
         if (isJsonRequest) {
@@ -799,24 +815,17 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         }
         if (auth.token !== null && !constantTimeEquals(submitted, auth.token)) {
           rateLimiter.recordFailure(clientAddress);
-          if (isJsonRequest) {
-            res.writeHead(401, {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-store',
-            });
-            res.end(JSON.stringify({ error: 'Invalid access token' }));
-          } else {
-            res.writeHead(401, {
-              'Content-Type': 'text/html; charset=utf-8',
-              'Cache-Control': 'no-store',
-            });
-            res.end(renderLoginGateHtml('访问令牌无效，请核对后重试', submittedShortcut));
-          }
+          if (isJsonRequest) return rejectRequest(res, 401, 'Invalid access token');
+          res.writeHead(401, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(renderLoginGateHtml('访问令牌无效，请核对后重试', submittedShortcut));
           return;
         }
         rateLimiter.reset(clientAddress);
         if (auth.token !== null) {
-          setSessionCookie(res, createSessionToken(auth), isSecureRequest(req, trustProxy));
+          setSessionCookie(res, origin, auth);
         }
         if (isJsonRequest) {
           res.writeHead(200, {
@@ -836,28 +845,23 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         return;
       }
 
-      const authCheck = isRequestAuthenticated(req, url, auth);
+      const authenticated = queryToken === null
+        ? isRequestAuthenticated(req, origin, auth)
+        : auth.token !== null && constantTimeEquals(queryToken, auth.token);
       // iOS / Android 的系统级图标与 manifest 抓取器不带 cookie，这些路径必须在鉴权之前放行，
       // 否则"添加到主屏幕"拿不到图标，装出来的 PWA 是白块。
       const isPublicPwaRequest =
         PUBLIC_PWA_PATHS.has(pathname) && (req.method === 'GET' || req.method === 'HEAD');
-      if (!authCheck.authenticated && !isPublicPwaRequest) {
+      if (!authenticated && !isPublicPwaRequest) {
         // 只有真的带令牌才算一次失败尝试：首屏 `GET /` 或健康检查的匿名 401 不该触发封禁。
-        const suppliedToken = url.searchParams.has('token') || extractBearerToken(req.headers.authorization) !== null;
         if (suppliedToken) {
           rateLimiter.recordFailure(clientAddress);
           const blockedStatus = rateLimiter.isBlocked(clientAddress);
           if (blockedStatus.blocked) {
-            res.writeHead(429, {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-store',
-              'Retry-After': String(blockedStatus.retryAfterSec),
-            });
-            res.end(JSON.stringify({ error: 'Too many failed authentication attempts', retryAfterSec: blockedStatus.retryAfterSec }));
-            return;
+            return rejectRequest(res, 429, 'Too many failed authentication attempts', blockedStatus.retryAfterSec);
           }
         }
-        const acceptsHtml = (req.headers.accept ?? '').includes('text/html') && !pathname.startsWith('/api/');
+        const acceptsHtml = (req.headers.accept ?? '').includes('text/html') && !isApi;
         if (acceptsHtml) {
           res.writeHead(401, {
             'Content-Type': 'text/html; charset=utf-8',
@@ -867,42 +871,22 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
           res.end(renderLoginGateHtml('', sanitizeShortcutParam(url.searchParams.get('shortcut'))));
           return;
         }
-        res.writeHead(401, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        res.end(JSON.stringify({ error: 'Unauthorized' }));
-        return;
+        return rejectRequest(res, 401, 'Unauthorized');
       }
 
-      if (authCheck.viaQueryToken && auth.token !== null) {
-        setSessionCookie(res, createSessionToken(auth), isSecureRequest(req, trustProxy));
-        const lowerExt = extname(pathname).toLowerCase();
-        const isViteAssetRequest = Boolean(
-          viteServer && (pathname.startsWith('/@') || pathname.startsWith('/src/') || pathname.startsWith('/node_modules/')),
-        );
-        const isHtmlNavigationExchange =
-          req.method === 'GET'
-          && pathname !== '/api'
-          && !pathname.startsWith('/api/')
-          && !PUBLIC_PWA_PATHS.has(pathname)
-          && !pathname.startsWith('/assets/')
-          && !isViteAssetRequest
-          && (lowerExt === '' || lowerExt === '.html');
-        if (isHtmlNavigationExchange) {
-          const cleanedParams = new URLSearchParams(url.searchParams);
-          cleanedParams.delete('token');
-          const safePath = `/${pathname.replace(/^[\\/]+/, '')}`;
-          const cleanLocation = cleanedParams.size > 0 ? `${safePath}?${cleanedParams.toString()}` : safePath;
-          res.writeHead(303, {
-            Location: cleanLocation,
-            'Cache-Control': 'private, no-store',
-            Vary: 'Cookie',
-            'Content-Length': '0',
-          });
-          res.end();
-          return;
-        }
+      if (queryToken !== null) {
+        rateLimiter.reset(clientAddress);
+        setSessionCookie(res, origin, auth);
+        url.searchParams.delete('token');
+        res.writeHead(303, {
+          Location: `/${url.search}`,
+          'Cache-Control': 'private, no-store',
+          'Referrer-Policy': 'no-referrer',
+          Vary: 'Cookie',
+          'Content-Length': '0',
+        });
+        res.end();
+        return;
       }
 
       if (pathname === '/api/health') {
@@ -930,18 +914,11 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
       }
 
       if (pathname === '/api/files/stage' && req.method === 'POST') {
-        if (!isSameOriginRequest(req, proxyOptions)) {
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Cross-origin upload rejected' }));
-          return;
-        }
         let headerName: string | null = null;
         try {
           if (typeof req.headers['x-file-name'] === 'string') headerName = decodeURIComponent(req.headers['x-file-name']);
         } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Invalid encoded filename' }));
-          return;
+          return rejectRequest(res, 400, 'Invalid encoded filename');
         }
         const fileName = url.searchParams.get('name') ?? headerName ?? 'upload.bin';
         await gateway.handleStageUpload(fileName, req, res);
@@ -949,11 +926,6 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
       }
 
       if (pathname === '/api/files/prepare-save' && req.method === 'POST') {
-        if (!isSameOriginRequest(req, proxyOptions)) {
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Cross-origin request rejected' }));
-          return;
-        }
         const bodyJson = await readSmallTextBody(req);
         await gateway.handlePrepareSave(bodyJson, res);
         return;
@@ -965,36 +937,16 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         return;
       }
 
-      if (pathname === '/api/safe-mode/exit' && req.method === 'POST') {
-        if (!isSameOriginRequest(req, proxyOptions)) {
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Cross-origin request rejected' }));
-          return;
-        }
+      if ((pathname === '/api/safe-mode/enter' || pathname === '/api/safe-mode/exit') && req.method === 'POST') {
         await gateway.ready;
-        await gateway.setSafeMode(false);
+        await gateway.setSafeMode(pathname === '/api/safe-mode/enter');
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, safeMode: gateway.isSafeMode() }));
         return;
       }
 
-      if (pathname === '/api/safe-mode/enter' && req.method === 'POST') {
-        if (!isSameOriginRequest(req, proxyOptions)) {
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Cross-origin request rejected' }));
-          return;
-        }
-        await gateway.ready;
-        await gateway.setSafeMode(true);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: true, safeMode: gateway.isSafeMode() }));
-        return;
-      }
-
-      if (pathname === '/api' || pathname.startsWith('/api/')) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
-        return;
+      if (isApi) {
+        return rejectRequest(res, 404, 'Unknown API endpoint');
       }
 
       if (viteServer) {
@@ -1003,12 +955,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
           const html = await viteServer.transformIndexHtml(url.pathname + url.search, template);
           const devHtmlHeaders: Record<string, string> = {
             'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control':
-              authCheck.viaQueryToken && auth.token !== null
-                ? 'private, no-store'
-                : auth.token !== null
-                  ? 'private, no-cache'
-                  : 'no-cache',
+            'Cache-Control': auth.token === null ? 'no-cache' : 'private, no-cache',
           };
           if (auth.token !== null) devHtmlHeaders.Vary = 'Cookie';
           res.writeHead(200, devHtmlHeaders);
@@ -1032,8 +979,6 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         immutableCacheControl:
           auth.token === null ? 'public, max-age=31536000, immutable' : 'private, max-age=31536000, immutable',
         revalidatedCacheControl: auth.token === null ? 'no-cache' : 'private, no-cache',
-        // `?token=` 会在这里 `Set-Cookie`：带 `Set-Cookie` 的响应绝不能同时带长 max-age。
-        noStore: authCheck.viaQueryToken && auth.token !== null,
       });
     })().catch((error: unknown) => {
       log(`HTTP handler error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
@@ -1047,22 +992,23 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
   });
 
   httpServer.on('upgrade', (req, socket, head) => {
-    let url: URL;
-    try {
-      url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${displayHost}:${actualPort}`}`);
-    } catch (error) {
-      void error;
-      rejectUpgrade(socket, 400, 'Bad Request', 'Invalid WebSocket request URL');
+    const origin = requestOrigin(req, proxyOptions);
+    if (typeof origin === 'number') {
+      rejectUpgrade(socket, origin, origin === 400 ? 'Bad Request' : 'Forbidden', 'Untrusted WebSocket origin');
       return;
     }
+    if (req.method !== 'GET' || !req.url?.startsWith('/')) {
+      rejectUpgrade(socket, 400, 'Bad Request', 'Invalid WebSocket request');
+      return;
+    }
+    const url = new URL(origin.origin + req.url);
     if (url.pathname !== '/api/ws') {
-      // Allow Vite HMR upgrade in dev mode
-      if (viteServer) return;
+      const protocol = req.headers['sec-websocket-protocol'];
+      if (hmrServer && url.pathname === '/' && (protocol === 'vite-hmr' || protocol === 'vite-ping')) {
+        hmrServer.emit('upgrade', req, socket, head);
+        return;
+      }
       rejectUpgrade(socket, 404, 'Not Found', 'Unknown WebSocket endpoint');
-      return;
-    }
-    if (!isSameOriginRequest(req, proxyOptions)) {
-      rejectUpgrade(socket, 403, 'Forbidden', 'Cross-origin WebSocket rejected');
       return;
     }
     const clientAddress = clientAddressForRequest(req, proxyOptions);
@@ -1078,8 +1024,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         return;
       }
     }
-    const authCheck = isRequestAuthenticated(req, url, auth);
-    if (!authCheck.authenticated) {
+    if (url.searchParams.has('token') || !isRequestAuthenticated(req, origin, auth)) {
       if (auth.token !== null) {
         rateLimiter.recordFailure(clientAddress);
         const blockedStatus = rateLimiter.isBlocked(clientAddress);
@@ -1107,9 +1052,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
     }
   });
 
-  await gateway.ready;
-
-  const launchUrl = auth.token ? `${localOrigin}/?token=${auth.token}` : `${localOrigin}/`;
+  const launchUrl = auth.token ? `${localOrigin}/?token=${encodeURIComponent(auth.token)}` : `${localOrigin}/`;
   log(`WebUI + PWA ready at ${launchUrl}`);
 
   return {

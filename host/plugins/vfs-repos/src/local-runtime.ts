@@ -18,6 +18,7 @@ export interface LocalStat {
   readonly kind: FileKind;
   readonly size: number;
   readonly mtimeMs: number;
+  readonly identity?: string;
 }
 
 /** `openSync(path, 'r')` 的句柄；`read` 返回读取字节数，0 表示 EOF。 */
@@ -71,6 +72,8 @@ export interface VfsReposLocalRuntime {
   /** `realpathSync.native`。 */
   realpath(path: string): string;
   readFile(path: string): Uint8Array;
+  /** Stream an existing desktop blob outside the metadata transaction. */
+  hashFile?(path: string): Promise<string>;
   /** Mobile uploads require OPFS to flush the canonical bytes before committing metadata. */
   writeDurableFile?(path: string, bytes: Uint8Array, sha256: string): Promise<void>;
   /** `writeFileSync(path, bytes, { flag: 'a' })`。 */
