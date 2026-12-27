@@ -78,6 +78,26 @@ describe('csvFlashcards', () => {
     ]);
   });
 
+  it('preserves multiline answers and field boundaries through the last card of a large deck', () => {
+    const answer = '先比较两边的系数，再将结果代回原式。'.repeat(32);
+    const rows = Array.from({ length: 5_100 }, (_, i) =>
+      `题目 ${i},  "${answer},""验算""\r\n结果 ${i}",,数学`);
+    const parsed = parseFlashcardsFromCsv(['Front,Back,Tags,Deck', ...rows].join('\r\n'));
+    expect(parsed.skippedRows).toBe(0);
+    expect(parsed.cards).toHaveLength(rows.length);
+    expect(parsed.cards.every((card, i) =>
+      card.front === `题目 ${i}` && card.back === `${answer},"验算"\r\n结果 ${i}`
+      && card.tags.length === 0 && card.deck === '数学')).toBe(true);
+  });
+
+  it('keeps literal quotes and rejects a truncated final field at its physical source line', () => {
+    const csv = 'Front,Back\r\n12" ruler,"a ""foot""\r\nof length"';
+    expect(parseFlashcardsFromCsv(csv).cards).toMatchObject([
+      { front: '12" ruler', back: 'a "foot"\r\nof length' },
+    ]);
+    expect(parseFlashcardsFromCsv(csv + '\r\nQ, "a""b')).toMatchObject({ cards: [], unclosedQuoteLine: 4 });
+  });
+
   it('parses Anki #separator:, #deck:, #notetype:, and #columns: directives', () => {
     const tsv = [
       '\uFEFF#separator:tab',

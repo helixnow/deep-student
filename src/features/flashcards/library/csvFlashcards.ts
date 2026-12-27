@@ -271,67 +271,35 @@ function detectDelimiter(body: string): string {
 }
 
 function parseDelimitedRecords(body: string, delimiter: string) {
-  let quoteStart = -1;
   const rows: string[][] = [];
   let row: string[] = [];
-  let cell = '';
-  let inQuotes = false;
+  let start = 0;
+  let quotedPart = '';
 
-  const pushRow = () => {
-    row.push(cell);
-    cell = '';
-    const isBlankRow = row.length === 1 && row[0].trim() === '';
-    if (!isBlankRow) {
-      rows.push(row);
-    }
-    row = [];
-  };
-
-  for (let i = 0; i < body.length; i += 1) {
+  // Read long answers in spans. At end of input, flush the last field even without a newline.
+  for (let i = 0; i <= body.length; i += 1) {
     const ch = body[i];
-
-    if (inQuotes) {
-      if (ch === '"') {
-        if (body[i + 1] === '"') {
-          cell += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
+    // A quote opens a field only after optional leading whitespace.
+    if (ch === '"' && !quotedPart.trim() && !body.slice(start, i).trim()) {
+      // A doubled quote belongs to the field, even next to a line break.
+      let end = body.indexOf('"', i + 1);
+      while (end >= 0 && body[end + 1] === '"') end = body.indexOf('"', end + 2);
+      if (end < 0) return { rows: [], quoteStart: i };
+      quotedPart = body.slice(i + 1, end).replace(/""/g, '"');
+      i = end;
+      start = end + 1;
       continue;
     }
+    if (ch !== delimiter && ch !== '\r' && ch !== '\n' && i < body.length) continue;
 
-    if (ch === '"' && cell.trim() === '') {
-      // Allow leading whitespace before an opening quote while still keeping unquoted mode strict.
-      cell = '';
-      inQuotes = true;
-      quoteStart = i;
-      continue;
+    row.push(quotedPart + body.slice(start, i));
+    quotedPart = '';
+    if (ch !== delimiter) {
+      if (row.length > 1 || row[0].trim()) rows.push(row);
+      row = [];
+      if (ch === '\r' && body[i + 1] === '\n') i += 1;
     }
-
-    if (ch === delimiter) {
-      row.push(cell);
-      cell = '';
-      continue;
-    }
-
-    if (ch === '\r' || ch === '\n') {
-      if (ch === '\r' && body[i + 1] === '\n') {
-        i += 1;
-      }
-      pushRow();
-      continue;
-    }
-
-    cell += ch;
-  }
-
-  if (inQuotes) return { rows: [], quoteStart };
-  if (cell.length > 0 || row.length > 0) {
-    pushRow();
+    start = i + 1;
   }
 
   return { rows, quoteStart: -1 };

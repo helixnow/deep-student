@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
@@ -195,6 +195,30 @@ describe('question_export_service/authoring.rs', () => {
       expect((hook as { questions: { content: string }[] }).questions[0]!.content)
         .toBe('Hook question');
     } finally { await f.dispose(); }
+  });
+
+  it('exports live questions in one ordered read across list page boundaries', async () => {
+    const f = await fixture();
+    try {
+      f.db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+        VALUES ('exam_2', 'other', 'empty', 't2', '{}', '{"pages":[]}', ?1, ?1)`, [NOW]);
+      f.db.run(`WITH RECURSIVE seq(n) AS (VALUES (204) UNION ALL SELECT n-1 FROM seq WHERE n>0)
+        INSERT INTO questions (id, exam_id, content, provenance_json, created_at, updated_at, deleted_at)
+        SELECT printf('q_%03d', n), CASE WHEN n=204 THEN 'exam_2' ELSE 'exam_1' END, 'Question ' || n,
+          json_object('section_path', json_array('Part ' || n)),
+          CASE WHEN n=203 THEN '2025-12-31T00:00:00Z' ELSE ?1 END, ?1, CASE WHEN n=0 THEN ?1 END
+        FROM seq`, [NOW]);
+      const reads = [vi.spyOn(f.db, 'all'), vi.spyOn(f.db, 'iterate'), vi.spyOn(f.db, 'pluck')];
+      const doc = await f.host.invoke<QuestionDocument>('qbank_export_document', { examId: 'exam_1' });
+      const order = [203, ...Array.from({ length: 202 }, (_, i) => i + 1)];
+      expect(doc.questions.map(q => [q.local_id, q.section_path])).toEqual(
+        order.map(n => [`q_${String(n).padStart(3, '0')}`, [`Part ${n}`]]));
+      const queries = reads.flatMap(read => read.mock.calls.map(([sql]) => String(sql)));
+      expect(queries.filter(sql => /\bFROM\s+questions\b/i.test(sql))).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+      await f.dispose();
+    }
   });
 
   it('export_document_keeps_provenance_sources_and_omits_empty_groups', async () => {

@@ -69,7 +69,7 @@ import {
   isLargeFormatPdfPage,
   type SavedColumnZoomBaseline,
 } from '../pdfViewportEnhance';
-import { PdfViewportPriorityContext, PdfWindowActiveContext, renderCancelablePdfCanvas } from './CancelablePdfCanvas';
+import { PdfPageCleanup, PdfViewportPriorityContext, PdfWindowActiveContext, renderCancelablePdfCanvas } from './CancelablePdfCanvas';
 import type { PinnedPdfRegion } from './PdfPinnedRegionsOverlay';
 import type { PinRegionPayload } from './PdfRegionCapture';
 import { receiveLibraryPdfSearch, type LibraryPdfTarget } from '@/events/libraryPdfSearch';
@@ -5371,7 +5371,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             width={effectiveThumbnailWidth}
             pdf={pdfDocRef.current}
             devicePixelRatio={thumbnailDpr}
-          />
+          >
+            {({ page }) => <PdfPageCleanup page={page} />}
+          </Thumbnail>
         ) : (
           <div
             className="ds-thumbnail-placeholder"

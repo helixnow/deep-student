@@ -1227,7 +1227,7 @@ export default function BatchPracticeWorkspace({
   };
   const onAnswerPrimaryAction = usePracticeShortcuts(shortcutOptions);
 
-  const sheet = (
+  const sheet = sheetOpen && (
     <div className="space-y-3">
       <div className="flex items-center justify-between font-mono text-xs tabular-nums text-muted-foreground">
         <span>
