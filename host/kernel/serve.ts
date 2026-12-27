@@ -13,10 +13,13 @@ import { describeError, writeHostStderr } from './kernel.ts';
 import { loadImportedProfile } from './profile-install.ts';
 import { HOST_PROTOCOL_VERSION, type Handshake, type HostFatal, type HostToMain, type InvokeRequest, type InvokeResponse, type MainToHostMessage } from './protocol.ts';
 import { HostRuntime, type HostCallCallerMode, type PluginInstall } from './runtime.ts';
+import type { ProtocolReady } from './protocols.ts';
 import type { CapabilityAcl } from './acl.ts';
 
 export interface HostTransport {
   send(message: HostToMain): void;
+  /** In-process sinks can delay the next pull, or return false when the consumer is gone. */
+  protocolReady?: ProtocolReady;
   /** 注册消息监听（只注册一次）。 */
   onMessage(listener: (message: unknown) => void): void;
   /** 对端断开（端口关闭 / 父进程断开）。 */
@@ -346,7 +349,8 @@ function serveSession(
         rt.deliverWindow(message);
         return;
       case 'protocol':
-        rt.serveProtocol(message, send).catch((error) => rt.ctx.logger('connection').error(`protocol request ${message.id} failed:\n${describeError(error)}`));
+        rt.serveProtocol(message, send, transport.protocolReady?.bind(transport))
+          .catch((error) => rt.ctx.logger('connection').error(`protocol request ${message.id} failed:\n${describeError(error)}`));
         return;
       case 'shell-result':
         if (!rt.resolveShell(message)) rt.ctx.logger('connection').warn(`shell result for unknown or expired request ${message.id}`);

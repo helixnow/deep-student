@@ -234,3 +234,75 @@ describe('transcript selection lifetime', () => {
     expect(selection.toString()).toBe('另一块正文');
   });
 });
+
+describe('long transcript searches', () => {
+  const cues = Array.from({ length: 120 }, (_, i): TranscriptSegment => ({
+    idx: i * 2, startMs: i * 1000, endMs: i * 1000 + 900, status: 'done',
+    text: i === 1 || i === 118 ? `定位第${i}句` : `第${i}句`,
+  }));
+
+  it('retains the native transcript through narrow and empty searches without exposing hidden controls', () => {
+    const seek = vi.fn();
+    const panel = (rows: TranscriptSegment[]) => <TranscriptPanel segments={rows} activeSegmentIdx={0}
+      onSeek={seek} status="completed" progress={null} layout="side" />;
+    const view = render(panel(cues));
+    const search = screen.getByRole('searchbox');
+    const original = screen.getByRole('list');
+    const first = original.firstElementChild;
+    fireEvent.change(search, { target: { value: '定位' } });
+    expect(original).not.toBeVisible();
+    const filtered = screen.getByRole('list');
+    expect(filtered.children).toHaveLength(2);
+    fireEvent.keyDown(filtered.lastElementChild!.firstElementChild!, { key: 'Enter' });
+    expect(seek).toHaveBeenCalledWith(cues[118]);
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(seek).toHaveBeenLastCalledWith(cues[1]);
+    fireEvent.change(search, { target: { value: '未命中' } });
+    expect(screen.queryByRole('list')).toBeNull();
+    const replacement = { ...cues[119], text: '导入的新末句' };
+    view.rerender(panel([...cues.slice(0, -1), replacement]));
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(screen.getByRole('list')).toBe(original);
+    expect(original.firstElementChild).toBe(first);
+    expect(original.children).toHaveLength(cues.length);
+    fireEvent.keyDown(screen.getByText(replacement.text).closest('[role="button"]')!, { key: ' ' });
+    expect(seek).toHaveBeenLastCalledWith(replacement);
+  });
+
+  it('does not rebuild a hidden copy while a broad search is narrowed', () => {
+    render(<TranscriptPanel segments={cues} activeSegmentIdx={0} onSeek={vi.fn()}
+      status="completed" progress={null} layout="side" />);
+    const search = screen.getByRole('searchbox');
+    const viewport = screen.getByRole('list').parentElement!;
+    fireEvent.change(search, { target: { value: '第1' } });
+    expect(screen.getByRole('list').children).toHaveLength(31);
+    fireEvent.change(search, { target: { value: '第119句' } });
+    expect(viewport.querySelectorAll('li')).toHaveLength(1);
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(viewport.querySelectorAll('li')).toHaveLength(cues.length);
+  });
+
+  it('uses only matching rows for native excerpts and shift selection across distant cues', () => {
+    const save = vi.fn();
+    render(<TranscriptPanel segments={cues} activeSegmentIdx={0} onSeek={vi.fn()}
+      onSaveNoteFromSelection={save} status="completed" progress={null} layout="side" />);
+    const search = screen.getByRole('searchbox');
+    fireEvent.change(search, { target: { value: '定位' } });
+    const list = screen.getByRole('list');
+    const text = list.querySelectorAll('[data-cue-text]');
+    const range = document.createRange();
+    range.setStart(text[0], 0);
+    range.setEnd(text[1], text[1].childNodes.length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent(document, new Event('selectionchange'));
+    fireEvent.click(screen.getByTestId('transcript-text-selection-bar').querySelector('button')!);
+    expect(save).toHaveBeenCalledWith([cues[1], cues[118]], '定位第1句\n定位第118句');
+    fireEvent.click(screen.getByRole('button', { name: '选择字幕段' }));
+    fireEvent.click(list.firstElementChild!.firstElementChild!);
+    fireEvent.keyDown(list.lastElementChild!.firstElementChild!, { key: 'Enter', shiftKey: true });
+    fireEvent.click(screen.getByRole('button', { name: '时间戳笔记' }));
+    expect(save).toHaveBeenLastCalledWith([cues[1], cues[118]]);
+  });
+});

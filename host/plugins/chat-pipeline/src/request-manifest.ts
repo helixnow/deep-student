@@ -152,9 +152,9 @@ export function withRequestManifest(service: LlmModel2Streaming, log: Log, hashe
       record(input);
       return service.callUnifiedModel2Stream(input);
     },
-    callUnifiedModel2StreamWithConfig(config, establishRetries, input) {
+    callUnifiedModel2StreamWithConfig(config, maxRetries, input) {
       record(input);
-      return service.callUnifiedModel2StreamWithConfig(config, establishRetries, input);
+      return service.callUnifiedModel2StreamWithConfig(config, maxRetries, input);
     },
   };
 }

@@ -4,7 +4,7 @@
 import { projectToolDelivery } from './tool-evidence.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type ChatV2Emitter, type TokenUsage, type MessageSources } from '../../chat/api.ts';
-import type { ApiConfig, LLMManager, LlmStreamEvents, LlmStreamHooks } from '../../llm/api.ts';
+import type { ApiConfig, LLMManager, LlmStreamEvents, LlmStreamHooks, LlmStreamTerminal, StreamRoute } from '../../llm/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import type { PipelinePersistence } from './incremental-persistence.ts';
 import type { PipelineFinalPersistence } from './final-persistence.ts';
@@ -22,9 +22,9 @@ import {
 
 /** L02 unified stream adapter port. Production binding uses llmModel2Streaming, never singleShot. */
 export interface UnifiedTextStream {
-  call(request: { config: ApiConfig; messages: readonly LegacyChatMessage[]; systemPrompt: string;
+  call(request: { streamRoute: StreamRoute; config: ApiConfig; messages: readonly LegacyChatMessage[]; systemPrompt: string;
     isDeliveryCurrent?: () => boolean; streamEvent: string; messageId: string; options: PipelineContext['options']; signal: AbortSignal;
-    hooks: LlmStreamHooks; disableTools: true; sources?: MessageSources; compactionChecked?: boolean }): Promise<{ cancelled: boolean; assistantMessage: string }>;
+    hooks: LlmStreamHooks; disableTools: true; sources?: MessageSources; compactionChecked?: boolean }): Promise<LlmStreamTerminal<{ assistantMessage: string }>>;
 }
 export interface TextExecutionEffects {
   recordUsage(ctx: PipelineContext, usage: TokenUsage | null, success: boolean, error: string | null): void;
@@ -132,7 +132,7 @@ export class TextTurnExecution {
     const hasPartial = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
     const checkOuterCancelled = () => { if (signal.aborted) throw new ChatV2Error('Cancelled'); };
 
-    const outcome = await executeStreamWithRetry<{ cancelled: boolean; assistantMessage: string }>({
+    const outcome = await executeStreamWithRetry<{ assistantMessage: string }>({
       streamEvents: this.events,
       llm: this.manager,
       streamEvent,
@@ -148,13 +148,13 @@ export class TextTurnExecution {
         ctx.checkHistory?.();
         this.deps.persistence.checkRequestTarget(ctx);
       },
-      startStream: abandoned => {
+      startStream: (abandoned, streamRoute) => {
         const delivery = projectToolDelivery(messages, {
           sessionId: ctx.sessionId, authority: this.deps.history.evidence,
           initial: ctx.studyContextResolution, memoryEnabled: ctx.options.memoryEnabled,
         });
         return this.deps.stream.call({
-          config: turn.config, messages: delivery.messages,
+          streamRoute, config: turn.config, messages: delivery.messages,
           ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
           systemPrompt: turn.systemPrompt, streamEvent, messageId: ctx.assistantMessageId, options: ctx.options,
           signal: abandoned, hooks, disableTools: true, sources: ctx.retrievedSources,
@@ -166,7 +166,7 @@ export class TextTurnExecution {
       resetForRetry: () => adapter.resetStreamState(),
       onTransientRetry: (retry, maxRetries, delayMs, error) => {
         this.log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry}/${maxRetries} after ${delayMs}ms: ${errorMessage(error)}`);
-        emitter.emitStreamReconnect(ctx.assistantMessageId, retry, maxRetries);
+        emitter.emitStreamReconnect(ctx.assistantMessageId, retry, maxRetries, { code: error.code, status: error.status, delayMs, requestId: error.requestId });
       },
       onOutputSuppressedRetry: () => {
         this.log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
@@ -191,14 +191,13 @@ export class TextTurnExecution {
     }
 
     const result = outcome.value;
-    this.log.info(`[ChatV2::pipeline] LLM call succeeded, cancelled=${result.cancelled}, content_len=${utf8ByteLength(result.assistantMessage)}`);
+    this.log.info(`[ChatV2::pipeline] LLM call succeeded, content_len=${utf8ByteLength(result.assistantMessage)}`);
     collectPartialAdapterContent(ctx);
     if (ctx.finalContent === '' && result.assistantMessage !== '') ctx.finalContent = result.assistantMessage;
     const usage = getOrEstimateUsage(adapter, messages, adapter.getAccumulatedContent(), turn.systemPrompt, turn.config.model, this.log);
     accumulate(ctx.tokenUsage, usage);
     this.log.info(`[ChatV2::pipeline] Token usage for round 0: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, total=${usage.totalTokens}, source=${usage.source}; Accumulated: prompt=${ctx.tokenUsage.promptTokens}, completion=${ctx.tokenUsage.completionTokens}, total=${ctx.tokenUsage.totalTokens}, source=${ctx.tokenUsage.source}`);
     this.deps.effects.recordUsage(ctx, toWireTokenUsage(usage), true, null);
-    if (result.cancelled) { adapter.finalizeAll(); throw new ChatV2Error('Cancelled'); }
     const webSources = adapter.takeWebSearchSources();
     if (webSources?.length) ctx.retrievedSources.webSearch = webSources as never;
     ctx.mergeResponseWebSearchItems(adapter.takeWebSearchItems());

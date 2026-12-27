@@ -27,6 +27,7 @@ describe('listMistakes', () => {
         attempt_count: 3,
         correct_count: 1,
         last_attempt_at: '2026-10-04T00:00:00Z',
+        source_refs: [{ source_id: 'src_page', page: 3 }],
         source_ref: '{"resourceIds":["res_1"]}',
       }],
       total: 7,
@@ -55,6 +56,7 @@ describe('listMistakes', () => {
         attemptCount: 3,
         correctCount: 1,
         lastAttemptAt: '2026-10-04T00:00:00Z',
+        sourceRefs: [{ source_id: 'src_page', page: 3 }],
         sourceRef: '{"resourceIds":["res_1"]}',
       },
     });

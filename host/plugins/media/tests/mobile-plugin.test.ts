@@ -141,8 +141,54 @@ it('serves OCR settings from ctx.settings', async () => {
   expect(Array.isArray(engines)).toBe(true);
 });
 
-it('has no disk blob paths on mobile', async () => {
-  await expect(host.invoke('vfs_get_file_blob_path', { id: 'file_a' })).resolves.toBeNull();
+async function storeMediaBlob() {
+  const bytes = Uint8Array.of(1, 2, 3);
+  const dir = database.blobsDir();
+  const persisted = await repos.blobs.persistBlob(conn, dir, bytes, 'bin');
+  const blob = repos.blobs.storeBlob(conn, dir, bytes, 'video/mp4', 'bin', persisted);
+  const file = repos.files.createFile(conn, blob.hash, 'lecture.mp4', bytes.length, 'video', 'video/mp4', blob.hash);
+  return { file, blob, expected: path.join(dir, blob.relativePath) };
+}
+
+const resolveMobileBlob = (id: string) => host.invoke('vfs_get_file_blob_path', { id });
+
+it('resolves active audio and video blobs by file or resource ID without reading their bytes', async () => {
+  await repos.attachments.readyForRead?.();
+  const { file: media, expected } = await storeMediaBlob();
+  const read = vi.spyOn(host.ctx.files, 'readBytes');
+  await expect(resolveMobileBlob(media.id)).resolves.toBe(expected);
+  await expect(resolveMobileBlob(media.resourceId!)).resolves.toBe(expected);
+  conn.run("UPDATE files SET file_name = 'lecture.mp3', mime_type = 'audio/mpeg' WHERE id = ?1", [media.id]);
+  await expect(resolveMobileBlob(media.id)).resolves.toBe(expected);
+  expect(read).not.toHaveBeenCalled();
+
+  conn.run("UPDATE files SET deleted_at = '2026-01-01' WHERE id = ?1", [media.id]);
+  await expect(resolveMobileBlob(media.resourceId!)).resolves.toBeNull();
+  conn.run('UPDATE files SET deleted_at = NULL WHERE id = ?1', [media.id]);
+  fs.unlinkSync(expected);
+  await expect(resolveMobileBlob(media.id)).resolves.toBeNull();
+});
+
+it('keeps inline, non-media and out-of-store files off the mobile playback path', async () => {
+  const { file, blob, expected } = await storeMediaBlob();
+  await expect(resolveMobileBlob(expected)).resolves.toBeNull();
+  conn.run("UPDATE files SET file_name = 'book.pdf', mime_type = 'application/pdf' WHERE id = ?1", [file.id]);
+  await expect(resolveMobileBlob(file.id)).resolves.toBeNull();
+  conn.run("UPDATE files SET file_name = 'source.ts', mime_type = 'text/typescript' WHERE id = ?1", [file.id]);
+  await expect(resolveMobileBlob(file.id)).resolves.toBeNull();
+  insertMediaFile('file_inline', 'lecture.mp4', 'video/mp4', 'video');
+  await expect(resolveMobileBlob('file_inline')).resolves.toBeNull();
+  conn.run("UPDATE files SET file_name = 'link.bilibili', mime_type = 'video/x-bilibili' WHERE id = ?1", [file.id]);
+  await expect(resolveMobileBlob(file.id)).resolves.toBeNull();
+
+  const outside = path.join(root, 'outside.bin');
+  fs.writeFileSync(outside, 'outside');
+  conn.run("UPDATE files SET file_name = 'talk.mp4', mime_type = 'video/mp4', original_path = ?1 WHERE id = ?2",
+    [outside, file.id]);
+  for (const invalid of ['../outside.bin', outside]) {
+    conn.run('UPDATE blobs SET relative_path = ?1 WHERE hash = ?2', [invalid, blob.hash]);
+    await expect(resolveMobileBlob(file.id)).resolves.toBeNull();
+  }
 });
 
 it('lets the reader open a readable protected PDF for mobile text and textbook imports', async () => {

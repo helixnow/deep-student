@@ -1,16 +1,13 @@
 /** Unified model-2 establishment and read phases, model2_pipeline.rs:6295–7292. */
-import { createWebCrypto } from '../../../platform/crypto/web.ts';
-import { delay } from './delay.ts';
-const randomInt = (min: number, max: number): number => createWebCrypto().randomInt(min, max);
-import type { ApiConfig, LLMManager, LlmProviderRequests, Model2EventCollector, UnifiedModel2StreamInput } from '../api.ts';
+import type { ApiConfig, LLMManager, LlmFailure, LlmStreamTerminal, LlmProviderRequests, Model2EventCollector, UnifiedModel2StreamInput } from '../api.ts';
 import type { LlmCodexAuthService, StreamEvent } from '../../llm-providers/api.ts';
 import { getProviderSpec, type TransportHeaderPolicy } from '../../llm-providers/portable.ts';
-import { AppError } from '../../../platform/errors/api.ts';
+import { AppError, isAppErrorValue } from '../../../platform/errors/api.ts';
 import { SseEventBuffer } from '../../../platform/util/portable.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import { redactSensitiveText } from '../../../platform/log/redact.ts';
 import { chatV2SessionScopeAndGeneration } from './stream_scope.ts';
-import { tagEstablishFailure, attachLlmErrorCode, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, providerBodyIndicatesContextWindow } from './routing.ts';
+import { httpFailureCode, parseRetryAfterMs } from './routing.ts';
 import { responsesStreamInterruptionMessage, validateStreamTermination, validateStreamPayload } from './stream_validation.ts';
 import { scopeThoughtSignature } from './model2_messages.ts';
 import { logDebug, logError, logInfo, logWarn } from './logging.ts';
@@ -25,11 +22,12 @@ export function emitModel2(input: UnifiedModel2StreamInput, channel: string, pay
   try { input.sink.emit(channel, payload); }
   catch (error) { if (failure !== null) (level === 'warn' ? logWarn : logError)(`${failure}: ${error instanceof Error ? error.message : String(error)}`); }
 }
-function retryProgress(input: UnifiedModel2StreamInput, count: number, maximum: number): void {
+export function retryProgress(input: UnifiedModel2StreamInput, count: number, maximum: number, delayMs: number, error: LlmFailure): void {
   const scope = chatV2SessionScopeAndGeneration(input.streamEvent);
   if (scope === null || input.messageId == null) return;
   emitModel2(input, `chat_v2_session_${scope[0]}`, { sessionId: scope[0], eventType: 'stream_reconnect',
     messageId: input.messageId, retryAttempt: count, retryMax: maximum, timestamp: Date.now(),
+    payload: { code: error.code, status: error.status, delayMs, requestId: error.requestId },
     ...(scope[1] === null ? {} : { streamGeneration: scope[1] }) }, null);
 }
 interface TransportHeaderProfile {
@@ -85,76 +83,87 @@ export function assertCurrentDelivery(input: UnifiedModel2StreamInput): void {
   if (!current) throw AppError.configuration('资料版本或读取权限已变化，请重新读取并重试。');
 }
 
+const TRANSPORT_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND',
+  'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+]);
+
+// A bare TypeError can also come from application code. Require a transport
+// marker from the adapter or a native code on the error or its cause.
+function isFetchFailure(error: unknown): boolean {
+  if (isAppErrorValue(error)) return error.error_type === 'Network';
+  if (error instanceof DOMException) return error.name === 'NetworkError' || error.name === 'TimeoutError' || error.name === 'AbortError';
+  if (!(error instanceof Error)) return false;
+  return [error, error.cause].some(cause => typeof cause === 'object' && cause !== null
+    && 'code' in cause && typeof cause.code === 'string' && TRANSPORT_CODES.has(cause.code));
+}
+
+/** Exactly one provider attempt. The OAuth service may refresh an expired credential once. */
 export async function establishModel2(prepared: Model2Prepared, config: ApiConfig, input: UnifiedModel2StreamInput,
-  requestId: string, maximum: number, manager: LLMManager, cancel: AbortSignal,
-  fetcher: typeof fetch, codex: LlmCodexAuthService): Promise<{ response: Response; close(): void }> {
-  let count = 0;
-  const cancelled = (): never => { throw AppError.llm('请求已被用户取消'); };
-  const wait = async (milliseconds: number): Promise<void> => {
-    retryProgress(input, count, maximum);
-    const deadline = performance.now() + milliseconds;
-    while (performance.now() < deadline) {
-      if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) cancelled();
-      await delay(Math.min(500, Math.max(0, deadline - performance.now())));
+  requestId: string, manager: Pick<LLMManager, 'consumePendingCancel'>, cancel: AbortSignal,
+  fetcher: typeof fetch, codex: LlmCodexAuthService): Promise<LlmStreamTerminal<{ response: Response; close(): void }>> {
+  if (await manager.consumePendingCancel(input.streamEvent) || cancel.aborted) return { kind: 'aborted' };
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  cancel.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, STREAMING_REQUEST_TIMEOUT_MS);
+  const close = (): void => { clearTimeout(timer); cancel.removeEventListener('abort', abort); controller.abort(); };
+  let delivered = false;
+  let local: { error: unknown } | undefined;
+  const send: typeof fetch = async (url, options) => {
+    // The OAuth adapter wraps fetch rejections. Preserve local failures across it.
+    try {
+      assertCurrentDelivery(input);
+      return await fetcher(url, { ...options,
+        signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+        requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit);
+    } catch (error) {
+      if (!isFetchFailure(error)) local = { error };
+      throw error;
     }
   };
-  for (;;) {
-    if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) cancelled();
-    const controller = new AbortController();
-    const abort = (): void => controller.abort();
-    cancel.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, STREAMING_REQUEST_TIMEOUT_MS);
-    const close = (): void => { clearTimeout(timer); cancel.removeEventListener('abort', abort); controller.abort(); };
+  try {
+    const init = prepared.codexRequest === null
+      ? { method: 'POST', headers: headers(prepared, config), body: JSON.stringify(prepared.request.body) } : undefined;
     let response: Response;
     try {
-      const send: typeof fetch = (url, options) => {
-        // Covers ordinary HTTP retries and a second send after a Codex auth refresh.
-        assertCurrentDelivery(input);
-        return fetcher(url, { ...options,
-          signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
-          requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit);
-      };
       response = prepared.codexRequest !== null
         ? await codex.sendStreamWithSingleRefresh(prepared.codexRequest, { fetch: send, timeoutMs: STREAMING_REQUEST_TIMEOUT_MS })
-        : await send(prepared.request.url, { method: 'POST', headers: headers(prepared, config), body: JSON.stringify(prepared.request.body) });
+        : await send(prepared.request.url, init);
     } catch (error) {
-      close();
+      if (local) throw local.error;
       if (cancel.aborted) {
         emitModel2(input, `${input.streamEvent}_cancelled`, { id: requestId, reason: 'user_cancelled_during_connect' }, null);
-        cancelled();
+        return { kind: 'aborted' };
       }
-      if (error !== null && typeof error === 'object' && 'error_type' in error && error.error_type !== 'Network') throw error;
-      const detail = redactSensitiveText(error !== null && typeof error === 'object' && 'message' in error
-        ? String(error.message) : String(error));
-      if (count >= maximum) throw tagEstablishFailure(AppError.network(`模型二API请求失败: ${detail}`), null);
-      count++;
-      const waitMs = randomInt(4000, 5001);
-      logWarn(`[模型二API] 建连失败，等待 ${waitMs}ms 后重试 (${count}/${maximum}): ${detail}`);
-      await wait(waitMs); continue;
+      if (isAppErrorValue(error) && error.error_type !== 'Network') {
+        if (prepared.codexRequest === null || (error.error_type !== 'Configuration' && error.error_type !== 'LLM')) throw error;
+        return { kind: 'error', error: { code: 'PROVIDER_ERROR', message: redactSensitiveText(error.message), requestId } };
+      }
+      if (!isFetchFailure(error)) throw error;
+      const detail = redactSensitiveText(error instanceof Error || isAppErrorValue(error) ? error.message : String(error));
+      return { kind: 'error', error: { code: controller.signal.aborted ? 'REQUEST_TIMEOUT' : 'NETWORK',
+        message: `模型二API请求失败: ${detail}`, requestId } };
     }
-    if (response.ok) return { response, close };
+    if (response.ok) {
+      delivered = true;
+      return { kind: 'ok', value: { response, close } };
+    }
     const status = response.status;
-    if ((status === 429 || status >= 500 && status <= 599) && count < maximum) {
-      const retryAfter = response.headers.get('Retry-After');
-      const seconds = retryAfter !== null && /^\+?\d+$/.test(retryAfter) ? BigInt(retryAfter) : null;
-      const waitMs = status === 429 && seconds !== null && seconds <= 0xffff_ffff_ffff_ffffn
-        ? Number(seconds < 120n ? seconds : 120n) * 1000 : randomInt(4000, 5001);
-      close();
-      if (response.body) await response.body.cancel().catch(error => logDebug(`释放重试响应: ${String(error)}`));
-      count++;
-      logWarn(`[模型二API] ${status === 429 ? '遇到速率限制(429)' : `服务端错误(${status})`}，等待 ${waitMs}ms 后重试 (${count}/${maximum})`);
-      await wait(waitMs); continue;
-    }
-    let body: string;
-    try { body = redactSensitiveText(await response.text().catch(() => '')); } finally { close(); }
-    let error = status === 401 ? AppError.configuration(`模型二API认证失败: API Key 无效或已过期 (HTTP 401) - ${body}`)
-      : AppError.llm(status === 403 ? `模型二API访问被拒绝 (HTTP 403) - ${body}`
-        : status === 429 ? `模型二API请求失败: 速率限制(429)，已重试${maximum}次仍失败 - ${body}`
-          : status >= 500 && status <= 599 ? `模型二API服务端错误: HTTP ${status} - 已重试${maximum}次仍失败 - ${body}`
-            : `模型二API请求失败: HTTP ${status} - ${body}`);
-    logError(error.message);
-    if ([400, 413, 422].includes(status) && providerBodyIndicatesContextWindow(body)) error = attachLlmErrorCode(error, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED);
-    throw tagEstablishFailure(error, status);
+    const body = redactSensitiveText(await response.text().catch(() => ''));
+    if (cancel.aborted) return { kind: 'aborted' };
+    const code = httpFailureCode(status, body);
+    const providerRetryAfterMs = code === 'RATE_LIMIT' || code === 'SERVER_ERROR'
+      ? parseRetryAfterMs(response.headers.get('retry-after')) : undefined;
+    const message = status === 401 ? `模型二API认证失败: API Key 无效或已过期 (HTTP 401) - ${body}`
+      : status === 403 ? `模型二API访问被拒绝 (HTTP 403) - ${body}`
+      : status === 429 ? `模型二API请求失败: 速率限制(429) - ${body}`
+      : code === 'SERVER_ERROR' ? `模型二API服务端错误: HTTP ${status} - ${body}`
+      : `模型二API请求失败: HTTP ${status} - ${body}`;
+    return { kind: 'error', error: { code, status, message, requestId, providerRetryAfterMs } };
+  } finally {
+    if (!delivered) close();
   }
 }
 
@@ -173,21 +182,32 @@ function scopedEvent(event: StreamEvent, stateScope?: string): StreamEvent {
 
 // Parse lazily so a hook can stop delivery between events, even within one buffered frame.
 function* eventsFromRead(blocks: string[], adapter: Model2Prepared['adapter'], done: boolean): Generator<StreamEvent> {
-  for (const block of blocks) {
-    const events = adapter.parseStream(block);
-    if (events.length === 0 && SseEventBuffer.checkDoneMarker(block)) yield { type: 'Done' };
-    else yield* events;
+  // Keep the parser boundary inside the iterator. Exceptions from dispatching to hooks must escape.
+  try {
+    for (const block of blocks) {
+      const events = adapter.parseStream(block);
+      if (events.length === 0 && SseEventBuffer.checkDoneMarker(block)) yield { type: 'Done' };
+      else yield* events;
+    }
+    if (done) yield* adapter.finishStream();
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !(isAppErrorValue(error) && error.error_type === 'LLM')) throw error;
+    yield { type: 'SafetyBlocked', value: { type: 'provider_error', message: '模型返回的流式数据格式无效' } };
   }
-  if (done) yield* adapter.finishStream();
 }
 
 export async function readModel2(response: Response, prepared: Model2Prepared, input: UnifiedModel2StreamInput,
-  requestId: string, manager: Pick<LLMManager, 'consumePendingCancel' | 'clearCancelStream'>,
+  requestId: string, manager: Pick<LLMManager, 'consumePendingCancel'>,
   cancel: AbortSignal, collector: Model2EventCollector, stateScope?: string,
-): Promise<{ cancelled: boolean; responseBytes: number }> {
+): Promise<{ cancelled: boolean; responseBytes: number; error?: LlmFailure }> {
   const reader = response.body?.getReader();
   const buffer = new SseEventBuffer();
   let responseBytes = 0, failure: string | null = null;
+  let published = false;
+  const failed = (code: LlmFailure['code'], message: string, status?: number) => ({
+    cancelled: false, responseBytes,
+    error: { code: published ? 'PARTIAL_RESPONSE' as const : code, message: redactSensitiveText(message), requestId, status },
+  });
   const cancelled = () => {
     logInfo(`[Cancel] 流循环检测到取消信号，准备中断: ${input.streamEvent}`);
     emitModel2(input, `${input.streamEvent}_cancelled`, { id: requestId, reason: 'user_cancelled', timestamp: model2Timestamp() }, '发送取消事件失败');
@@ -227,16 +247,14 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
             stream_event: input.streamEvent, timestamp: model2Timestamp() }, '发送截断警示事件失败');
           failure = responsesStreamInterruptionMessage('read_error', prepared.request.codex); break;
         }
-        logError('没有接收到任何内容，这是完全失败');
-        const payload = { error: `流式请求失败: ${detail}`, stream_event: input.streamEvent, timestamp: model2Timestamp() };
-        emitModel2(input, `${input.streamEvent}_error`, payload, '发送作用域错误事件失败', 'error');
-        emitModel2(input, 'stream_error', payload, '发送全局错误事件失败', 'error');
-        throw AppError.network(payload.error);
+        return failed('NETWORK', `流式请求失败: ${detail}`);
       }
       const next = outcome.value;
       if (!next.done) responseBytes += next.value.length;
       const blocks = next.done ? buffer.flush() : buffer.processBytes(next.value);
       for (const event of eventsFromRead(blocks, prepared.adapter, Boolean(next.done))) {
+        if (event.type !== 'Done' && event.type !== 'SafetyBlocked' && event.type !== 'Usage'
+          && !((event.type === 'ContentChunk' || event.type === 'ReasoningChunk') && event.value === '')) published = true;
         collector.dispatch([scopedEvent(event, stateScope)]);
         if (cancel.aborted) return cancelled();
         if (collector.ended) break stream;
@@ -246,17 +264,21 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
     const terminal = collector.snapshot();
     const terminationError = validateStreamTermination(prepared.requiresExplicitStreamCompletion, terminal.terminalSuccess,
       terminal.terminalFailure ?? failure, prepared.request.codex);
-    if (terminationError) throw terminationError;
+    if (terminationError) {
+      const status = terminal.failureStatus;
+      const code = status !== undefined ? httpFailureCode(status, terminationError.message)
+        : terminal.terminalFailure !== null ? 'PROVIDER_ERROR' : 'STREAM_INTERRUPTED';
+      return failed(code, terminationError.message, status);
+    }
     collector.finishPending();
     const state = collector.snapshot();
     const error = validateStreamPayload(false, state.content, state.reasoning, state.toolCalls.length);
-    if (error) throw error;
+    if (error) return failed('EMPTY_RESPONSE', error.message);
     return { cancelled: false, responseBytes };
   } finally {
     if (reader) {
       void reader.cancel().catch(error => logDebug(`流释放完成: ${String(error)}`));
       reader.releaseLock();
     }
-    await manager.clearCancelStream(input.streamEvent);
   }
 }

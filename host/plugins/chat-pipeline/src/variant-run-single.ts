@@ -133,17 +133,18 @@ async function buildPrompt(
   shared: SharedContext,
 ) {
   const sources = deps.prompt;
+  const advertisement = deps.toolRounds?.advertisement ?? null;
   if (sources === undefined) {
     if (normalizeSendCompanionOptions(options) !== null) {
       deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
     }
     if (options.memoryEnabled !== false) deps.missing('memory profile (variant)', 'user profile is not injected for variants');
     deps.missing('VfsTodoRepo.get_active_todo_summary', 'active todo summary is not injected for variants');
-    return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options)
+    return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options, advertisement)
       .withCanvasNote(null).withUserProfile(null).withActiveTodos(null).withActiveGoal(null)
       .withRendererCapabilities(deps.rendererCapabilities()).buildSplit();
   }
-  return buildPromptPartsFromSources(sources, compile, options, { shared });
+  return buildPromptPartsFromSources(sources, compile, options, { shared, advertisement });
 }
 
 /** multi_variant.rs:2270 */
@@ -342,7 +343,7 @@ export async function runVariant(
     executeStream: prepared => executeVariantStream(state, prepared),
     onStreamCancelled: () => handleVariantCancelled(state),
     onStreamError: (_prepared, outcome, round) => handleVariantError(state, outcome, round),
-    onStreamSuccess: (prepared, outcome, round) => handleVariantSuccess(state, prepared, outcome, round),
+    onStreamSuccess: (prepared, _outcome, round) => handleVariantSuccess(state, prepared, round),
   });
 
   const finalMeta = ctx.getMeta() ?? {};
@@ -393,14 +394,14 @@ async function executeVariantStream(state: VariantTurnState, prepared: PreparedV
       compile.checkHistory?.();
       state.checkTarget();
     },
-    startStream: abandoned => {
+    startStream: (abandoned, streamRoute) => {
       const delivery = projectToolDelivery(prepared.foldedMessages, {
         sessionId, authority: deps.history.evidence,
         initial: compile.studyContextResolution, memoryEnabled: options.memoryEnabled,
       });
       const history = delivery.messages.map(messageForModel2);
       return deps.model2.callUnifiedModel2Stream({
-        context: { ...context },
+        streamRoute, context: { ...context },
         ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
         chatHistory: history, subject: '', enableChainOfThought: true, enableThinking,
         taskContext: 'chat_v2_variant', sink: sinkUntilAbandoned(outlet, abandoned),
@@ -418,6 +419,7 @@ async function executeVariantStream(state: VariantTurnState, prepared: PreparedV
     flushOnFailure: () => adapter.flushBuffersSilently(),
     resetForRetry: () => adapter.resetForNewRound(prepared.roundId),
     onTransientRetry: (retry, maxRetries, delayMs, error) => {
+      ctx.emitter().emitStreamReconnect(ctx.messageId(), retry, maxRetries, { code: error.code, status: error.status, delayMs, requestId: error.requestId });
       log.warn(`[ChatV2::VariantPipeline] Transient LLM error (variant=${ctx.variantId()}), retry ${retry}/${maxRetries} after ${delayMs}ms: ${errorMessage(error)}`);
     },
     onOutputSuppressedRetry: () => {
@@ -470,7 +472,7 @@ async function handleVariantError(
   };
   let recovered: boolean;
   try {
-    recovered = await tryCompactionOrOverflowRecovery({
+    recovered = outcome.source === 'provider' && await tryCompactionOrOverflowRecovery({
       error: outcome.error,
       hasOutput,
       overflowRecoveryAttempted: state.overflowRecoveryAttempted,
@@ -511,18 +513,10 @@ async function handleVariantError(
 async function handleVariantSuccess(
   state: VariantTurnState,
   prepared: PreparedVariantRound,
-  outcome: Extract<StreamRoundOutcome, { kind: 'ok' }>,
   round: number,
 ): Promise<TurnTransition> {
   const { deps, ctx, compile, options, sessionId, reservation, adapter, context, messages } = state;
   const { log } = deps;
-  if (outcome.value.cancelled) {
-    adapter.discardPreparingBlocks();
-    adapter.finalizeAll();
-    ctx.cancel();
-    return { kind: 'stop' };
-  }
-
   const webSources = adapter.takeWebSearchSources();
   if (webSources !== null && webSources.length > 0) {
     log.info(`[ChatV2::VariantPipeline] Server-side web search sources: ${webSources.length} (session=${sessionId}, variant=${ctx.variantId()})`);

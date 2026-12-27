@@ -22,6 +22,7 @@ import {
 } from '@/utils/providerProtocolRegistry';
 import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
+import { announceCredentialChange } from './VendorApiKeyField';
 import type { VendorModelAddPayload } from './vendorModelService';
 import { type UnifiedModelInfo } from '@/components/shared/UnifiedModelSelector';
 import { isEnteredCredential, safeParseOrigin, vendorCredentialChange } from './vendorProtocolFormUtils';
@@ -73,7 +74,7 @@ function applyModelEdits(original: ModelProfile, initial: ApiConfig, submitted: 
 
 export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // P2-13：closeRightPanel 单一来源——直接使用 Settings.tsx 传入的实现，不再本地重复定义
-  const { resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor, upsertModelProfile, persistAssignments, persistModelProfiles, persistVendors, refreshVendors, refreshProfiles, refreshApiConfigsFromBackend, isSmallScreen, setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor, closeRightPanel } = deps;
+  const { resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor: persistVendor, upsertModelProfile, persistAssignments, persistModelProfiles, persistVendors, refreshVendors, refreshProfiles, refreshApiConfigsFromBackend, isSmallScreen, setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor, closeRightPanel } = deps;
 
   const apiConfigsForApisTab = resolvedApiConfigs;
   const [selectedVendorId, setSelectedVendorId] = useState<string | null>(null);
@@ -337,14 +338,32 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   };
 
+  // A successful credential rotation can read back as the same mask. Invalidate
+  // its directory immediately, even if a later profile or assignment save fails.
+  const upsertVendor = useCallback(async (draft: VendorConfig) => {
+    const saved = await persistVendor(draft);
+    if (draft.providerType?.toLowerCase() === 'siliconflow' || saved.id === 'builtin-siliconflow') {
+      const previous = vendors.find(vendor => vendor.id === saved.id);
+      const primary = draft.apiKey?.trim() ?? '';
+      const backups = draft.apiKeys ?? [];
+      const oldBackups = previous?.apiKeys ?? [];
+      if (primary !== (previous?.apiKey?.trim() ?? '') || backups.length !== oldBackups.length ||
+          backups.some((value, index) => value !== oldBackups[index])) {
+        announceCredentialChange(saved.id, Boolean(primary || backups.some(value => value.trim())));
+      }
+    }
+    return saved;
+  }, [persistVendor, vendors]);
+
   const ensureVendorForConfig = useCallback(
-    async (configData: Omit<ApiConfig, 'id'>) => {
+    async (configData: Omit<ApiConfig, 'id'>, catalog = vendors) => {
       const normalizedBase = normalizeBaseUrl(configData.baseUrl || '');
       const normalizedKey = (configData.apiKey || '').trim();
       const providerType = providerTypeFromConfig(configData.providerType, configData.modelAdapter);
       const existing =
-        vendors.find(
+        catalog.find(
           vendor =>
+            (!configData.vendorId || vendor.id === configData.vendorId) &&
             normalizeBaseUrl(vendor.baseUrl || '') === normalizedBase &&
             (vendor.providerType === providerType || (!vendor.providerType && providerType === 'openai'))
         ) ?? null;
@@ -364,6 +383,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         }
         return existing;
       }
+      if (configData.vendorId) throw new Error(t('settings:mcp.vendor_not_found'));
       const newVendor: VendorConfig = {
         id: '',
         name: configData.vendorName || configData.name || `${providerType.toUpperCase()} Vendor`,
@@ -386,7 +406,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       };
       return upsertVendor(newVendor);
     },
-    [upsertVendor, vendors]
+    [t, upsertVendor, vendors]
   );
 
   const maskApiKey = (key?: string | null) => {
@@ -1434,11 +1454,14 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     const idMap: { [tempId: string]: string } = {};
     try {
       let nextProfiles = [...modelProfiles];
+      // The hook's catalog still reflects the snapshot before this batch's first write.
+      const catalog = new Map(vendors.map(vendor => [vendor.id, vendor]));
       let changed = false;
       for (const configItem of configs) {
         const trimmedModel = (configItem.model ?? '').trim();
         if (!trimmedModel) continue;
-        const vendor = await ensureVendorForConfig(configItem);
+        const vendor = await ensureVendorForConfig(configItem, [...catalog.values()]);
+        catalog.set(vendor.id, vendor);
         const normalizedModel = trimmedModel.toLowerCase();
         const existingProfile = nextProfiles.find(
           profile =>
@@ -1468,20 +1491,20 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         await persistModelProfiles(nextProfiles);
       }
       return { success: true, idMap };
-    } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));
+    } catch {
+      // The one-click action owns the single failure notification.
       return { success: false, idMap };
     }
   };
-  // 应用模型分配预设封装逻辑
+  const persistPreset = (assignments: ModelAssignments) => runAssignmentWrite(async () => {
+    const current = await readAssignments(modelAssignments);
+    const selected = Object.fromEntries(Object.entries(assignments).filter(([, value]) => value));
+    await saveReadAssignments({ ...current, ...selected }, current);
+  });
+
   const handleApplyPreset = async (assignments: ModelAssignments) => {
     try {
-      await runAssignmentWrite(async () => {
-        const current = await readAssignments(modelAssignments);
-        const selected = Object.fromEntries(Object.entries(assignments).filter(([, value]) => value));
-        await saveReadAssignments({ ...current, ...selected }, current);
-      });
+      await persistPreset(assignments);
       showGlobalNotification('success', t('settings:mcp_descriptions.preset_applied_saved'));
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -1516,7 +1539,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       // 显示模式不属于供应商映射，保持现状不变（持久化层 #[serde(default)] 兜底为 null）
       translation_display_mode: null,
     };
-    handleApplyPreset(assignments);
+    return persistPreset(assignments);
   };
   // 检查键是否为敏感键
   const isSensitiveKey = (key: string): boolean => {

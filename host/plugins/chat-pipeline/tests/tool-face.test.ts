@@ -533,7 +533,7 @@ describe('ToolLoop disableTools cache preservation & protocolOf attribution', ()
     const model2 = {
       callUnifiedModel2Stream: vi.fn(async (input: { context: Record<string, JsonValue> }) => {
         capturedContexts.push(structuredClone(input.context));
-        return { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false };
+        return { kind: 'ok' as const, value: { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false } };
       }),
       callUnifiedModel2StreamWithConfig: vi.fn(),
     };
@@ -677,7 +677,7 @@ describe('ToolLoop disableTools cache preservation & protocolOf attribution', ()
             tool_call: { id: 'call_rogue_1', tool_name: 'builtin-todo_get', args_json: {} },
           });
           hooks?.onComplete?.();
-          return { assistant_message: 'Plain answer', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'Plain answer', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         }),
         callUnifiedModel2StreamWithConfig: vi.fn(),
       } as never,
@@ -792,7 +792,7 @@ describe('ToolLoop disableTools cache preservation & protocolOf attribution', ()
       model2: {
         callUnifiedModel2Stream: vi.fn(async (input: { context: Record<string, JsonValue> }) => {
           capturedContexts.push(structuredClone(input.context));
-          return { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false };
+          return { kind: 'ok' as const, value: { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false } };
         }),
         callUnifiedModel2StreamWithConfig: vi.fn(),
       } as never,

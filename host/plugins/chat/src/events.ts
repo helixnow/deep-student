@@ -1086,8 +1086,11 @@ export class ChatV2EventEmitter {
     this.emitSession(sessionEventStreamStart(this.sessionIdValue, messageId, modelId));
   }
 
-  emitStreamReconnect(messageId: string, retryAttempt: number, retryMax: number): void {
-    this.emitSession(sessionEventStreamReconnect(this.sessionIdValue, messageId, retryAttempt, retryMax));
+  emitStreamReconnect(messageId: string, retryAttempt: number, retryMax: number,
+    payload?: { code: string; status?: number; delayMs: number; requestId?: string }): void {
+    const event = sessionEventStreamReconnect(this.sessionIdValue, messageId, retryAttempt, retryMax);
+    event.payload = payload;
+    this.emitSession(event);
   }
 
   emitStreamComplete(messageId: string, durationMs: number): void {

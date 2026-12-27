@@ -95,6 +95,20 @@ function selectSessionOwner() {
   next?.(true);
 }
 
+export type MediaPlaybackError = 'timeout' | 'network' | 'decode' | 'unsupported' | 'media';
+
+function playbackError(error: MediaError | null, rejection?: string): MediaPlaybackError {
+  // Keep decoder messages and potentially signed source URLs out of the UI.
+  switch (error?.code) {
+    case 2: return 'network';
+    case 3: return 'decode';
+    case 4: return 'unsupported';
+    default:
+      if (rejection === 'NotSupportedError') return 'unsupported';
+      return rejection === 'NetworkError' ? 'network' : 'media';
+  }
+}
+
 export interface UseMediaPlaybackOptions {
   /** 媒体源 URL（filestream:// 转换后的 URL 或 blob URL） */
   src: string;
@@ -109,7 +123,7 @@ export interface UseMediaPlaybackOptions {
   /** 进度条、快捷键和系统媒体控件主动定位，不含恢复与外部引用。 */
   onManualSeek?: () => void;
   /** 媒体加载/解码失败回调 */
-  onError?: (reason?: 'timeout' | 'media') => void;
+  onError?: (reason?: MediaPlaybackError) => void;
 }
 
 export function useMediaPlayback<T extends HTMLMediaElement>({
@@ -195,7 +209,8 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
           payload: { level: 'ERROR', kind: 'BILIBILI_PLAYBACK', component: 'useMediaPlayback', message: 'Bilibili playback failed', extra: details },
         }).catch(() => undefined);
       }
-      onErrorRef.current?.(reason);
+      invalidatePlay();
+      onErrorRef.current?.(reason === 'timeout' ? reason : playbackError(el.error));
     };
     const noteProgress = () => {
       lastProgress = Date.now();
@@ -357,7 +372,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
       // 旧请求不得让已播放成功或主动暂停的播放器误入文件加载回退。
       if (attempt !== playAttempt.current || el !== mediaRef.current || name === 'AbortError') return;
       if (automatic && name === 'NotAllowedError') return;
-      onErrorRef.current?.();
+      onErrorRef.current?.(playbackError(el.error, name));
     });
   }, []);
 

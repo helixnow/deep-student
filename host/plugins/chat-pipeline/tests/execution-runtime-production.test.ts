@@ -13,6 +13,7 @@ import { UserProfileStore } from '../../../kernel/profile-store.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { composeExecution, MissingCapabilityLog } from '../src/execution-runtime.ts';
 import type { ExecutionDependencies } from '../src/execute.ts';
+import { CanvasNoteInfo, type ProfilePromptInput } from '../src/prompt-builder.ts';
 import type { PipelineContext } from '../src/pipeline-context.ts';
 import type { PipelinePostCommitEffects } from '../src/persistence-port.ts';
 
@@ -86,6 +87,33 @@ describe('execution-runtime against the official desktop profile', () => {
     expect(deps.toolRounds).not.toBeNull();
     expect(deps.workspace).not.toBeNull();
     expect(notedMissing('chatToolRuntime')).toBe(false);
+  });
+
+  it('limits prompt hints to executable, enabled builtins without changing cached system bytes', () => {
+    const advertisement = deps.toolRounds!.advertisement;
+    const build = (options: ProfilePromptInput['options']) => host!.ctx.chatPipeline.buildSystemPrompt({
+      options, advertisement, sources: {}, canvasNote: new CanvasNoteInfo('id', 'Draft', '字'.repeat(3100)),
+      userProfile: null, memoryKernel: 'Prefer hints', activeGoal: 'Review', insightHints: 'Methods',
+    });
+    const full = build({});
+    for (const name of ['note_read', 'note_review', 'note_append', 'note_replace', 'note_set', 'goal_update',
+      'memory_rule_upsert', 'learner_profile_update', 'insight_recall', 'ask_user', 'include_memory=true']) {
+      expect(full.turnVolatile).toContain(name);
+      expect(full.stableSystem).not.toContain(name);
+    }
+    const limited = build({ executionAllowedTools: ['note_read', 'builtin-note_replace', 'mcp_note_set', 'mcp_note_review'] });
+    expect(limited.stableSystem).toBe(full.stableSystem);
+    expect(limited.turnVolatile).toContain('note_read');
+    expect(limited.turnVolatile).toContain('note_replace');
+    expect(limited.turnVolatile).toContain('expected_updated_at');
+    expect(limited.turnVolatile).not.toMatch(/note_append|note_set|note_review|goal_update|ask_user|insight_recall|memory_rule_upsert|learner_profile_update|include_memory/);
+    for (const disabled of [build({ disableTools: true }), build({ executionAllowedTools: [] })]) {
+      expect(disabled.stableSystem).toBe(full.stableSystem);
+      expect(disabled.turnVolatile).not.toMatch(/<available_tools>|<tool_guidance>|note_read|note_review|goal_update|insight_recall/);
+      expect(disabled.turnVolatile).toContain('Review');
+    }
+    expect(build({ memoryEnabled: false }).turnVolatile).not.toMatch(/include_memory|memory_rule_upsert|learner_profile_update|insight_recall/);
+    expect(build({ ragEnabled: false }).turnVolatile).not.toContain('include_memory');
   });
 
   it('session title/tags are generated through llmRawPrompt and persisted on chat_v2_sessions', async () => {
@@ -527,12 +555,14 @@ describe('execution-runtime against the official desktop profile', () => {
 
       const tail1 = JSON.stringify(turn1Messages.at(-1)?.content);
       expect(tail1).toContain('<canvas_note>');
+      expect(tail1).not.toMatch(/note_review|note_read|note_set|<available_tools>/);
       expect(tail1).toContain(noteA.updatedAt);
       expect(tail1).toContain('dirty_draft status=\\"true\\"');
       expect(tail1).toContain('牛顿第二定律表明力与速度成正比 &lt;draft&gt;');
 
       const tail2 = JSON.stringify(turn2Messages.at(-1)?.content);
       expect(tail2).toContain('<companion_mindmap>');
+      expect(tail2).not.toMatch(/note_review|<available_tools>/);
       expect(tail2).not.toContain('<canvas_note>');
       expect(tail2).toContain('<node_id>node_wrong_atp</node_id>');
       expect(tail2).toContain('[root] 细胞呼吸 -> [branch_1] 有氧呼吸三阶段');

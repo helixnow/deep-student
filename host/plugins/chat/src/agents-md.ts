@@ -7,6 +7,7 @@ import { charCount, rustTrim, takeChars } from '../../../platform/util/index.ts'
 import type { ChatLogger } from './logger.ts';
 import { validUtf8Prefix } from '../../../platform/util/portable.ts';
 
+/** Per file, in Unicode code points, before the truncation notice. */
 export const AGENTS_MD_MAX_CHARS = 6000;
 export class AgentsMdError extends Error {
   readonly kind: 'NotFound' | 'OutOfBounds' | 'Io';
@@ -30,14 +31,19 @@ function isFile(path: string): boolean {
   catch { return false; }
 }
 
-export function resolveAgentsMdPath(workspaceRoot: string | null): string | null {
-  if (!workspaceRoot?.trim()) return null;
-  const local = join(workspaceRoot, 'AGENTS.md');
-  if (isFile(local)) return local;
+function agentsMdSources(workspaceRoot: string | null) {
+  // Unbound sessions must not inherit instructions from the process directory or home.
+  if (!workspaceRoot?.trim()) return [];
+  const sources = [];
   const global = globalAgentsRoot();
-  if (global === null) return null;
-  const candidate = join(global, 'AGENTS.md');
-  return isFile(candidate) ? candidate : null;
+  if (global !== null) sources.push({ scope: 'global', root: global, path: join(global, 'AGENTS.md') });
+  sources.push({ scope: 'workspace', root: workspaceRoot, path: join(workspaceRoot, 'AGENTS.md') });
+  return sources;
+}
+
+/** Single-path callers want the most specific file. Prompt composition uses both sources. */
+export function resolveAgentsMdPath(workspaceRoot: string | null): string | null {
+  return agentsMdSources(workspaceRoot).findLast(source => isFile(source.path))?.path ?? null;
 }
 
 export function ensureAgentsMdWithinRoot(file: string, allowedRoot: string): string {
@@ -71,7 +77,10 @@ function fileMtime(path: string): bigint | null {
 }
 
 export function readAgentsMdFile(path: string, allowedRoot: string): string {
-  const canonical = ensureAgentsMdWithinRoot(path, allowedRoot);
+  return readCanonicalAgentsMd(ensureAgentsMdWithinRoot(path, allowedRoot));
+}
+
+function readCanonicalAgentsMd(canonical: string): string {
   const mtime = fileMtime(canonical);
   const entry = cache.get(canonical);
   if (entry !== undefined && entry.mtime === mtime) return entry.content;
@@ -86,23 +95,20 @@ export function readAgentsMdFile(path: string, allowedRoot: string): string {
 }
 
 export function loadAgentsInstructions(workspaceRoot: string | null, log: ChatLogger): string | null {
-  function load(root: string, scope: 'workspace' | 'global'): string | null {
-    const candidate = join(root, 'AGENTS.md');
+  const instructions = new Map<string, string>();
+  for (const { scope, root, path: candidate } of agentsMdSources(workspaceRoot)) {
     try {
-      const content = readAgentsMdFile(candidate, root);
-      if (content === '') return null;
+      const canonical = ensureAgentsMdWithinRoot(candidate, root);
+      if (instructions.has(canonical)) continue;
+      const content = readCanonicalAgentsMd(canonical);
+      if (content === '') continue;
+      instructions.set(canonical, content);
       log.debug(`[AgentsMd] Loaded ${scope} AGENTS.md from ${candidate}`);
-      return content;
     } catch (error) {
       if (!(error instanceof AgentsMdError)) throw error;
       if (error.kind === 'OutOfBounds') log.warn(`[AgentsMd] Rejected out-of-bounds ${scope} AGENTS.md path: ${candidate}`);
       else if (error.kind === 'Io') log.debug(`[AgentsMd] Failed to read ${scope} AGENTS.md ${candidate}: ${error.message}`);
-      return null;
     }
   }
-  if (!workspaceRoot?.trim()) return null;
-  const content = load(workspaceRoot, 'workspace');
-  if (content !== null) return content;
-  const global = globalAgentsRoot();
-  return global === null ? null : load(global, 'global');
+  return instructions.size === 0 ? null : [...instructions.values()].join('\n\n');
 }

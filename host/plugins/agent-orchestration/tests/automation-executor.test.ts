@@ -58,6 +58,24 @@ describe('automation_executor.rs AutomationExecutor', () => {
       .toBe("Unknown field 'when'. Allowed fields: name, schedule, prompt, enabled, action_type, agent_prompt, session_mode, model_id, catch_up_policy, max_retries, retry_backoff_seconds, timeout_seconds, trusted_profile");
   });
 
+  it('persists relative and cron schedules through propose, update and list', async () => {
+    const { run, db } = await fixture();
+    const after = { kind: 'after', after_seconds: 25 };
+    const created = await run('automation_propose', { name: 'Review', schedule: after, prompt: 'Read notes' });
+    const [saved] = loadAutomations(db);
+    expect(created.output).toMatchObject({ schedule: after, next_trigger_at: saved!.next_run_at });
+    expect(Date.parse(saved!.next_run_at!) - Date.parse(saved!.created_at)).toBe(25_000);
+    const cron = { kind: 'cron', cron: '5,35 9-18 * * 1-5', timezone: 'Asia/Shanghai' };
+    const update = await run('automation_update', { id: saved!.id, expected_version: 1, schedule: cron });
+    expect(update.output).toMatchObject({ previous: { schedule: after }, current: { schedule: cron } });
+    expect((await run('automation_list')).output).toMatchObject({ automations: [{ schedule: cron }] });
+    for (const invalid of [{ kind: 'after' }, { ...after, time: '09:30' }, { ...after, after_seconds: 0 },
+      { ...cron, after_seconds: 5 }, { ...cron, cron: '0 0 31 2 *' }, { ...cron, cron: 3 }]) {
+      expect((await run('automation_update', { id: saved!.id, expected_version: 2, schedule: invalid })).success).toBe(false);
+    }
+    expect(loadAutomations(db)[0]).toMatchObject({ version: 2, schedule: cron });
+  });
+
   it('lists with capacity and relative times, and enforces OCC with agent-facing conflict payloads', async () => {
     const { run } = await fixture();
     const id = ((await run('automation_propose', { name: 'n', schedule: daily, prompt: 'p'.repeat(2_100) })).output as any).id;

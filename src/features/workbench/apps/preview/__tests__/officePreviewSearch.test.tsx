@@ -81,7 +81,7 @@ describe('Office document search', () => {
     const view = preview();
     const canvas = screen.getByTestId('native');
     const input = find('借阅率');
-    expect(await screen.findByText('1/2')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('1/2')).toBeVisible());
     await waitFor(() => expect(canvas).toHaveAttribute('data-part', '1'));
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(await screen.findByText('2/2')).toBeVisible();
@@ -94,7 +94,7 @@ describe('Office document search', () => {
     preview();
     await waitFor(() => expect(screen.getByTestId('native')).toHaveAttribute('data-part', '1'));
     find('orion');
-    expect(await screen.findByText('1/1')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('1/1')).toBeVisible());
     await waitFor(() => expect(screen.getByTestId('native')).toHaveAttribute('data-part', '0'));
   });
 
@@ -103,7 +103,7 @@ describe('Office document search', () => {
     const canvas = screen.getByTestId('native');
     fireEvent.click(screen.getByRole('button', { name: 'officeEditor.edit' }));
     const input = find('借阅率');
-    expect(await screen.findByText('1/2')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('1/2')).toBeVisible());
     expect(screen.getByText('officeEditor.findOriginalEdits')).toBeVisible();
     expect(client.setPart).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: 'Escape' });

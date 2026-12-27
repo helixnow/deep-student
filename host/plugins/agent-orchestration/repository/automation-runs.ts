@@ -7,7 +7,7 @@ import { parseStoredJson } from './session-tools.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import {
   MAX_RUN_HISTORY, MAX_STORED_RUNS_PER_AUTOMATION,
-  computeNextTrigger, formatTimestampMillis, parseTimestampMillis,
+  computeNextTrigger, formatTimestampMillis, isOneShot, parseTimestampMillis,
 } from '../src/automation-schedule.ts';
 import { automationRunHasLiveExecutor, cancelAutomationRunToken } from '../src/automation-run-guard.ts';
 import {
@@ -19,7 +19,11 @@ import {
 } from './automation-definitions.ts';
 
 function deliveryList(parsed: unknown): string[] {
-  return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
+  // Older rows can contain a single marker or a map of channel markers.
+  // Only direct values are receipts. Nested strings and object keys are not.
+  const markers = Array.isArray(parsed) ? parsed
+    : parsed && typeof parsed === 'object' ? Object.values(parsed) : [parsed];
+  return markers.filter((entry): entry is string => typeof entry === 'string');
 }
 
 function parseDeliveries(raw: string | null, id: string): unknown {
@@ -42,6 +46,24 @@ export interface PendingNotificationRun {
   automation_name: string;
 }
 
+/** Share marker decoding and eligibility between the timer and redelivery.
+ * Read full notification bodies only for the due batch. */
+function* pendingNotifications(db: SqlExecutor, nowMs: number) {
+  const rows = db.all<{ id: string; next_attempt_at: string | null; delivered_json: string }>(`
+    SELECT r.id, r.next_attempt_at, r.delivered_json
+    FROM automation_runs r JOIN automation_definitions a ON a.id = r.automation_id
+    WHERE r.status IN ('success', 'error', 'timeout', 'spawn_error') AND r.delivered_json <> '[]'
+    ORDER BY r.updated_at ASC`);
+  for (const { id, next_attempt_at, delivered_json } of rows) {
+    // The executor owns its first notification until the asynchronous send settles.
+    if (automationRunHasLiveExecutor(id)) continue;
+    const delivered = deliveryList(parseDeliveries(delivered_json, id));
+    if (!delivered.includes('notification_pending')) continue;
+    const due = next_attempt_at === null ? nowMs : parseTimestampMillis(next_attempt_at);
+    if (due !== null) yield { id, delivered, due, delivered_json, next_attempt_at };
+  }
+}
+
 /** automations.rs:5296–5360：待补投的 agent 完成通知。 */
 export function listPendingNotificationRuns(
   db: SqlExecutor, nowMs: number = Date.now(), limit: number = 8,
@@ -49,20 +71,13 @@ export function listPendingNotificationRuns(
   try {
     const pending: PendingNotificationRun[] = [];
     if (limit === 0) return pending;
-    const eligible = `FROM automation_runs r JOIN automation_definitions a ON a.id = r.automation_id
-      WHERE r.status IN ('success', 'error', 'timeout', 'spawn_error')
-        AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?1)`;
-    const now = formatTimestampMillis(nowMs);
-    const candidates = db.all<{ id: string }>(`SELECT r.id ${eligible} ORDER BY r.updated_at ASC`, [now]);
-    for (const { id } of candidates) {
-      const row = db.get(`SELECT r.attempt, r.status, r.session_id, r.summary, r.error, r.delivered_json, a.name
-        ${eligible} AND r.id = ?2`, [now, id]);
+    for (const { id, delivered, due, delivered_json, next_attempt_at } of pendingNotifications(db, nowMs)) {
+      if (due > nowMs) continue;
+      const row = db.get(`SELECT r.attempt, r.status, r.session_id, r.summary, r.error, a.name
+        FROM automation_runs r JOIN automation_definitions a ON a.id = r.automation_id
+        WHERE r.id = ?1 AND r.delivered_json = ?2 AND r.next_attempt_at IS ?3
+        AND r.status IN ('success', 'error', 'timeout', 'spawn_error')`, [id, delivered_json, next_attempt_at]);
       if (!row) continue;
-      const parsed = parseDeliveries(text(row.delivered_json), id);
-      // Older rows can contain a single marker or a map of channel markers.
-      const markers = Array.isArray(parsed) ? parsed
-        : parsed && typeof parsed === 'object' ? Object.values(parsed) : [parsed];
-      if (!markers.includes('notification_pending')) continue;
       pending.push({
         run_id: id,
         attempt: num(row.attempt),
@@ -70,7 +85,7 @@ export function listPendingNotificationRuns(
         session_id: text(row.session_id),
         summary: text(row.summary),
         error: text(row.error),
-        delivered: deliveryList(parsed),
+        delivered,
         automation_name: text(row.name) ?? '',
       });
       if (pending.length === limit) break;
@@ -106,6 +121,18 @@ export function automationRunIsRunning(
   } catch (error) {
     throw dbError('Failed to verify automation run', error);
   }
+}
+
+/** The existing per-run session_id holds the pending target until completion.
+ * Reserve it under the attempt fence before touching the separate chat database.
+ * A restart between reservation and session creation can safely finish either step. */
+export function reserveIsolatedTarget(db: SqlExecutor, claimed: ClaimedAutomationRun) {
+  const row = db.get<{ pending_target_session_id: string }>(`UPDATE automation_runs
+    SET session_id = COALESCE(session_id, ?4), updated_at = ?5
+    WHERE id = ?1 AND automation_id = ?2 AND attempt = ?3 AND status = 'running'
+    RETURNING session_id AS pending_target_session_id`,
+  [claimed.run_id, claimed.automation.id, claimed.attempt, `sess_${globalThis.crypto.randomUUID()}`, nowString()]);
+  return row === undefined ? null : { run_id: claimed.run_id, pending_target_session_id: row.pending_target_session_id };
 }
 
 /** automations.rs:2951–3008. */
@@ -304,7 +331,7 @@ export interface OnceFinalizeHooks extends OnceFinalizeLogHooks {
 export function finalizeOnceAutomation(
   db: SqlExecutor, automation: AutomationDefinition, hooks?: OnceFinalizeHooks,
 ): void {
-  if (automation.schedule.kind !== 'once') return;
+  if (!isOneShot(automation.schedule.kind)) return;
   try {
     const changed = db.run(`UPDATE automation_definitions
       SET enabled = 0, updated_at = ?2
@@ -369,7 +396,7 @@ function leaseExpiresAt(nowMs: number, timeoutSeconds: number): string {
 export function nextAfterClaim(
   automation: AutomationDefinition, scheduledForMs: number, nowMs: number,
 ): string | null {
-  if (automation.schedule.kind === 'once') return null;
+  if (isOneShot(automation.schedule.kind)) return null;
   const base = automation.catch_up_policy === 'catch_up_all' ? scheduledForMs : nowMs;
   return formatTimestampMillis(computeNextTrigger(automation.schedule, base));
 }
@@ -509,6 +536,33 @@ export function recoverStaleAutomationRuns(
   return recovered;
 }
 
+/** Earliest actionable deadline. A claimed definition cannot run again until
+ * its owner settles, retries or loses its lease. Terminal notifications have
+ * a separate retry deadline even when the definition has already completed. */
+export function nextAutomationWakeAt(db: SqlExecutor, nowMs: number): number | null {
+  const deadlines = db.all<{ due: string | null }>(`
+    SELECT a.next_run_at AS due FROM automation_definitions a
+    WHERE a.enabled = 1 AND a.next_run_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM automation_runs r WHERE r.automation_id = a.id
+        AND r.status IN ('queued', 'running', 'retrying'))
+    UNION ALL
+    SELECT lease_expires_at FROM automation_runs WHERE status = 'running'
+    UNION ALL
+    SELECT r.next_attempt_at FROM automation_runs r
+    WHERE r.status = 'retrying' AND r.next_attempt_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM automation_runs busy WHERE busy.automation_id = r.automation_id
+        AND busy.status IN ('queued', 'running'))`);
+  let next: number | null = null;
+  for (const { due } of deadlines) {
+    const ms = due === null ? nowMs : parseTimestampMillis(due);
+    if (ms !== null && (next === null || ms < next)) next = ms;
+  }
+  for (const { due } of pendingNotifications(db, nowMs)) {
+    if (next === null || due < next) next = due;
+  }
+  return next;
+}
+
 export function dueRetryIds(db: SqlExecutor, nowMs: number = Date.now()): string[] {
   return db.all(`SELECT id FROM automation_runs WHERE status = 'retrying' AND next_attempt_at <= ?1
     ORDER BY next_attempt_at ASC`, [formatTimestampMillis(nowMs)]).map((row) => String(row.id));
@@ -536,12 +590,16 @@ export function retryOrFinishRun(
   db: DatabaseHandle, runId: string, expectedAttempt: number, automation: AutomationDefinition,
   terminalStatus: string, sessionId: string | null, error: string, notifyOnTerminal: boolean,
 ): RunFinalizeOutcome {
-  const row = db.get('SELECT attempt, max_attempts, status, delivered_json FROM automation_runs WHERE id = ?1', [runId]);
+  const row = db.get('SELECT attempt, max_attempts, status, delivered_json, session_id FROM automation_runs WHERE id = ?1', [runId]);
   if (row === undefined) throw AppError.database('Failed to load automation attempt: Query returned no rows');
   const attempt = num(row.attempt);
   const maxAttempts = num(row.max_attempts);
   const currentStatus = text(row.status);
   if (attempt !== expectedAttempt || currentStatus !== 'running') return 'superseded';
+  // A thrown turn or stale lease has no result, but may already have created its session.
+  if (automation.action_type === 'agent_turn' && automation.session_mode !== 'named') {
+    sessionId ??= text(row.session_id);
+  }
   if (attempt < maxAttempts) {
     const exponent = Math.max(0, Math.min(10, attempt - 1));
     const delay = Math.min(automation.retry_backoff_seconds * 2 ** exponent, 86_400);

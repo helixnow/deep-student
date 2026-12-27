@@ -44,7 +44,7 @@ npm run web
 
 开发模式默认也监听 `http://127.0.0.1:1428`，支持热更新。不要与上述生产服务占用同一端口和数据目录。
 
-升级前先备份服务器上的资料与配置。更新源码后执行 `npm ci --legacy-peer-deps` 和 `npm run build:web`，再按原来的地址、端口和数据目录重启生产服务。重启后请重新登录，页面仍显示旧界面时可刷新或重开 PWA。
+升级前先备份服务器上的资料与配置。更新源码后执行 `npm ci --legacy-peer-deps` 和 `npm run build:web`，再按原来的地址、端口和数据目录重启生产服务。页面仍显示旧界面时可刷新或重开 PWA。
 
 ### 自定义地址、端口与环境变量
 
@@ -66,6 +66,7 @@ node web/server/main.ts --prod --host 0.0.0.0 --port 8080
 | `DS_WEB_TOKEN` | 随机 48 位十六进制 | 固定访问令牌；长期自托管强烈建议显式设置强随机值 |
 | `DS_WEB_NO_AUTH` | 未设置 | 设为 `1` 关闭令牌鉴权（等价 `--no-auth`），仅限可信本机环境 |
 | `DS_APP_DATA_DIR` | 系统默认应用数据目录 | 自定义数据目录（暂存与导出目录也建在其下），用于与桌面端并行隔离 |
+| `DS_WEB_TRUSTED_HOSTS` | 未设置 | 允许访问的额外主机名或 `主机名:端口`，用逗号分隔。不要加协议、路径或通配符 |
 | `DS_WEB_TRUST_PROXY` | 未设置 | 设为 `1` 时采信反向代理写入的 `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-For`；未设置时仅对回环来源采信 |
 | `DS_WEB_PROD` | 未设置 | 设为 `1` 以生产模式启动（直接提供 `dist-web/` 静态产物与 PWA，等价 `--prod`） |
 | `DS_WEB_SAFE_MODE` | 未设置 | 设为 `1` 以安全模式启动（暂停社区插件与外部自定义 MCP 自动连接，便于排障） |
@@ -79,7 +80,7 @@ node web/server/main.ts --prod --host 0.0.0.0 --port 8080
 ![WebUI 登录页，输入自托管服务的访问令牌](./images/webui-login.webp)
 
 - **保护访问令牌**。默认每次启动生成 48 位十六进制随机令牌。若设置 `DS_WEB_TOKEN`，则使用指定的固定令牌。终端输出的启动链接含有令牌，在令牌有效期间可以重复登录。请勿分享完整链接、终端截图或含令牌的日志。
-- **浏览器会话最长 30 天**。登录后地址栏会移除 `token` 参数，原令牌仍有效。服务进程重启后须重新登录，即使设置了固定令牌。
+- **浏览器会话最长 30 天**。启动链接只在网站根地址生效，登录后会自动跳转并移除 `token`。在同一数据目录下正常重启，已登录设备仍可使用有效会话。更换协议、主机、端口或固定令牌后需要重新登录。
 - **登录失败限制**。同一客户端在 60 秒内连续输错 15 次后，后续请求可能暂时收到 HTTP 429。请等冷却窗口结束再试。
 
 ## 安装为 PWA 与多形态自适应
@@ -89,7 +90,7 @@ node web/server/main.ts --prod --host 0.0.0.0 --port 8080
 - **电脑浏览器（Chrome / Edge 等）**：满足安装条件时，页面右下角会弹出「安装到桌面」胶囊（或点地址栏右侧安装图标）；安装后还可关联 `.pdf`、`.md`、`.apkg` 文件，在系统文件夹里双击即可导入资料库。
 - **手机浏览器（iOS Safari / Android Chrome）**：通过浏览器分享/菜单栏点 **「添加到主屏幕」**，即可作为全屏独立应用启动。
 - **长按图标 3 个快捷方式**：安装后长按应用图标，可直达 **「新建对话」**（`/?shortcut=chat`）、**「资料库」**（`/?shortcut=library`）或 **「复习」**（`/?shortcut=review`）。
-- **升级提醒**。收到「刷新启用」提示时，请先保存手头的工作，再刷新页面。服务进程重启后需重新登录。
+- **升级提醒**。收到「刷新启用」提示时，请先保存手头的工作，再刷新页面。
 
 ### 桌面壳与移动壳的自动切换（含 360px 窄屏适配）
 
@@ -106,9 +107,9 @@ node web/server/main.ts --prod --host 0.0.0.0 --port 8080
 
 ## 反向代理配置（用自己的域名公网访问）
 
-如果你准备用 Nginx / Caddy / Traefik 给 WebUI 绑定域名与 HTTPS，只需确保反代满足以下 **4 条要求**：
+默认允许本机回环地址和接收连接的本机 IP。使用域名时，先在 WebUI 服务的环境变量中登记对外地址。例如下方配置使用 `DS_WEB_TRUSTED_HOSTS=study.example.com:443`。即使关闭令牌校验，未登记的域名也会收到 HTTP 403。
 
-1. **透传真实 `Host`（或开启 `DS_WEB_TRUST_PROXY=1`）**：防止严格的同源保护拒绝登录与上传（HTTP 403）。
+1. **保留对外地址**。透传包括端口的 `Host`，在代理上覆盖客户端传入的 `X-Forwarded-*` 头。若代理改写了 `Host`，请用 `X-Forwarded-Host` 提供对外地址。默认只信任回环地址的代理头。仅在后端只允许可信代理连接时才可开启 `DS_WEB_TRUST_PROXY=1`。
 2. **放行 `/api/ws` WebSocket 长连接**：透传 `Upgrade` / `Connection: upgrade`，并把读写超时调长（如 `3600s`）。
 3. **关闭响应缓冲并透传 `Range`**：让大 PDF 与音视频保持分片流式加载，不必等整文件下完。
 4. **启用 HTTPS**。为跨设备登录和上传提供加密连接。通过外部域名安装 PWA 也需要 HTTPS。
@@ -130,18 +131,20 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_read_timeout 3600s;
     }
 
     location / {
         proxy_pass http://127.0.0.1:1428;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Range $http_range;
         proxy_buffering off;
     }
@@ -177,7 +180,7 @@ A：桌面版和 WebUI 默认共用数据目录，目录锁会阻止双开。请
 A：内网 IP 的普通 HTTP 页面可以用浏览器访问，但不符合 PWA 安装条件。跨设备请使用 HTTPS 和支持安装的浏览器。本机调试可使用 `http://localhost`。
 
 **Q：忘了启动时随机生成的访问令牌怎么办？**
-A：在可信终端查看启动日志，不要将日志发给他人。若令牌已泄露，使用随机令牌的服务请重启，使用固定令牌的服务请先更换 `DS_WEB_TOKEN` 再重启。
+A：在可信终端查看启动日志，不要将日志发给他人。若令牌已泄露，请将 `DS_WEB_TOKEN` 设为新的强随机值再重启服务，让已登录的设备重新认证。仅重启使用随机令牌的服务会更换启动链接，但保留有效会话。
 
 **Q：WebUI 里能不能像桌面客户端一样同时开多个窗口？**
 A：可以！用电脑宽屏浏览器打开 WebUI 默认就会进入窗口化 **[学习桌面](./18-学习桌面.md)**，支持多窗平铺与布局预设；同时也可以利用浏览器多标签页共享同一个后端。

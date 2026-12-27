@@ -56,6 +56,8 @@ import {
   type QbankGenerationTask,
 } from '@/types/qbankGeneration';
 import { QuestionInlineEditor } from './QuestionInlineEditor';
+import { getQuestionSourceRefs } from './question-bank/questionSourceRefs';
+import { isAnswerQuestionImage } from '@/api/questionBankApi';
 import { QuestionMaterialView, buildDisplayGroups, type QuestionDisplayGroup } from './QuestionMaterialView';
 import { QuestionStructureManager } from './QuestionStructureManager';
 import { QuestionEntry, QuestionEntryGuide } from './question-bank/QuestionEntry';
@@ -475,6 +477,23 @@ function questionActivation({ onClick, isEditMode, isSelected, onSelect }: Pick<
   };
 }
 
+function QuestionImageIndicator({ question, grid }: { question: Question; grid?: boolean }) {
+  const { t } = useTranslation('exam_sheet');
+  const count = question.images?.filter(image => !isAnswerQuestionImage(image)).length ?? 0;
+  if (!count && !getQuestionSourceRefs(question).sourceRefs.length) return null;
+  const label = count ? t('image.figure_count', { count }) : t('questionBank.sourceViewer.openShort');
+  return (
+    <span
+      role="img" aria-label={label} title={label}
+      className={cn('inline-flex shrink-0 items-center gap-1 text-muted-foreground',
+        grid && 'mb-1.5 font-mono text-xs tabular-nums')}
+    >
+      <ImageIcon size={grid ? 12 : 14} aria-hidden />
+      {grid && (count || label)}
+    </span>
+  );
+}
+
 const QuestionGridCard: React.FC<QuestionItemProps> = ({ question, index, listIndex, highlight, practiceHintId, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
   const { t } = useTranslation(['practice', 'learningHub']);
   const status = question.status || 'new';
@@ -522,12 +541,7 @@ const QuestionGridCard: React.FC<QuestionItemProps> = ({ question, index, listIn
         </div>
       </div>
       
-      {question.images && question.images.length > 0 && (
-        <div className="flex items-center gap-1 mb-1.5 font-mono text-xs tabular-nums text-muted-foreground">
-          <ImageIcon size={12} />
-          <span>{question.images.length}</span>
-        </div>
-      )}
+      <QuestionImageIndicator question={question} grid />
       <p className="text-sm text-foreground/85 line-clamp-2 flex-1 mb-3 leading-relaxed">
         <HighlightText
           text={question.content || question.ocrText || t('practice:questionBank.noContent')}
@@ -587,9 +601,7 @@ const QuestionListRow: React.FC<QuestionItemProps> = ({ question, index, listInd
         </span>
       )}
       
-      {question.images && question.images.length > 0 && (
-        <ImageIcon size={14} className="flex-shrink-0 text-muted-foreground" />
-      )}
+      <QuestionImageIndicator question={question} />
       <span className="min-w-0 flex-1 text-sm truncate text-foreground/85 text-left">
         <HighlightText
           text={question.content || question.ocrText || t('practice:questionBank.noContent')}

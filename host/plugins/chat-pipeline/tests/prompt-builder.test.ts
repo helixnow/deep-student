@@ -118,6 +118,31 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
     expect(prompt.match(/<answer_scope>/g)).toHaveLength(1);
   });
 
+  it('keeps escaped context and review safeguards without inferring tools from requested schemas', () => {
+    const canvasNote = new CanvasNoteInfo('id', 'Draft', 'Long note '.repeat(350), { dirty: true });
+    const parts = buildSystemPromptWithProfileAndAgents({
+      options: { schemaToolIds: ['goal_update'], mcpToolSchemas: [
+        { name: 'builtin-note_review', description: 'review', inputSchema: {} },
+      ] },
+      sources: {}, canvasNote, userProfile: null, learnerProfile: 'learner & profile',
+      memoryKernel: 'Rule A', activeGoal: 'Goal <A>', insightHints: 'Card & one',
+      projectAgentsInstructions: 'Global & one\n\nWorkspace </project_agents_instructions>',
+    });
+    expect(parts.stableSystem).toContain('Global &amp; one\n\nWorkspace &lt;/project_agents_instructions&gt;');
+    expect(parts.stableSystem).toContain('Rule A');
+    for (const text of ['learner &amp; profile', 'Goal &lt;A&gt;', 'Card &amp; one', '<note_summary>',
+      '只读审阅权限', '严禁盲目覆盖', '<dirty_draft status="true">']) {
+      expect(parts.turnVolatile).toContain(text);
+    }
+    expect(parts.stableSystem + parts.turnVolatile).not.toMatch(
+      /ask_user|include_memory|memory_rule_upsert|learner_profile_update|goal_update|insight_recall|note_(read|review|append|set|replace)|<available_tools>/,
+    );
+    const map = new CanvasNoteInfo('map', 'Map', '', { kind: 'mindmap', dirty: true });
+    const block = new PromptBuilder().withCanvasNote(map).buildTurnVolatileBlocks();
+    expect(block).not.toMatch(/note_review|<available_tools>/);
+    expect(block).toContain('严禁隐式覆写或删除');
+  });
+
   it('test_with_rag_sources', () => {
     const sources = [source({ title: '文档1', snippet: '这是知识库内容', score: 0.9 })];
     const builder = new PromptBuilder(null).withRagSources(sources);
@@ -446,6 +471,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
 
     const buildForCompanion = (companion: CanvasNoteInfo | null) =>
       new PromptBuilder('BASE-COMPANION-SYS')
+        .withOptions({}, { advertises: name => name === 'builtin-note_review' })
         .withProjectAgentsInstructions('PROJECT-AGENTS')
         .withMemoryKernel('## 互动硬性规则\n- [必遵] 先给提示 (id:r1)')
         .withCanvasNote(companion)
@@ -459,6 +485,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
     expect(turnNote.turnVolatile).toContain('F = mv &amp; &lt;script&gt;alert(1)&lt;/script&gt;');
     expect(turnNote.turnVolatile).not.toContain('<script>alert(1)</script>');
     expect(turnNote.turnVolatile).toContain('note_review');
+    expect(turnNote.turnVolatile).not.toMatch(/note_read|note_append|note_replace|note_set/);
 
     const mapCompanion = new CanvasNoteInfo('map_b', '细胞呼吸导图 & <B>', '{"version":"1.0"}', {
       kind: 'mindmap',
@@ -482,6 +509,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
 
     const turnMap = buildForCompanion(mapCompanion);
     expect(turnMap.turnVolatile).toContain('<companion_mindmap>');
+    expect(turnMap.turnVolatile).toContain('note_review');
     expect(turnMap.turnVolatile).toContain('<mindmap_id>map_b</mindmap_id>');
     expect(turnMap.turnVolatile).toContain('<revision>2026-12-01T10:05:00.000Z</revision>');
     expect(turnMap.turnVolatile).toContain('<dirty_draft status="true">');

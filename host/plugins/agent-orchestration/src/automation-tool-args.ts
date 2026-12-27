@@ -1,7 +1,7 @@
 import {
   type AutomationSchedule, type CatchUpPolicy, type ScheduleKind,
   DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BACKOFF_SECS, DEFAULT_TIMEOUT_SECS, MAX_PROMPT_LEN,
-  normalizeScheduleShape, parseTimeHhmm, validateAutomationFields, validateSchedule,
+  isOneShot, normalizeScheduleShape, parseTimeHhmm, SCHEDULE_KINDS, validateAutomationFields, validateSchedule,
 } from './automation-schedule.ts';
 import type { ActionType, HeadlessSessionMode } from '../repository/automations.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
@@ -22,7 +22,7 @@ export const PROPOSE_ALLOWED_KEYS = ['name', 'schedule', 'prompt', 'enabled', 'a
   'agent_prompt', 'session_mode', 'model_id', 'catch_up_policy', 'max_retries',
   'retry_backoff_seconds', 'timeout_seconds', 'trusted_profile'] as const;
 const SCHEDULE_ALLOWED_KEYS = ['kind', 'time', 'date', 'weekday', 'weekdays', 'day_of_month',
-  'interval_minutes', 'timezone'] as const;
+  'interval_minutes', 'timezone', 'after_seconds', 'cron'] as const;
 
 export type JsonObject = Record<string, unknown>;
 export type ToolSensitivity = 'High' | 'Medium' | 'Low';
@@ -89,9 +89,9 @@ function asciiLower(value: string): string {
 function parseKind(raw: unknown): ScheduleKind {
   if (typeof raw !== 'string') throw new Error("'schedule.kind' is required");
   const text = asciiLower(rustTrim(raw));
-  if (text === 'daily' || text === 'weekly' || text === 'weekdays'
-    || text === 'monthly' || text === 'interval' || text === 'once') return text;
-  throw new Error(`Invalid schedule.kind '${text}'. Allowed: daily, weekly, weekdays, monthly, interval, once`);
+  const kind = SCHEDULE_KINDS.find((name) => name === text);
+  if (kind !== undefined) return kind;
+  throw new Error(`Invalid schedule.kind '${text}'. Allowed: ${SCHEDULE_KINDS.join(', ')}`);
 }
 
 /** automation_executor.rs:328–484. */
@@ -105,7 +105,11 @@ export function parseToolSchedule(value: unknown, nowMs: number = Date.now()): A
   }
   const kind = parseKind(object.kind);
   let time = '';
-  if (kind !== 'interval') {
+  if (kind === 'after' || kind === 'cron') {
+    if (provided(object, 'time') !== undefined && object.time !== '') {
+      throw new Error(`${kind} schedule does not accept time`);
+    }
+  } else if (kind !== 'interval') {
     const raw = provided(object, 'time');
     if (raw === undefined) throw new Error("'schedule.time' is required (HH:MM, 24h)");
     const text = typeof raw === 'string' ? rustTrim(raw) : '';
@@ -171,6 +175,13 @@ export function parseToolSchedule(value: unknown, nowMs: number = Date.now()): A
     kind, time, date, weekday, weekdays, day_of_month: dayOfMonth,
     interval_minutes: intervalMinutes, timezone,
   };
+  const seconds = parseOptionalU64(object, 'after_seconds', 1, 0xffff_ffff);
+  if (seconds !== null) schedule.after_seconds = seconds;
+  const cron = provided(object, 'cron');
+  if (cron !== undefined) {
+    if (typeof cron !== 'string') throw new Error("'schedule.cron' must be a five-field cron expression");
+    schedule.cron = rustTrim(cron);
+  }
   try {
     validateSchedule(schedule, nowMs);
   } catch (error) {
@@ -315,6 +326,8 @@ export function describeSchedule(schedule: AutomationSchedule): string {
     case 'monthly':
       return `每月 ${schedule.day_of_month ?? 1} 日 ${schedule.time}（短月份自动落到月末）`;
     case 'interval': return `每 ${schedule.interval_minutes ?? 0} 分钟`;
+    case 'after': return `${schedule.after_seconds} 秒后触发一次`;
+    case 'cron': return `Cron ${schedule.cron}（${schedule.timezone ?? '本地时间'}）`;
     case 'once': return `仅 ${schedule.date ?? '指定日期'} ${schedule.time} 触发一次（触发后自动完成，不再重复）`;
   }
 }
@@ -323,7 +336,7 @@ export function describeSchedule(schedule: AutomationSchedule): string {
 export function annotateOnceCompleted(item: JsonObject): void {
   const schedule = item.schedule;
   const parsed = asObject(schedule);
-  if (parsed === null || parsed.kind !== 'once') return;
+  if (parsed === null || !isOneShot(parsed.kind)) return;
   const hasRun = typeof item.last_run_at === 'string';
   const nextTrigger = item.next_trigger_at;
   const nextTriggerCleared = nextTrigger === undefined || nextTrigger === null;

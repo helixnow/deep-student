@@ -373,6 +373,14 @@ describe('src-tauri/crates/dstu-llm/src/llm_manager/single_shot_stream.rs', () =
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
+  it.each([429, 502])('does not shorten an HTTP-date Retry-After for status %i', async status => {
+    const date = new Date(Date.now() + 120_000).toUTCString();
+    const server = harness(() => statusResponse(status, 'busy', { 'Retry-After': date }));
+    const error = await failure(runSingleShot(fastOptions(), testConfig('long-delay'), server.send));
+    expect(server.attempts).toBe(1);
+    expect(error.details).toMatchObject({ status, retry_after_ms: expect.any(Number) });
+  });
+
   it('retryable_status_policy', () => {
     for (const status of [408, 429, 500, 502, 503, 504, 520, 522, 524, 529]) {
       expect(isRetryableHttpStatus(status), String(status)).toBe(true);

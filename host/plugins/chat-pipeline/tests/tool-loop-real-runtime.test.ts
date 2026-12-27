@@ -181,6 +181,9 @@ describe.skipIf(!hasTokenizer)('production tool runtime through the real tool lo
     expect(names).toEqual(expect.arrayContaining(['builtin-ask_user', 'builtin-todo_get', 'goal_get', 'attempt_completion']));
     expect(names).not.toContain('builtin-no_such_builtin_tool');
     expect(names).not.toContain('unknown_schema_tool');
+    const messages = JSON.stringify(requests[0]!.messages);
+    expect(messages).toContain('ask_user questions and options');
+    expect(messages).not.toMatch(/insight_recall|include_memory=true/);
   });
 
   it('load_skills records the session skill state and progressively discloses the skill\'s executable tools', async () => {

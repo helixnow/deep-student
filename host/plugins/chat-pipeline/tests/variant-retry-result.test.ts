@@ -339,7 +339,7 @@ it('compiles the explicit parent and excludes it from compaction for a branched 
   during = body => { payload = body; };
   const compact = vi.spyOn(CompactionRunner.prototype, 'compactForRequestWith').mockResolvedValue(true);
   const stream = vi.spyOn(host.ctx.llmModel2Streaming, 'callUnifiedModel2Stream')
-    .mockRejectedValueOnce({ details: { llm_error_code: 'COMPACTION_REQUIRED' } });
+    .mockResolvedValueOnce({ kind: 'error', error: { code: 'COMPACTION_REQUIRED', message: 'Compaction required' } });
   try {
     await t.retry();
     expect(compact).toHaveBeenCalledTimes(1);

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { resolveOsDirs } from '../paths/os-dirs.ts';
-import { renameSyncWithRetry } from './data-space-files.ts';
+import { renameSyncWithRetry, syncDirectory } from './data-space-files.ts';
 import { decodeUtf8Strict, utf8ErrorMessage } from '../util/portable.ts';
 import type { CoordinatedDatabaseName, DatabaseName, DataSpaceRestoreLease, StorageLocations } from './api.ts';
 import { databaseLocation } from './database-layout.ts';
@@ -189,31 +189,35 @@ export class DataSpace {
 
   /** `write_state`：`serde_json::to_string_pretty` + 同目录临时文件 fsync 后原子替换 + fsync 目录。 */
   writeState(state: SlotState): void {
-    const content = serializeSlotState(state);
+    const content = Buffer.from(serializeSlotState(state));
     fs.mkdirSync(this.slotsDir, { recursive: true });
     const tmp = path.join(this.slotsDir, `.state-${randomBytes(6).toString('base64url')}.tmp`);
-    const fd = fs.openSync(tmp, 'wx');
+    const fd = fs.openSync(tmp, 'wx', 0o600);
     try {
-      fs.writeSync(fd, content);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    renameSyncWithRetry(tmp, this.statePath);
-    if (process.platform !== 'win32') {
-      // 替换已完成；目录 fsync 尽力而为，打开或 fsync 失败都忽略（Rust `if let Ok(dir) … let _ = dir.sync_all()`）。
-      let dirFd: number;
+      let flushed = false;
       try {
-        dirFd = fs.openSync(this.slotsDir, 'r');
-      } catch {
-        return;
-      }
-      try {
-        fs.fsyncSync(dirFd);
-      } catch { // boundary-allow empty-catch: data_space.rs:1590 `let _ = dir.sync_all()` ignores the directory fsync result
+        for (let offset = 0; offset < content.length;) {
+          const written = fs.writeSync(fd, content.subarray(offset));
+          if (written === 0) throw new Error('Slot state write made no progress');
+          offset += written;
+        }
+        fs.fsyncSync(fd);
+        flushed = true;
       } finally {
-        fs.closeSync(dirFd);
+        try {
+          fs.closeSync(fd);
+        } catch (error) {
+          if (flushed) throw error; // Preserve a prior write or fsync failure.
+        }
       }
+      renameSyncWithRetry(tmp, this.statePath);
+    } catch (error) {
+      removeIfExists(tmp);
+      throw error;
+    }
+    try {
+      syncDirectory(this.slotsDir);
+    } catch { // boundary-allow empty-catch: the slot switch has already committed; directory sync is best effort
     }
   }
 
@@ -367,7 +371,7 @@ function removeIfExists(file: string): void {
     fs.unlinkSync(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      storageLog(LOG_TARGET, 'warn', `[DataSpace] 清理旧 state.json.tmp 失败: ${String(error)}`);
+      storageLog(LOG_TARGET, 'warn', `[DataSpace] 清理槽位状态临时文件失败: ${String(error)}`);
     }
   }
 }

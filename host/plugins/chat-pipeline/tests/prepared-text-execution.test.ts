@@ -65,7 +65,7 @@ describe('pipeline.rs prepared text stage calls provider and commits before term
       request.hooks.onReasoningChunk?.('thinking'); request.hooks.onContentChunk?.('real answer');
       request.hooks.onUsage?.({ prompt_tokens: 5, completion_tokens: 2 });
       request.hooks.onComplete?.('real answer', 'thinking');
-      return { cancelled: false, assistantMessage: 'real answer' };
+      return { kind: 'ok', value: { assistantMessage: 'real answer' } };
     };
     try {
       expect(await t.execute()).toBe(t.ctx.assistantMessageId);
@@ -101,7 +101,7 @@ describe('pipeline.rs prepared text stage calls provider and commits before term
     script = async request => {
       attempts += 1;
       if (attempts > 1) request.hooks.onContentChunk?.('retry partial');
-      throw new Error('connection failed');
+      return { kind: 'error', error: { code: 'NETWORK', message: 'connection failed' } };
     };
     try {
       await expect(t.execute()).rejects.toThrow('LLM error: connection failed');
@@ -133,9 +133,9 @@ describe('pipeline.rs prepared text stage calls provider and commits before term
     const t = setup(); vi.mocked(provider.call).mockClear(); let attempts = 0;
     script = async request => {
       attempts++;
-      if (attempts === 1) throw new Error('connection reset');
+      if (attempts === 1) return { kind: 'error', error: { code: 'NETWORK', message: 'connection reset' } };
       request.hooks.onContentChunk?.('retried'); request.hooks.onComplete?.('retried', null);
-      return { cancelled: false, assistantMessage: 'retried' };
+      return { kind: 'ok', value: { assistantMessage: 'retried' } };
     };
     try {
       await t.execute();
@@ -158,11 +158,11 @@ describe('pipeline.rs prepared text stage calls provider and commits before term
       if (attempt === 1) {
         // Like the L02 transport: an abandoned call releases its stream key only after observing the abort.
         return new Promise(resolve => request.signal.addEventListener('abort', () => setTimeout(() => {
-          steps.push('settle 1'); resolve({ cancelled: true, assistantMessage: '' });
+          steps.push('settle 1'); resolve({ kind: 'aborted' });
         }, 1_500), { once: true }));
       }
       request.hooks.onContentChunk?.('after retry'); request.hooks.onComplete?.('after retry', null);
-      return Promise.resolve({ cancelled: false, assistantMessage: 'after retry' });
+      return Promise.resolve({ kind: 'ok', value: { assistantMessage: 'after retry' } });
     };
     host.ctx.settings.save('chat.stream.timeout_ms', '1');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });

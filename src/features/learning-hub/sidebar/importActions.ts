@@ -1,5 +1,7 @@
 import type React from 'react';
+import { libraryFileSizeError } from './libraryImportSize';
 import { importDirectories, type DroppedDirectoryFile } from './directoryImport';
+import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { lookupDroppedPathKind } from '@/hooks/useTauriDragAndDrop';
 import { nanoid } from 'nanoid';
@@ -10,7 +12,7 @@ import { TauriAPI } from '@/utils/tauriApi';
 import { dstu, type DstuNode } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { resolveFileMimeType } from '@/shared/fileMime';
+import { mimeTypeFromFileName, resolveFileMimeType } from '@/shared/fileMime';
 import { pLimit } from '@/utils/concurrency';
 import i18n from '@/i18n';
 import type { ImportProgressState, ImportStage } from '../components/ImportProgressModal';
@@ -160,20 +162,6 @@ const UPLOAD_MIME_FALLBACKS: Record<string, string> = {
   zip: 'application/zip',
   rar: 'application/vnd.rar',
   '7z': 'application/x-7z-compressed',
-  mp3: 'audio/mpeg',
-  wav: 'audio/wav',
-  ogg: 'audio/ogg',
-  oga: 'audio/ogg',
-  m4a: 'audio/mp4',
-  flac: 'audio/flac',
-  aac: 'audio/aac',
-  opus: 'audio/opus',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/quicktime',
-  avi: 'video/x-msvideo',
-  mkv: 'video/x-matroska',
-  m4v: 'video/x-m4v',
 };
 
 /**
@@ -194,7 +182,7 @@ export function resolveUploadMimeType(fileName: string, providedType?: string, i
   const normalized = trimmed.toLowerCase();
   const ext = getFileExtension(fileName);
   if (IMAGE_EXTENSIONS.has(ext)) return resolveFileMimeType(fileName, trimmed);
-  const canonicalByExt = UPLOAD_MIME_FALLBACKS[ext];
+  const canonicalByExt = MEDIA_EXTENSIONS.has(ext) ? mimeTypeFromFileName(fileName) : UPLOAD_MIME_FALLBACKS[ext];
   if (canonicalByExt && (!normalized || GENERIC_BROWSER_MIME_TYPES.has(normalized))) {
     return canonicalByExt;
   }
@@ -1036,6 +1024,7 @@ export async function importPathsIntoLibrary(
     onOpenApp,
   }: ImportPathsContext,
   paths: string[],
+  fromPicker = false,
 ): Promise<void> {
   void _importProgress;
   if (!isMountedRef.current || paths.length === 0) return;
@@ -1121,9 +1110,21 @@ export async function importPathsIntoLibrary(
       const imagePaths: string[] = [];
       const mindmapPaths: string[] = [];
       const otherPaths: string[] = [];
+      const failedDetails: { name: string; reason?: string }[] = [];
 
       for (const p of queuedPaths) {
         const name = extractFileName(p);
+        // Native drops already have a metadata check. Some picker providers only
+        // report the final size after staging, so keep the staged check as well.
+        if (fromPicker) {
+          const size = await invoke<number>('get_file_size', { path: p }).catch(() => undefined);
+          if (!isMountedRef.current) return;
+          const reason = size == null ? null : libraryFileSizeError(name, size, t);
+          if (reason) {
+            failedDetails.push({ name, reason });
+            continue;
+          }
+        }
         const ext = getFileExtension(name);
         if (MINDMAP_IMPORT_EXTENSIONS.has(ext)) {
           mindmapPaths.push(p);
@@ -1158,11 +1159,9 @@ export async function importPathsIntoLibrary(
       );
 
       let totalSuccess = 0;
-      let totalFailed = 0;
+      let totalFailed = failedDetails.length;
       let unlisten: UnlistenFn | null = null;
       let firstImportedNode: DstuNode | null = null;
-      // ★ 2026-07-20：失败文件明细（文件名 + 具体原因），toast 不再只报笼统"导入失败"
-      const failedDetails: { name: string; reason?: string }[] = [];
       // 后端按内容哈希去重：拖入已有的同一份文件会返回旧条目，不能报「已导入」
       const duplicateNames: string[] = [];
       const importStartedAt = Date.now();
@@ -1299,7 +1298,6 @@ export async function importPathsIntoLibrary(
       // 流式复制进暂存区，WebView 不再经手字节（旧路径 read_file_bytes → File →
       // base64 → JSON IPC，3 个并发的 200MB 文件在手机上会撑爆渲染进程）。
       const { stagePathUpload, abortStagedUpload, createByteBudgetLimiter } = await import('@/utils/stagedUpload');
-      const { mimeTypeFromFileName } = await import('@/hooks/useTauriDragAndDrop');
       const limit = pLimit(3);
       // 后端创建时会把暂存文件整份读入内存：按字节预算串行化大文件
       const byteBudget = createByteBudgetLimiter(64 * 1024 * 1024);
@@ -1324,7 +1322,12 @@ export async function importPathsIntoLibrary(
                 return { ok: false as const, name, reason: t('finder.dragDrop.readFileFailed') };
               }
 
-              const mimeType = resolveUploadMimeType(name, mimeTypeFromFileName(name), isImage);
+              const sizeError = libraryFileSizeError(name, staged.size, t);
+              if (sizeError) {
+                await abortStagedUpload(staged.uploadId);
+                return { ok: false as const, name, reason: sizeError };
+              }
+              const mimeType = resolveUploadMimeType(name, undefined, isImage);
 
               let result;
               try {
@@ -1478,9 +1481,11 @@ export async function validateImportFileObject(
   ext: string,
   t: SidebarT,
 ): Promise<string | null> {
-  if (file.size === 0) {
-    return t('finder.dragDrop.emptyFileReason', { defaultValue: '文件为空（0 字节）' });
-  }
+  const sizeError = libraryFileSizeError(file.name, file.size, t);
+  return sizeError ?? validateImportFileContents(file, ext, t);
+}
+
+async function validateImportFileContents(file: File, ext: string, t: SidebarT): Promise<string | null> {
   if (ext === 'pdf') {
     if (file.size < 64) {
       return t('finder.dragDrop.corruptPdfReason', { defaultValue: 'PDF 文件已损坏或内容不完整' });
@@ -1626,8 +1631,14 @@ export async function importDroppedFiles(
         // Markdown 本身就是笔记：任何位置拖入都导入为笔记（用笔记应用打开、可编辑），
         // 不再只在「笔记」视图才这样——在「全部文件」拖入会变成只读预览的资料
         const shouldImportMarkdownAsNotes = true;
+        const failedDetails: { name: string; reason?: string }[] = [];
+        const acceptedFiles = queuedFiles.filter(file => {
+          const reason = libraryFileSizeError(file.name, file.size, t);
+          if (reason) failedDetails.push({ name: file.name, reason });
+          return !reason;
+        });
         const { markdownItems: markdownFiles, otherItems: nonMarkdownFiles } = partitionMarkdownNoteImports(
-          queuedFiles,
+          acceptedFiles,
           (file) => file.name,
           shouldImportMarkdownAsNotes,
         );
@@ -1642,12 +1653,11 @@ export async function importDroppedFiles(
     }
 
     let totalSuccess = 0;
-    let totalFailed = 0;
+    let totalFailed = failedDetails.length;
     // On mobile each staged document is fully parsed in the Host, so consume one at a time.
     const limit = pLimit(fromPicker ? 1 : 3);
     let firstImportedNode: DstuNode | null = null;
     let firstImportedMindmap: DstuNode | null = null;
-    const failedDetails: { name: string; reason?: string }[] = [];
 
     let markdownRetry: MarkdownResult['retry'];
     let markdownFailures = 0;
@@ -1705,7 +1715,7 @@ export async function importDroppedFiles(
             const mimeType = resolveUploadMimeType(file.name, file.type, isImage);
 
             try {
-              const invalidReason = await validateImportFileObject(file, ext, t);
+              const invalidReason = await validateImportFileContents(file, ext, t);
               if (invalidReason) {
                 return { ok: false as const, name: file.name, reason: invalidReason };
               }

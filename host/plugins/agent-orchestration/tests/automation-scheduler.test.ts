@@ -5,7 +5,7 @@ import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import {
   cancelAutomationRun, claimScheduledRun, completeRun, insertAutomation, listAutomationRuns, loadAutomations,
-  setRunDeliveryMarker, type AutomationDefinition,
+  listPendingNotificationRuns, nextAutomationWakeAt, reserveIsolatedTarget, setAutomationEnabled, setRunDeliveryMarker, type AutomationDefinition,
 } from '../repository/automations.ts';
 import {
   AutomationSchedulerState, type AutomationDispatchPort, type AutomationLog,
@@ -380,6 +380,115 @@ function gate() {
 }
 
 describe('automation attempt ownership', () => {
+  it('advances cron from each missed minute within the existing catch-up batch limit', async () => {
+    const { db } = await fixture();
+    const start = Date.UTC(2026, 6, 8, 11);
+    insertAutomation(db, dueAutomation('catchup', {
+      schedule: schedule('cron', '', { cron: '* * * * *', timezone: 'UTC' }),
+      catch_up_policy: 'catch_up_all', next_run_at: formatTimestampMillis(start),
+    }));
+    const slots: string[] = [];
+    const dispatch = port({
+      deliverNotify: async ({ scheduled_for, run_id, attempt }) => {
+        slots.push(scheduled_for);
+        for (const channel of ['notification', 'todo']) setRunDeliveryMarker(db, run_id, attempt, 'running', channel, true);
+        return { delivered: ['notification', 'todo'] };
+      },
+    });
+    const deps = { db, scheduler, dispatch, log: silentLog, now: () => start + 6 * 60_000 };
+    await tickAutomations(deps);
+    expect(slots).toHaveLength(5);
+    expect(nextAutomationWakeAt(db, deps.now())).toBe(start + 5 * 60_000);
+    await tickAutomations(deps);
+    await tickAutomations(deps);
+    expect(slots).toEqual(Array.from({ length: 7 }, (_, i) => formatTimestampMillis(start + i * 60_000)));
+    expect(nextAutomationWakeAt(db, deps.now())).toBe(start + 7 * 60_000);
+  });
+
+  it('does not race an in-flight completion notice with pending delivery', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('notice', {
+      action_type: 'agent_turn', schedule: schedule('after', '', { after_seconds: 5 }),
+    }));
+    const sending = gate();
+    const dispatch = port({ sendRunNotification: async () => {
+      await sending.ready;
+      return { handled: false, deliveredOs: false };
+    } });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const run = listAutomationRuns(db, 'notice', 1)[0]!;
+    try {
+      expect(run).toMatchObject({ status: 'success', delivered: ['notification_pending'] });
+      expect(listPendingNotificationRuns(db)).toEqual([]);
+      expect(nextAutomationWakeAt(db, Date.now())).toBeNull();
+    } finally {
+      sending.release();
+      await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    }
+    const now = Date.now();
+    expect(listPendingNotificationRuns(db)).toHaveLength(1);
+    expect(nextAutomationWakeAt(db, now)).toBe(now);
+  });
+
+  it('does not enter a turn when the pending target cannot be durably reserved', async () => {
+    const { db } = await fixture();
+    insertAutomation(db, dueAutomation('unavailable', { action_type: 'agent_turn' }));
+    db.exec(`CREATE TRIGGER reject_reservation BEFORE UPDATE OF session_id ON automation_runs
+      WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'reservation failed'); END`);
+    const dispatch = port({ runHeadlessTurn: async () => { dispatch.events.push('entered'); throw new Error('unexpected'); } });
+    await tickAutomations({ db, scheduler, dispatch, log: silentLog, now: Date.now });
+    const run = listAutomationRuns(db, 'unavailable', 1)[0]!;
+    await waitFor(() => !automationRunHasLiveExecutor(run.id));
+    expect(listAutomationRuns(db, 'unavailable', 1)[0]).toMatchObject({
+      status: 'retrying', session_id: null, error: expect.stringContaining('reservation failed'),
+    });
+    expect(dispatch.events).not.toContain('entered');
+  });
+
+  it('keeps a consumed after slot disarmed while the run retries and after re-enabling', async () => {
+    const { db, reopen } = await fixture();
+    const after = dueAutomation('delay', { schedule: schedule('after', '', { after_seconds: 15 }) });
+    insertAutomation(db, after);
+    await tickAutomations({ db, scheduler, dispatch: port(), log: silentLog, now: Date.now });
+    const first = listAutomationRuns(db, after.id, 1)[0]!;
+    expect(first.status).toBe('retrying');
+    expect(nextAutomationWakeAt(db, Date.now())).toBe(Date.parse(first.next_attempt_at!));
+    const restarted = reopen();
+    const deps = {
+      db: restarted, scheduler: new AutomationSchedulerState(), log: silentLog, now: () => Date.now() + 120_000,
+      dispatch: port(),
+    };
+    await tickAutomations(deps);
+    expect(loadAutomations(restarted)[0]).toMatchObject({ enabled: false, next_run_at: null });
+    expect(setAutomationEnabled(restarted, after.id, 1, true).current.next_run_at).toBeNull();
+    await tickAutomations(deps);
+    expect(listAutomationRuns(restarted, after.id, 10)).toEqual([
+      expect.objectContaining({ id: first.id, attempt: 2, status: 'error' }),
+    ]);
+    expect(nextAutomationWakeAt(restarted, deps.now())).toBeNull();
+  });
+
+  it('fences stale reservations and wakes for leases and terminal notification retries without an enabled task', async () => {
+    const { db } = await fixture();
+    const now = Date.now();
+    const task = dueAutomation('lease', { action_type: 'agent_turn', schedule: schedule('after', '', { after_seconds: 5 }) });
+    insertAutomation(db, task);
+    const claimed = claimScheduledRun(db, task.id, task.next_run_at!, now)!;
+    const lease = db.pluck<string>('SELECT lease_expires_at FROM automation_runs WHERE id = ?1', [claimed.run_id]);
+    expect(nextAutomationWakeAt(db, now)).toBe(Date.parse(lease!));
+    expect(reserveIsolatedTarget(db, { ...claimed, attempt: 0 })).toBeNull();
+    expect(reserveIsolatedTarget(db, { ...claimed, automation: { ...task, id: 'other' } })).toBeNull();
+    expect(listAutomationRuns(db, task.id, 1)[0]?.session_id).toBeNull();
+    expect(completeRun(db, claimed.run_id, 1, 'success', ['notification_pending'], null, 'ok', null)).toBe(true);
+    expect(reserveIsolatedTarget(db, claimed)).toBeNull();
+    db.run('UPDATE automation_definitions SET enabled = 0');
+    expect(nextAutomationWakeAt(db, now)).toBe(now);
+    db.run('UPDATE automation_runs SET next_attempt_at = ?1', [formatTimestampMillis(now + 18_000)]);
+    expect(nextAutomationWakeAt(db, now)).toBe(now + 18_000);
+    setRunDeliveryMarker(db, claimed.run_id, 1, 'success', 'notification_pending', false);
+    expect(nextAutomationWakeAt(db, now)).toBeNull();
+  });
+
   it.each(['notification', 'todo'])('reopens the database and retries only the failed %s step', async (failed) => {
     const { db, reopen } = await fixture();
     insertAutomation(db, dueAutomation('reminder'));

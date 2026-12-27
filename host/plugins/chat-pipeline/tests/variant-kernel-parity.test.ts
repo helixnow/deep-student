@@ -8,9 +8,8 @@ import {
   type Variant, type VariantMeta,
 } from '../../chat/api.ts';
 import {
-  LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, LLM_ERROR_CODE_KEY,
   type ApiConfig, type LLMManager, type LlmModel2Streaming, type LlmOcrModels,
-  type LlmStreamEvents, type LlmStreamHooks, type StandardModel2Output,
+  type LlmStreamEvents, type LlmStreamHooks, type LlmStreamTerminal,
 } from '../../llm/api.ts';
 import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared.ts';
 import { ChatV2StreamingAdapter, type StreamEventSink } from '../src/llm-adapter.ts';
@@ -39,6 +38,19 @@ function makeConfig(id = 'cfg-test', model = 'model-test'): ApiConfig {
     apiProtocol: 'openai_responses', modelAdapter: 'general', supportsTools: true,
     enabled: true, isMultimodal: false, isReasoning: true, isEmbedding: false, isReranker: false,
   } as unknown as ApiConfig;
+}
+
+function inputOverflow(): LlmStreamTerminal {
+  return { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Context window exceeded',
+    details: { budget: { stage: 'input_guard' } } } };
+}
+
+function unavailable(): LlmStreamTerminal {
+  return { kind: 'error', error: { code: 'SERVER_ERROR', status: 503, message: 'upstream failed with status: 503' } };
+}
+
+function answer(content: string): LlmStreamTerminal {
+  return { kind: 'ok', value: { assistant_message: content, cancelled: false, raw_response: null, chain_of_thought_details: null } };
 }
 
 function createVariantExecution(variantId = 'var_1', messageId = 'msg_1'): {
@@ -99,6 +111,7 @@ function createVariantExecution(variantId = 'var_1', messageId = 'msg_1'): {
       emitted.push({ kind: 'preparing', blockId, payload: { toolCallId, toolName }, variantId: vid ?? null });
     },
     emitSkillInjectionAudit: vi.fn(),
+    emitStreamReconnect: vi.fn(),
     emitCompactionCompleted: (before: number, after: number) => { compactionCompleted.push([before, after]); },
     emitCompactionFailed: (reason: string) => { compactionFailed.push(reason); },
     registerBlockEventMeta: vi.fn(),
@@ -167,7 +180,7 @@ function createVariantHarness(options: {
     callIndex: number,
     request: Parameters<LlmModel2Streaming['callUnifiedModel2Stream']>[0],
     hooks: LlmStreamHooks,
-  ) => Promise<StandardModel2Output>;
+  ) => Promise<LlmStreamTerminal>;
   executeToolCalls?: (calls: readonly { id: string; name: string; arguments: unknown }[]) => Promise<ToolResultInfo[]>;
   compactForRequest?: VariantDependencies['compactForRequest'];
   runOverflowCompaction?: VariantDependencies['runOverflowCompaction'];
@@ -336,11 +349,11 @@ describe('unified streaming core & turn-kernel parity', () => {
             tool_call: { id: 'call_1', tool_name: 'builtin-note_read', args_json: { id: 'n1' } },
           } as unknown as Parameters<NonNullable<LlmStreamHooks['onToolCall']>>[0]);
           hooks.onComplete?.('', null);
-          return { cancelled: false, assistant_message: '' } as StandardModel2Output;
+          return answer('');
         }
         hooks.onContentChunk?.('Final variant answer');
         hooks.onComplete?.('Final variant answer', null);
-        return { cancelled: false, assistant_message: 'Final variant answer' } as StandardModel2Output;
+        return answer('Final variant answer');
       },
       executeToolCalls: async calls => calls.map(call => ({
         toolCallId: call.id, blockId: 'blk_tool_1', toolName: call.name,
@@ -383,10 +396,10 @@ describe('unified streaming core & turn-kernel parity', () => {
       const first = createVariantExecution('var_retry_ok');
       const retryHarness = createVariantHarness({
         onStream: async (callIndex, _req, hooks) => {
-          if (callIndex === 0) throw new Error('upstream failed with status: 503');
+          if (callIndex === 0) return unavailable();
           hooks.onContentChunk?.('Recovered on retry');
           hooks.onComplete?.('Recovered on retry', null);
-          return { cancelled: false, assistant_message: 'Recovered on retry' } as StandardModel2Output;
+          return answer('Recovered on retry');
         },
       });
       const retryPromise = runVariant(
@@ -404,7 +417,7 @@ describe('unified streaming core & turn-kernel parity', () => {
       const suppressedHarness = createVariantHarness({
         onStream: async (_callIndex, _req, hooks) => {
           hooks.onContentChunk?.('partial reply');
-          throw new Error('upstream failed with status: 503');
+          return unavailable();
         },
       });
       await expect(runVariant(
@@ -420,9 +433,6 @@ describe('unified streaming core & turn-kernel parity', () => {
   });
 
   it('recovers once from input_guard context overflow in runVariant via runOverflowCompaction', async () => {
-    const makeOverflowError = () => Object.assign(new Error('Context window exceeded'), {
-      details: { [LLM_ERROR_CODE_KEY]: LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, budget: { stage: 'input_guard' } },
-    });
 
     const historyRef: { history: LegacyChatMessage[] } = {
       history: [{
@@ -446,10 +456,10 @@ describe('unified streaming core & turn-kernel parity', () => {
       historyRef,
       runOverflowCompaction: overflowCalls,
       onStream: async (callIndex, _req, hooks) => {
-        if (callIndex === 0) throw makeOverflowError();
+        if (callIndex === 0) return inputOverflow();
         hooks.onContentChunk?.('Succeeded after compaction');
         hooks.onComplete?.('Succeeded after compaction', null);
-        return { cancelled: false, assistant_message: 'Succeeded after compaction' } as StandardModel2Output;
+        return answer('Succeeded after compaction');
       },
     });
 
@@ -470,7 +480,7 @@ describe('unified streaming core & turn-kernel parity', () => {
     const second = createVariantExecution('var_overflow_once');
     const onceHarness = createVariantHarness({
       runOverflowCompaction: repeatOverflow,
-      onStream: async () => { throw makeOverflowError(); },
+      onStream: async () => inputOverflow(),
     });
     await expect(runVariant(
       onceHarness.deps, second.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
@@ -641,8 +651,8 @@ describe('unified streaming core & turn-kernel parity', () => {
           hooks.onContentChunk?.('partial desktop text');
           hooks.onToolCallStart?.('call_prep_1', 'builtin-note_read');
           hooks.onUsage?.({ prompt_tokens: 120, completion_tokens: 30 });
-          return new Promise<StandardModel2Output>(resolve => {
-            settleStream = () => resolve({ cancelled: true, assistant_message: '' } as StandardModel2Output);
+          return new Promise<LlmStreamTerminal>(resolve => {
+            settleStream = () => resolve({ kind: 'aborted' });
             desktopController.abort(reason);
           });
         },
@@ -723,12 +733,6 @@ describe('unified streaming core & turn-kernel parity', () => {
   );
 
   it('cancels cleanly when a variant is aborted during runOverflowCompaction or compactForRequest', async () => {
-    const makeOverflowError = () => Object.assign(new Error('Context window exceeded'), {
-      details: { [LLM_ERROR_CODE_KEY]: LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, budget: { stage: 'input_guard' } },
-    });
-    const makeCompactionRequiredError = () => Object.assign(new Error('Compaction required'), {
-      details: { [LLM_ERROR_CODE_KEY]: LLM_ERROR_CODE_COMPACTION_REQUIRED },
-    });
 
     // Case 1: variant cancelled while runOverflowCompaction awaits and rejects.
     const warnCalls: string[] = [];
@@ -740,7 +744,7 @@ describe('unified streaming core & turn-kernel parity', () => {
         rejectedCase.exec.cancelController().abort();
         throw new Error('compaction interrupted');
       },
-      onStream: async () => { throw makeOverflowError(); },
+      onStream: async () => inputOverflow(),
     });
     await runVariant(
       rejectedHarness.deps, rejectedCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
@@ -759,7 +763,7 @@ describe('unified streaming core & turn-kernel parity', () => {
         resolvedCase.exec.cancelController().abort();
         return { kind: 'compacted', tokensBefore: 80_000, tokensAfter: 10_000 };
       },
-      onStream: async () => { throw makeOverflowError(); },
+      onStream: async () => inputOverflow(),
     });
     await runVariant(
       resolvedHarness.deps, resolvedCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
@@ -778,7 +782,7 @@ describe('unified streaming core & turn-kernel parity', () => {
         compactCase.exec.cancelController().abort();
         return false;
       },
-      onStream: async () => { throw makeCompactionRequiredError(); },
+      onStream: async () => ({ kind: 'error', error: { code: 'COMPACTION_REQUIRED', message: 'Compaction required' } }),
     });
     await runVariant(
       compactHarness.deps, compactCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
@@ -787,6 +791,27 @@ describe('unified streaming core & turn-kernel parity', () => {
     expect(compactCase.exec.status()).toBe('cancelled');
     expect(compactCase.exec.error()).toBeNull();
     expect(compactHarness.requests).toHaveLength(1);
+  });
+
+  it.each([0, 1])('propagates permission loss before attempt %i and unregisters its hooks', async completed => {
+    const denied = new Error('history permission changed');
+    const startStream = vi.fn(async () => unavailable());
+    const hooks = {};
+    const clearCancelArtifacts = vi.fn(async () => {});
+    const unregisterStreamHooksIfOwner = vi.fn();
+    const streamEvents = { registerStreamHooks: vi.fn(), unregisterStreamHooksIfOwner } as unknown as LlmStreamEvents;
+    await expect(executeStreamWithRetry({
+      streamEvents, llm: { clearCancelArtifacts } as unknown as LLMManager,
+      streamEvent: 'permission', hooks, activity: new StreamActivity(), cancellation: null,
+      idleConfig: { idleMs: 60_000, firstTokenMs: 60_000, cancelOnIdle: true },
+      hasOutput: () => false, hasPartialText: () => false, retryDelayMs: 0,
+      beforeAttempt: () => { if (startStream.mock.calls.length === completed) throw denied; },
+      startStream, resetForRetry: () => {},
+    })).rejects.toBe(denied);
+    expect(startStream).toHaveBeenCalledTimes(completed);
+    expect(unregisterStreamHooksIfOwner).toHaveBeenCalledTimes(completed + 1);
+    expect(unregisterStreamHooksIfOwner).toHaveBeenLastCalledWith('permission', hooks);
+    expect(clearCancelArtifacts).toHaveBeenCalledExactlyOnceWith('permission');
   });
 
   it('returns cancelled from executeStreamWithRetry when aborted during retry backoff sleep or before retry check', async () => {
@@ -803,7 +828,7 @@ describe('unified streaming core & turn-kernel parity', () => {
 
       // Case 1: aborted while sleeping before retry 1.
       const cancelDuringBackoff = new AbortController();
-      const startDuringBackoff = vi.fn(async () => { throw new Error('upstream failed with status: 503'); });
+      const startDuringBackoff = vi.fn(async () => unavailable());
       const checkOuter = vi.fn();
       const promise = executeStreamWithRetry({
         streamEvents, llm, streamEvent: 'evt_backoff', hooks: {}, activity: new StreamActivity(),
@@ -824,7 +849,7 @@ describe('unified streaming core & turn-kernel parity', () => {
       const cancelBeforeRetry = new AbortController();
       const startBeforeRetry = vi.fn(async () => {
         cancelBeforeRetry.abort();
-        throw new Error('upstream failed with status: 503');
+        return unavailable();
       });
       const preOutcome = await executeStreamWithRetry({
         streamEvents, llm, streamEvent: 'evt_pre', hooks: {}, activity: new StreamActivity(),

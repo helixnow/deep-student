@@ -18,7 +18,12 @@ export const DEFAULT_HEARTBEAT_INTERVAL_MINUTES = 30;
 export const HEARTBEAT_OK_SENTINEL = 'HEARTBEAT_OK';
 export const ONCE_PAST_GRACE_SECS = 60;
 
-export type ScheduleKind = 'daily' | 'weekly' | 'weekdays' | 'monthly' | 'interval' | 'once';
+export const SCHEDULE_KINDS = ['daily', 'weekly', 'weekdays', 'monthly', 'interval', 'once', 'after', 'cron'] as const;
+export type ScheduleKind = typeof SCHEDULE_KINDS[number];
+
+export function isOneShot(kind: unknown): boolean {
+  return kind === 'once' || kind === 'after';
+}
 export type CatchUpPolicy = 'skip' | 'run_once' | 'catch_up_all';
 
 /** Rust `AutomationSchedule`; field names follow serde's snake_case shape. */
@@ -31,6 +36,8 @@ export interface AutomationSchedule {
   interval_minutes: number | null;
   date: string | null;
   timezone: string | null;
+  after_seconds?: number;
+  cron?: string;
 }
 
 export interface ScheduleAutomation {
@@ -139,6 +146,12 @@ export function validateSchedule(schedule: AutomationSchedule, nowMs: number = D
   if (schedule.timezone !== null && !isValidTimeZone(schedule.timezone)) {
     throw AppError.validation(`Invalid IANA timezone '${schedule.timezone}'`);
   }
+  if (schedule.kind !== 'after' && schedule.after_seconds !== undefined) {
+    throw AppError.validation('after_seconds is only allowed for after schedule');
+  }
+  if (schedule.kind !== 'cron' && schedule.cron !== undefined) {
+    throw AppError.validation('cron is only allowed for cron schedule');
+  }
   if (schedule.kind !== 'once' && schedule.date !== null) {
     throw AppError.validation('date is only allowed for once schedule');
   }
@@ -146,6 +159,16 @@ export function validateSchedule(schedule: AutomationSchedule, nowMs: number = D
     throw AppError.validation('weekdays is only allowed for weekly schedule');
   }
   switch (schedule.kind) {
+    case 'after':
+    case 'cron': {
+      if (rustTrim(schedule.time) !== '' || schedule.weekday !== null || schedule.day_of_month !== null
+        || schedule.interval_minutes !== null || (schedule.kind === 'after' && schedule.timezone !== null)) {
+        throw AppError.validation(`${schedule.kind} schedule has incompatible fields`);
+      }
+      // Also reject an impossible calendar (e.g. 31 February) for disabled jobs.
+      computeNextTrigger(schedule, nowMs);
+      break;
+    }
     case 'daily': {
       parseTimeHhmm(schedule.time);
       if (schedule.weekday !== null) throw AppError.validation('weekday must not be set for daily schedule');
@@ -335,9 +358,78 @@ function scheduleDateParts(schedule: AutomationSchedule, nowMs: number): DatePar
   return localDateParts(nowMs);
 }
 
+// Numeric five-field cron. Expand only the bounded field domains, never a
+// minute-by-minute timeline (a leap-day schedule can be eight years away).
+function cronField(raw: string, min: number, max: number): number[] {
+  const values = new Set<number>();
+  for (const part of raw.split(',')) {
+    const match = /^(\*|[0-9]{1,2})(?:-([0-9]{1,2}))?(?:\/([0-9]{1,2}))?$/.exec(part);
+    if (!match) throw AppError.validation(`Invalid cron field '${raw}'`);
+    const [, start, end, stride] = match;
+    const first = start === '*' ? min : Number(start);
+    const last = end !== undefined ? Number(end) : start === '*' || stride !== undefined ? max : first;
+    const step = Number(stride ?? 1);
+    if ((start === '*' && end !== undefined) || first < min || last > max || first > last
+      || step < 1 || step > max - min + 1) {
+      throw AppError.validation(`Invalid cron range or step '${raw}'`);
+    }
+    for (let i = first; i <= last; i += step) values.add(i);
+  }
+  return [...values].sort((a, b) => a - b);
+}
+
+function parseCron(raw: string | undefined) {
+  if (typeof raw !== 'string' || raw.length > 256) throw AppError.validation('Expected a five-field cron expression');
+  const fields = rustTrim(raw).split(/[ \t]+/);
+  if (fields.length !== 5) throw AppError.validation('Expected a five-field cron expression');
+  const minutes = cronField(fields[0]!, 0, 59);
+  const hours = cronField(fields[1]!, 0, 23);
+  const days = cronField(fields[2]!, 1, 31);
+  const months = cronField(fields[3]!, 1, 12);
+  const weekdays = cronField(fields[4]!, 0, 7).map((day) => day % 7);
+  const bothRestricted = !fields[2]!.startsWith('*') && !fields[4]!.startsWith('*');
+  return { minutes, hours, days, months, weekdays, bothRestricted };
+}
+
+function cronSlot(
+  schedule: AutomationSchedule, cron: ReturnType<typeof parseCron>, date: DateParts, afterMinute: number, afterMs = -Infinity,
+): number | null {
+  if (!cron.months.includes(date.month)) return null;
+  const dom = cron.days.includes(date.day);
+  const dow = cron.weekdays.includes(weekdayOf(date));
+  if (!(cron.bothRestricted ? dom || dow : dom && dow)) return null;
+  for (const hour of cron.hours) {
+    for (const minute of cron.minutes) {
+      if (hour * 60 + minute <= afterMinute) continue;
+      const wall = { ...date, hour, minute };
+      // Skip nonexistent minutes. Repeated wall times fire only on the first occurrence.
+      const slot = schedule.timezone === null
+        ? resolveLocalWallTime(wall) : resolveZonedWallTime(wall, schedule.timezone);
+      if (slot !== null && slot > afterMs) return slot;
+    }
+  }
+  return null;
+}
+
+function nextCronSlot(schedule: AutomationSchedule, nowMs: number): number {
+  const cron = parseCron(schedule.cron);
+  const now = new Date(nowMs);
+  const start = schedule.timezone === null
+    ? { ...localDateParts(nowMs), hour: now.getHours(), minute: now.getMinutes() }
+    : zonedParts(nowMs, schedule.timezone);
+  const currentMinute = start.hour * 60 + start.minute;
+  for (let offset = 0; offset <= 8 * 366; offset++) {
+    const date = addDays(start, offset);
+    const slot = cronSlot(schedule, cron, date, offset === 0 ? currentMinute : -1, nowMs);
+    if (slot !== null) return slot;
+  }
+  throw AppError.validation('No valid date for cron schedule');
+}
+
 /** automations.rs:2150–2228. */
 export function scheduledSlotOnDate(schedule: AutomationSchedule, date: DateParts): number | null {
-  if (schedule.kind === 'interval') return null;
+  if (schedule.kind === 'interval' || schedule.kind === 'after') return null;
+  if (schedule.kind === 'cron') return cronSlot(schedule, parseCron(schedule.cron), date, -1);
   const { hour, minute } = parseTimeHhmm(schedule.time);
   switch (schedule.kind) {
     case 'once': {
@@ -386,6 +478,16 @@ export function parseTimestampMillis(raw: string): number | null {
 /** automations.rs:2263–2310. */
 export function isDue(automation: ScheduleAutomation, nowMs: number, lastRunAt: number | null): boolean {
   if (!automation.enabled) return false;
+  if (automation.schedule.kind === 'after' || automation.schedule.kind === 'cron') {
+    if (automation.next_run_at !== null) {
+      const next = parseTimestampMillis(automation.next_run_at);
+      if (next === null) throw AppError.internal('Invalid next_run_at: invalid RFC 3339 timestamp');
+      return next <= nowMs && (lastRunAt === null || lastRunAt < next);
+    }
+    if (automation.schedule.kind === 'after' && lastRunAt !== null) return false;
+    const base = lastRunAt ?? parseTimestampMillis(automation.created_at);
+    return base !== null && computeNextTrigger(automation.schedule, base) <= nowMs;
+  }
   if (automation.schedule.kind === 'interval') {
     const minutes = automation.schedule.interval_minutes ?? DEFAULT_HEARTBEAT_INTERVAL_MINUTES;
     if (lastRunAt === null) {
@@ -406,6 +508,14 @@ export function isDue(automation: ScheduleAutomation, nowMs: number, lastRunAt: 
 
 /** automations.rs:2326–2368. */
 export function computeNextTrigger(schedule: AutomationSchedule, nowMs: number): number {
+  if (schedule.kind === 'after') {
+    const seconds = schedule.after_seconds;
+    if (seconds === undefined || !Number.isInteger(seconds) || seconds < 1 || seconds > 0xffff_ffff) {
+      throw AppError.validation('after_seconds must be a positive 32-bit unsigned integer');
+    }
+    return nowMs + seconds * 1000;
+  }
+  if (schedule.kind === 'cron') return nextCronSlot(schedule, nowMs);
   if (schedule.kind === 'interval') {
     return nowMs + (schedule.interval_minutes ?? DEFAULT_HEARTBEAT_INTERVAL_MINUTES) * 60_000;
   }
@@ -428,6 +538,7 @@ export function computeNextTrigger(schedule: AutomationSchedule, nowMs: number):
 
 /** automations.rs:1870–1876. */
 export function onceSlotAlreadyConsumed(automation: ScheduleAutomation, slot: number): boolean {
+  if (automation.schedule.kind === 'after') return automation.last_run_at !== null;
   if (automation.schedule.kind !== 'once') return false;
   const last = parseLastRunAt(automation.last_run_at);
   return last !== null && last >= slot;
@@ -435,7 +546,7 @@ export function onceSlotAlreadyConsumed(automation: ScheduleAutomation, slot: nu
 
 /** automations.rs:1883–1888. */
 export function onceAutomationCompleted(automation: ScheduleAutomation): boolean {
-  return automation.schedule.kind === 'once' && !automation.enabled
+  return isOneShot(automation.schedule.kind) && !automation.enabled
     && automation.next_run_at === null && automation.last_run_at !== null;
 }
 

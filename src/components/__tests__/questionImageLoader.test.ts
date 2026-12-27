@@ -34,7 +34,46 @@ describe('loadQuestionImageUrls', () => {
 
     const urls = await loadQuestionImageUrls([{ id: 'res_fig', mime: 'image/png' }]);
 
-    expect(invoke).toHaveBeenCalledWith('vfs_get_attachment_content', { attachmentId: 'res_fig' });
+    expect(invoke).toHaveBeenCalledWith('vfs_get_attachment_content', { attachmentId: 'res_fig', maxBytes: 50 * 1024 * 1024 });
     expect(urls.res_fig).toBe('data:image/png;base64,eA==');
   });
+});
+
+it('recovers an unversioned local image using its own verified attachment hash', async () => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const hash = 'a'.repeat(64);
+  const ipc = vi.mocked(invoke).mockReset()
+    .mockResolvedValueOnce({ found: false })
+    .mockResolvedValueOnce({ id: 'att_old', contentHash: hash })
+    .mockResolvedValueOnce({ found: true, content: 'eA==' });
+
+  expect(await loadQuestionImageUrls([{ id: 'att_old', mime: 'image/png', hash: '' }]))
+    .toEqual({ att_old: 'data:image/png;base64,eA==' });
+  expect(ipc.mock.calls).toEqual([
+    ['vfs_get_attachment_content', { attachmentId: 'att_old', maxBytes: 50 * 1024 * 1024 }],
+    ['vfs_get_attachment', { attachmentId: 'att_old' }],
+    ['vfs_get_attachment_content', { attachmentId: 'att_old', expectedImageHash: hash }],
+  ]);
+});
+
+it('never substitutes the current attachment for a missing version or a different attachment', async () => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const hash = 'b'.repeat(64);
+  const ipc = vi.mocked(invoke).mockReset()
+    .mockResolvedValueOnce({ found: false })
+    .mockResolvedValueOnce({ found: false })
+    .mockResolvedValueOnce({ id: 'att_other', contentHash: hash });
+  const image = { id: 'att_old', mime: 'image/png' };
+  expect((await loadQuestionImageUrls([{ ...image, hash }])).att_old).toBe(QUESTION_IMAGE_LOAD_ERROR);
+  expect(ipc).toHaveBeenCalledTimes(1);
+  expect((await loadQuestionImageUrls([image])).att_old).toBe(QUESTION_IMAGE_LOAD_ERROR);
+  expect(ipc).toHaveBeenCalledTimes(3);
+});
+
+it('does not resolve a cropped figure by a reusable local id alone', async () => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const ipc = vi.mocked(invoke).mockReset();
+  expect(await loadQuestionImageUrls([{ id: 'img_1', mime: 'image/png' }]))
+    .toEqual({ img_1: QUESTION_IMAGE_LOAD_ERROR });
+  expect(ipc).not.toHaveBeenCalled();
 });

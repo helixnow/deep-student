@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Target } from '@phosphor-icons/react';
-import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
+import { touchTargetCoarseClassName } from '@/components/ui/TouchTarget';
 import { APP_EVENTS, addTypedEventListener, dispatchAppEvent } from '@/events';
 import { cn } from '@/utils/cn';
 
@@ -70,10 +70,12 @@ export const WeakConceptsStrip: React.FC<WeakConceptsStripProps> = ({ concepts, 
           title={t('today_center.weak_hint', { defaultValue: '在对话中讲解并练习', total: state.total })}
           className={cn(
             'inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-muted/60',
-            coarseHitClassFor28,
+            touchTargetCoarseClassName,
           )}>
           <span className="max-w-[10em] truncate">{state.conceptKey}</span>
-          <span className={state.score < 0.4 ? 'text-destructive' : 'text-warning'}>
+          <span className={state.score < 0.4
+            ? '[color:color-mix(in_srgb,hsl(var(--destructive))_60%,currentColor)]'
+            : '[color:color-mix(in_srgb,hsl(var(--warning))_60%,currentColor)]'}>
             {Math.round(state.score * 100)}%
           </span>
         </button>

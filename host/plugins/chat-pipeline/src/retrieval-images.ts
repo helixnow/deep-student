@@ -197,7 +197,14 @@ export class RetrievalPageImageBudget {
 
   /** Candidates that may still be injected, in retrieval order. */
   plan(candidates: readonly RetrievalPageImageCandidate[]): RetrievalPageImageCandidate[] {
-    return candidates.filter(candidate => !this.seenBlobHashes.has(candidate.blobHash));
+    // Identical page bytes can have distinct citations. Keep the highest-ranked
+    // source without charging quota until its image has actually been resolved.
+    const seen = new Set(this.seenBlobHashes);
+    return candidates.filter(({ blobHash }) => {
+      if (seen.has(blobHash)) return false;
+      seen.add(blobHash);
+      return true;
+    });
   }
 
   /** Reserves quota; a failed page resolution must never call this. */
@@ -485,8 +492,7 @@ export async function buildRetrievalPageImageInjection(results: readonly ToolRes
   if (budget === null) {
     return buildRetrievalPageImageMessage([], candidates.map(candidate => ({ candidate, status: 'skipped_non_multimodal' })));
   }
-  const distinctBlobs = new Map(candidates.map(candidate => [candidate.blobHash, candidate]));
-  const planned = budget.plan([...distinctBlobs.values()]);
+  const planned = budget.plan(candidates);
   const probe = planned.slice(0, budget.remaining() * 2);
   const paths = resolveRetrievalBlobPaths(probe, ctx.get('vfs')?.database ?? null, ctx.get('vfsRepo')?.blobs ?? null);
   const files = (ctx.reflect?.get?.('files', false) as FilesService | undefined) ?? ctx.get('files');

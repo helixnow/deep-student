@@ -34,9 +34,9 @@ export {
   type OnceFinalizeLogHooks,
   type OnceFinalizeHooks,
   type RunFinalizeOutcome,
-  loadRunDeliveries, listPendingNotificationRuns, setNotificationRetryAt, automationRunIsRunning,
+  loadRunDeliveries, listPendingNotificationRuns, setNotificationRetryAt, automationRunIsRunning, reserveIsolatedTarget,
   setRunDeliveryMarker, rowToRun, listAutomationRuns, listAutomationRunsPage, loadAutomationRuns, pruneRunHistory,
   cancelAutomationRun, finalizeOnceAutomation, effectiveLeaseTimeoutSeconds, createManualRun,
-  nextAfterClaim, claimScheduledRun, claimRetryRun, recoverStaleAutomationRuns, dueRetryIds,
+  nextAfterClaim, claimScheduledRun, claimRetryRun, recoverStaleAutomationRuns, dueRetryIds, nextAutomationWakeAt,
   completeRun, retryOrFinishRun,
 } from './automation-runs.ts';

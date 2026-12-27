@@ -6,6 +6,7 @@
  * 它们由 {@link AutomationDispatchPort} 注入，索引层用已发布的服务装配；
  * 服务缺失时由装配层显式记录/报错，不做静默降级。
  */
+import { StorageError } from '../../../platform/storage/errors.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import { ChatV2Error } from '../../chat/api.ts';
@@ -18,7 +19,7 @@ import {
   automationRunIsRunning, automationVersionConflictError,
   claimRetryRun, claimScheduledRun, completeRun, createManualRun, dueRetryIds, effectiveAgentPrompt,
   finalizeOnceAutomation, initializeNextRun, loadAutomations, loadRunDeliveries,
-  recoverStaleAutomationRuns, repairSkewedNextRun, retryOrFinishRun, updateAutomationAgentSessionId,
+  recoverStaleAutomationRuns, repairSkewedNextRun, reserveIsolatedTarget, retryOrFinishRun, updateAutomationAgentSessionId,
 } from '../repository/automations.ts';
 import { parseTimestampMillis } from './automation-schedule.ts';
 import {
@@ -26,9 +27,11 @@ import {
   notificationTitleFailed, notificationTitleSuccess, notificationTitleRunning,
   truncateForNotification, truncatePromptForNotification, type NotificationLang,
 } from './automation-notifications.ts';
+import type { HeadlessRunner } from './headless-runner.ts';
 import type { HeadlessTurnRequest, HeadlessTurnResult } from '../api.ts';
 
-export const SCHEDULER_POLL_SECS = 15;
+// Preserve the existing grace for "skip" independently of timer resolution.
+const SKIP_GRACE_MS = 30_000;
 /** catch_up_all 单 tick 单任务最多补跑的错过槽位数。 */
 export const CATCH_UP_BATCH = 5;
 
@@ -48,13 +51,17 @@ export class AutomationSchedulerState {
   private paused = false;
   private exiting = false;
 
-  pause(): void { this.paused = true; }
-  resume(): void { this.paused = false; }
+  /** Installed only after startup is ready. */
+  onScheduleChange?: (resume?: boolean) => void;
+
+  pause(): void { this.paused = true; this.onScheduleChange?.(); }
+  resume(): void { this.paused = false; this.onScheduleChange?.(true); }
   isPaused(): boolean { return this.paused; }
 
   /** `mark_automation_app_exiting`：此后不再派发；在途运行以 shutdown 取消，留给下次启动恢复。 */
   markAppExiting(): void {
     this.exiting = true;
+    this.onScheduleChange?.();
     cancelActiveAutomationRuns('shutdown');
   }
 
@@ -124,7 +131,7 @@ export interface AutomationDispatchPort {
    * 拉起一轮 headless turn。取消应通过 resolve 的 status='cancelled' 表达；
    * 抛错只表示基础设施级失败（Rust `ChatV2Error::Cancelled` 也按 cancelled 处理）。
    */
-  runHeadlessTurn(request: HeadlessTurnRequest): Promise<HeadlessTurnResult>;
+  runHeadlessTurn: HeadlessRunner['runHeadlessTurn'];
   /**
    * 创建待办并写入 todo 回执。调度器单独调用 sendRunNotification 发送到点提醒。
    */
@@ -160,9 +167,16 @@ function finalizeOnce(deps: AutomationRuntimeDeps, automation: AutomationDefinit
 
 // ------------------------------------------------------------------ 每轮 tick
 
-/** automations.rs:5448–5560。 */
-export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<void> {
-  if (!deps.scheduler.dispatchAllowed()) return;
+/** A failed initial write has no durable deadline to wake the scheduler. */
+function transientStorageFailure(error: unknown): boolean {
+  return error instanceof StorageError && (error.code === 'BUSY' || error.code === 'MAINTENANCE'
+    || /^SQLITE_(BUSY|LOCKED|IOERR)(_|$)/.test(error.sqliteCode ?? ''));
+}
+
+/** Returns the retry deadline for a transient failure to initialize a definition. */
+export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<number | null> {
+  let retryAt: number | null = null;
+  if (!deps.scheduler.dispatchAllowed()) return retryAt;
   // 错误隔离：孤儿恢复 / 补投通知失败不阻断本轮到期调度，下一 tick 自然重试。
   try {
     recoverStaleAutomationRuns(deps.db, deps.now(), onceFinalizeHooks(deps));
@@ -175,7 +189,7 @@ export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<void
     deps.log.warn(`[AutomationScheduler] pending notification delivery failed this tick: ${errorMessage(error)}`);
   }
 
-  if (!deps.scheduler.dispatchAllowed()) return;
+  if (!deps.scheduler.dispatchAllowed()) return retryAt;
   const nowMs = deps.now();
   for (const runId of dueRetryIds(deps.db, nowMs)) {
     let claimed: ClaimedAutomationRun | null;
@@ -186,19 +200,21 @@ export async function tickAutomations(deps: AutomationRuntimeDeps): Promise<void
       continue;
     }
     if (claimed !== null) await processDueAutomation(deps, claimed, nowMs);
-    if (!deps.scheduler.dispatchAllowed()) return;
+    if (!deps.scheduler.dispatchAllowed()) return retryAt;
   }
 
   for (const automation of loadAutomations(deps.db)) {
-    if (!deps.scheduler.dispatchAllowed()) return;
+    if (!deps.scheduler.dispatchAllowed()) return retryAt;
     if (!automation.enabled) continue;
     // 单个自动化的调度错误只记录并跳过，不能打断整个 tick。
     try {
       await tickAutomation(deps, automation, nowMs);
     } catch (error) {
+      if (automation.next_run_at === null && transientStorageFailure(error)) retryAt ??= deps.now() + 30_000;
       deps.log.warn(`[AutomationScheduler] scheduling tick failed for automation '${automation.id}': ${errorMessage(error)}`);
     }
   }
+  return retryAt;
 }
 
 async function tickAutomation(deps: AutomationRuntimeDeps, automation: AutomationDefinition, nowMs: number): Promise<void> {
@@ -221,7 +237,7 @@ async function tickAutomation(deps: AutomationRuntimeDeps, automation: Automatio
     if (claimed === null) break;
     const advancedNext = claimed.automation.next_run_at;
     const lateness = nowMs - scheduledFor;
-    if (automation.catch_up_policy === 'skip' && lateness > SCHEDULER_POLL_SECS * 2 * 1000) {
+    if (automation.catch_up_policy === 'skip' && lateness > SKIP_GRACE_MS) {
       completeRun(deps.db, claimed.run_id, claimed.attempt, 'skipped', [], null,
         'Skipped by catch-up policy after the app was unavailable', null);
       // once 的时点被 skip 消耗后同样进入“已完成”暂停态。
@@ -337,6 +353,7 @@ function startGuardedAgentTurn(
   ).finally(() => {
     activeGuard.release();
     guard.release();
+    deps.scheduler.onScheduleChange?.();
   });
 }
 
@@ -465,7 +482,7 @@ async function executeAgentTurnAutomation(
       }
     }
     if (!ownsAttempt(deps, claimed)) return;
-    if (cancellationToken.aborted) {
+    if (cancellationToken.aborted || !deps.scheduler.dispatchAllowed()) {
       finishSilentTurn(deps, claimed, 'cancelled');
       return;
     }
@@ -481,7 +498,7 @@ async function executeAgentTurnAutomation(
   const request: HeadlessTurnRequest = {
     prompt: effectiveAgentPrompt(automation),
     sessionMode,
-    namedSessionId: automation.agent_session_id,
+    namedSessionId: sessionMode === 'named' ? automation.agent_session_id : null,
     modelId: automation.model_id,
     source: `automation:${automation.id}:${claimed.trigger_type}`,
     title: notificationTitleRunning(lang, automation.name),
@@ -494,7 +511,9 @@ async function executeAgentTurnAutomation(
   let result: HeadlessTurnResult | null = null;
   let thrown: unknown = null;
   try {
-    result = await deps.dispatch.runHeadlessTurn(request);
+    const target = sessionMode === 'isolated' ? reserveIsolatedTarget(deps.db, claimed) : undefined;
+    if (target === null) return;
+    result = await deps.dispatch.runHeadlessTurn(request, target);
   } catch (error) {
     thrown = error;
   }

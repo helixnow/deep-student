@@ -9,6 +9,7 @@ import fs, {
 } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import type { FileKind } from '../../../platform/files/api.ts';
+import { hashFileSha256 } from '../../../platform/storage/unified-file-manager.ts';
 import { retryRenameSync } from '../../../platform/paths/rename-retry.ts';
 import { readZip as readZipArchive } from '../../../platform/util/zip.ts';
 import type {
@@ -36,9 +37,13 @@ export const nodeVfsReposLocalRuntime: VfsReposLocalRuntime = {
   },
   lstat(path): LocalStat {
     const metadata = lstatSync(path);
-    return { kind: kindOf(metadata), size: metadata.size, mtimeMs: metadata.mtimeMs };
+    return {
+      kind: kindOf(metadata), size: metadata.size, mtimeMs: metadata.mtimeMs,
+      identity: `${metadata.dev}:${metadata.ino}:${metadata.ctimeMs}`,
+    };
   },
   realpath: (path) => realpathSync.native(path),
+  hashFile: hashFileSha256,
   readFile: (path) => readFileSync(path),
   appendFile(path, bytes) { writeFileSync(path, bytes, { flag: 'a' }); },
   mkdirp(path) { mkdirSync(path, { recursive: true }); },

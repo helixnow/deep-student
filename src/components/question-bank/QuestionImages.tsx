@@ -13,6 +13,7 @@ import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/q
 import {
   isAnswerQuestionImage,
   normalizeQuestionImageRole,
+  questionImageKey,
   type QuestionImage,
 } from '@/api/questionBankApi';
 
@@ -53,37 +54,75 @@ export const InlineZoomImage: React.FC<{
 });
 InlineZoomImage.displayName = 'InlineZoomImage';
 
-/** 题目图片占位：已加载显示图片，失败显示错误占位，其余显示加载动画 */
-export const QuestionImageSlot: React.FC<{
+export const ImageLoadFailure: React.FC<{
+  name?: string;
+  retry: () => void;
+  className?: string;
+}> = ({ name, retry, className }) => {
+  const { t } = useTranslation('exam_sheet');
+  return (
+    <div className={cn('flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground', className)}>
+      <span role="status" className="inline-flex items-center gap-1">
+        <WarningCircle size={16} />{t('image.load_failed')}
+      </span>
+      <DsButton
+        type="button"
+        variant="outline"
+        size="sm"
+        className="min-h-[44px] min-w-[44px]"
+        aria-label={name ? t('common:retry') + ' ' + name : undefined}
+        onClick={retry}
+      >
+        {t('common:retry')}
+      </DsButton>
+    </div>
+  );
+};
+
+interface QuestionImageSlotProps {
+  image: QuestionImage;
   url: string | undefined;
-  alt: string;
   collapsedClassName: string;
   placeholderClassName: string;
   iconSize: number;
-}> = ({ url, alt, collapsedClassName, placeholderClassName, iconSize }) => {
-  const { t } = useTranslation('exam_sheet');
-  const [failedUrl, setFailedUrl] = React.useState<string>();
-  if (url && url !== QUESTION_IMAGE_LOAD_ERROR && url !== failedUrl) {
-    return <InlineZoomImage src={url} alt={alt} collapsedClassName={collapsedClassName} onError={() => setFailedUrl(url)} />;
-  }
-  if (url === QUESTION_IMAGE_LOAD_ERROR || (url && url === failedUrl)) {
+}
+
+export const QuestionImageSlot: React.FC<QuestionImageSlotProps> = props => {
+  return <ImageContent key={questionImageKey(props.image)} {...props} />;
+};
+
+function ImageContent({ image, url, collapsedClassName, placeholderClassName, iconSize }: QuestionImageSlotProps) {
+  const { t } = useTranslation('common');
+  const [retry, setRetry] = React.useState<{ original?: string; result?: string }>();
+  const src = retry && retry.original === url ? retry.result : url;
+  if (src === QUESTION_IMAGE_LOAD_ERROR) {
     return (
-      <div
-        role="img"
-        aria-label={t('image.load_failed')}
-        className={cn('w-full flex flex-col items-center justify-center gap-1 text-xs text-muted-foreground', placeholderClassName)}
-      >
-        <WarningCircle size={iconSize} />
-        <span>{t('image.load_failed')}</span>
-      </div>
+      <ImageLoadFailure
+        className={placeholderClassName}
+        name={image.name}
+        retry={() => {
+          setRetry({ original: url });
+          void loadQuestionImageUrls([image]).then(urls => setRetry({ original: url, result: urls[image.id] }));
+        }}
+      />
+    );
+  }
+  if (src) {
+    return (
+      <InlineZoomImage
+        src={src}
+        alt={image.name}
+        collapsedClassName={collapsedClassName}
+        onError={() => setRetry({ original: url, result: QUESTION_IMAGE_LOAD_ERROR })}
+      />
     );
   }
   return (
     <div className={cn('w-full flex items-center justify-center text-muted-foreground', placeholderClassName)}>
-      <CircleNotch size={iconSize} className="animate-spin" />
+      <CircleNotch size={iconSize} aria-label={t('loading')} className="animate-spin" />
     </div>
   );
-};
+}
 
 /** 原卷可能包含手写答案。练习时只在用户主动展开后读图，收起时释放原图。 */
 export const QuestionSourceImages: React.FC<{
@@ -100,7 +139,7 @@ export const QuestionSourceImages: React.FC<{
   React.useEffect(() => {
     if (!expanded || !sources.length) return;
     let cancelled = false;
-    void loadQuestionImageUrls(sources).then(urls => {
+    void loadQuestionImageUrls(sources, undefined, 'version').then(urls => {
       if (!cancelled) setImageUrls(urls);
     });
     return () => { cancelled = true; };
@@ -113,7 +152,7 @@ export const QuestionSourceImages: React.FC<{
         type="button"
         variant="ghost"
         size="sm"
-        className="w-full !h-auto !justify-start !rounded-none flex items-center gap-2 !px-3 !py-2 min-h-[var(--touch-target-size)] sm:min-h-8 text-xs text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors"
+        className="w-full !h-auto !justify-start !rounded-none flex items-center gap-2 !px-3 !py-2 min-h-[44px] text-xs text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors"
         aria-expanded={expanded}
         onClick={() => {
           if (expanded) setImageUrls({});
@@ -134,10 +173,10 @@ export const QuestionSourceImages: React.FC<{
           sources.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
         )}>
           {sources.map((img) => (
-            <div key={img.id} className="rounded-lg overflow-hidden border border-border/30 bg-muted/20">
+            <div key={questionImageKey(img)} className="rounded-lg overflow-hidden border border-border/30 bg-muted/20">
               <QuestionImageSlot
-                url={imageUrls[img.id]}
-                alt={img.name}
+                url={imageUrls[questionImageKey(img)] ?? imageUrls[img.id]}
+                image={img}
                 collapsedClassName="max-h-64"
                 placeholderClassName="h-24"
                 iconSize={16}
@@ -180,10 +219,10 @@ export const QuestionImagesSection: React.FC<{
           confirmedImages.length === 1 ? singleGridClassName : 'grid-cols-1 sm:grid-cols-2'
         )}>
           {confirmedImages.map((img) => (
-            <div key={img.id} className="rounded-lg overflow-hidden border border-border/40 bg-muted/20">
+            <div key={questionImageKey(img)} className="rounded-lg overflow-hidden border border-border/40 bg-muted/20">
               <QuestionImageSlot
-                url={imageUrls[img.id]}
-                alt={img.name}
+                url={imageUrls[questionImageKey(img)] ?? imageUrls[img.id]}
+                image={img}
                 collapsedClassName={collapsedClassName}
                 placeholderClassName={placeholderClassName}
                 iconSize={iconSize}
@@ -192,7 +231,11 @@ export const QuestionImagesSection: React.FC<{
           ))}
         </div>
       )}
-      <QuestionSourceImages images={images} defaultExpanded={expandSources} />
+      <QuestionSourceImages
+        key={JSON.stringify(images.map(({ id, hash, mime, role }) => [id, hash, mime, role]))}
+        images={images}
+        defaultExpanded={expandSources}
+      />
     </>
   );
 };
@@ -216,10 +259,10 @@ export const QuestionAnswerImagesBlock: React.FC<{
   return (
     <div className="mt-2 grid grid-cols-1 gap-2" data-testid="qbank-answer-images">
       {answerImages.map((img) => (
-        <div key={img.id} className="rounded-lg overflow-hidden border border-border/40 bg-muted/20">
+        <div key={questionImageKey(img)} className="rounded-lg overflow-hidden border border-border/40 bg-muted/20">
           <QuestionImageSlot
-            url={imageUrls[img.id]}
-            alt={img.name}
+            url={imageUrls[questionImageKey(img)] ?? imageUrls[img.id]}
+            image={img}
             collapsedClassName={collapsedClassName}
             placeholderClassName={placeholderClassName}
             iconSize={iconSize}

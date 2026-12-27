@@ -12,6 +12,7 @@ export type {
   VendorConfig, VendorConfig__De, OpenCodeGoUsage,
 } from '../../../contracts/ipc/generated/L02-llm-manager.ts';
 export type { Context };
+export { loadAllBuiltins, normalizeVendorProtocolConfig, normalizeModelProfileProtocolConfig } from './portable.ts';
 export type { EssayGradingService } from './src/essay_grading/api.ts';
 export const essayGradingService = { name: 'essayGrading', version: '1.0.0' } as const;
 export type { GradingMode, ScoreDimension } from './src/essay_grading/types.ts';
@@ -21,6 +22,7 @@ export { f32Json, gradingScoreToWire } from './src/essay_grading/f32.ts';
 export {
   LLM_ERROR_CODE_KEY, LLM_ERROR_CODE_EMPTY_RESPONSE, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED,
   LLM_ERROR_CODE_COMPACTION_REQUIRED, llmErrorCode, providerBodyIndicatesContextWindow,
+  runStreamAttempts, isRetryableStreamFailure, type StreamRoute,
 } from './src/routing.ts';
 export {
   effectiveApiProtocolForConfig, requestAdapterIdForConfig,
@@ -284,6 +286,7 @@ export interface Model2EventSnapshot {
   toolCalls: Model2ToolCall[];
   terminalSuccess: boolean;
   terminalFailure: string | null;
+  failureStatus?: number;
   ended: boolean;
 }
 export interface Model2EventCollector {
@@ -302,7 +305,29 @@ export interface LlmStreamEvents {
   create(options: Model2EventOptions): Model2EventCollector;
 }
 export const llmStreamEventsService = { name: 'llmStreamEvents', version: '1.0.0' } as const;
+export interface LlmFailure {
+  code: 'NETWORK' | 'RATE_LIMIT' | 'SERVER_ERROR' | 'REQUEST_TIMEOUT' | 'AUTH_FAILED' | 'HTTP_ERROR'
+    | 'PROVIDER_ERROR' | 'STREAM_INTERRUPTED' | 'STREAM_TIMEOUT' | 'PARTIAL_RESPONSE' | 'EMPTY_RESPONSE'
+    | 'CONTEXT_WINDOW_EXCEEDED' | 'COMPACTION_REQUIRED';
+  message: string;
+  status?: number;
+  providerRetryAfterMs?: number;
+  requestId?: string;
+  /** Input guard budget, retained for compaction recovery. */
+  details?: import('../../platform/errors/api.ts').JsonValue;
+}
+
+/** Only provider failures are values. Hook, persistence and programming errors reject. */
+export type LlmStreamTerminal<T = StandardModel2Output> =
+  | { kind: 'ok'; value: T }
+  | { kind: 'aborted' }
+  | { kind: 'error'; error: LlmFailure };
+
 export interface UnifiedModel2StreamInput {
+  /** A caller wrapping each attempt with a watchdog owns the retry loop. */
+  streamRoute?: import('./src/routing.ts').StreamRoute;
+  maxRetries?: number;
+  maxDelayMs?: number;
   /** Host-only permission and revision guard. Checked again for each transport attempt. */
   isDeliveryCurrent?: () => boolean;
   /** A local desktop grant only covers the selected provider, endpoint, protocol and model. */
@@ -337,10 +362,9 @@ export interface StandardModel2Output {
   cancelled: boolean;
 }
 export interface LlmModel2Streaming {
-  /** Rust call_unified_model_2_stream; hooks are registered on llmStreamEvents by the caller. */
-  callUnifiedModel2Stream(input: UnifiedModel2StreamInput): Promise<StandardModel2Output>;
-  callUnifiedModel2StreamWithConfig(config: ApiConfig, establishRetries: number,
-    input: UnifiedModel2StreamInput): Promise<StandardModel2Output>;
+  callUnifiedModel2Stream(input: UnifiedModel2StreamInput): Promise<LlmStreamTerminal>;
+  callUnifiedModel2StreamWithConfig(config: ApiConfig, maxRetries: number,
+    input: UnifiedModel2StreamInput): Promise<LlmStreamTerminal>;
 }
 export const llmModel2StreamingService = { name: 'llmModel2Streaming', version: '1.0.0' } as const;
 export type { Model2UsageRecorder } from './src/model2_streaming_service.ts';

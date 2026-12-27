@@ -218,3 +218,62 @@ describe('automations.rs interval and once schedules', () => {
     expect(computeNextTrigger(gap, Date.UTC(2026, 2, 8, 5, 0))).toBe(Date.UTC(2026, 2, 8, 7, 0));
   });
 });
+
+describe('relative one-shots and five-field cron', () => {
+  const start = Date.UTC(2026, 6, 8, 10, 15, 45, 123);
+  const cron = (expression: string, timezone = 'UTC') => schedule('cron', '', { cron: expression, timezone });
+
+  it('anchors a delay at millisecond precision and never drifts an armed slot', () => {
+    const after = schedule('after', '', { after_seconds: 90 });
+    expect(computeNextTrigger(after, start)).toBe(start + 90_000);
+    const task = sampleDaily('', { schedule: after, created_at: formatTimestampMillis(start) });
+    expect(isDue(task, start + 89_999, null)).toBe(false);
+    expect(isDue(task, start + 90_000, null)).toBe(true);
+    task.next_run_at = formatTimestampMillis(start + 93_000);
+    expect(isDue(task, start + 92_999, null)).toBe(false);
+    expect(isDue(task, start + 93_000, null)).toBe(true);
+    task.next_run_at = null;
+    expect(isDue(task, start + 300_000, start + 93_000)).toBe(false);
+    for (const after_seconds of [0, -1, 1.5, NaN, Infinity, 2 ** 32]) {
+      expect(() => validateSchedule({ ...after, after_seconds })).toThrow(/after_seconds/);
+    }
+    expect(() => validateSchedule({ ...after, timezone: 'UTC' })).toThrow();
+    expect(() => validateSchedule({ ...after, cron: '* * * * *' })).toThrow();
+  });
+
+  it('expands lists, ranges and steps, strictly after the current minute', () => {
+    const task = cron('0,15-45/15 9-17 * 7,8 1-5');
+    expect(computeNextTrigger(task, start)).toBe(Date.UTC(2026, 6, 8, 10, 30));
+    expect(computeNextTrigger(task, Date.UTC(2026, 6, 10, 17, 45))).toBe(Date.UTC(2026, 6, 13, 9));
+    expect(computeNextTrigger(cron('*/5 * * * *'), start)).toBe(Date.UTC(2026, 6, 8, 10, 20));
+    expect(computeNextTrigger(cron('0 0 * * 7', 'Asia/Shanghai'), start)).toBe(Date.UTC(2026, 6, 11, 16));
+    const auto = sampleDaily('', { schedule: task, created_at: formatTimestampMillis(start) });
+    expect(isDue(auto, Date.UTC(2026, 6, 8, 10, 29), null)).toBe(false);
+    expect(isDue(auto, Date.UTC(2026, 6, 8, 10, 30), null)).toBe(true);
+  });
+
+  it('matches either restricted day field, including leap days around a skipped century', () => {
+    expect(computeNextTrigger(cron('0 8 13 * 0'), start)).toBe(Date.UTC(2026, 6, 12, 8));
+    expect(computeNextTrigger(cron('0 8 13 * 0'), Date.UTC(2026, 6, 12, 8))).toBe(Date.UTC(2026, 6, 13, 8));
+    expect(computeNextTrigger(cron('0 0 29 2 *'), Date.UTC(2096, 1, 29))).toBe(Date.UTC(2104, 1, 29));
+  });
+
+  it('skips non-existent minutes and fires an ambiguous wall minute just once', () => {
+    const zone = 'America/New_York';
+    expect(computeNextTrigger(cron('30 2 * * *', zone), Date.UTC(2026, 2, 8, 5))).toBe(Date.UTC(2026, 2, 9, 6, 30));
+    const fallback = cron('30 1 * * *', zone);
+    expect(computeNextTrigger(fallback, Date.UTC(2026, 10, 1, 4))).toBe(Date.UTC(2026, 10, 1, 5, 30));
+    expect(computeNextTrigger(fallback, Date.UTC(2026, 10, 1, 6))).toBe(Date.UTC(2026, 10, 2, 6, 30));
+    expect(computeNextTrigger(cron('* * * * *', zone), Date.UTC(2026, 10, 1, 6, 15))).toBe(Date.UTC(2026, 10, 1, 7));
+  });
+
+  it('rejects malformed, oversized and impossible expressions before persistence', () => {
+    for (const expr of ['', '* * * *', '* * * * * *', '60 * * * *', '* 24 * * *', '* * 0 * *',
+      '* * * 13 *', '* * * * 8', '* * 31 2 *', '*/0 * * * *', '4-2 * * * *', '1,,2 * * * *',
+      '*/-1 * * * *', '0 1 * * MON', '0 1 * * 0;1', '0,'.repeat(200) + '1 * * * *']) {
+      expect(() => validateSchedule(cron(expr), start), expr).toThrow(/cron/);
+    }
+    expect(() => validateSchedule({ ...cron('* * * * *'), time: '09:00' })).toThrow();
+    expect(() => validateSchedule(cron('* * * * *', 'Invalid/Zone'))).toThrow(/timezone/);
+  });
+});

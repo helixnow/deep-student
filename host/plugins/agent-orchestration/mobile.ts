@@ -1,7 +1,7 @@
 /**
  * 移动端使用应用内的 OPFS 会话目录，自定义子智能体人设（agents/ 目录）按“不可用”降级；
  * 待办、super session 等基于 SQLite 的能力与桌面一致。自动化调度器需要 `dstu.shell` 的启动门
- * （启动恢复 + 15s tick）。移动端外壳运行时复用同一调度器。
+ * （启动恢复 + 按到期时间唤醒）。移动端外壳运行时复用同一调度器。
  */
 import { mobileLocalRuntime } from '../../platform/files/mobile-local-runtime.ts';
 import { createMobileSessionRoots } from '../agent-workspace/portable.ts';

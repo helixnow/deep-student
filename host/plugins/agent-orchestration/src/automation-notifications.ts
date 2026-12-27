@@ -347,7 +347,6 @@ export async function deliverPendingAgentNotifications(deps: NotificationDeps): 
   const lang = notificationLanguage(deps.settings.get('language'));
   let delivered = 0;
   for (const candidate of listPendingNotificationRuns(deps.db, deps.now())) {
-    if (!candidate.delivered.includes('notification_pending')) continue;
     const successful = candidate.status === 'success';
     const outcome = await deliverRunNotification(deps, {
       runId: candidate.run_id,
