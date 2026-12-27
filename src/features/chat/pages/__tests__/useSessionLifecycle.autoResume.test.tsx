@@ -1,7 +1,5 @@
-import React from 'react';
-import { act, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, fireEvent, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TFunction } from 'i18next';
 import type { ChatSession } from '../../types/session';
 import {
   __resetSessionListStoreForTests,
@@ -42,10 +40,7 @@ import { ATTACHMENT_MAX_COUNT } from '../../core/constants';
 import { globalSessionDraftLru } from '../../components/input-bar/composerDraftAndPaste';
 import { readComposerDraft, writeComposerDraft } from '@/shared/chat/composerDraftStorage';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
-import {
-  useSessionLifecycle,
-  type UseSessionLifecycleDeps,
-} from '../useSessionLifecycle';
+import { makeDraftSession, makeSession, renderLifecycle, type HarnessApi } from './sessionLifecycleHarness';
 
 const { invokeMock, createSessionWithDefaultsMock, notifyMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -61,29 +56,6 @@ vi.mock('../../core/session/createSessionWithDefaults', () => ({
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: notifyMock,
 }));
-
-function makeSession(overrides: Partial<ChatSession> = {}): ChatSession {
-  const id = overrides.id ?? 'sess_1';
-  return {
-    id,
-    mode: 'chat',
-    title: `Session ${id}`,
-    persistStatus: 'active',
-    createdAt: '2026-11-24T08:00:00.000Z',
-    updatedAt: '2026-11-24T08:10:00.000Z',
-    ...overrides,
-  };
-}
-
-function makeDraftSession(id = 'sess_draft_1', groupId: string | null = null): ChatSession {
-  const scope = getDraftSessionScope('chat', groupId);
-  return makeSession({
-    id,
-    title: undefined,
-    groupId: groupId ?? undefined,
-    metadata: buildHiddenDraftSessionMetadata(null, scope),
-  });
-}
 
 describe('lastActiveSession helpers', () => {
   beforeEach(() => {
@@ -176,84 +148,6 @@ describe('lastActiveSession helpers', () => {
 });
 
 describe('useSessionLifecycle auto-resume', () => {
-  interface HarnessApi {
-    lifecycle: ReturnType<typeof useSessionLifecycle>;
-    currentSessionIdRef: React.MutableRefObject<string | null>;
-    selectionEpochRef: React.MutableRefObject<number>;
-    earlyNewSessionIntentRef: React.MutableRefObject<boolean>;
-    sessionsRef: React.MutableRefObject<ChatSession[]>;
-    setCurrentSessionId: ReturnType<typeof vi.fn>;
-    setIsInitialLoading: ReturnType<typeof vi.fn>;
-    setUngroupedSessionCount: ReturnType<typeof vi.fn>;
-  }
-
-  function renderLifecycle(options?: {
-    initialSessions?: ChatSession[];
-  }): HarnessApi {
-    const currentSessionIdRef: React.MutableRefObject<string | null> = { current: null };
-    const selectionEpochRef: React.MutableRefObject<number> = { current: 0 };
-    const earlyNewSessionIntentRef: React.MutableRefObject<boolean> = { current: false };
-    const sessionsRef: React.MutableRefObject<ChatSession[]> = {
-      current: options?.initialSessions ?? [],
-    };
-    const setIsInitialLoading = vi.fn();
-
-    const setCurrentSessionId = vi.fn(
-      (idOrUpdater: string | null | ((prev: string | null) => string | null)) => {
-        selectionEpochRef.current += 1;
-        const nextId =
-          typeof idOrUpdater === 'function'
-            ? idOrUpdater(currentSessionIdRef.current)
-            : idOrUpdater;
-        currentSessionIdRef.current = nextId;
-        sessionManager.setCurrentSessionId(nextId);
-        if (nextId) {
-          const listed = sessionsRef.current.find((s) => s.id === nextId);
-          persistLastActiveSessionId(nextId, LAST_ACTIVE_SESSION_KEY, {
-            mode: listed?.mode ?? null,
-            metadata: listed?.metadata ?? null,
-          });
-        }
-      },
-    );
-
-    const api: Partial<HarnessApi> = {
-      currentSessionIdRef,
-      selectionEpochRef,
-      earlyNewSessionIntentRef,
-      sessionsRef,
-      setCurrentSessionId,
-      setIsInitialLoading,
-      setUngroupedSessionCount: vi.fn(),
-    };
-
-    function Harness() {
-      const deps: UseSessionLifecycleDeps = {
-        currentSessionId: currentSessionIdRef.current,
-        currentSessionIdRef,
-        selectionEpochRef,
-        earlyNewSessionIntentRef,
-        setSessions: vi.fn((updater) => {
-          sessionsRef.current =
-            typeof updater === 'function' ? updater(sessionsRef.current) : updater;
-        }),
-        setCurrentSessionId,
-        setIsLoading: vi.fn(),
-        setTotalSessionCount: vi.fn(),
-        setUngroupedSessionCount: api.setUngroupedSessionCount!,
-        setIsInitialLoading,
-        sessionsRef,
-        t: ((key: string) => key) as unknown as TFunction,
-        LAST_SESSION_KEY: LAST_ACTIVE_SESSION_KEY,
-      };
-      api.lifecycle = useSessionLifecycle(deps);
-      return null;
-    }
-
-    render(<Harness />);
-    return api as HarnessApi;
-  }
-
   it('keeps the newest ungrouped count even if selection changes and the older request resolves last', async () => {
     const api = renderLifecycle();
     let resolveFirst!: (value: number) => void;
@@ -268,7 +162,11 @@ describe('useSessionLifecycle auto-resume', () => {
     expect(api.setUngroupedSessionCount.mock.calls).toEqual([[7]]);
   });
 
-  function mockSessionListIpc(ungrouped: ChatSession[], grouped: ChatSession[] = []) {
+  function mockSessionListIpc(
+    ungrouped: ChatSession[],
+    grouped: ChatSession[] = [],
+    lookup: Promise<ChatSession> | null = null,
+  ) {
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'chat_v2_list_sessions') {
         if (args?.groupId === '*') return grouped;
@@ -280,7 +178,7 @@ describe('useSessionLifecycle auto-resume', () => {
         return ungrouped.length + grouped.length;
       }
       if (command === 'chat_v2_delete_session') return null;
-      if (command === 'chat_v2_get_session') return null;
+      if (command === 'chat_v2_get_session') return lookup;
       return null;
     });
   }
@@ -785,6 +683,103 @@ describe('useSessionLifecycle auto-resume', () => {
     });
 
     expect(api.currentSessionIdRef.current).toBe(externalDraftId);
+  });
+
+  it.each([
+    ['math', 'physics', 'text', 'physics'],
+    ['math', null, 'attachment', null],
+    [null, 'physics', 'attachment', 'physics'],
+    ['math', 'math', 'attachment', 'math'],
+    ['math', null, 'attachment', 'math'],
+    ['math', 'physics', 'attachment', 'math'],
+    ['math', null, 'manual', 'math'],
+  ] as const)('matches a pending draft on %s → %s (%s, last space %s)', async (source, target, kind, last) => {
+    useStudySpaceStore.getState().setActiveSpace(source);
+    const scope = getDraftSessionScope('chat', source);
+    const draft = makeDraftSession('sess_external', source);
+    const history = makeSession({ id: 'sess_history', groupId: target ?? undefined });
+    const previous = makeSession({ id: 'sess_previous', groupId: last ?? undefined });
+    const rows = last === target ? [history] : [previous, history];
+    persistLastActiveSessionId(rows[0].id);
+    persistHiddenDraftSessionId(scope, draft.id);
+    mockSessionListIpc(rows.filter(row => !row.groupId), rows.filter(row => row.groupId));
+    const store = sessionManager.getOrCreate(draft.id);
+    store.setState({
+      groupId: source,
+      sessionMetadata: draft.metadata,
+      inputValue: kind === 'text' ? 'Review this proof' : '',
+      attachments: kind === 'text' ? [] : [{
+        id: 'notes', name: 'notes.pdf', type: 'document', mimeType: 'application/pdf', size: 100, status: 'ready',
+      }],
+    });
+    sessionManager.setCurrentSessionId(draft.id);
+    const { inputValue, attachments } = store.getState();
+
+    const api = renderLifecycle();
+    await act(async () => {
+      const loading = api.lifecycle.loadSessions();
+      useStudySpaceStore.getState().setActiveSpace(target);
+      if (kind === 'manual') api.setCurrentSessionId('sess_manual');
+      await loading;
+    });
+
+    const selected = kind === 'manual' ? 'sess_manual' : source === target ? draft.id : history.id;
+    expect(api.setCurrentSessionId.mock.calls).toEqual([[selected]]);
+    expect(sessionManager.getCurrentSessionId()).toBe(selected);
+    expect(sessionManager.peek(draft.id)?.getState()).toMatchObject({ inputValue, attachments, groupId: source });
+    expect(getStoredDraftSessionId(scope)).toBe(draft.id);
+    expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['list', 'math', null, 'sess_inbox'],
+    ['lookup', 'math', null, 'sess_inbox'],
+    ['lookup', 'math', 'physics', 'sess_physics'],
+    ['manual', 'math', null, 'sess_manual'],
+    ['list', null, null, 'sess_math'],
+    ['lookup', null, null, 'sess_math'],
+  ] as const)('resumes history after %s (%s → %s) as %s', async (phase, initial, target, expected) => {
+    useStudySpaceStore.getState().setActiveSpace(initial);
+    const saved = makeSession({ id: 'sess_math', groupId: 'math' });
+    const inbox = makeSession({ id: 'sess_inbox' });
+    const physics = makeSession({ id: 'sess_physics', groupId: 'physics' });
+    persistLastActiveSessionId(saved.id);
+    let finish!: (session: ChatSession) => void;
+    const lookup = new Promise<ChatSession>(resolve => { finish = resolve; });
+    mockSessionListIpc([inbox], phase === 'list' ? [saved, physics] : [physics], lookup);
+
+    const api = renderLifecycle();
+    await act(async () => {
+      const loading = api.lifecycle.loadSessions();
+      if (phase !== 'list') {
+        await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('chat_v2_get_session', { sessionId: saved.id }));
+      }
+      if (initial !== target) useStudySpaceStore.getState().setActiveSpace(target);
+      if (phase === 'manual') api.setCurrentSessionId('sess_manual');
+      finish(saved);
+      await loading;
+    });
+
+    expect(api.setCurrentSessionId.mock.calls).toEqual([[expected]]);
+    expect(sessionManager.getCurrentSessionId()).toBe(expected);
+    expect(readLastActiveSessionId()).toBe(expected);
+    expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
+  });
+
+  it('opens an Inbox draft if the user switches there without any matching history', async () => {
+    useStudySpaceStore.getState().setActiveSpace('math');
+    const saved = makeSession({ id: 'sess_math', groupId: 'math' });
+    persistLastActiveSessionId(saved.id);
+    mockSessionListIpc([], [saved]);
+    createSessionWithDefaultsMock.mockResolvedValueOnce(makeDraftSession('sess_inbox_draft'));
+    const api = renderLifecycle();
+    await act(async () => {
+      const loading = api.lifecycle.loadSessions();
+      useStudySpaceStore.getState().setActiveSpace(null);
+      await loading;
+    });
+    expect(api.setCurrentSessionId.mock.calls).toEqual([['sess_inbox_draft']]);
+    expect(createSessionWithDefaultsMock).toHaveBeenCalledWith(expect.objectContaining({ groupId: null }));
   });
 
   it('clears lastActiveSessionId and falls back cleanly when deleting the only active session', async () => {

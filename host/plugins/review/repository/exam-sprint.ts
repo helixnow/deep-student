@@ -12,6 +12,7 @@ import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import { readConfigObjectExact } from '../src/config-json.ts';
 import { appError, errorText } from '../src/errors.ts';
 import { DEFAULT_DECK_ID } from '../src/fsrs-types.ts';
+import { isPlainRecord, nullableFiniteNumber, nullableTrimmed as nullableTrimmedString } from '../src/sprint-input.ts';
 import {
   STATE_COLUMNS,
   dailyCounters,
@@ -88,10 +89,6 @@ export interface HistoricalDurationStat {
   meanSeconds: number;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
   if (raw === null || raw.trim().length === 0) return null;
   try {
@@ -100,17 +97,6 @@ function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-function nullableTrimmedString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function nullableFiniteNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  return null;
 }
 
 export function spaceScopeKey(spaceId: string | null | undefined): string {
@@ -123,6 +109,27 @@ export function readSprintCardRating(db: SqlExecutor, operationId: string, state
   return db.pluck<number>(`SELECT rating FROM fsrs_review_logs
     WHERE id = ?1 AND card_state_id = ?2 AND (?3 IS NULL OR anki_card_id = ?3) AND deleted_at IS NULL`,
   [operationId, stateId, ankiCardId]) ?? null;
+}
+
+/** An interrupted card can only have committed a prefix of its planned ratings.
+ * Include tombstones and mismatched owners so neither looks like an unwritten step. */
+export function readSprintCardProgress(
+  db: SqlExecutor, operationId: string, stateId: string, ankiCardId: string, rating: number, withLapse: boolean,
+) {
+  const lapseId = `${operationId}:lapse`;
+  const expected = withLapse ? [lapseId, operationId] : [operationId];
+  const logs = db.all<{
+    id: string; card_state_id: string; anki_card_id: string; rating: number;
+    deleted_at: string | null; masterySyncedAt: string | null;
+  }>(`SELECT id, card_state_id, anki_card_id, rating, deleted_at, mastery_synced_at AS masterySyncedAt
+    FROM fsrs_review_logs WHERE id IN (?1, ?2)
+    ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END`, [operationId, lapseId]);
+  if (logs.some((log, index) => log.id !== expected[index] || log.deleted_at !== null
+      || log.card_state_id !== stateId || log.anki_card_id !== ankiCardId
+      || log.rating !== (log.id === lapseId ? 1 : rating))) {
+    throw appError('Conflict', 'sprint ratings no longer match the committed card reviews');
+  }
+  return { lapseId, final: logs.find(log => log.id === operationId) };
 }
 
 export function readSprintQuestionVerdict(db: SqlExecutor, operationId: string, questionId: string): boolean | null {

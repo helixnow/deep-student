@@ -1,6 +1,7 @@
 import React from 'react';
 import { expect, test, type Locator } from '@playwright/experimental-ct-react';
 import { QuestionBankListView } from '@/components/QuestionBankListView';
+import { QuestionJumperPopover } from '@/components/question-bank/QuestionUserNoteAndJumper';
 import { ExamSheetUploader } from '@/components/ExamSheetUploader';
 import { CsvImportPanel } from '@/components/CsvImportDialog';
 import { ExamShell } from './ExamShell';
@@ -266,4 +267,80 @@ test('真实链路：新建编辑器随学习桌面浮窗缩放且正文可滚�
   await expect(component.getByText('题目图片', { exact: true })).toBeVisible();
   await expectWithinViewport(createButton, DESKTOP, '滚动后的创建题目提交按钮');
   await page.screenshot({ path: `${SHOT_DIR}/wb-editor.png`, fullPage: false });
+});
+
+test.describe('题号跳转网格', () => {
+  // 390px 宽的手机放大两倍后，可视区只剩 195 CSS px。
+  test.use({ viewport: { width: 195, height: 310 }, hasTouch: true, reducedMotion: 'reduce' });
+
+  test('窄屏首尾行触控区不重叠，仅纵向滚动即可点到第 180 题', async ({ mount, page }) => {
+    await page.evaluate(() => document.documentElement.classList.add('is-android'));
+    const questions = Array.from({ length: 180 }, (_, i) => ({
+      id: String(i),
+      questionLabel: String(i + 1),
+      content: '',
+      questionType: 'short_answer' as const,
+    }));
+    let selected = -1;
+    await mount(
+      <div style={{ position: 'fixed', bottom: 8, left: 40 }}>
+        <QuestionJumperPopover
+          questions={questions}
+          currentIndex={0}
+          totalQuestions={questions.length}
+          searchQuery=""
+          onSearchQueryChange={() => {}}
+          filteredQuestionIndices={null}
+          onJumpToIndex={(index) => {
+            selected = index;
+          }}
+        />
+      </div>
+    );
+    await page.getByTestId('qbank-editor-question-jumper').tap();
+    const dialog = page.getByRole('dialog');
+    const buttons = dialog.getByRole('button');
+    await expect(buttons).toHaveCount(questions.length);
+    // 入场缩放会暂时改变 getBoundingClientRect() 返回的触控尺寸。
+    await dialog.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished));
+    });
+
+    for (const edge of [buttons.first(), buttons.last()]) {
+      // locator.tap() 会自动横滚到目标，无法检出末列被裁掉的情况。
+      const row = await edge.evaluate((button) => {
+        const grid = button.parentElement!;
+        grid.scrollTop = button === grid.firstElementChild ? 0 : grid.scrollHeight;
+        const top = button.getBoundingClientRect().top;
+        const cells = Array.from(grid.children).flatMap((cell) => {
+          const rect = cell.getBoundingClientRect();
+          if (rect.top !== top) return [];
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          return [{
+            number: Number(cell.textContent),
+            x,
+            y,
+            width: rect.width,
+            height: rect.height,
+            hit: cell.contains(document.elementFromPoint(x, y)),
+          }];
+        });
+        return { cells, overflow: grid.scrollWidth - grid.clientWidth, left: grid.scrollLeft };
+      });
+      expect(row.overflow).toBe(0);
+      expect(row.left).toBe(0);
+      let previousRight = 0;
+      for (const cell of row.cells) {
+        expect(cell.width).toBeGreaterThanOrEqual(48);
+        expect(cell.height).toBeGreaterThanOrEqual(48);
+        expect(cell.hit).toBe(true);
+        expect(cell.x - cell.width / 2).toBeGreaterThanOrEqual(previousRight);
+        previousRight = cell.x + cell.width / 2;
+        await page.touchscreen.tap(cell.x, cell.y);
+        await expect.poll(() => selected).toBe(cell.number - 1);
+      }
+    }
+    expect(selected).toBe(179);
+  });
 });

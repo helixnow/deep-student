@@ -46,6 +46,7 @@ import type { BlockingInteraction, ChatStore } from '../../core/types/store';
 import { StreamingMarkdownRenderer } from '../renderers';
 import { blockRegistry } from '../../registry/blockRegistry';
 import { RETRIEVAL_BLOCK_TYPES } from './types';
+import { isBrowserTimelineTool, sameToolGroupProps, type ToolGroupProps } from './toolGroup';
 import { TodoListPanel, type TodoStep, type TodoListOutput } from '../../plugins/blocks/todoList';
 import { NoteToolPreview, isNoteTool, type NoteToolPreviewProps } from './NoteToolPreview';
 import {
@@ -195,12 +196,6 @@ const RETRIEVAL_TOOL_NAMES: Record<string, string> = {
   multimodal_rag: 'builtin-unified_search',
   academic_search: 'builtin-arxiv_search',
 };
-
-function isBrowserTimelineTool(toolName: string | undefined): boolean {
-  if (!toolName) return false;
-  const short = toolName.replace(/^builtin[-:]/, '');
-  return short.startsWith('browser_');
-}
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -355,39 +350,6 @@ function canMergeBrowserNode(node: TimelineNodeData | undefined): node is Timeli
     && !isInteractiveActivityItem(toLiveActivityItem(node));
 }
 
-function mergeConsecutiveBrowserNodes(nodes: TimelineNodeData[]): TimelineNodeData[] {
-  const merged: TimelineNodeData[] = [];
-
-  for (let index = 0; index < nodes.length;) {
-    const node = nodes[index];
-    if (!canMergeBrowserNode(node)) {
-      merged.push(node);
-      index += 1;
-      continue;
-    }
-
-    const group = [node];
-    while (canMergeBrowserNode(nodes[index + group.length])) {
-      group.push(nodes[index + group.length]);
-    }
-
-    if (group.length === 1) {
-      merged.push(node);
-    } else {
-      merged.push({
-        id: `browser-group-${group[0].id}-${group[group.length - 1].id}`,
-        type: 'toolGroup',
-        isBrowserGroup: true,
-        block: group[0].block,
-        toolNodes: group,
-      });
-    }
-    index += group.length;
-  }
-
-  return merged;
-}
-
 function canMergeToolNode(node: TimelineNodeData | undefined): node is TimelineNodeData {
   return node?.type === 'tool'
     && !node.cardReceipt
@@ -399,28 +361,31 @@ function canMergeToolNode(node: TimelineNodeData | undefined): node is TimelineN
     && !isInteractiveActivityItem(toLiveActivityItem(node));
 }
 
-function mergeConsecutiveToolNodes(nodes: TimelineNodeData[]): TimelineNodeData[] {
+function mergeConsecutiveTools(nodes: TimelineNodeData[], kind: 'browser' | 'tool'): TimelineNodeData[] {
+  const isBrowserGroup = kind === 'browser';
+  const canMerge = isBrowserGroup ? canMergeBrowserNode : canMergeToolNode;
   const merged: TimelineNodeData[] = [];
 
   for (let index = 0; index < nodes.length;) {
     const node = nodes[index];
-    if (!canMergeToolNode(node)) {
+    if (!canMerge(node)) {
       merged.push(node);
       index += 1;
       continue;
     }
 
     const group = [node];
-    while (canMergeToolNode(nodes[index + group.length])) {
+    while (canMerge(nodes[index + group.length])) {
       group.push(nodes[index + group.length]);
     }
 
-    if (group.length === 1 && !isShellTimelineTool(node.toolName)) {
+    if (group.length === 1 && (isBrowserGroup || !isShellTimelineTool(node.toolName))) {
       merged.push(node);
     } else {
       merged.push({
-        id: `tool-group-${group[0].id}-${group[group.length - 1].id}`,
+        id: `${kind}-group-${group[0].id}-${group[group.length - 1].id}`,
         type: 'toolGroup',
+        isBrowserGroup,
         block: group[0].block,
         toolNodes: group,
       });
@@ -653,13 +618,13 @@ function blocksToTimelineNodes(
     }
   }
 
-  const browserMergedNodes = mergeConsecutiveBrowserNodes(nodes);
+  const browserMergedNodes = mergeConsecutiveTools(nodes, 'browser');
 
   if (browserMergedNodes.length > LIVE_ACTIVITY_VISIBLE_ROWS) {
     return browserMergedNodes;
   }
 
-  return mergeConsecutiveToolNodes(browserMergedNodes);
+  return mergeConsecutiveTools(browserMergedNodes, 'tool');
 }
 
 // ============================================================================
@@ -1861,48 +1826,29 @@ const ToolNodeContent = React.memo(
     prev.sessionId === next.sessionId
 );
 
-interface ToolGroupNodeContentProps {
-  node: TimelineNodeData;
-  isFirst: boolean;
-  isLast: boolean;
-  isStreaming: boolean;
-}
-
 const EMPTY_TIMELINE_TOOL_NODES: TimelineNodeData[] = [];
 
-const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFirst, isLast, isStreaming }) => {
+const ToolGroupNodeContentInner: React.FC<ToolGroupProps<TimelineNodeData>> = ({ node, isFirst, isLast, isStreaming }) => {
   const { t } = useTranslation('chatV2');
   const disclosureMotion = useDisclosureMotion();
   const contentId = useId();
   const toolNodes = node.toolNodes ?? EMPTY_TIMELINE_TOOL_NODES;
-  const isBrowserGroup = Boolean(
-    node.isBrowserGroup
-    || (toolNodes.length > 0 && toolNodes.every((toolNode) => isBrowserTimelineTool(toolNode.toolName))),
-  );
+  const isBrowserGroup = node.isBrowserGroup;
   const isActive = toolNodes.some((toolNode) =>
     (toolNode.isPreparing || toolNode.toolStatus === 'running') && isStreaming,
   );
   const hasError = toolNodes.some((toolNode) => toolNode.toolStatus === 'error' && !desktopDecisionLabel(toolNode.toolName, toolNode.toolOutput));
-  const [isExpanded, setIsExpanded] = useState(() => (isBrowserGroup ? hasError : (isActive || hasError)));
+  const autoExpand = hasError || (!isBrowserGroup && isActive);
+  const [isExpanded, setIsExpanded] = useState(autoExpand);
   const [expandedShellId, setExpandedShellId] = useState<string | null>(null);
   const isManuallyControlled = useRef(false);
 
   useEffect(() => {
-    if (isManuallyControlled.current) return;
-    if (isBrowserGroup) {
-      if (hasError) {
-        setIsExpanded(true);
-      } else if (shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
-        setIsExpanded(false);
-      }
-      return;
+    if (isManuallyControlled.current || isExpanded === autoExpand) return;
+    if (autoExpand || shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
+      setIsExpanded(autoExpand);
     }
-    if (isActive || hasError) {
-      setIsExpanded(true);
-    } else if (shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
-      setIsExpanded(false);
-    }
-  }, [isActive, hasError, isBrowserGroup]);
+  }, [autoExpand, hasError, isExpanded]);
 
   const browserDigestEntries = useMemo(
     () =>
@@ -2141,6 +2087,8 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
     </TimelineNode>
   );
 };
+
+const ToolGroupNodeContent = React.memo(ToolGroupNodeContentInner, sameToolGroupProps);
 
 // ============================================================================
 // TodoList 聚合节点渲染组件

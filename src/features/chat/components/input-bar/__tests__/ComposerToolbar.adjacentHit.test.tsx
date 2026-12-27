@@ -205,6 +205,22 @@ describe('ComposerToolbar right-cluster adjacent hit ownership (jsdom)', () => {
     expect(second.props.onStop).not.toHaveBeenCalled();
   });
 
+  it('dismisses the previous session usage menu without activating the model trigger', async () => {
+    const user = userEvent.setup();
+    const run = vi.fn();
+    const { view, props } = renderToolbar({ sessionId: 'a', onCompactContext: run });
+    await user.click(screen.getByTestId('context-usage-popover-trigger'));
+    expect(await screen.findByTestId('context-usage-compact-action')).toBeEnabled();
+    const model = screen.getByTestId('thinking-runtime-menu-trigger');
+    model.focus();
+    view.rerender(<ComposerToolbar {...props} sessionId="b" />);
+    expect(screen.queryByTestId('context-usage-popover')).toBeNull();
+    expect(screen.getByTestId('context-usage-popover-trigger')).toHaveAttribute('aria-expanded', 'false');
+    expect(model).toHaveFocus();
+    expect(props.onThinkingMenuWillOpen).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('routes the stop button to onStop only, with real-size coarse targets (no pseudo expansion)', async () => {
     const user = userEvent.setup();
     const { props } = renderToolbar({ showStop: true, canAbort: true });

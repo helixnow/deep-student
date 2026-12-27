@@ -1,10 +1,8 @@
 import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { useExamDraftGuard, type UseExamDraftGuardOptions } from '../useExamDraftGuard';
 
-vi.mock('@/features/workbench/apps/content/contentDirtyRegistry', () => ({
-  registerContentDirtyChecker: vi.fn(() => () => {}),
-}));
 vi.mock('@/stores/reviewPlanStore', () => ({
   useReviewPlanStore: (select: (state: unknown) => unknown) => select({ session: { isActive: false }, endSession: vi.fn() }),
 }));
@@ -28,6 +26,18 @@ function setup() {
 }
 
 describe('discarding an answer is scoped to the original, still dirty question', () => {
+  it('registers dirty drafts only for the mounted exam and removes them on unmount', () => {
+    const { props, rerender, result, unmount } = setup();
+    expect(isContentDirty('exam', props.sessionId)).toBe(true);
+    rerender({ ...props, sessionId: 'exam-2' });
+    expect(isContentDirty('exam', props.sessionId)).toBe(false);
+    expect(isContentDirty('exam', 'exam-2')).toBe(false);
+    act(() => result.current.handleInlineEditorDraftDirtyChange(true));
+    expect(isContentDirty('exam', 'exam-2')).toBe(true);
+    unmount();
+    expect(isContentDirty('exam', 'exam-2')).toBe(false);
+  });
+
   it.each([{ sourceQuestionId: 'q5' }, { sessionId: 'exam-2' }])('ignores an old action after %o', next => {
     const { result, props, rerender, first } = setup();
     const stale = result.current.confirmDiscardDraft;

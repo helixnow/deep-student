@@ -96,6 +96,7 @@ import type {
 } from './hooks';
 import { usePageMount } from '@/debug-panel/hooks/usePageLifecycle';
 import { dispatchTypedEvent } from '@/events';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
@@ -105,7 +106,6 @@ import { type OpenTab, type SplitViewState, MAX_TABS, createTab } from './types/
 import { TabBar } from './components/TabBar';
 import { TabPanelContainer } from './apps/TabPanelContainer';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
-import { hasContentSaveHandler, saveContentNow } from '@/shared/content/contentDirtyRegistry';
 import { confirmTabClose, isTabDirty, requestCloseTabs } from './closeTabGate';
 import { getCreatableFolderId } from './viewGuards';
 import { getMindMapStoreForResource } from '@/features/mindmap';
@@ -277,7 +277,7 @@ export interface LearningHubPageControllerDeps {
   saveContentNow: (type: string, resourceId: string) => void | Promise<unknown>;
 }
 
-export function useLearningHubPageController(deps: LearningHubPageControllerDeps) {
+export function useLearningHubPageController({ hasContentSaveHandler, saveContentNow }: LearningHubPageControllerDeps) {
   const { t } = useTranslation(['learningHub', 'common']);
 
   // ========== 页面生命周期监控 ==========
@@ -748,8 +748,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       const next = currentTabs[(idx + dir + currentTabs.length) % currentTabs.length];
       if (next) switchTab(next.tabId);
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return registerEventEntries([{ target: 'window', type: 'keydown', listener: handleKeyDown as EventListener }]);
   }, [isLearningHubViewActive, switchTab]);
 
   // Cmd/Ctrl+W：关闭当前 activeTab（仅 learning-hub 视图活跃时）
@@ -768,8 +767,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       // ★ P4-5：走带 gate + 分屏清理的统一通道，不再裸 closeTab
       closeTabWithSplit(currentId);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return registerEventEntries([{ target: 'window', type: 'keydown', listener: onKeyDown as EventListener }]);
   }, [isLearningHubViewActive, closeTabWithSplit]);
 
   useEffect(() => {
@@ -845,8 +843,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
         event.returnValue = '';
       }
     };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+    return registerEventEntries([{ target: 'window', type: 'beforeunload', listener: handleBeforeUnload as EventListener }]);
   }, []);
 
   // ★ P4-6 入口 13：路由切走（Page unmount）无法弹异步确认，对注册了
@@ -854,11 +851,11 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // 若子树 cleanup 先运行并已注销 handler，这里自然是 no-op）。
   useEffect(() => () => {
     for (const tab of tabsRef.current) {
-      if (isTabDirty(tab) && deps.hasContentSaveHandler(tab.type, tab.resourceId)) {
-        void deps.saveContentNow(tab.type, tab.resourceId);
+      if (isTabDirty(tab) && hasContentSaveHandler(tab.type, tab.resourceId)) {
+        void saveContentNow(tab.type, tab.resourceId);
       }
     }
-  }, []);
+  }, [hasContentSaveHandler, saveContentNow]);
 
   // ========== 三屏滑动布局状态（移动端） ==========
   // A-8 归一：手势/动画/返回键统一由 MobileSlidingLayout 承载，本页只管理屏幕位置状态
@@ -1044,8 +1041,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       setScreenPosition('center');
       void refreshFinder();
     };
-    window.addEventListener(LEARNING_HUB_MOBILE_RESET_EVENT, handleMobileReset);
-    return () => window.removeEventListener(LEARNING_HUB_MOBILE_RESET_EVENT, handleMobileReset);
+    return registerEventEntries([{ target: 'window', type: LEARNING_HUB_MOBILE_RESET_EVENT, listener: handleMobileReset }]);
   }, [refreshFinder]);
 
   const mobileHeaderRightActions = useMemo(() => {
@@ -1101,17 +1097,13 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
                 </AppMenuItem>
                 <AppMenuItem
                   icon={<NoteIcon size={16} />}
-                  onClick={() => {
-                    window.dispatchEvent(new CustomEvent('learningHub:new-learning-note'));
-                  }}
+                  onClick={() => dispatchTypedEvent('learningHub:new-learning-note')}
                 >
                   {t('notes:learning.create.menu', { defaultValue: '新建学习笔记…' })}
                 </AppMenuItem>
                 <AppMenuItem
                   icon={<NoteIcon size={16} />}
-                  onClick={() => {
-                    window.dispatchEvent(new CustomEvent('learningHub:import-markdown'));
-                  }}
+                  onClick={() => dispatchTypedEvent('learningHub:import-markdown')}
                 >
                   {t('learningHub:finder.toolbar.importMarkdown')}
                 </AppMenuItem>
@@ -1125,9 +1117,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
                 </AppMenuItem>
                 <AppMenuItem
                   icon={<TextbookIcon size={16} />}
-                  onClick={() => {
-                    window.dispatchEvent(new CustomEvent('learningHub:new-textbook'));
-                  }}
+                  onClick={() => dispatchTypedEvent('learningHub:new-textbook')}
                 >
                   {t('learningHub:finder.toolbar.newTextbook')}
                 </AppMenuItem>
@@ -1716,7 +1706,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
         },
       );
     }
-  }, [activeTab, getReferenceTarget, injectToChat, isSmallScreen, t, useHostFinderStore]);
+  }, [activeTab, getReferenceTarget, hasContentSaveHandler, injectToChat, isSmallScreen, saveContentNow, t, useHostFinderStore]);
 
   const canInjectCurrentResource = useCallback(() => {
     if (!activeTab) return false;

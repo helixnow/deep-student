@@ -46,7 +46,10 @@ export function extractEpubPagesFromBytes(bytes: Uint8Array, warn: (message: str
         `ZIP 条目 '${name}' 实际解压大小超过 `
         + `${(MAX_SINGLE_ENTRY_SIZE / (1024 * 1024)).toFixed(0)}MB 上限（声明大小可能被伪造）`);
     }
-    return new TextDecoder('utf-8', { fatal: false }).decode(content);
+    // Each XML part has its own encoding. Only a leading BOM overrides lenient UTF-8.
+    const encoding = content[0] === 0xff && content[1] === 0xfe ? 'utf-16le'
+      : content[0] === 0xfe && content[1] === 0xff ? 'utf-16be' : 'utf-8';
+    return new TextDecoder(encoding, { fatal: false }).decode(content);
   };
 
   const opfPath = normalizeEpubPath(epubFindRootFile(readEntry('META-INF/container.xml')));

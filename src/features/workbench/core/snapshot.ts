@@ -339,9 +339,15 @@ let pendingLayer: SnapshotSaveLayer | null = null;
 let lastPersistedPayload: string | null = null;
 /** 串行化底层写入，防止旧防抖写在退出 flush 之后完成并覆盖新快照。 */
 let activePersist: Promise<void> | null = null;
+let lastSpaceWrite = Promise.resolve();
 /** Main waits for this promise before shutting down the settings Host. */
 let quitFlush: Promise<void> | null = null;
 let persistencePaused = false;
+
+/** Space writes are serialized. Keep the completion of the last queued write, excluding later reads. */
+export function trackSpaceSnapshotWrite(done: Promise<void>): void {
+  lastSpaceWrite = done;
+}
 
 /** A space transition still displays the outgoing layout until target hydration completes. */
 export function setSnapshotPersistencePaused(paused: boolean): void {
@@ -420,11 +426,7 @@ export function saveSnapshot(layer: SnapshotSaveLayer = 'layout'): void {
 /** 立即落盘（应用退出前 / 模式关闭前 / 测试）；跳过内容去重，强制写 */
 export async function flushSnapshot(): Promise<void> {
   if (quitFlush) return quitFlush;
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  pendingLayer = null;
+  cancelPendingSnapshotSave();
   await persistNow(true);
 }
 
@@ -446,12 +448,11 @@ export function invalidateSnapshotDedupeCache(): void {
 // An imported but inactive workbench must not overwrite its saved layout on quit.
 if (typeof window !== 'undefined') {
   window.addEventListener('workbench:before-quit', (event) => {
-    quitFlush ??= pendingLayer !== null || activePersist !== null
-      ? flushSnapshot()
-      : Promise.resolve();
-    const detail = (event as CustomEvent<{ pending: Promise<unknown>[] | Promise<void> | null }>).detail;
-    if (Array.isArray(detail.pending)) detail.pending.push(quitFlush);
-    else detail.pending = quitFlush;
+    // Only a pending debounce needs a new capture. Pausing cancels it, not writes already queued.
+    quitFlush ??= pendingLayer !== null ? flushSnapshot() : activePersist ?? Promise.resolve();
+    const detail = (event as CustomEvent<{ pending: Promise<unknown>[] | Promise<unknown> | null }>).detail;
+    if (Array.isArray(detail.pending)) detail.pending.push(quitFlush, lastSpaceWrite);
+    else detail.pending = Promise.all([detail.pending, quitFlush, lastSpaceWrite]);
   });
 }
 

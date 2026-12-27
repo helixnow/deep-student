@@ -117,6 +117,8 @@ export interface ReviewReceipt {
   ankiCardId?: string;
   /** true 表示该回执来自跨刷新/冷启动持久化查询（fsrs_get_last_undoable_review） */
   persisted?: boolean;
+  /** 本次评分首次把卡加入本轮遗忘列表。更早的 Again 回执可能已超出撤销栈上限。 */
+  addedToAgainList?: boolean;
   previousStreak?: number;
   previousBestStreak?: number;
 }
@@ -165,10 +167,6 @@ export type ReviewSessionErrorKind =
 
 /** 本轮各评分次数（前端会话统计，undo 时回滚） */
 export type SessionRatingCounts = Record<FsrsRating, number>;
-
-function emptyRatingCounts(): SessionRatingCounts {
-  return { 1: 0, 2: 0, 3: 0, 4: 0 };
-}
 
 export interface FlashcardsLaunchPayload {
   screen?: FlashcardsScreen;
@@ -863,6 +861,8 @@ type StoreSet = (
 ) => void;
 type StoreGet = () => FsrsReviewState;
 
+const CARD_FRONT_STATE = { flipped: false, flippedAtMs: null, ratingPreviews: null } as const;
+
 /** 暂停 / 埋藏当前卡：后端写入成功后在本轮队列内隐藏，并记下可撤回的回执。 */
 async function hideCurrentCard(
   set: StoreSet,
@@ -907,11 +907,9 @@ async function hideCurrentCard(
       return {
         queue,
         queueIndex: nextReviewableIndex(queue, baseIndex + (liveIndex >= 0 ? 1 : 0)),
-        flipped: false,
-        flippedAtMs: null,
+        ...CARD_FRONT_STATE,
         ratingBusy: false,
         lastRated: null,
-        ratingPreviews: null,
         lastSuspended: resultRow.changed
           ? {
             cardStateId: current.id,
@@ -938,11 +936,56 @@ async function hideCurrentCard(
   }
 }
 
+function freshSessionProgress(sessionStartedAtMs: number | null) {
+  return {
+    ...CARD_FRONT_STATE,
+    error: null,
+    errorKind: null,
+    lastReview: null,
+    reviewHistory: [],
+    lastSuspended: null,
+    sessionRatedCount: 0,
+    sessionAgainCount: 0,
+    sessionAgainCardIds: [],
+    sessionRatingCounts: { 1: 0, 2: 0, 3: 0, 4: 0 },
+    sessionStreak: 0,
+    sessionBestStreak: 0,
+    sessionStartedAtMs,
+    remainingDueAfterSession: null,
+    lastSchedule: null,
+  } satisfies Partial<FsrsReviewState>;
+}
+
+// Clear pending operations when changing sessions, never when an async batch finishes loading.
+function emptyPendingRatings() {
+  return { pendingExternalRateIds: [], pendingExternalRatePairs: [], pendingRateOp: null };
+}
+
+function inactiveSession() {
+  return {
+    ...freshSessionProgress(null),
+    ...emptyPendingRatings(),
+    screen: 'today',
+    sessionMode: null,
+    lastRated: null,
+    retryBatchRequest: null,
+  } satisfies Partial<FsrsReviewState>;
+}
+
+function readyReviewQueue(queue: QueuedReviewCard[]) {
+  return {
+    queue,
+    queueIndex: nextReviewableIndex(queue, 0),
+    ...freshSessionProgress(Date.now()),
+    lastRated: null,
+    retryBatchRequest: null,
+  };
+}
+
 let latestPreviewRequest = 0;
 
 export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
-  screen: 'today',
-  sessionMode: null,
+  ...inactiveSession(),
   dayRolloverHour: DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
   dueDateKey: null,
   dueLogicalDayKey: null,
@@ -955,31 +998,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   dailyNewLimit: null,
   queue: [],
   queueIndex: 0,
-  flipped: false,
-  flippedAtMs: null,
   loading: false,
   ratingBusy: false,
-  error: null,
-  errorKind: null,
-  lastRated: null,
-  lastReview: null,
-  reviewHistory: [],
-  lastSuspended: null,
-  retryBatchRequest: null,
-  sessionRatedCount: 0,
-  sessionAgainCount: 0,
-  sessionAgainCardIds: [],
-  sessionRatingCounts: emptyRatingCounts(),
-  sessionStreak: 0,
-  sessionBestStreak: 0,
-  sessionStartedAtMs: null,
-  remainingDueAfterSession: null,
-  ratingPreviews: null,
-  lastSchedule: null,
   recentLocalLogIds: [],
-  pendingExternalRateIds: [],
-  pendingExternalRatePairs: [],
-  pendingRateOp: null,
   statsFetchGen: 0,
   sessionGeneration: 0,
   dueLoadGeneration: 0,
@@ -1176,67 +1197,18 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     }));
     if (dueCards.length === 0) {
       // 无到期卡时不要进入假完成会话
-      set({
-        screen: 'today',
-        sessionMode: null,
-        queue: [],
-        queueIndex: 0,
-        flipped: false,
-        flippedAtMs: null,
-        lastRated: null,
-        lastReview: null,
-        reviewHistory: [],
-        lastSuspended: null,
-        sessionRatedCount: 0,
-        sessionAgainCount: 0,
-        sessionAgainCardIds: [],
-        sessionRatingCounts: emptyRatingCounts(),
-        sessionStreak: 0,
-        sessionBestStreak: 0,
-        sessionStartedAtMs: null,
-        remainingDueAfterSession: null,
-        ratingPreviews: null,
-        lastSchedule: null,
-        pendingExternalRateIds: [],
-        pendingExternalRatePairs: [],
-        pendingRateOp: null,
-        error: null,
-        errorKind: null,
-        retryBatchRequest: null,
-      });
+      set({ ...inactiveSession(), queue: [], queueIndex: 0 });
       return;
     }
     const orderedDue = !target ? dueCards : scope === 'single'
       ? [target]
       : [target, ...dueCards.filter((card) => card !== target)];
     set({
-      queue: orderedDue,
-      queueIndex: nextReviewableIndex(orderedDue, 0),
+      ...readyReviewQueue(orderedDue),
+      ...emptyPendingRatings(),
+      screen: 'session',
       // A single-card batch must not replenish itself from the global due queue.
       sessionMode: scope === 'single' ? 'batch' : 'due',
-      flipped: false,
-      flippedAtMs: null,
-      lastRated: null,
-      lastReview: null,
-      reviewHistory: [],
-      lastSuspended: null,
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-      sessionAgainCardIds: [],
-      sessionRatingCounts: emptyRatingCounts(),
-      sessionStreak: 0,
-      sessionBestStreak: 0,
-      sessionStartedAtMs: Date.now(),
-      remainingDueAfterSession: null,
-      ratingPreviews: null,
-      lastSchedule: null,
-      pendingExternalRateIds: [],
-      pendingExternalRatePairs: [],
-      pendingRateOp: null,
-      screen: 'session',
-      error: null,
-      errorKind: null,
-      retryBatchRequest: null,
     });
   },
 
@@ -1254,9 +1226,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       ...(cards && cards.length > 0 ? { cards: [...cards] } : {}),
     };
     set({
+      ...freshSessionProgress(null),
+      ...emptyPendingRatings(),
       loading: true,
-      error: null,
-      errorKind: null,
       screen: 'session',
       sessionMode: 'batch',
       sessionGeneration,
@@ -1264,24 +1236,6 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       ratingBusy: false,
       queue: [],
       queueIndex: 0,
-      flipped: false,
-      flippedAtMs: null,
-      lastReview: null,
-      reviewHistory: [],
-      lastSuspended: null,
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-      sessionAgainCardIds: [],
-      sessionRatingCounts: emptyRatingCounts(),
-      sessionStreak: 0,
-      sessionBestStreak: 0,
-      sessionStartedAtMs: null,
-      remainingDueAfterSession: null,
-      ratingPreviews: null,
-      lastSchedule: null,
-      pendingExternalRateIds: [],
-      pendingExternalRatePairs: [],
-      pendingRateOp: null,
       retryBatchRequest: request,
     });
 
@@ -1305,30 +1259,10 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       if (get().sessionGeneration !== sessionGeneration) return false;
       const enqueued = readyBeforeEarly(cardsToReview);
       set({
-        queue: enqueued,
+        ...readyReviewQueue(enqueued),
         learnAheadMinutes: sessionConfig.learnAheadMinutes,
         maxAnswerMs: sessionConfig.maxAnswerMs,
-        queueIndex: nextReviewableIndex(enqueued, 0),
-        flipped: false,
-        flippedAtMs: null,
-        lastRated: null,
-        lastReview: null,
-        reviewHistory: [],
-        lastSuspended: null,
-        sessionRatedCount: 0,
-        sessionAgainCount: 0,
-        sessionAgainCardIds: [],
-        sessionRatingCounts: emptyRatingCounts(),
-        sessionStreak: 0,
-        sessionBestStreak: 0,
-        sessionStartedAtMs: Date.now(),
-        remainingDueAfterSession: null,
-        ratingPreviews: null,
-        lastSchedule: null,
         loading: false,
-        error: null,
-        errorKind: null,
-        retryBatchRequest: null,
       });
       return true;
     } catch (error) {
@@ -1373,32 +1307,10 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       statsFetchGen: state.statsFetchGen + 1,
       screen: 'session',
       sessionMode: 'batch',
-      queue: nextQueue,
-      queueIndex: nextReviewableIndex(nextQueue, 0),
-      flipped: false,
-      flippedAtMs: null,
+      ...readyReviewQueue(nextQueue),
+      ...emptyPendingRatings(),
       loading: false,
       ratingBusy: false,
-      lastRated: null,
-      lastReview: null,
-      reviewHistory: [],
-      lastSuspended: null,
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-      sessionAgainCardIds: [],
-      sessionRatingCounts: emptyRatingCounts(),
-      sessionStreak: 0,
-      sessionBestStreak: 0,
-      sessionStartedAtMs: Date.now(),
-      remainingDueAfterSession: null,
-      ratingPreviews: null,
-      lastSchedule: null,
-      pendingExternalRateIds: [],
-      pendingExternalRatePairs: [],
-      pendingRateOp: null,
-      error: null,
-      errorKind: null,
-      retryBatchRequest: null,
     }));
     return true;
   },
@@ -1717,7 +1629,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   flip: () => {
     const nextFlipped = !get().flipped;
     if (!nextFlipped) {
-      set({ flipped: false, flippedAtMs: null, ratingPreviews: null });
+      set(CARD_FRONT_STATE);
       return;
     }
     // 翻面状态独立于从题面开始的作答计时。
@@ -1953,10 +1865,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const sessionRatedCount = state.sessionRatedCount + 1;
         const sessionAgainCount =
           rating === 1 ? state.sessionAgainCount + 1 : state.sessionAgainCount;
-        const sessionAgainCardIds = rating === 1
-          ? (state.sessionAgainCardIds.includes(current.id)
-            ? state.sessionAgainCardIds
-            : [...state.sessionAgainCardIds, current.id])
+        const addedToAgainList = rating === 1 && !state.sessionAgainCardIds.includes(current.id);
+        const sessionAgainCardIds = addedToAgainList
+          ? [...state.sessionAgainCardIds, current.id]
           : state.sessionAgainCardIds;
         const sessionRatingCounts: SessionRatingCounts = { ...state.sessionRatingCounts };
         sessionRatingCounts[rating] += 1;
@@ -1975,6 +1886,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           queueSnapshot,
           ...(buriedSiblingIds.size > 0 ? { buriedSiblingIds: Array.from(buriedSiblingIds) } : {}),
           rating,
+          addedToAgainList,
           previousStreak: state.sessionStreak,
           previousBestStreak: state.sessionBestStreak,
         };
@@ -1986,9 +1898,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           queue: nextQueue,
           queueIndex: nextIndex,
           ratingBusy: false,
-          flipped: false,
-          flippedAtMs: null,
-          ratingPreviews: null,
+          ...CARD_FRONT_STATE,
           lastRated: null,
           lastReview: reviewHistory.at(-1) ?? null,
           reviewHistory,
@@ -2076,7 +1986,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           const history = state.reviewHistory.filter(item => item.cardStateId !== current.id);
           return {
             ratingBusy: false, pendingRateOp: null, lastRated: null, error: null, errorKind: null,
-            flipped: false, flippedAtMs: null, ratingPreviews: null,
+            ...CARD_FRONT_STATE,
             reviewHistory: history, lastReview: history.at(-1) ?? null,
             pendingExternalRateIds: state.pendingExternalRateIds.filter(id => id !== current.id),
             pendingExternalRatePairs: state.pendingExternalRatePairs.filter(pair => pair.cardStateId !== current.id),
@@ -2310,17 +2220,13 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const reviewHistory = s.reviewHistory.filter(
           (receipt) => receipt.logId !== lastReview.logId,
         );
-        const stillRatedAgain = reviewHistory.some(
-          (receipt) => receipt.cardStateId === lastReview.cardStateId && receipt.rating === 1,
-        );
-        const sessionAgainCardIds = !lastReview.persisted && lastReview.rating === 1 && !stillRatedAgain
+        const sessionAgainCardIds = lastReview.addedToAgainList
           ? s.sessionAgainCardIds.filter((id) => id !== lastReview.cardStateId)
           : s.sessionAgainCardIds;
         return {
           queue: snapshot,
           queueIndex,
-          flipped: false,
-          flippedAtMs: null,
+          ...CARD_FRONT_STATE,
           ratingBusy: false,
           lastRated: null,
           lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
@@ -2331,7 +2237,6 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             : s.lastSuspended,
           lastSchedule: null,
           remainingDueAfterSession: null,
-          ratingPreviews: null,
           pendingRateOp: null,
           sessionRatedCount: lastReview.persisted
             ? s.sessionRatedCount
@@ -2524,9 +2429,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         return {
           queue,
           queueIndex: liveIndex,
-          flipped: false,
-          flippedAtMs: null,
-          ratingPreviews: null,
+          ...CARD_FRONT_STATE,
           ratingBusy: false,
           lastSuspended: null,
           error: null,
@@ -2555,7 +2458,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     if (!current) return;
     // 已是最后一张：无处可挪，仅收起背面
     if (queueIndex >= queue.length - 1) {
-      set({ flipped: false, flippedAtMs: null, ratingPreviews: null });
+      set(CARD_FRONT_STATE);
       return;
     }
     const next = [...queue];
@@ -2565,9 +2468,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       queue: next,
       queueIndex: nextReviewableIndex(next, queueIndex),
       ...(errorKind === 'rate' ? { error: null, errorKind: null } : {}),
-      flipped: false,
-      flippedAtMs: null,
-      ratingPreviews: null,
+      ...CARD_FRONT_STATE,
       lastRated: null,
     });
   },
@@ -2576,37 +2477,14 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     set({
       sessionGeneration: get().sessionGeneration + 1,
       statsFetchGen: get().statsFetchGen + 1,
-      pendingExternalRateIds: [],
-      pendingExternalRatePairs: [],
-      pendingRateOp: null,
-      screen: 'today',
-      sessionMode: null,
-      flipped: false,
-      flippedAtMs: null,
-      lastRated: null,
+      ...inactiveSession(),
       ratingBusy: false,
       loading: false,
-      error: null,
-      errorKind: null,
-      lastReview: null,
-      reviewHistory: [],
-      lastSuspended: null,
-      retryBatchRequest: null,
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-      sessionAgainCardIds: [],
-      sessionRatingCounts: emptyRatingCounts(),
-      sessionStreak: 0,
-      sessionBestStreak: 0,
-      sessionStartedAtMs: null,
-      remainingDueAfterSession: null,
-      ratingPreviews: null,
-      lastSchedule: null,
     });
     emitDueRefresh();
   },
 
-  resetFlip: () => set({ flipped: false, flippedAtMs: null, ratingPreviews: null }),
+  resetFlip: () => set(CARD_FRONT_STATE),
 }));
 
 let fsrsDayRolloverTimer: ReturnType<typeof setTimeout> | null = null;

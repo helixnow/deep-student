@@ -1,6 +1,7 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { emitFlashcardsChanged, requestFlashcardsDueRefresh } from '@/events/flashcards';
 import zhGenerativeUi from '@/locales/zh-CN/generativeUi.json';
 import zhStats from '@/locales/zh-CN/stats.json';
 import zhWorkbench from '@/locales/zh-CN/workbench.json';
@@ -370,6 +371,40 @@ describe('AiDashboardAppWindow insights and navigation', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('pomodoro_stats_overview', { days: 7 });
     expect(getUsageSummaryMock).toHaveBeenCalledTimes(1);
     expect(getTodoStatsOverviewMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes only review time on flashcard changes and ignores superseded replies', async () => {
+    heatmapDataRef.current = [];
+    const reviews = (minutes: number) => ({
+      dailyReviews: [{ date: todayStr, total: minutes, studyMs: minutes * 60_000 }],
+    });
+    invokeMock.mockResolvedValueOnce({ daily: [] }).mockResolvedValueOnce(reviews(1));
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    const study = screen.getByTestId('wb-ai-dashboard-study-card');
+    await waitFor(() => expect(study).toHaveTextContent('1 分钟'));
+
+    let finish!: (value: unknown) => void;
+    invokeMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { requestFlashcardsDueRefresh(); });
+    invokeMock.mockResolvedValueOnce(reviews(3));
+    await act(async () => { emitFlashcardsChanged(); });
+    expect(study).toHaveTextContent('3 分钟');
+    await act(async () => { finish(reviews(2)); });
+    expect(study).toHaveTextContent('3 分钟');
+
+    invokeMock.mockResolvedValueOnce(reviews(2));
+    await act(async () => { requestFlashcardsDueRefresh(); });
+    expect(study).toHaveTextContent('2 分钟');
+    expect(invokeMock.mock.calls.slice(2)).toEqual(
+      Array(3).fill(['fsrs_get_review_statistics', { days: 7 }]),
+    );
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(1);
+    expect(getTodoStatsOverviewMock).toHaveBeenCalledTimes(1);
+    expect(refreshHeatmapMock).not.toHaveBeenCalled();
+
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} isVisible={false} />);
+    await act(async () => { emitFlashcardsChanged(); });
+    expect(invokeMock).toHaveBeenCalledTimes(5);
   });
 
   it('refreshes the same range on restore and ignores a late reply from before minimization', async () => {

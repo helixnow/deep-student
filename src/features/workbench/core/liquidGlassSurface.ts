@@ -11,10 +11,6 @@
  *   4. 按元素引用计数去重（同一元素同时调用 useLiquidGlassLens 与 WallpaperReplica 只挂一枚 filter）；
  *      降级档（reduced / minimal / prefers-reduced-transparency）自动撤除内联滤镜。
  */
-import { useLayoutEffect, type RefObject } from 'react';
-import { getMaterialTier } from './materialTier';
-import { useLiquidGlassClarity } from './liquidGlassAppearanceStore';
-
 const SURFACE_SVG_HOST_ID = 'wb-liquid-surface-svg';
 const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce)';
 
@@ -74,6 +70,7 @@ const HIGH_RES_PIXEL_BUDGET = 45_000;
 let nextFilterSeq = 1;
 
 interface SurfaceBinding {
+  canUse: () => boolean;
   el: HTMLElement;
   filterId: string;
   refs: number;
@@ -88,25 +85,6 @@ interface SurfaceBinding {
 }
 
 const surfaceBindings = new WeakMap<HTMLElement, SurfaceBinding>();
-
-export function isLiquidSurfaceChromium(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  if (/CriOS|FxiOS/.test(ua)) return false;
-  return (
-    /Chrome\/|Chromium\/|Edg\//.test(ua) ||
-    Boolean((window as unknown as { chrome?: unknown }).chrome)
-  );
-}
-
-function isReducedTransparency(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  try {
-    return Boolean(window.matchMedia(REDUCED_TRANSPARENCY_QUERY)?.matches);
-  } catch {
-    return false;
-  }
-}
 
 /** 圆角矩形 Signed Distance Field（外正内负） */
 function sdRoundedBox(px: number, py: number, hw: number, hh: number, r: number): number {
@@ -371,7 +349,7 @@ function syncBinding(binding: SurfaceBinding): void {
   const { el } = binding;
   if (!el.isConnected) return;
 
-  if (!isLiquidSurfaceChromium() || getMaterialTier() !== 'full' || isReducedTransparency()) {
+  if (!binding.canUse()) {
     clearSurfaceInlineFilter(el);
     binding.lastKey = '';
     return;
@@ -414,12 +392,19 @@ function scheduleBindingSync(binding: SurfaceBinding): void {
       : (window.setTimeout(() => syncBinding(binding), 0) as unknown as number);
 }
 
-function retainSurfaceBinding(
+export function attachLiquidGlassSurface(
   el: HTMLElement,
   variant: LiquidGlassSurfaceVariant,
   clarity: number,
-): () => void {
+  enabled: boolean,
+  canUse: () => boolean,
+): (() => void) | undefined {
   let binding = surfaceBindings.get(el);
+  if (!enabled || !canUse()) {
+    if (!binding) clearSurfaceInlineFilter(el);
+    return undefined;
+  }
+
   if (binding) {
     binding.refs += 1;
     // clear 优先级高于 surface（如 Dock / Switcher）
@@ -429,6 +414,7 @@ function retainSurfaceBinding(
   } else {
     const filterId = `wb-liquid-surface-${nextFilterSeq++}`;
     binding = {
+      canUse,
       el,
       filterId,
       refs: 1,
@@ -491,33 +477,4 @@ function retainSurfaceBinding(
     clearSurfaceInlineFilter(el);
     surfaceBindings.delete(el);
   };
-}
-
-export interface LiquidGlassSurfaceOptions {
-  variant?: LiquidGlassSurfaceVariant;
-}
-
-/**
- * 为任意玻璃态容器挂载等厚倒角实景折射滤镜（Chromium / Electron 且 full 档生效）。
- */
-export function useLiquidGlassSurfaceFilter(
-  ref: RefObject<HTMLElement | null>,
-  enabled = true,
-  options?: LiquidGlassSurfaceOptions,
-): void {
-  const { clarity } = useLiquidGlassClarity();
-  const variant = options?.variant ?? 'surface';
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return undefined;
-
-    if (!enabled || !isLiquidSurfaceChromium() || getMaterialTier() !== 'full' || isReducedTransparency()) {
-      const existing = surfaceBindings.get(el);
-      if (!existing) clearSurfaceInlineFilter(el);
-      return undefined;
-    }
-
-    return retainSurfaceBinding(el, variant, clarity);
-  }, [ref, enabled, variant, clarity]);
 }

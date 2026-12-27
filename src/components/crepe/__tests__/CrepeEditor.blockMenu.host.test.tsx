@@ -148,13 +148,19 @@ describe('CrepeEditor desktop block menu host wiring', () => {
 
 
   it('opens exactly once when pointer capture retargets the release to the wrapper', async () => {
-    const { handle, dispatch } = await mountHost();
+    const { handle, dispatch, view } = await mountHost();
     const wrapper = handle.closest('.crepe-editor-wrapper')!;
     const requests = vi.fn();
     handle.addEventListener(CREPE_OPEN_BLOCK_MENU_EVENT, requests);
     fireEvent.pointerDown(handle.children[1], { button: 0, clientX: 10, clientY: 75 });
     fireEvent.pointerUp(wrapper, { button: 0, clientX: 13, clientY: 75 });
     expect(requests).toHaveBeenCalledTimes(1);
+    const request = requests.mock.calls[0][0];
+    expect(request.target).toBe(handle);
+    expect(request).toMatchObject({ bubbles: true, cancelable: true, defaultPrevented: true });
+    expect(request.detail.view).toBe(view);
+    expect(request.detail.doc).toBe(view.state.doc);
+    expect(request.detail.nodes[0].textContent).toBe('target');
     expect(menu()).not.toBeNull();
     expect(dispatch).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: 'Escape' });

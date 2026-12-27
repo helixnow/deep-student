@@ -1,8 +1,7 @@
 import type { ChatStore } from '../core/types/store';
-import type { SelectionRefData } from './selectionRef';
 import { createXmlTextBlock, type ContextRef } from './types';
 import { selectionAnchor } from '@/dstu/selectionAnchor';
-import { formatPageList, type SelectedPdfPagesContextSnapshot } from '@/shared/selection/selectionRefData';
+import { formatPageList, type SelectedPdfPagesContextSnapshot, type SelectionRefData } from '@/shared/selection/selectionRefData';
 import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { resourceStoreApi } from '../resources';
 
@@ -92,7 +91,7 @@ export async function prepareCliSelections(
     .filter((ref) => ref.typeId === 'selection' && !ref.autoLoaded)
     .map(({ resourceId, hash, typeId, displayName }) => ({ resourceId, hash, typeId, displayName }));
   if (pages) {
-    const { createSelectionRef } = await import('./selectionRef');
+    const { createSelectionRef } = await import('./selectionSnapshot');
     const ref = await createSelectionRef({
       text: pages.text,
       source: {

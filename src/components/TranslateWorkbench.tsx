@@ -799,10 +799,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
   const flushSessionPersist = useCallback(() => {
     if (!dstuMode.onSessionSave || !currentSessionIdRef.current) return;
-    if (persistTimerRef.current !== null) {
-      window.clearTimeout(persistTimerRef.current);
-      persistTimerRef.current = null;
-    }
     void saveCurrentSessionRef.current().catch((err) => {
       console.warn('[Translation] Failed to persist session settings:', err);
     });
@@ -1093,14 +1089,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   saveCurrentSessionRef.current = async (includeEdits = false) => {
     if (!dstuMode.onSessionSave) return;
     const now = Date.now();
-    const {
-      srcLang: latestSrcLang,
-      tgtLang: latestTgtLang,
-      sourceText: latestSourceText,
-      formality: latestFormality,
-      glossary: latestGlossary,
-    } = latestStateForPersistRef.current;
-    if (includeEdits && persistTimerRef.current !== null) {
+    const latest = latestStateForPersistRef.current;
+    // 本次写入已包含当前待保存的输入。等待回执时新建的定时器仍归后续编辑所有。
+    if (persistTimerRef.current !== null) {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
@@ -1108,23 +1099,26 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     const latestTranslatedText = saveEdits ? editedTranslation : confirmedTranslatedRef.current;
     const sessionToSave: TranslationSession = {
       id: currentSessionIdRef.current || generateTranslationId(),
-      sourceText: latestSourceText,
+      sourceText: latest.sourceText,
       translatedText: latestTranslatedText,
-      srcLang: latestSrcLang,
-      tgtLang: latestTgtLang,
-      formality: latestFormality,
+      srcLang: latest.srcLang,
+      tgtLang: latest.tgtLang,
+      formality: latest.formality,
       customPrompt: isPromptCustomized ? customPrompt : undefined,
       domain: domainRef.current,
-      glossary: latestGlossary,
-      quality: latestSourceText || latestTranslatedText ? (translationQuality ?? undefined) : undefined,
+      glossary: latest.glossary,
+      quality: latest.sourceText || latestTranslatedText ? (translationQuality ?? undefined) : undefined,
       lastTranslatedMeta: saveEdits ? buildEditedMeta(editedTranslation, now) : lastTranslatedMetaRef.current ?? undefined,
       createdAt: initialSession?.createdAt || now,
       updatedAt: now,
     };
     currentSessionIdRef.current = sessionToSave.id;
-    // 输入时已同步更新草稿。等待写入期间用户可能继续编辑，完成回调只确认已落盘的版本。
+    // 保存并关闭只确认已落盘的版本。若用户又有编辑，通知关闭方保留标签页。
     await dstuMode.onSessionSave(sessionToSave);
     markTranslationPersisted(sessionToSave);
+    if (includeEdits && currentDirtySnapshotRef.current !== persistedDirtySnapshotRef.current) {
+      throw new Error('[Translation] content changed while saving');
+    }
   };
 
   useEffect(() => {

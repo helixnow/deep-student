@@ -72,7 +72,7 @@ export function isMeaningfulOpenaiToolDelta(value: JsonValue): boolean {
   if (!obj) return false;
   const fn = object(obj.function);
   const args = fn?.arguments;
-  return i64At(obj, 'index') !== undefined && (
+  return (obj.index == null || i64At(obj, 'index') !== undefined) && (
     rustTrim(string(obj.id) ?? '') !== '' || rustTrim(string(fn?.name) ?? '') !== ''
     || (args !== undefined && args !== null && (typeof args !== 'string' || args !== ''))
   );

@@ -4,18 +4,20 @@
  * - 某个插件的 disposer 挂住时，dispose 最多等它 PLUGIN_DISPOSE_TIMEOUT_MS，后面的插件照常 dispose；
  * - `host/exiting` 在任何命令中止与插件 dispose 之前发出一次（serve 的 shutdown 消息为 `shutdown`，直接 dispose 为 `dispose`）。
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessageChannel } from 'node:worker_threads';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createTestHost, definePlugin, type TestHost } from '../testing.ts';
 import { COMMAND_CLOSE_TIMEOUT_MS, CORE_DISPOSE_RESERVE_MS, DISPOSE_PHASE_BUDGET_MS, PLUGIN_DISPOSE_TIMEOUT_MS } from '../runtime.ts';
 import { serveHost } from '../connection.ts';
+import { HOST_PROTOCOL_VERSION, type HostToMain, type InvokeResponse } from '../protocol.ts';
 import { messagePortTransport } from '../transports.ts';
 import { ContractSet } from '../contracts.ts';
 import type { LaneContract } from '../contract.ts';
-import type { HostExiting } from '../api.ts';
+import { HOST_CALL_COMMAND, type HostExiting } from '../api.ts';
 
 const contract: LaneContract = {
   lane: 'F1-fixture', generator: 'hand-written V09 fixture', events: [], $defs: {},
@@ -63,6 +65,177 @@ async function settledWithin<T>(promise: Promise<T>, ms: number): Promise<boolea
   clearTimeout(timer);
   return result;
 }
+
+describe('runtime shutdown', () => {
+  const request = { caller: 'fixture.remote', service: 'probe', method: 'run', args: [] };
+
+  function remotePlugin(order: string[], release: Promise<void>) {
+    return definePlugin({
+      meta: { id: request.caller, provides: ['probe'], remote: { probe: ['run'] } },
+      apply(ctx) {
+        ctx.on('host/exiting', () => void order.push('exiting'));
+        ctx.provide('probe', {
+          async run({ signal }: { signal: AbortSignal }) {
+            order.push('running');
+            signal.addEventListener('abort', () => order.push('aborted'), { once: true });
+            await release;
+            order.push('finished');
+            return 'done';
+          },
+        });
+        ctx.effect(() => () => void order.push('disposed'));
+      },
+    });
+  }
+
+  it.each([
+    { via: 'port', slowFirst: true },
+    { via: 'port', slowFirst: false },
+    { via: 'direct', slowFirst: true },
+    { via: 'direct', slowFirst: false },
+  ])('blocks cross-plugin calls from a shutdown abort listener ($via, slowFirst=$slowFirst)', async ({ via, slowFirst }) => {
+    const { port1, port2 } = new MessageChannel();
+    const session = serveHost(messagePortTransport(port1), {
+      installs: async () => [],
+      contracts: () => ContractSet.fromDirectory(fileURLToPath(new URL('../__fixtures__/contracts', import.meta.url))),
+    });
+    try {
+      port2.postMessage({ kind: 'handshake', protocol: HOST_PROTOCOL_VERSION, appDataDir: '/opfs/test', appVersion: 'test', platform: 'linux', debug: true });
+      const runtime = await session.ready;
+      if (!runtime) throw new Error('host failed to start');
+      const source = { window: 'main', webview: 'main' };
+      const entered = gate();
+      let retry: Promise<unknown> | undefined;
+      let calls = 0;
+      const slow = definePlugin({
+        meta: { id: 'fixture.slow', commands: ['fixture_slow'] },
+        apply(ctx) {
+          ctx.commands.register('fixture_slow', (_args, call) => new Promise<string>(resolve => {
+            call.signal.addEventListener('abort', () => {
+              retry = runtime.dispatchInvoke({ id: 'retry', cmd: 'fixture_unit', args: {}, source });
+              resolve((call.signal.reason as Error).name);
+            }, { once: true });
+            entered.open();
+          }));
+        },
+      });
+      const unit = definePlugin({
+        meta: { id: 'fixture.unit', commands: ['fixture_unit'] },
+        apply(ctx) { ctx.commands.register('fixture_unit', () => { calls++; }); },
+      });
+      const plugins = slowFirst ? [slow, unit] : [unit, slow];
+      await runtime.installAll(plugins.map(plugin => ({ plugin })));
+      expect(runtime.commands.has('fixture_unit')).toBe(true);
+      const original = { id: 'original', cmd: 'fixture_slow', args: { ms: 1 }, source };
+      if (via === 'port') {
+        const result = new Promise<InvokeResponse>(resolve => {
+          port2.on('message', (message: HostToMain) => {
+            if (message.kind === 'result' && message.id === original.id) resolve(message);
+          });
+        });
+        port2.postMessage({ kind: 'invoke', ...original });
+        await entered.promise;
+        // 先停止运行时，让命令关闭触发 abort，避免会话先以 reloaded 放弃传输中的调用。
+        await runtime.dispose();
+        expect(await result).toEqual({ kind: 'result', id: original.id, ok: true, value: 'CommandStoppedError' });
+      } else {
+        const pending = runtime.dispatchInvoke(original);
+        await entered.promise;
+        await session.shutdown();
+        expect(await pending).toEqual({ kind: 'ok', value: 'CommandStoppedError' });
+      }
+      expect(await retry).toEqual({ kind: 'err', error: 'fixture_unit not allowed. Command not found' });
+      expect(calls).toBe(0);
+    } finally {
+      port2.close();
+      await session.shutdown();
+    }
+  });
+
+  it('aborts a remote host call and waits for it before disposing its provider', async () => {
+    const release = gate();
+    const order: string[] = [];
+    host = await createTestHost({ plugins: [remotePlugin(order, release.promise)] });
+    const pending = host.startInvoke(HOST_CALL_COMMAND, request);
+    try {
+      expect(order).toEqual(['running']);
+      const closing = host.runtime.dispose();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(order).toEqual(['running', 'exiting', 'aborted']);
+      expect(host.runtime.commands.has(HOST_CALL_COMMAND)).toBe(false);
+      release.open();
+      await expect(pending.result).resolves.toBe('done');
+      await closing;
+      expect(order).toEqual(['running', 'exiting', 'aborted', 'finished', 'disposed']);
+    } finally {
+      release.open();
+    }
+  });
+
+  it('drains unresponsive kernel and plugin commands within one shared close deadline', async () => {
+    const release = gate();
+    const order: string[] = [];
+    host = await createTestHost({
+      contracts: { only: [contract] }, commandCloseTimeoutMs: 100,
+      plugins: [remotePlugin(order, release.promise), stuckPlugin(order, release.promise)],
+    });
+    const remote = host.startInvoke(HOST_CALL_COMMAND, request);
+    const command = host.startInvoke('fixture_stuck');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const closing = host.runtime.dispose();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(order).toContain('aborted');
+      expect(order).toContain('stuck call aborted');
+      expect(order).not.toContain('stuck disposed');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(order.slice(-2)).toEqual(['stuck disposed', 'disposed']);
+      await closing;
+    } finally {
+      release.open();
+      vi.useRealTimers();
+    }
+    await expect(Promise.all([remote.result, command.result])).resolves.toEqual(['done', 'late']);
+  });
+
+  it('joins reentrant and concurrent disposal while a plugin is still cleaning up', async () => {
+    const entered = gate();
+    const release = gate();
+    let reentrant: Promise<void> | undefined;
+    const order: string[] = [];
+    host = await createTestHost({ plugins: [definePlugin({
+      meta: { id: 'fixture.reentrant' },
+      apply(ctx) {
+        ctx.on('host/exiting', () => {
+          order.push('exiting');
+          reentrant = host!.runtime.dispose();
+        });
+        ctx.effect(() => async () => {
+          order.push('cleaning');
+          entered.open();
+          await release.promise;
+          order.push('disposed');
+        });
+      },
+    })] });
+    const closing = host.runtime.dispose();
+    try {
+      await entered.promise;
+      const waiters = [closing, reentrant, host.runtime.dispose()].map(async (done) => {
+        await done;
+        order.push('returned');
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(order).toEqual(['exiting', 'cleaning']);
+      release.open();
+      await Promise.all(waiters);
+      expect(order).toEqual(['exiting', 'cleaning', 'disposed', 'returned', 'returned', 'returned']);
+    } finally {
+      release.open();
+      await closing;
+    }
+  });
+});
 
 describe('V09 P1-1: unload and dispose are bounded when a handler ignores abort', () => {
   it('R1: unload returns after the command close deadline; the late result still reaches the caller', async () => {

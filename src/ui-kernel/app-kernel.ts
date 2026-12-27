@@ -7,13 +7,24 @@ import type { UiKernel } from './kernel';
 let appKernel: UiKernel | undefined;
 const waiting = new Set<(kernel: UiKernel) => void>();
 
+/** The live main-window kernel, shared by immediate lookups and lazy plugin callbacks. */
+export function currentAppUiKernel(): UiKernel | undefined {
+  return appKernel;
+}
+
 /** Called by bootstrap once the official plugins are installed. */
 export function provideAppUiKernel(kernel: UiKernel | undefined): void {
   appKernel = kernel;
   if (!kernel) return;
-  const listeners = [...waiting];
-  waiting.clear();
-  for (const listener of listeners) listener(kernel);
+  for (const listener of [...waiting]) {
+    if (appKernel !== kernel) break;
+    if (!waiting.delete(listener)) continue;
+    try {
+      listener(kernel);
+    } catch (error) {
+      console.error('[ui-kernel] late plugin initialization failed', error);
+    }
+  }
 }
 
 /** Runs `listener` with the app kernel now or once it is published; returns a cancel function. */

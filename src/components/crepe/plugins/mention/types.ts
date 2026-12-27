@@ -2,7 +2,7 @@
  * @ 提及笔记插件：类型与事件契约
  */
 
-import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
+import { CREPE_OPEN_NOTE_EVENT, dispatchCrepeNoteLink } from '@/events/crepe';
 
 /** 补全候选（与接线侧 / DSTU note 字段对齐的最小子集） */
 export interface MentionNoteCandidate {
@@ -34,16 +34,11 @@ export interface MentionPluginConfig {
 /** 窗口事件（复用既有打开机制） */
 export const MENTION_EVENTS = {
   /** 点击 note:// 链接 → 打开笔记（detail: { noteId, source: 'mention' }） */
-  OPEN_NOTE: 'DSTU_OPEN_NOTE',
+  OPEN_NOTE: CREPE_OPEN_NOTE_EVENT,
 } as const;
 
 export const NOTE_HREF_PROTOCOL = 'note://';
 
 export function dispatchOpenMentionNote(noteId: string, heading?: string): void {
-  window.dispatchEvent(
-    new CustomEvent<DstuOpenNoteDetail>(MENTION_EVENTS.OPEN_NOTE, {
-      // heading 为可选附加字段（note://id#heading，B10）；无 heading 时 detail 形状不变
-      detail: { noteId, source: 'mention', ...(heading ? { heading } : {}) },
-    }),
-  );
+  dispatchCrepeNoteLink({ noteId, source: 'mention' }, heading);
 }

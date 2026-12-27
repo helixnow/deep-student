@@ -32,18 +32,16 @@ import {
   compareUtf8,
   errorCodeOf,
   errorMessage,
-  fileError,
   isAppErrorValue,
   limitError,
   validationError,
-  type ApkgImportRuntime,
   type AppErrorValue,
   type ImportLimits,
   type ParsedPackage,
 } from './apkg-import-types.ts';
 import type { AnkiLogger } from './logger.ts';
 import { MediaSkipTracker, replaceApkgMedia, sanitizeMediaFilename } from './apkg-import-media.ts';
-import { parseCollectionDatabase } from './apkg-import-collection.ts';
+import type { TemporaryApkgCollection } from './apkg-import-collection.ts';
 import {
   isZstdFrame,
   parseModernMediaManifestDetailed,
@@ -867,7 +865,7 @@ function validateManifestKeys(
 }
 
 function finalizeParsedPackage(
-  runtime: ApkgImportRuntime,
+  collection: TemporaryApkgCollection,
   limits: ImportLimits,
   modernPackage: boolean,
   collectionBytes: Uint8Array,
@@ -889,13 +887,10 @@ function finalizeParsedPackage(
     mediaDir: mediaDir !== null && declaredMedia.size > 0 ? mediaDir : null,
   };
 
-  let collectionPath: string | undefined;
   let packageResult: ParsedPackage;
   try {
-    collectionPath = writeTemporaryCollection(runtime.tempDir, collectionBytes);
-    packageResult = parseCollectionDatabase(
-      runtime,
-      collectionPath,
+    packageResult = collection.parse(
+      collectionBytes,
       limits.maxMaterializedCardBytes,
       mediaPaths,
       modernPackage,
@@ -904,16 +899,6 @@ function finalizeParsedPackage(
     // 集合库校验失败时原子回滚本次新建的媒体文件，避免坏包/恶意包残留脏媒体
     rollbackCreatedMedia(createdMediaPaths);
     throw collectionErr;
-  } finally {
-    try {
-      const local = ankiLocalRuntime();
-      if (collectionPath !== undefined) {
-        if (local.collections) local.collections.remove(collectionPath);
-        else local.remove(collectionPath);
-      }
-    } catch (error) {
-      runtime.logger.warn(`[apkg_import] 清理临时集合文件失败: ${ioErrorText(error)}`);
-    }
   }
   if (mediaToPersist) for (const filePath of createdMediaPaths) mediaToPersist.add(filePath);
 
@@ -1015,15 +1000,15 @@ export async function predecodeArchiveZstdEntries(
 export async function parseArchiveWithNativeCompression(
   archiveBytes: ZipSource,
   limits: ImportLimits,
-  runtime: ApkgImportRuntime,
+  collection: TemporaryApkgCollection,
   mediaDir: string | null,
 ): Promise<ParsedPackage> {
-  const compression = runtime.compression;
+  const compression = collection.runtime.compression;
   const local = ankiLocalRuntime();
   if (mediaDir) await local.readyForMedia?.();
   if (compression === null || compression === undefined) {
     const files = new Set<string>();
-    const parsed = parseArchive(archiveBytes, limits, runtime, mediaDir, undefined, files);
+    const parsed = parseArchive(archiveBytes, limits, collection, mediaDir, undefined, files);
     try {
       if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
       return parsed;
@@ -1115,7 +1100,7 @@ export async function parseArchiveWithNativeCompression(
         skipTracker,
         modernPackage,
         compression,
-        runtime.renameConflictingMedia === true,
+        collection.runtime.renameConflictingMedia === true,
       );
       mediaPaths = extracted.mediaPaths;
       createdMediaPaths = extracted.createdPaths;
@@ -1136,7 +1121,7 @@ export async function parseArchiveWithNativeCompression(
   }
 
   return finalizeParsedPackage(
-    runtime,
+    collection,
     limits,
     modernPackage,
     collectionBytes,
@@ -1154,7 +1139,7 @@ export async function parseArchiveWithNativeCompression(
 export function parseArchive(
   archiveBytes: ZipSource,
   limits: ImportLimits,
-  runtime: ApkgImportRuntime,
+  collection: TemporaryApkgCollection,
   mediaDir: string | null,
   predecoded: ReadonlyMap<number, Uint8Array> = new Map(),
   mediaToPersist?: Set<string>,
@@ -1246,7 +1231,7 @@ export function parseArchive(
         skipTracker,
         modernPackage,
         predecoded,
-        runtime.renameConflictingMedia === true,
+        collection.runtime.renameConflictingMedia === true,
       );
       mediaPaths = extracted.mediaPaths;
       createdMediaPaths = extracted.createdPaths;
@@ -1268,7 +1253,7 @@ export function parseArchive(
   }
 
   return finalizeParsedPackage(
-    runtime,
+    collection,
     limits,
     modernPackage,
     collectionBytes,
@@ -1281,21 +1266,4 @@ export function parseArchive(
     mediaWarnings,
     mediaToPersist,
   );
-}
-
-function writeTemporaryCollection(tempDir: string, bytes: Uint8Array): string {
-  try {
-    ankiLocalRuntime().mkdirp(tempDir);
-  } catch (error) {
-    throw fileError(`Failed to create temporary APKG collection file: ${ioErrorText(error)}`);
-  }
-  const filePath = path.join(tempDir, `apkg_collection_${globalThis.crypto.randomUUID()}.anki2`);
-  try {
-    const local = ankiLocalRuntime();
-    if (local.collections) local.collections.write(filePath, bytes);
-    else local.writeBytes(filePath, bytes);
-  } catch (error) {
-    throw fileError(`Failed to write temporary APKG collection file: ${ioErrorText(error)}`);
-  }
-  return filePath;
 }

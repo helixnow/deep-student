@@ -6,7 +6,7 @@ import type { TodoCountFailure } from './todayTodoCount';
 
 export type TodaySource = LearningSource | 'todos' | 'jobs';
 const labels = {
-  cards: 'cards_due', mistakes: 'mistakes_due', notes: 'notes_due', todos: 'todo_due', jobs: 'active_jobs',
+  cards: 'cards_available', mistakes: 'mistakes_due', notes: 'notes_due', todos: 'todo_due', jobs: 'active_jobs',
 };
 
 export function useTodayFailures(learning: LearningSource[] | undefined, refresh: (retryOnly: boolean) => Promise<void>) {

@@ -490,7 +490,7 @@ const TouchRowMoreMenu: React.FC<{
           onKeyDown={onKeyDown}
           onBlur={onBlur}
           align="end"
-          className="max-h-[calc(100dvh-2rem)] w-52 overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
+          className="max-h-[calc(100dvh-2rem)] w-max max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
           aria-label={t('todo:actions.more')}
         >
@@ -538,7 +538,7 @@ const TouchRowMoreMenu: React.FC<{
                   {t('todo:actions.setPriority', { defaultValue: '设置优先级' })}
                 </span>
               </div>
-              <div className="grid grid-cols-5 gap-1 px-1 pb-1.5">
+              <div className="flex flex-wrap justify-center gap-1 px-1 pb-1.5">
                 {TOUCH_PRIORITY_ORDER.map((p) => (
                   <DsButton
                     key={p}
@@ -551,12 +551,7 @@ const TouchRowMoreMenu: React.FC<{
                     aria-label={t(PRIORITY_CONFIG[p].labelKey)}
                     title={t(PRIORITY_CONFIG[p].labelKey)}
                     onClick={() => handlePickPriority(p)}
-                    className={cn(
-                      'h-10 rounded-[8px] border',
-                      item.priority === p
-                        ? 'border-[color:hsl(var(--primary))]/50 bg-[color:hsl(var(--primary))]/10'
-                        : 'border-transparent',
-                    )}
+                    className="h-10 rounded-[8px] border border-transparent aria-checked:border-primary aria-checked:bg-primary/10 aria-checked:text-primary"
                   >
                     <PriorityIcon priority={p} className="h-4 w-4" />
                   </DsButton>

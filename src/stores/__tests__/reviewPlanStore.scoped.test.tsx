@@ -51,6 +51,68 @@ it('keeps queues, statistics, plans and history in their owning view during inte
   expect(useReviewPlanStore.getState().session).toBe(session);
 });
 
+it.each([
+  ['loadDueReviews', 'loadAllPlans'],
+  ['loadAllPlans', 'loadDueReviews'],
+] as const)('stays busy when %s finishes before %s', async (first, second) => {
+  const slow = Promise.withResolvers<unknown>();
+  const page = { plans: [{ id: 'reviewing', exam_id: 'A' }], total: 1, has_more: false };
+  invoke.mockResolvedValueOnce(page).mockReturnValueOnce(slow.promise);
+  const { result } = renderHook(() => useReviewViewStore('A'));
+  let remaining!: Promise<void>;
+  await act(async () => {
+    const done = result.current[first]('A');
+    remaining = result.current[second]('A');
+    await done;
+  });
+  expect(result.current.isLoading).toBe(true);
+  await act(async () => {
+    slow.resolve(page);
+    await remaining;
+  });
+  expect(result.current).toMatchObject({ isLoading: false, dueReviews: page.plans, allPlans: page.plans });
+});
+
+it('keeps the other list busy when a filtered read fails and clears pending work on exam change', async () => {
+  const all = Promise.withResolvers<unknown>();
+  const failure = new Error('filter failed');
+  invoke.mockReturnValueOnce(all.promise).mockRejectedValueOnce(failure);
+  const { result } = renderHook(() => useReviewViewStore('A'));
+  let allRead!: Promise<void>;
+  await act(async () => {
+    allRead = result.current.loadAllPlans('A');
+    await expect(result.current.loadDueReviewsWithFilter({ exam_id: 'A' })).rejects.toBe(failure);
+  });
+  expect(result.current).toMatchObject({ isLoading: true, error: expect.stringContaining('filter failed') });
+  act(() => result.current.setCurrentExam('B'));
+  expect(result.current).toMatchObject({ isLoading: false, calendarLoading: false, error: null });
+  await act(async () => {
+    all.resolve({ plans: [{ id: 'old' }], total: 1, has_more: false });
+    await allRead;
+  });
+  expect(result.current).toMatchObject({ currentExamId: 'B', isLoading: false, allPlans: [] });
+});
+
+it('only shares a due read while its date filter is still current', async () => {
+  const old = Promise.withResolvers<unknown>();
+  const other = Promise.withResolvers<unknown>();
+  const fresh = { plans: [{ id: 'fresh' }], total: 1, has_more: false };
+  invoke.mockReturnValueOnce(old.promise).mockReturnValueOnce(other.promise).mockResolvedValueOnce(fresh);
+  const { result } = renderHook(() => useReviewViewStore('A'));
+  await act(async () => {
+    const { loadDueReviews } = result.current;
+    const first = loadDueReviews('A', '2026-12-01');
+    const second = loadDueReviews('A', '2026-12-02');
+    const current = loadDueReviews('A', '2026-12-01');
+    const duplicate = loadDueReviews('A', '2026-12-01');
+    old.resolve({ plans: [{ id: 'old' }], total: 1, has_more: false });
+    other.resolve({ plans: [], total: 0, has_more: false });
+    await Promise.all([first, second, current, duplicate]);
+  });
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(result.current).toMatchObject({ dueReviews: fresh.plans, isLoading: false });
+});
+
 it('starts a changed exam in a loading state and does not reuse an earlier failure', async () => {
   invoke.mockRejectedValueOnce(new Error('offline'));
   const { result, rerender } = renderHook(id => useReviewViewStore(id), { initialProps: 'A' });

@@ -356,6 +356,12 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/gu, char => `\\${char}`);
 }
 
+/** Export reads the full bank in list order, including raw provenance for lossless JSON. */
+export function iterateExportQuestionRows(db: SqlExecutor, examId: string): IterableIterator<QuestionRow> {
+  return db.iterate<QuestionRow>(`SELECT ${COLUMNS} FROM questions
+    WHERE exam_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC`, [examId]);
+}
+
 export function listQuestions(db: SqlExecutor, examId: string, filters: QuestionFilters,
   pageInput: number, pageSizeInput: number): QuestionListResult {
   const page = Math.max(1, pageInput);

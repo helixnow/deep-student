@@ -29,24 +29,12 @@ describe('fsrsReviewStore burying', () => {
     await i18n.changeLanguage('en-US');
     invokeMock.mockReset();
     useFsrsReviewStore.setState({
+      ...useFsrsReviewStore.getInitialState(),
       screen: 'session',
       sessionMode: 'batch',
       queue: cards.map((card) => ({ ...card })),
-      queueIndex: 0,
       flipped: true,
-      flippedAtMs: null,
-      loading: false,
-      ratingBusy: false,
-      error: null,
-      errorKind: null,
-      lastReview: null,
-      reviewHistory: [],
-      lastSuspended: null,
-      pendingRateOp: null,
-      pendingExternalRateIds: [],
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-    });
+    }, true);
   });
 
   it('hides siblings that the backend buried while rating', async () => {

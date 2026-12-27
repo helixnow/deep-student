@@ -17,6 +17,7 @@ import {
   computePreviewBoxDimensions,
 } from '../playerMicroInteractions';
 import { MediaScrubber } from '../MediaScrubber';
+import { PlaybackRateMenu } from '../PlaybackRateMenu';
 import { VideoPlayer } from '../VideoPlayer';
 
 describe('playerMicroInteractions controllers & component integration', () => {
@@ -349,6 +350,49 @@ describe('playerMicroInteractions controllers & component integration', () => {
       expect(container.querySelectorAll('video').length).toBe(1);
     });
 
+    function previewScrubber() {
+      const props = { currentTime: 0, duration: 100, ariaLabel: 'Seek', onSeek: vi.fn(), previewSrc: 'blob:preview' };
+      const view = render(<MediaScrubber {...props} />);
+      const slider = screen.getByRole('slider', { name: 'Seek' });
+      vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 1000 } as DOMRect);
+      const move = (clientX: number) => fireEvent(slider, new MouseEvent('pointermove', { bubbles: true, clientX }));
+      const video = () => screen.getByTestId('scrubber-preview-video') as HTMLVideoElement;
+      move(99);
+      act(() => vi.advanceTimersByTime(HOVER_PREVIEW_DELAY_MS));
+      return { move, video, setDisabled: (disabled: boolean) => view.rerender(<MediaScrubber {...props} disabled={disabled} />) };
+    }
+
+    it('updates the hover clock without seeking the decoder on every small movement', () => {
+      const { move, video } = previewScrubber();
+      expect(video().currentTime).toBeCloseTo(9.9);
+      move(100);
+      expect(screen.getByTestId('scrubber-preview-time')).toHaveTextContent('0:10');
+      expect(video().currentTime).toBeCloseTo(9.9);
+      move(102);
+      expect(video().currentTime).toBeCloseTo(10.2);
+    });
+
+    it('retries the last requested frame when metadata arrives after more pointer movement', () => {
+      const blocked = vi.spyOn(HTMLMediaElement.prototype, 'currentTime', 'set').mockImplementation(() => {
+        throw new DOMException('Metadata unavailable', 'InvalidStateError');
+      });
+      const { move, video } = previewScrubber();
+      move(102);
+      move(103);
+      blocked.mockRestore();
+      fireEvent.loadedMetadata(video());
+      expect(video().currentTime).toBeCloseTo(10.2);
+    });
+
+    it('seeks a remounted preview even when the hover position has not changed', () => {
+      const { setDisabled, video } = previewScrubber();
+      const first = video();
+      setDisabled(true);
+      expect(first.isConnected).toBe(false);
+      setDisabled(false);
+      expect(video().currentTime).toBeCloseTo(9.9);
+    });
+
     it('clears touch scrubber preview on pointerUp/pointerCancel and ignores non-dragging touch pointerEnter', () => {
       render(
         <MediaScrubber
@@ -506,6 +550,24 @@ describe('keyboard and pointer playback controls', () => {
     pointer('pointermove', 1, 80);
     expect(onSeek.mock.calls).toEqual([[20], [expect.closeTo(55, 9)]]);
     expect(slider).toHaveFocus();
+  });
+
+  it('opens without scrolling and keeps focus explicitly moved by a playback rate change', () => {
+    render(
+      <>
+        <PlaybackRateMenu rate={1} onRateChange={() => screen.getByRole('button', { name: 'Other control' }).focus()} />
+        <button>Other control</button>
+      </>,
+    );
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    fireEvent.click(screen.getByRole('button', { name: '播放速度' }));
+    const choices = screen.getAllByRole('menuitemradio');
+    expect(screen.getByRole('menuitemradio', { name: '1×' })).toHaveFocus();
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    expect(choices[3]).toHaveFocus();
+    fireEvent.click(choices[3]);
+    expect(screen.getByRole('button', { name: 'Other control' })).toHaveFocus();
   });
 
   it('uses the selected speed as the media element reload default, leaving temporary holds transient', () => {

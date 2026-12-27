@@ -2,6 +2,7 @@ import { Schema } from '@milkdown/prose/model';
 import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { EditorView } from '@milkdown/prose/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import {
   clearTransclusionCache,
   createTransclusionProsePlugin,
@@ -199,6 +200,43 @@ describe('transclusion Milkdown/ProseMirror plugin', () => {
     const tr = activeView.state.tr.setSelection(TextSelection.create(activeView.state.doc, 1));
     activeView.dispatch(tr);
     expect(resolveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('jumps directly to a block with a non-cancelable window notification', async () => {
+    const doc = testSchema.node('doc', null, [
+      testSchema.node('paragraph', null, [testSchema.text('![[概率论#^bayes]]')]),
+    ]);
+    const plugin = createTransclusionProsePlugin({
+      resolveNoteEmbed: async query => ({
+        noteId: 'note-1', title: query.target, blockId: query.blockId, excerpt: '贝叶斯定理',
+      }),
+    });
+    activeView = new EditorView(hostEl, { state: EditorState.create({ doc, plugins: [plugin] }) });
+    const jump = await vi.waitFor(() => {
+      const button = hostEl.querySelector<HTMLButtonElement>('[data-testid="crepe-transclusion-jump"]');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    const open = vi.fn((event: Event) => {
+      event.preventDefault();
+      return event.eventPhase;
+    });
+    const fallback = vi.fn();
+    const dispose = registerEventEntries([
+      { target: 'window', type: 'notes:block-link-open', listener: open },
+      { target: 'window', type: 'DSTU_OPEN_NOTE', listener: fallback },
+    ]);
+    try {
+      jump.click();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(open).toHaveReturnedWith(Event.AT_TARGET);
+      const event = open.mock.calls[0][0] as CustomEvent;
+      expect(event).toMatchObject({ bubbles: false, cancelable: false, defaultPrevented: false });
+      expect(event.detail).toStrictEqual({ noteId: 'note-1', blockId: 'bayes' });
+      expect(fallback).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
   });
 
   it('keeps embed DOM widget identity stable without flicker when typing above, renders synchronously on cache hit, and enforces LRU + noteContent invalidation ([P1-5])', async () => {

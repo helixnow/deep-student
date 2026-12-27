@@ -119,6 +119,44 @@ describe('immersive focus control ownership', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it('returns focus to Stop on Escape before leaving immersive mode', async () => {
+    const close = vi.fn();
+    const user = userEvent.setup();
+    usePomodoroStore.setState({ timeLeft: 250 });
+    render(<ImmersiveFocusMode onClose={close} />);
+    screen.getByRole('button', { name: '停止' }).focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: '放弃' })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '停止' })).toHaveFocus();
+    expect(state()).toMatchObject({ mode: 'work', status: 'paused', timeLeft: 250 });
+
+    await user.keyboard('{Escape}');
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('dismisses the pending decision first on native dialog cancel without stealing slider focus', () => {
+    const close = vi.fn();
+    usePomodoroStore.setState({ timeLeft: 250, noiseEnabled: true });
+    render(<ImmersiveFocusMode onClose={close} />);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    const volume = screen.getByRole('slider');
+    volume.focus();
+    const cancelDialog = () => fireEvent(dialog, new Event('cancel', { cancelable: true }));
+
+    expect(cancelDialog()).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+    expect(volume).toHaveFocus();
+    expect(state()).toMatchObject({ mode: 'work', status: 'paused', timeLeft: 250 });
+
+    expect(cancelDialog()).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a held preview from completing the immersive stopwatch on key repeat', () => {
     usePomodoroStore.setState({ sessionCountUp: true, status: 'running', phaseStartedAt: Date.now() - 59000,
       timeLeft: 59, completedPomodorosToday: 0 });

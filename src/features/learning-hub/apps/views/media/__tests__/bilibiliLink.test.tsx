@@ -386,6 +386,169 @@ describe('BilibiliLinkDialog · multi-part batch', () => {
   });
 });
 
+describe('BilibiliLinkDialog subtitle requests', () => {
+  const mode = { kind: 'refetch', resourceId: 'video-a', name: 'A', url: LINK.url, page: 2 } as const;
+  const nextMode = { ...mode, resourceId: 'video-b', name: 'B', url: 'BV1xx411c7mE', page: 1 };
+  const nextProbe = { ...PROBE, bvid: nextMode.url, title: '第二个视频', page: 1, cover: null };
+  const confirm = () => document.querySelector<HTMLButtonElement>('[data-bilibili-confirm]')!;
+  const tasks = (name: string) => invokeMock.mock.calls.filter(([command]) => command === name).map(([, args]) => args.taskId);
+
+  function deferred() {
+    let resolve!: (value: unknown) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+    return { promise, resolve, reject };
+  }
+
+  it('invalidates pending and completed tracks when the link changes, even if bridge cancellation fails', async () => {
+    const first = deferred();
+    respond({
+      media_bilibili_probe: ({ input }) => input === LINK.url ? first.promise : nextProbe,
+      media_bilibili_cancel: () => errorPayload('bridge-offline', '浏览器桥已断开'),
+    });
+    const { unmount } = render(<BilibiliLinkDialog open mode={{ kind: 'create' }} onOpenChange={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('[data-bilibili-link-input]')!;
+    const parse = screen.getByRole('button', { name: 'learningHub:mediaBilibili.parse' });
+    fireEvent.change(input, { target: { value: LINK.url } });
+    fireEvent.click(parse);
+    expect(parse).toBeDisabled();
+    fireEvent.change(input, { target: { value: nextMode.url } });
+    expect(parse).toBeEnabled();
+    expect(tasks('media_bilibili_cancel')).toEqual(tasks('media_bilibili_probe'));
+    fireEvent.click(parse);
+    expect(await screen.findByText(nextProbe.title)).toBeTruthy();
+    await act(async () => first.resolve(PROBE));
+    expect(screen.queryByText(PROBE.title)).toBeNull();
+    expect(confirm()).toBeEnabled();
+    fireEvent.change(input, { target: { value: LINK.url } });
+    expect(screen.queryByText(nextProbe.title)).toBeNull();
+    expect(confirm()).toBeDisabled();
+    unmount();
+    expect(tasks('media_bilibili_cancel')).toHaveLength(1);
+  });
+
+  it('switches videos while open and ignores the prior bridge failure while the new probe is loading', async () => {
+    const first = deferred();
+    const second = deferred();
+    respond({
+      media_bilibili_probe: ({ input }) => input === LINK.url ? first.promise : second.promise,
+      media_bilibili_cancel: () => undefined,
+    });
+    const onOpenChange = vi.fn();
+    const { rerender } = render(<BilibiliLinkDialog open mode={mode} onOpenChange={onOpenChange} />);
+    rerender(<BilibiliLinkDialog open mode={nextMode} onOpenChange={onOpenChange} />);
+    await act(async () => first.reject({ code: 'bridge-offline', message: '旧连接已断开' }));
+    expect(screen.getByText('learningHub:mediaBilibili.parsing')).toBeTruthy();
+    expect(document.querySelector('[data-bilibili-error]')).toBeNull();
+    expect(tasks('media_bilibili_cancel')).toEqual([tasks('media_bilibili_probe')[0]]);
+    await act(async () => second.resolve(nextProbe));
+    expect(screen.getByText(nextProbe.title)).toBeTruthy();
+    expect(confirm()).toBeEnabled();
+    rerender(<BilibiliLinkDialog open mode={{ ...nextMode, name: 'renamed' }} onOpenChange={onOpenChange} />);
+    expect(tasks('media_bilibili_probe')).toHaveLength(2);
+  });
+
+  it.each(['resolve', 'reject'] as const)('keeps the new import active after close and reopen when the old import calls %s', async (outcome) => {
+    const first = deferred();
+    const second = deferred();
+    respond({
+      media_bilibili_probe: ({ input }) => input === LINK.url ? PROBE : nextProbe,
+      media_bilibili_import_subtitle: ({ resourceId }) => resourceId === mode.resourceId ? first.promise : second.promise,
+      media_bilibili_cancel: () => undefined,
+    });
+    const callbacks = { onOpenChange: vi.fn(), onDone: vi.fn() };
+    const { rerender, unmount } = render(<BilibiliLinkDialog open mode={mode} {...callbacks} />);
+    await screen.findByText(PROBE.title);
+    fireEvent.click(confirm());
+    rerender(<BilibiliLinkDialog open={false} mode={mode} {...callbacks} />);
+    rerender(<BilibiliLinkDialog open mode={nextMode} {...callbacks} />);
+    await screen.findByText(nextProbe.title);
+    fireEvent.click(confirm());
+    await act(async () => first[outcome]({ status: 'completed', segments: [], message: '旧请求已取消' }));
+    expect(callbacks.onDone).not.toHaveBeenCalled();
+    expect(callbacks.onOpenChange).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-bilibili-error]')).toBeNull();
+    expect(confirm()).toBeDisabled();
+    await act(async () => second.resolve({ status: 'completed', segments: [{ idx: 0, startMs: 0, endMs: 1000, text: 'B', status: 1 }] }));
+    expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith({ fileId: 'video-b', created: false, segments: 1, name: 'B' });
+    expect(callbacks.onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    unmount();
+    expect(tasks('media_bilibili_cancel')).toEqual([tasks('media_bilibili_import_subtitle')[0]]);
+  });
+
+  it('cancels only outstanding probes on repeated closes and lets the active bridge report its error', async () => {
+    const first = deferred();
+    const second = deferred();
+    const probe = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    respond({ media_bilibili_probe: probe, media_bilibili_cancel: () => undefined });
+    const dialog = (open: boolean) => <BilibiliLinkDialog open={open} mode={mode} onOpenChange={vi.fn()} />;
+    const { rerender, unmount } = render(dialog(true));
+    fireEvent.click(screen.getByRole('button', { name: 'common:cancel' }));
+    rerender(dialog(false));
+    rerender(dialog(true));
+    await act(async () => second.reject({ code: 'bridge-offline', message: '当前桥已断开' }));
+    await act(async () => first.resolve(PROBE));
+    expect(screen.getByText('当前桥已断开')).toBeTruthy();
+    expect(screen.queryByText('learningHub:mediaBilibili.parsing')).toBeNull();
+    expect(confirm()).toBeDisabled();
+    rerender(dialog(false));
+    unmount();
+    expect(tasks('media_bilibili_cancel')).toEqual([tasks('media_bilibili_probe')[0]]);
+  });
+
+  it('abandons the batch on unmount, even when the current page succeeds after cancellation', async () => {
+    const first = deferred();
+    respond({
+      media_bilibili_probe: () => THREE_PARTS,
+      media_bilibili_create: () => first.promise,
+      media_bilibili_cancel: () => undefined,
+    });
+    const callbacks = { onOpenChange: vi.fn(), onDone: vi.fn() };
+    const { unmount } = render(<BilibiliLinkDialog open mode={{ kind: 'create' }} {...callbacks} batchIntervalMs={0} />);
+    await lookUp();
+    fireEvent.click(document.querySelector('[data-bilibili-select-all]')!);
+    fireEvent.click(confirm());
+    unmount();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        first.resolve({ fileId: 'file_p1', created: true, segments: 4 });
+        await vi.runAllTimersAsync();
+      });
+      expect(tasks('media_bilibili_create')).toHaveLength(1);
+      expect(tasks('media_bilibili_cancel')).toEqual(tasks('media_bilibili_create'));
+      expect(callbacks.onDone).not.toHaveBeenCalled();
+      expect(callbacks.onOpenChange).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops a pending batch retry without issuing another request or losing the remaining pages', async () => {
+    respond({
+      media_bilibili_probe: () => THREE_PARTS,
+      media_bilibili_create: () => errorPayload('bilibili-request-failed', '浏览器桥连接中断'),
+      media_bilibili_cancel: () => undefined,
+    });
+    const onDone = vi.fn();
+    render(<BilibiliLinkDialog open mode={{ kind: 'create' }} onOpenChange={vi.fn()} onDone={onDone} />);
+    await lookUp();
+    fireEvent.click(document.querySelector('[data-bilibili-select-all]')!);
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(confirm()); });
+      await act(async () => { fireEvent.click(document.querySelector('[data-bilibili-stop]')!); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(tasks('media_bilibili_create')).toHaveLength(1);
+      expect(tasks('media_bilibili_cancel')).toHaveLength(0);
+      expect(onDone).toHaveBeenCalledOnce();
+      expect(document.querySelectorAll('[data-bilibili-page-check][data-state="checked"]')).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('BilibiliEmbedPlayer', () => {
   it('times out a frame load, allows reload, and starts a new deadline after seeking', () => {
     vi.useFakeTimers();

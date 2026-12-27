@@ -79,7 +79,7 @@ export function syncSharedTimer(): boolean {
     return false;
   }
   const before = usePomodoroStore.getState();
-  // 此 store 固定使用同步 localStorage，rehydrate 不回写，不会在窗口间循环广播。
+  // 固定使用同步 localStorage。仅在旧版活动阶段缺少 ID 时补写一次。
   void usePomodoroStore.persist.rehydrate();
   const after = usePomodoroStore.getState();
   if (settingsDiffer(before.settings, after.settings)) settingsRevision += 1;
@@ -474,6 +474,30 @@ function resolveCalendarDayRolloverPatch(
   return changed ? patch : null;
 }
 
+/** 阶段归零不解除任务绑定。停止、初始化和读取独立快照时由调用方决定绑定。 */
+function idlePhase(settings: PomodoroSettings) {
+  return {
+    mode: 'idle',
+    status: 'paused',
+    timeLeft: settings.countUp ? 0 : settings.workDuration,
+    phaseEndsAt: null,
+    phaseStartedAt: null,
+    sessionStartTime: null,
+    phaseId: null,
+    sessionCountUp: null,
+    sessionDuration: null,
+    phaseExtraSeconds: 0,
+    pausedFractionMs: 0,
+    endReminderFiredPhase: null,
+  } as const;
+}
+
+/** 旧快照缺少模式锁时，运行中的墙钟基准比可能已修改的偏好更可靠。 */
+function isStopwatch({ mode, sessionCountUp, phaseStartedAt, phaseEndsAt, settings }: PomodoroState): boolean {
+  return mode === 'work' && (sessionCountUp ??
+    (phaseStartedAt != null || (phaseEndsAt == null && settings.countUp)));
+}
+
 /** 运行中阶段的真实剩余秒数（墙钟基准，不受定时器节流影响） */
 const wallClockRemaining = (phaseEndsAt: number | null, fallback: number): number => {
   if (phaseEndsAt == null) return fallback;
@@ -508,7 +532,7 @@ function prepareTimerAction(): boolean {
   if (state.status === 'paused') {
     // 暂停时没有运行基准。校时后起止区间至少应容得下已投入的时间，正常暂停不缩短。
     if (sessionStartTime) {
-      const countUp = state.mode === 'work' && (state.sessionCountUp ?? state.settings.countUp);
+      const countUp = isStopwatch(state);
       const elapsed = countUp ? timeLeft : Math.max(0, (state.sessionDuration ?? 0) + state.phaseExtraSeconds - timeLeft);
       const latestStart = now - elapsed * 1000 - (state.pausedFractionMs ?? 0);
       if (Date.parse(sessionStartTime) > latestStart) {
@@ -535,14 +559,12 @@ function prepareTimerAction(): boolean {
 /** 停止、换任务或跳到休息都保留本轮实际投入时间，不计为已完成的番茄。 */
 function recordInterruptedWork(state: PomodoroState): void {
   const {
-    mode, status, currentTaskId, sessionStartTime, sessionCountUp, sessionDuration,
+    mode, status, currentTaskId, sessionStartTime, sessionDuration,
     settings, phaseStartedAt, phaseEndsAt, phaseExtraSeconds, timeLeft,
   } = state;
   if (mode !== 'work' || !sessionStartTime) return;
 
-  // 优先用本轮锁定的模式与时长；旧持久化会话缺少锁定字段时再按运行状态推断。
-  const countUp = sessionCountUp ??
-    (phaseStartedAt != null || (status === 'paused' && phaseEndsAt == null && settings.countUp));
+  const countUp = isStopwatch(state);
   const planned = (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
   const elapsed = countUp
     ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
@@ -555,19 +577,9 @@ function recordInterruptedWork(state: PomodoroState): void {
 export const usePomodoroStore = create<PomodoroState>()(
   persist(
     (set, get) => ({
-      mode: 'idle',
-      status: 'paused',
-      timeLeft: DEFAULT_POMODORO_SETTINGS.workDuration,
-      phaseEndsAt: null,
-      phaseStartedAt: null,
-      pausedFractionMs: 0,
+      ...idlePhase(DEFAULT_POMODORO_SETTINGS),
       currentTaskId: null,
       currentTaskTitle: null,
-      sessionStartTime: null,
-      phaseId: null,
-      sessionCountUp: null,
-      sessionDuration: null,
-      phaseExtraSeconds: 0,
       settings: DEFAULT_POMODORO_SETTINGS,
       completedPomodorosToday: 0,
       lastActiveDate: null,
@@ -575,7 +587,6 @@ export const usePomodoroStore = create<PomodoroState>()(
       noiseEnabled: false,
       streakDays: 0,
       lastGoalMetDate: null,
-      endReminderFiredPhase: null,
 
       start: (taskId?: string, taskTitle?: string) => {
         if (prepareTimerAction()) return;
@@ -701,8 +712,6 @@ export const usePomodoroStore = create<PomodoroState>()(
           timeLeft,
           status,
           mode,
-          settings,
-          sessionCountUp,
           lastActiveDate,
           completedPomodorosToday,
         } = get();
@@ -710,10 +719,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         // 空闲态没有可恢复的阶段：直接 resume 会造出 mode='idle' 的幽灵计时，
         // tick 超时后还会走「休息完成」分支——入口一律 start()
         if (mode === 'idle') return;
-        // 正计时工作阶段：以「已专注秒数」反推起算时刻。
-        // 判断依据是会话锁定的 sessionCountUp（而非实时 settings.countUp），
-        // 修复「暂停后切换 countUp 设置再恢复，把剩余秒当已专注秒」的错乱
-        const isCountUpWork = mode === 'work' && (sessionCountUp ?? settings.countUp);
+        const isCountUpWork = isStopwatch(get());
         // 跨午夜暂停后恢复：与 start() 的日期翻转一致，先按新的一天把今日计数归零，
         // 否则这里刷新 lastActiveDate 后 completeCurrentSession 会把昨天的计数当今天的底数
         const today = localToday();
@@ -742,20 +748,9 @@ export const usePomodoroStore = create<PomodoroState>()(
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         set({
           ...(rolloverPatch ?? {}),
-          mode: 'idle',
-          status: 'paused',
-          timeLeft: settings.countUp ? 0 : settings.workDuration,
-          phaseEndsAt: null,
-          phaseStartedAt: null,
+          ...idlePhase(settings),
           currentTaskId: null,
           currentTaskTitle: null,
-          sessionStartTime: null,
-          phaseId: null,
-          sessionCountUp: null,
-          sessionDuration: null,
-          phaseExtraSeconds: 0,
-          pausedFractionMs: 0,
-          endReminderFiredPhase: null,
         });
         // 环境音跟随专注：停止（含 ACR undo 的 stop(false)）自动停播；手动模式不干预
         if (settings.noiseAutoWithFocus && get().noiseEnabled) {
@@ -799,18 +794,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         } else {
           set({
             ...(rolloverPatch ?? {}),
-            mode: 'idle',
-            status: 'paused',
-            timeLeft: settings.countUp ? 0 : settings.workDuration,
-            phaseEndsAt: null,
-            phaseStartedAt: null,
-            sessionStartTime: null,
-            phaseId: null,
-            sessionCountUp: null,
-            sessionDuration: null,
-            phaseExtraSeconds: 0,
-            pausedFractionMs: 0,
-            endReminderFiredPhase: null,
+            ...idlePhase(settings),
           });
           if (settings.noiseAutoWithFocus && get().noiseEnabled) {
             get().setNoiseEnabled(false);
@@ -863,7 +847,6 @@ export const usePomodoroStore = create<PomodoroState>()(
           phaseEndsAt,
           phaseStartedAt,
           timeLeft,
-          sessionCountUp,
           sessionDuration,
           phaseExtraSeconds,
           streakDays,
@@ -871,9 +854,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         } = get();
         if (mode !== 'work') return;
         if (completeExpiredCountdown(get())) return;
-        const isCountUpPhase =
-          sessionCountUp ??
-          (phaseStartedAt != null || (settings.countUp && phaseEndsAt == null));
+        const isCountUpPhase = isStopwatch(get());
         const planned = isCountUpPhase
           ? 0
           : (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
@@ -940,27 +921,9 @@ export const usePomodoroStore = create<PomodoroState>()(
       extendPhase: (seconds: number) => {
         if (prepareTimerAction()) return;
         if (completeExpiredCountdown(get())) return;
-        const {
-          mode,
-          status,
-          phaseEndsAt,
-          phaseStartedAt,
-          timeLeft,
-          phaseExtraSeconds,
-          sessionCountUp,
-          settings,
-        } = get();
-        if (mode === 'idle') return;
-        // 正计时工作阶段无目标时长，加时没有意义。
-        // 运行中以 phaseStartedAt 识别；暂停中 phaseStartedAt 已被冻结置空，
-        // 必须再查会话锁定的 sessionCountUp（旧持久化会话回退运行时特征推断）——
-        // 否则会把加时秒数误加进 timeLeft（正计时语义下是「已专注秒数」）
-        const isCountUpWork =
-          mode === 'work' &&
-          (sessionCountUp ??
-            (phaseStartedAt != null ||
-              (phaseEndsAt == null && status === 'paused' && settings.countUp)));
-        if (isCountUpWork || phaseStartedAt != null) return;
+        const state = get();
+        const { mode, status, phaseEndsAt, timeLeft, phaseExtraSeconds } = state;
+        if (mode === 'idle' || isStopwatch(state)) return;
         const extra = Math.max(0, Math.round(seconds));
         if (!Number.isFinite(extra) || extra <= 0) return;
         if (status === 'running' && phaseEndsAt != null) {
@@ -1110,7 +1073,6 @@ export const usePomodoroStore = create<PomodoroState>()(
           phaseEndsAt,
           phaseStartedAt,
           timeLeft,
-          sessionCountUp,
           sessionDuration,
           phaseExtraSeconds,
           streakDays,
@@ -1133,10 +1095,7 @@ export const usePomodoroStore = create<PomodoroState>()(
 
         if (mode === 'work') {
           // 正计时手动完成：实际时长 = 已专注秒数；倒计时 = 会话锁定工作时长 + 加时
-          // 以会话锁定的计时模式为准，旧持久化状态回退运行时特征推断
-          const isCountUpPhase =
-            sessionCountUp ??
-            (phaseStartedAt != null || (settings.countUp && get().phaseEndsAt == null));
+          const isCountUpPhase = isStopwatch(get());
           const workSeconds = isCountUpPhase
             ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
             : (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
@@ -1295,18 +1254,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           } else {
             set({
               ...(breakRolloverPatch ?? {}),
-              mode: 'idle',
-              status: 'paused',
-              timeLeft: settings.countUp ? 0 : settings.workDuration,
-              phaseEndsAt: null,
-              phaseStartedAt: null,
-              sessionStartTime: null,
-              phaseId: null,
-              sessionCountUp: null,
-              sessionDuration: null,
-              phaseExtraSeconds: 0,
-              pausedFractionMs: 0,
-              endReminderFiredPhase: null,
+              ...idlePhase(settings),
             });
           }
         }
@@ -1380,18 +1328,31 @@ export const usePomodoroStore = create<PomodoroState>()(
         lastGoalMetDate: state.lastGoalMetDate,
       }),
       merge: (persisted, current) => {
-        const p = (persisted ?? {}) as Partial<PomodoroState>;
+        if (!persisted) return current;
+        const p = persisted as Partial<PomodoroState>;
+        const settings = { ...DEFAULT_POMODORO_SETTINGS, ...p.settings };
         const merged: PomodoroState = {
           ...current,
+          // 缺省字段不继承当前窗口上一轮的时钟、加时或绑定任务。
+          ...idlePhase(settings),
+          currentTaskId: null,
+          currentTaskTitle: null,
           ...p,
-          // 旧版本 settings 缺少新增字段时回填默认值（含 noiseAutoWithFocus）
-          settings: { ...DEFAULT_POMODORO_SETTINGS, ...(p.settings ?? {}) },
+          settings,
+          endReminderFiredPhase: p.phaseId === current.phaseId ? current.endReminderFiredPhase : null,
         };
+        // 在同步偏好之前锁定恢复的阶段，暂停后也不会把剩余秒数当作已专注秒数。
+        if (merged.mode === 'work') {
+          merged.sessionCountUp = isStopwatch(merged);
+          if (!merged.sessionCountUp) merged.sessionDuration ??= settings.workDuration;
+        } else if (merged.mode !== 'idle') {
+          merged.sessionDuration ??= merged.mode === 'long_break' ? settings.longBreak : settings.shortBreak;
+        }
         // 旧版本只保存显示秒数，无法推断关闭期间暂停了多久。从最后确认的秒数继续。
         if (merged.mode !== 'idle' && merged.status === 'running' &&
             merged.phaseEndsAt == null && merged.phaseStartedAt == null) {
           const elapsedOrRemaining = Math.max(0, merged.timeLeft) * 1000;
-          if (merged.mode === 'work' && (merged.sessionCountUp ?? merged.settings.countUp)) {
+          if (isStopwatch(merged)) {
             merged.phaseStartedAt = Date.now() - elapsedOrRemaining;
           } else {
             merged.phaseEndsAt = Date.now() + elapsedOrRemaining;
@@ -1407,10 +1368,12 @@ export const usePomodoroStore = create<PomodoroState>()(
   ),
 );
 
-// 旧版正在计时的会话也只分配一次阶段 ID，后打开的窗口沿用同一个值。
-if (usePomodoroStore.getState().mode !== 'idle' && !usePomodoroStore.getState().phaseId) {
-  usePomodoroStore.setState({ phaseId: nanoid() });
+// 首次加载和后续跨窗口恢复共用同一迁移。仅旧快照缺少阶段 ID 时补写，后打开的窗口沿用。
+function ensurePhaseId(state: PomodoroState): void {
+  if (state.mode !== 'idle' && !state.phaseId) usePomodoroStore.setState({ phaseId: nanoid() });
 }
+ensurePhaseId(usePomodoroStore.getState());
+usePomodoroStore.persist?.onFinishHydration(ensurePhaseId);
 if (typeof window !== 'undefined' && (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
   void syncPomodoroSettingsFromBackend();
 }

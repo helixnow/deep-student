@@ -228,7 +228,7 @@
     "appName": "学习桌面",
     "desktopRename": "重命名桌面…",
     "desktopNameInputLabel": "桌面名称",
-    "flashcardsDue": "到期闪卡：{{count}} 张待复习（点击立即复习）",
+    "flashcardsDue": "可练闪卡 {{count}} 张（点击立即复习）",
     "tasksRunning": "制卡任务：{{count}} 个进行中（点击查看进度）",
     "syncConflicts": "同步冲突：{{count}} 组未解决（点击处理）",
     "syncConflictsTag": "同步冲突",
@@ -251,7 +251,7 @@
     "pomodoroTagFocus": "专注",
     "pomodoroTagBreak": "休息",
     "pomodoroTagPaused": "已暂停",
-    "flashcardsTag": "待复习",
+    "flashcardsTag": "可练",
     "tasksTag": "制卡中",
     "automationsTagRunning": "运行中",
     "automationsTagFailed": "需关注",
@@ -274,9 +274,9 @@
     "moduleFocus": "专注",
     "moduleDesktop": "桌面",
     "desktopHint": "全部应用与窗口俯瞰",
-    "flashcardsDueShort": "{{count}} 张到期",
+    "flashcardsDueShort": "{{count}} 张可练",
     "tasksRunningShort": "{{count}} 进行中",
-    "rhythmFlashcards": "今日到期闪卡",
+    "rhythmFlashcards": "今日闪卡",
     "rhythmPomodoro": "番茄状态",
     "rhythmAutomation": "自动化健康",
     "rhythmAutomationDetail": "运行 {{running}} · 失败 {{failed}} · 启用 {{enabled}}",
@@ -584,7 +584,7 @@
       },
       "statusBar": {
         "title": "状态栏节律",
-        "body": "顶部状态栏汇集到期闪卡、番茄与自动化健康；点开即可查看今日节律。"
+        "body": "点开顶部状态栏，查看可练闪卡、番茄钟和自动化状态。"
       },
       "agent": {
         "title": "Agent 控制",
@@ -870,7 +870,7 @@
       },
       "briefing": {
         "title": "AI 学习简报",
-        "desc": "今天到期的卡片、题目、笔记与待办，点哪项进哪项。"
+        "desc": "查看今天可练的闪卡、待复习的题目和笔记，以及今日待办。"
       }
     },
     "shortcuts": {

@@ -254,6 +254,88 @@ describe('useMindMapKeyboard flow upgrades', () => {
     },
   );
 
+  it.each([false, true])('keeps keys on the mobile toolbar until Escape (multi=%s)', (multi) => {
+    const selection = multi ? ['n1', 'n2'] : ['n1'];
+    const save = vi.fn().mockResolvedValue(true);
+    const store = setupStore({
+      focusedNodeId: multi ? null : 'n1', selection, touchMultiSelectMode: multi, save,
+    });
+    render(
+      <MindMapStoreContext.Provider value={store}>
+        <div className="mindmap-container" data-testid="shell" tabIndex={-1}>
+          <KeyboardCanvasHarness />
+        </div>
+      </MindMapStoreContext.Provider>,
+    );
+    const shell = screen.getByTestId('shell');
+    const toolbar = document.createElement('div');
+    toolbar.className = 'mm-mobile-node-toolbar';
+    toolbar.setAttribute('role', 'toolbar');
+    const button = document.createElement('button');
+    toolbar.appendChild(button);
+    shell.firstElementChild!.appendChild(toolbar);
+    button.focus();
+    for (const key of ['Enter', ' ', 'Tab', 'Delete', 'Backspace', 'F2', 'x', 'Process']) {
+      expect(fireEvent.keyDown(button, { key })).toBe(true);
+    }
+    expect(fireEvent.keyDown(button, { key: 'Tab', shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(button, { key: 'b', ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(button, { key: 's', ctrlKey: true })).toBe(false);
+    expect(save).toHaveBeenCalledOnce();
+    expect(store.getState().history.past).toHaveLength(0);
+    expect(store.getState().editingNodeId).toBeNull();
+    expect(store.getState().selection).toEqual(selection);
+    expect(document.activeElement).toBe(button);
+    expect(fireEvent.keyDown(button, { key: 'Escape' })).toBe(false);
+    expect(store.getState().selection).toEqual([]);
+    expect(store.getState().touchMultiSelectMode).toBe(false);
+    expect(document.activeElement).toBe(shell);
+  });
+
+  it('follows replaced selection buttons without reserving body shortcuts or stealing focus', async () => {
+    const store = setupStore({ selection: ['n1', 'n2'] });
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <KeyboardCanvasHarness />
+        <input aria-label="outside" />
+      </MindMapStoreContext.Provider>,
+    );
+    const toolbar = document.createElement('div');
+    toolbar.className = 'mm-mobile-node-toolbar';
+    toolbar.setAttribute('role', 'toolbar');
+    const enter = document.createElement('button');
+    toolbar.appendChild(enter);
+    container.firstElementChild!.appendChild(toolbar);
+    enter.focus();
+    const exit = document.createElement('button');
+    await act(async () => {
+      store.getState().setTouchMultiSelectMode(true);
+      toolbar.classList.add('mm-mobile-selection-toolbar');
+      toolbar.replaceChildren(document.createElement('button'), exit);
+    });
+    expect(document.activeElement).toBe(exit);
+    expect(fireEvent.keyDown(exit, { key: 'Delete' })).toBe(true);
+    const cancel = document.createElement('button');
+    await act(async () => {
+      store.getState().setTouchMoveTargetPending(true);
+      toolbar.replaceChildren(cancel);
+    });
+    expect(document.activeElement).toBe(cancel);
+    const outside = screen.getByLabelText('outside');
+    await act(async () => {
+      fireEvent.keyDown(cancel, { key: 'Escape' });
+      toolbar.replaceChildren(exit);
+      outside.focus();
+    });
+    expect(document.activeElement).toBe(outside);
+    expect(store.getState().touchMoveTargetPending).toBe(false);
+    expect(store.getState().touchMultiSelectMode).toBe(true);
+    expect(store.getState().selection).toEqual(['n1', 'n2']);
+    outside.blur();
+    expect(fireEvent.keyDown(document.body, { key: 'Delete' })).toBe(false);
+    expect(store.getState().document.root.children).toHaveLength(0);
+  });
+
   it('passes Space through in non-recite mode for canvas pan hand instead of editing', () => {
     const store = setupStore();
     render(

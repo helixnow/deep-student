@@ -18,6 +18,7 @@
 import React, { useRef, useState, useCallback, useEffect, useLayoutEffect, useId, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useMobileLayoutSafe } from './MobileLayoutContext';
 import { useSetMobileDrawerOpen } from './MobileHeaderContext';
 import { MobileInFlowHeader } from './UnifiedMobileHeader';
@@ -61,8 +62,8 @@ const GESTURE_OPT_OUT_SELECTOR =
 /**
  * F1/C-9: 自带手势的内容默认豁免布局手势（非边缘起手时）。
  * PDF 查看器（捏合缩放/拖动）、思维导图画布（节点拖拽/平移）、富文本编辑器
- * （光标拖选）内的横向手势不应被三屏布局劫持;屏幕边缘 edgeWidth 内起手仍
- * 优先布局手势,保证"随时可滑回"。调用方可通过 gestureIgnoreSelector 覆盖。
+ * （光标拖选）内的横向手势不应被三屏布局劫持。无选区时，距边缘 edgeWidth 内起手
+ * 仍优先交给布局手势，保证"随时可滑回"。调用方可通过 gestureIgnoreSelector 覆盖。
  */
 export const DEFAULT_GESTURE_IGNORE_SELECTOR =
   '[data-no-screen-swipe], [role="slider"], .ds-pdf-viewer, .react-pdf__Page, .mindmap-container, .react-flow, .ProseMirror';
@@ -124,9 +125,9 @@ const isInsideHorizontalScrollable = (target: EventTarget | null, boundary: HTML
 };
 
 /** C-9: 存在未折叠文本选区时挂起布局手势（用户可能在拖选择手柄） */
-const hasActiveTextSelection = (): boolean => {
+const hasActiveTextSelection = (container: HTMLElement): boolean => {
   const selection = window.getSelection();
-  return Boolean(selection && selection.rangeCount > 0 && !selection.isCollapsed);
+  return Boolean(selection && !selection.isCollapsed && container.contains(selection.anchorNode));
 };
 
 interface MobileSlidingLayoutProps {
@@ -526,7 +527,6 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     stateRef.current.lastMoveX = clientX;
     stateRef.current.lastMoveTime = performance.now();
     stateRef.current.velocityX = 0;
-    stateRef.current.suppressClick = false;
     applyVisualTranslate(startTranslate);
 
     setCurrentTranslate(startTranslate);
@@ -706,8 +706,8 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
-    // C-9: 非边缘起手时检测冲突源（横向滚动容器/文本选区/自带手势内容），避免手势劫持。
-    // 边缘起手（edgeWidth 内）保持布局手势优先，保证"随时可滑回"的可达性。
+    // C-9: 非边缘起手时检测冲突源（横向滚动容器/自带手势内容），避免手势劫持。
+    // 选区归内容。没有选区时，边缘起手（edgeWidth 内）仍可随时滑回。
     // ⚠️ 已知局限：Android 10+ 手势导航模式下，屏幕左右两缘同时是系统返回手势
     // 热区，系统会先消费边缘 swipe，此处的边缘优先在真机上可能抢不到起手；
     // 豁免区域（PDF/画布等）内的主要退路是系统返回键（见 registerBackHandler）。
@@ -716,84 +716,49 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     // 手势可达的全部目标（抽屉/右屏）均有顶栏按钮等非手势入口兜底。
     // 系统手势热区宽度 WebView 无法读取（WindowInsets systemGestures 未透传，
     // --android-safe-area-left/right 竖屏为 0），无法静态实现「起手区避开热区」。
-    const shouldYieldToContent = (target: EventTarget | null, clientX: number): boolean => {
-      const rect = container.getBoundingClientRect();
-      const fromEdge = clientX - rect.left <= edgeWidth || rect.right - clientX <= edgeWidth;
-      if (fromEdge) return false;
-      if (hasActiveTextSelection()) return true;
-      if (
-        gestureIgnoreSelector &&
-        target instanceof Element &&
-        target.closest(gestureIgnoreSelector)
-      ) {
-        return true;
-      }
-      return isInsideHorizontalScrollable(target, container);
-    };
-
-    // 触摸事件
-    const onTouchStart = (e: TouchEvent) => {
-      // 双指缩放/旋转必须完整让给内容。第二根手指落下时 touchstart 会再次触发，
-      // 此处取消已经开始的单指跟踪，避免松开一指后布局突然跳屏。
-      if (e.touches.length !== 1) {
-        handleDragCancel();
-        return;
-      }
-      // 新一轮单指交互开始：清掉可能残留的 click 抑制标记（如上一轮
-      // touchcancel 收尾后没有 click 消费它），避免误吞本轮的正常点击。
-      stateRef.current.suppressClick = false;
-      if (isGestureOptOutTarget(e.target)) return;
-      const touch = e.touches[0];
-      if (shouldYieldToContent(e.target, touch.clientX)) return;
-      handleDragStart(touch.clientX, touch.clientY);
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (e.touches.length !== 1) {
-        handleDragCancel();
-        return;
-      }
-      const touch = e.touches[0];
-      handleDragMove(touch.clientX, touch.clientY, () => e.preventDefault());
-    };
-
-    const onTouchEnd = (e: TouchEvent) => {
-      // 仍有触点时不提交；多指序列已由 touchstart/touchmove 的 cancel 路径收尾。
-      if (e.touches.length > 0) return;
-      handleDragEnd();
-    };
-
-    // touchcancel ≠ touchend：系统（返回手势/通知栏下拉/来电）接管触摸序列时
-    // 不提交切屏，只回弹（见 handleDragCancel 注释）
-    const onTouchCancel = () => {
+    // 长按、锁轴后和临松手时都可能才生成选区。selectionchange 也可能晚于触摸事件。
+    // 一旦选区接管就终止本次跟踪，即使松手前选区消失，也不再提交切屏。
+    const releaseToSelection = () => {
+      if (!stateRef.current.isDragging || !hasActiveTextSelection(container)) return;
       handleDragCancel();
     };
-
-    // 鼠标事件
-    const onMouseDown = (e: MouseEvent) => {
-      // 只响应左键
-      if (e.button !== 0) return;
+    const start = (target: EventTarget | null, point: Touch | MouseEvent) => {
+      // 上一次滑动的 click 可能没有发出，不能吞掉下一次点按。
       stateRef.current.suppressClick = false;
-      if (isGestureOptOutTarget(e.target)) return;
-      if (shouldYieldToContent(e.target, e.clientX)) return;
-      handleDragStart(e.clientX, e.clientY);
+      if (isGestureOptOutTarget(target) || hasActiveTextSelection(container)) return;
+      const { clientX, clientY } = point;
+      const rect = container.getBoundingClientRect();
+      const fromEdge = clientX - rect.left <= edgeWidth || rect.right - clientX <= edgeWidth;
+      if (!fromEdge) {
+        if (gestureIgnoreSelector && target instanceof Element && target.closest(gestureIgnoreSelector)) return;
+        if (isInsideHorizontalScrollable(target, container)) return;
+      }
+      handleDragStart(clientX, clientY);
     };
 
-    const onMouseMove = (e: MouseEvent) => {
+    const move = (point: Touch | MouseEvent, event: Event) => {
+      releaseToSelection();
       if (!stateRef.current.isDragging) return;
-      handleDragMove(e.clientX, e.clientY, () => e.preventDefault());
+      handleDragMove(point.clientX, point.clientY, () => event.preventDefault());
     };
-
-    const onMouseUp = () => {
+    const finish = () => {
+      releaseToSelection();
       handleDragEnd();
     };
-
-    // 页面失焦 / 上下文菜单弹出时，强制结束拖拽，防止 isDragging 卡死。
-    // 与 touchcancel 同语义：中断不提交切屏，只回弹
-    const onDragAbort = () => {
-      if (stateRef.current.isDragging) {
-        handleDragCancel();
-      }
+    // 第二指落下就让给内容，抬起一指后也不恢复旧拖拽。
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return handleDragCancel();
+      start(event.target, event.touches[0]);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return handleDragCancel();
+      move(event.touches[0], event);
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      if (!event.touches.length) finish();
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button === 0) start(event.target, event);
     };
 
     // P1-5: 水平拖拽发生后，吞掉松手时触发的 click（捕获阶段拦截一次），
@@ -809,17 +774,18 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     container.addEventListener('touchstart', onTouchStart, { passive: true });
     container.addEventListener('touchmove', onTouchMove, { passive: false });
     container.addEventListener('touchend', onTouchEnd, { passive: true });
-    container.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    container.addEventListener('touchcancel', handleDragCancel, { passive: true });
 
     // 绑定鼠标事件
     container.addEventListener('mousedown', onMouseDown);
     // mousemove 和 mouseup 绑定到 document，以便在容器外也能响应
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-
-    // 安全兜底：页面不可见或弹出菜单时结束拖拽
-    document.addEventListener('visibilitychange', onDragAbort);
-    document.addEventListener('contextmenu', onDragAbort);
+    const releaseDocument = registerEventEntries([
+      { target: 'document', type: 'mousemove', listener: e => move(e as MouseEvent, e) },
+      { target: 'document', type: 'mouseup', listener: finish },
+      { target: 'document', type: 'selectionchange', listener: releaseToSelection },
+      { target: 'document', type: 'visibilitychange', listener: handleDragCancel },
+      { target: 'document', type: 'contextmenu', listener: handleDragCancel },
+    ]);
 
     // 捕获阶段拦截拖拽后的 click
     container.addEventListener('click', onClickCapture, true);
@@ -828,12 +794,9 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
       container.removeEventListener('touchend', onTouchEnd);
-      container.removeEventListener('touchcancel', onTouchCancel);
+      container.removeEventListener('touchcancel', handleDragCancel);
       container.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      document.removeEventListener('visibilitychange', onDragAbort);
-      document.removeEventListener('contextmenu', onDragAbort);
+      releaseDocument();
       container.removeEventListener('click', onClickCapture, true);
     };
   }, [handleDragStart, handleDragMove, handleDragEnd, handleDragCancel, edgeWidth, gestureIgnoreSelector]);

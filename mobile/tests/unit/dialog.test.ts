@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 function selectFiles(files: File[]) {
-  const input = document.querySelector('input')!;
+  const input = Array.from(document.querySelectorAll('input')).at(-1)!;
   Object.defineProperty(input, 'files', { value: files, configurable: true });
   input.dispatchEvent(new Event('change'));
 }
@@ -169,6 +169,89 @@ describe('mobile dialog handler', () => {
     expect(result[1]).toMatch(/^\/deep-student\/tmp\/dialog-picks\/[0-9a-f-]{36}\/a\.png$/);
     expect(result[0]).not.toBe(result[1]);
     expect(written.map(w => w.data)).toEqual([f1, f2]);
+    expect(document.querySelector('input')).toBeNull();
+  });
+
+  it('allows picking and cancelling during startup but waits for the sweep before staging any selection', async () => {
+    let finishSweep!: () => void;
+    const ready = new Promise<void>(resolve => { finishSweep = resolve; });
+    const write = vi.fn(async (_path: string, _file: Blob | Uint8Array) => undefined);
+    const removeDir = vi.fn(async (_path: string) => undefined);
+    const handler = createMobileDialogHandler(write, undefined, { ready, removeDir });
+    const first = handler('open', {});
+    selectFiles([new File(['notes'], 'lesson.txt')]);
+    const second = handler('open', {});
+    selectFiles([new File(['more'], 'lesson.txt')]);
+    const cancelled = handler('open', {});
+    const picker = Array.from(document.querySelectorAll('input')).at(-1)!;
+    picker.dispatchEvent(new Event('cancel'));
+    await expect(cancelled).resolves.toBeNull();
+    expect(write).not.toHaveBeenCalled();
+    finishSweep();
+    const paths = await Promise.all([first, second]);
+    expect(paths[0]).not.toEqual(paths[1]);
+    expect(write.mock.calls.map(([path]) => path)).toEqual(paths);
+    expect(removeDir).not.toHaveBeenCalled();
+    expect(document.querySelector('input')).toBeNull();
+  });
+
+  it('reclaims a failed batch including its partial file without touching an earlier successful selection', async () => {
+    const used = new Map<string, number>();
+    const handler = createMobileDialogHandler(async (path, data) => {
+      const directory = path.slice(0, path.lastIndexOf('/'));
+      const size = data instanceof Blob ? data.size : data.byteLength;
+      used.set(directory, 0);
+      if ([...used.values()].reduce((total, n) => total + n, 0) + size > 6) throw new Error('Quota full');
+      used.set(directory, size);
+    }, undefined, {
+      ready: Promise.resolve(),
+      removeDir: async directory => { used.delete(directory); },
+    });
+    const first = handler('open', {});
+    selectFiles([new File(['ok'], 'lesson.txt')]);
+    const kept = String(await first);
+    const failed = handler('open', { options: { multiple: true } });
+    selectFiles([new File(['1234'], 'lesson.txt'), new File(['5'], 'lesson.txt')]);
+    await expect(failed).rejects.toThrow('Quota full');
+    expect([...used]).toEqual([[kept.slice(0, kept.lastIndexOf('/')), 2]]);
+
+    const retry = handler('open', {});
+    selectFiles([new File(['1234'], 'lesson.txt')]);
+    await expect(retry).resolves.toMatch(/\/lesson\.txt$/);
+    expect([...used.values()]).toEqual([2, 4]);
+  });
+
+  it('tries every owned directory and preserves the write error if rollback also fails', async () => {
+    const writes: string[] = [];
+    const removeDir = vi.fn(async (_path: string) => undefined);
+    removeDir.mockRejectedValueOnce(new Error('Cannot remove'));
+    const handler = createMobileDialogHandler(async path => {
+      writes.push(path);
+      if (writes.length === 2) throw new Error('Import interrupted');
+    }, undefined, { ready: Promise.resolve(), removeDir });
+    const pending = handler('open', { options: { multiple: true } });
+    selectFiles(['a', 'b', 'c'].map(name => new File([name], name)));
+    await expect(pending).rejects.toThrow('Import interrupted');
+    expect(writes).toHaveLength(2);
+    expect(removeDir.mock.calls.map(([dir]) => dir)).toEqual(writes.map(path => path.slice(0, path.lastIndexOf('/'))));
+    expect(document.querySelector('input')).toBeNull();
+  });
+
+  it('removes a blocked picker and ignores a late selection after cancellation', async () => {
+    const write = vi.fn(async () => undefined);
+    const handler = createMobileDialogHandler(write);
+    const cancelled = handler('open', {});
+    const picker = document.querySelector('input')!;
+    picker.dispatchEvent(new Event('cancel'));
+    Object.defineProperty(picker, 'files', { value: [new File(['data'], 'late.pdf')] });
+    picker.dispatchEvent(new Event('change'));
+    await expect(cancelled).resolves.toBeNull();
+    expect(write).not.toHaveBeenCalled();
+
+    vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementationOnce(() => {
+      throw new Error('Picker unavailable');
+    });
+    await expect(handler('open', {})).rejects.toThrow('Picker unavailable');
     expect(document.querySelector('input')).toBeNull();
   });
 

@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { subscribeMenuBounds } from '../menuBounds';
-import { aboveMenuOwner, menuPortal, menuSpace, trackMenuAnchor } from './menuPlacement';
+import { overlaySpace, subscribeMenuBounds } from '../menuBounds';
+import { aboveMenuOwner, menuPortal, trackMenuAnchor } from './menuPlacement';
 import { addVisualViewportChangeListener, getVisualViewportSize } from '../visualViewport';
 import {
   subscribeWorkbenchGestureFrames,
@@ -98,7 +98,7 @@ export function computeRootMenuPosition({
   // 只有 visualViewport.height 缩小），桌面端两者相等、行为不变。
   const viewport = getVisualViewportSize();
   const pad = Math.max(0, collisionPadding);
-  const bounds = menuSpace(contentEl, viewport, pad);
+  const bounds = overlaySpace(contentEl, viewport, pad);
   const availableWidth = bounds.width;
   const inlineLimit = contentRect.width >= availableWidth ? availableWidth : undefined;
   const ownerZ = aboveMenuOwner(triggerEl);
@@ -192,7 +192,7 @@ export function computeSubMenuPosition(triggerEl: HTMLElement, contentEl: HTMLEl
   const viewportPadding = 8;
   const gap = 6;
 
-  const bounds = menuSpace(contentEl, viewport, viewportPadding);
+  const bounds = overlaySpace(contentEl, viewport, viewportPadding);
   const triggerRect = bounds.rect(triggerEl);
   const ownerZ = aboveMenuOwner(triggerEl);
   const availableWidth = bounds.width;

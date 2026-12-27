@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
+import vfsRepos from '../../vfs-repos/index.ts';
 import qbank from '../index.ts';
 import * as authoringService from '../src/authoring-service.ts';
 import * as exportService from '../src/export-service.ts';
@@ -15,17 +16,17 @@ import type { DraftQuestion, Question, QuestionDocument } from '../api.ts';
 const NOW = '2026-01-01T00:00:00+00:00';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
-async function fixture() {
+async function fixture(withUploads = false) {
   const { storage, base } = await createMigratedStorage('qbank-export-');
   const db = storage.database('vfs');
   const host = await createTestHost({
-    plugins: [qbank],
+    plugins: withUploads ? [vfsRepos, qbank] : [qbank],
     provide: {
       storage,
       paths: createPaths({ dataDir: base, platform: process.platform === 'win32' ? 'win32'
         : process.platform === 'linux' ? 'linux' : 'darwin',
         env: { ...process.env, DEVICE_ID: 'qbank-test-device' } }),
-      ...vfsTestServices(db),
+      ...(withUploads ? {} : vfsTestServices(db)),
     },
   });
   db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json,
@@ -69,6 +70,62 @@ function document(overrides: Partial<QuestionDocument> = {}): QuestionDocument {
 }
 
 describe('question_export_service/authoring.rs', () => {
+  it.each([
+    ['photo.png', 'image/png', PNG.toString('base64')],
+    ['diagram.gif', 'image/gif', 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'],
+  ])('round trips an inline manual upload %s through a portable bank', async (name, mime, base64Content) => {
+    const source = await fixture(true);
+    const target = await fixture(true);
+    try {
+      const repos = source.host.ctx.vfsRepo;
+      const upload = await repos.attachments.uploadWithConn(source.db, source.blobsDir, {
+        name, mimeType: mime, base64Content,
+      });
+      const image = { id: upload.sourceId, name, mime, hash: upload.resourceHash, role: 'question' };
+      expect(repos.blobs.getBlob(source.db, image.hash)).toBeNull();
+      expect(repos.attachments.getContentBounded(source.db, source.blobsDir, image.id, 1024, image.hash))
+        .toBe(base64Content);
+      const question = await source.host.invoke<Question>('qbank_create_question', {
+        params: { exam_id: 'exam_1', content: 'Read the figure', question_type: 'short_answer',
+          source_type: 'manual', images: [image] },
+      });
+      expect(question.images).toEqual([image]);
+
+      const pkg = await source.host.invoke<{ base64: string }>('qbank_export_portable', { examId: 'exam_1' });
+      expect(repos.blobs.getBlob(source.db, image.hash)).toBeNull();
+      const vfsRepo = target.host.ctx.vfsRepo;
+      const imported = await exportService.importPackage({ db: target.db, blobsDir: target.blobsDir, vfsRepo }, pkg.base64);
+      const draftQuestion = imported.document.questions[0]!;
+      const job = authoringService.saveDraft(target.authoringHost, 'exam_1', imported.document, imported.metadata);
+      expect(authoringService.commitDraft(target.authoringHost, job, [draftQuestion.local_id], 1).imported_count).toBe(1);
+      const restored = target.host.ctx.qbank.exportDocument('exam_1') as QuestionDocument;
+      const saved = restored.questions[0]!.images[0]!;
+      expect(saved.id).not.toBe(image.id);
+      expect(saved).toEqual({ ...image, id: saved.id });
+      expect(vfsRepo.attachments.getContentBounded(target.db, target.blobsDir, saved.id, 1024, saved.hash))
+        .toBe(base64Content);
+    } finally {
+      await source.dispose();
+      await target.dispose();
+    }
+  });
+
+  it('does not substitute another revision of an inline image for missing bytes', async () => {
+    const f = await fixture(true);
+    try {
+      const upload = await f.host.ctx.vfsRepo.attachments.uploadWithConn(f.db, f.blobsDir, {
+        name: 'photo.png', mimeType: 'image/png', base64Content: PNG.toString('base64'),
+      });
+      await f.host.invoke('qbank_create_question', {
+        params: { exam_id: 'exam_1', content: 'Earlier revision', question_type: 'short_answer',
+          source_type: 'manual', images: [{ id: upload.sourceId, name: 'photo.png', mime: 'image/png',
+            hash: 'a'.repeat(64), role: 'question' }] },
+      });
+      await expect(f.host.invoke('qbank_export_portable', { examId: 'exam_1' }))
+        .rejects.toThrow(/导出缺少源资产|源资产哈希校验失败/);
+    } finally { await f.dispose(); }
+  });
+
   it('portable_round_trip_preserves_materials_types_and_assets_across_databases', async () => {
     const source = await fixture();
     const target = await fixture();
@@ -138,6 +195,30 @@ describe('question_export_service/authoring.rs', () => {
       expect((hook as { questions: { content: string }[] }).questions[0]!.content)
         .toBe('Hook question');
     } finally { await f.dispose(); }
+  });
+
+  it('exports live questions in one ordered read across list page boundaries', async () => {
+    const f = await fixture();
+    try {
+      f.db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+        VALUES ('exam_2', 'other', 'empty', 't2', '{}', '{"pages":[]}', ?1, ?1)`, [NOW]);
+      f.db.run(`WITH RECURSIVE seq(n) AS (VALUES (204) UNION ALL SELECT n-1 FROM seq WHERE n>0)
+        INSERT INTO questions (id, exam_id, content, provenance_json, created_at, updated_at, deleted_at)
+        SELECT printf('q_%03d', n), CASE WHEN n=204 THEN 'exam_2' ELSE 'exam_1' END, 'Question ' || n,
+          json_object('section_path', json_array('Part ' || n)),
+          CASE WHEN n=203 THEN '2025-12-31T00:00:00Z' ELSE ?1 END, ?1, CASE WHEN n=0 THEN ?1 END
+        FROM seq`, [NOW]);
+      const reads = [vi.spyOn(f.db, 'all'), vi.spyOn(f.db, 'iterate'), vi.spyOn(f.db, 'pluck')];
+      const doc = await f.host.invoke<QuestionDocument>('qbank_export_document', { examId: 'exam_1' });
+      const order = [203, ...Array.from({ length: 202 }, (_, i) => i + 1)];
+      expect(doc.questions.map(q => [q.local_id, q.section_path])).toEqual(
+        order.map(n => [`q_${String(n).padStart(3, '0')}`, [`Part ${n}`]]));
+      const queries = reads.flatMap(read => read.mock.calls.map(([sql]) => String(sql)));
+      expect(queries.filter(sql => /\bFROM\s+questions\b/i.test(sql))).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+      await f.dispose();
+    }
   });
 
   it('export_document_keeps_provenance_sources_and_omits_empty_groups', async () => {

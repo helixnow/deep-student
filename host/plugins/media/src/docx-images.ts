@@ -19,6 +19,7 @@
  * numbering, comments, headers and attribute values (`?` on malformed integers);
  * those failure paths are not reproduced, only the package/document ones below.
  */
+import { posix } from '../../../platform/util/path.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { ParsingError } from './document-errors.ts';
 import { type XmlToken, xmlTokens } from './document-xml.ts';
@@ -357,9 +358,12 @@ function openPackage(bytes: Uint8Array): DocxPackage {
 }
 
 /** `build_docx_image_map`: rId → image bytes for `/image` relationships. */
-function buildDocxImageMap(pkg: DocxPackage): Map<string, Uint8Array> {
-  const ridToTarget = new Map<string, string>();
-  const relsBytes = pkg.readBounded('word/_rels/document.xml.rels', MAX_DOCX_RELS_BYTES);
+function buildDocxImageMap(pkg: DocxPackage, documentPath: string): Map<string, Uint8Array> {
+  const ridToTarget = new Map<string, string | null>();
+  // OPC stores the relationships beside the source part, but targets resolve from the part itself.
+  const { dir, base } = posix.parse(documentPath);
+  const relsPath = posix.join(dir, '_rels', `${base}.rels`);
+  const relsBytes = pkg.readBounded(relsPath, MAX_DOCX_RELS_BYTES);
   if (relsBytes !== null) {
     let relsXml: string;
     try { relsXml = new TextDecoder('utf-8', { fatal: true }).decode(relsBytes); }
@@ -377,15 +381,16 @@ function buildDocxImageMap(pkg: DocxPackage): Map<string, Uint8Array> {
         throw new ParsingError('DocxParsingError',
           `DOCX 图片 relationship 数量超过上限 ${MAX_DOCX_IMAGE_RELATIONSHIPS}`);
       }
-      ridToTarget.set(id, target);
+      // External relationships count towards the limit but never identify a ZIP entry.
+      ridToTarget.set(id, token.attrs.TargetMode === 'External' ? null : target);
     }
   }
 
   const ridToBytes = new Map<string, Uint8Array>();
   let totalImageBytes = 0;
   for (const [rid, target] of ridToTarget) {
-    const zipPath = target.startsWith('/') ? target.slice(1) : `word/${target}`;
-    if (!pkg.has(zipPath)) continue;
+    if (target === null) continue;
+    const zipPath = posix.resolve('/', dir, target).slice(1);
     const buf = pkg.readBounded(zipPath, MAX_SINGLE_ENTRY_SIZE);
     if (buf === null || buf.length === 0) continue;
     totalImageBytes += buf.length;
@@ -399,22 +404,22 @@ function buildDocxImageMap(pkg: DocxPackage): Map<string, Uint8Array> {
 }
 
 /** `docx_rs::read_docx` package/document steps observed by the extraction. */
-function readDocxDocument(pkg: DocxPackage): DocumentChild[] {
+function readDocxDocument(pkg: DocxPackage): { path: string; xml: Buffer } {
   const zipError = (): ParsingError => new ParsingError('DocxParsingError', 'Failed to read from zip.');
   if (!pkg.has('[Content_Types].xml')) throw zipError();
   const rootRels = pkg.readBounded('_rels/.rels', MAX_SINGLE_ENTRY_SIZE);
   if (rootRels === null) throw zipError();
   let documentPath = 'word/document.xml';
-  for (const token of xmlTokens(Buffer.from(rootRels).toString('utf8'))) {
+  for (const token of xmlTokens(rootRels.toString('utf8'))) {
     if (token.kind === 'start' && token.local === 'Relationship'
       && token.attrs.Type === DOC_RELATIONSHIP_TYPE && token.attrs.Target !== undefined) {
-      documentPath = token.attrs.Target.startsWith('/') ? token.attrs.Target.slice(1) : token.attrs.Target;
+      documentPath = posix.resolve('/', token.attrs.Target).slice(1);
       break;
     }
   }
   const documentBytes = pkg.readBounded(documentPath, MAX_SINGLE_ENTRY_SIZE);
   if (documentBytes === null) throw zipError();
-  return readDocument(Buffer.from(documentBytes).toString('utf8'));
+  return { path: documentPath, xml: documentBytes };
 }
 
 // ------------------------------------------------------------------ extraction
@@ -527,8 +532,9 @@ function tableText(table: Table, out: ByteString, state: ImageState): void {
  */
 export function extractDocxWithImagesUnchecked(bytes: Uint8Array): DocxTextWithImages {
   const pkg = openPackage(bytes);
-  const state = new ImageState(buildDocxImageMap(pkg));
-  const children = readDocxDocument(pkg);
+  const document = readDocxDocument(pkg);
+  const state = new ImageState(buildDocxImageMap(pkg, document.path));
+  const children = readDocument(document.xml.toString('utf8'));
   const text = new ByteString();
   const tooLong = (): ParsingError => new ParsingError('DocxParsingError',
     `DOCX 提取文本超过 ${mb(MAX_DOCX_TEXT_BYTES)}MB 上限`);

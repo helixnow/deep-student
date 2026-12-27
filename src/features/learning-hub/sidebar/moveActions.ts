@@ -6,6 +6,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
 import { mapDstuTypeToFolderItemType } from '../types';
+import type { FinderStoreApi } from '../stores/finderStore';
 import { finderUndoStack, type FinderMoveUndoEntry, type FinderUndoOp } from '../utils/finderUndoStack';
 import { restoreFinderDeletion } from './trashActions';
 import type { SidebarT } from './sidebarConstants';
@@ -101,112 +102,78 @@ export async function moveSingleItem(
   }
 }
 
-// 拖拽移动多个项目（多选拖拽）
+interface BatchMoveContext extends MoveItemContext {
+  finderStore: FinderStoreApi;
+}
+
 export async function moveMultipleItems(
-  ctx: MoveItemContext & { clearSelection: () => void },
+  ctx: BatchMoveContext,
   itemIds: string[],
   targetFolderId: string | null,
+  source: 'selection' | 'context-item' = 'selection',
 ): Promise<void> {
   if (itemIds.length === 0) return;
-  const { isMountedRef, t, clearSelection, handleRefresh } = ctx;
-  const moveResults = await moveFinderItems(ctx, itemIds, targetFolderId, true);
-
-  // ★ MEDIUM-005: 检查组件是否已卸载
+  const { isMountedRef, t, handleRefresh, finderStore } = ctx;
+  // 放下时可能已排除目标文件夹。用户另选后，即使又选回同一批，也不再接管选择。
+  const matches = (ids: ReadonlySet<string>) => ids.size === itemIds.length && itemIds.every(id => ids.has(id));
+  let ownsSelection = source === 'selection' && matches(finderStore.getState().selectedIds);
+  const unsubscribe = ownsSelection ? finderStore.subscribe(({ selectedIds }) => {
+    ownsSelection &&= matches(selectedIds);
+  }) : undefined;
+  let results;
+  try {
+    results = await moveFinderItems(ctx, itemIds, targetFolderId, true);
+  } finally {
+    unsubscribe?.();
+  }
   if (!isMountedRef.current) return;
 
-  const succeeded = moveResults.filter(r => r.ok).length;
-  const failed = moveResults.filter(r => !r.ok).length;
-
-  if (failed === 0) {
+  const failures = results.flatMap((result, index) =>
+    result.ok ? [] : [{ id: itemIds[index], error: result.error }]);
+  const failed = failures.length;
+  const succeeded = results.length - failed;
+  if (!failed) {
+    if (ownsSelection) finderStore.getState().clearSelection();
     showGlobalNotification('success', t('finder.batch.moveSuccess'));
-  } else if (succeeded > 0) {
-    showGlobalNotification('warning', t('finder.batch.movePartial', { succeeded, failed }));
+  } else if (succeeded) {
+    const failedIds = failures.map(entry => entry.id);
+    if (ownsSelection) finderStore.getState().setSelectedIds(new Set(failedIds));
+    showGlobalNotification('warning',
+      t('finder.batch.movePartial', { succeeded, failed }) +
+      (ownsSelection ? ' ' + t('finder.batch.failedItemsSelected') : '')
+    );
+    debugLog.error('[LearningHub] 批量移动部分失败:', {
+      failedIds,
+      errors: failures.map(({ id, error }) => ({ id, error: error.toUserMessage() })),
+    });
   } else {
-    const firstError = moveResults.find(r => !r.ok);
-    if (firstError && !firstError.ok) {
-      reportError(firstError.error, 'batch move items');
-      showGlobalNotification('error', firstError.error.toUserMessage());
-    }
+    const { error } = failures[0];
+    reportError(error, 'batch move items', { showNotification: false });
+    showGlobalNotification('error', error.toUserMessage() || t('finder.batch.moveFailed'));
   }
-  clearSelection();
   handleRefresh();
 }
 
-export interface ConfirmBatchMoveContext extends MoveItemContext {
+export interface ConfirmBatchMoveContext extends BatchMoveContext {
   moveTargetIds: Set<string> | null;
   selectedIds: Set<string>;
   setIsBatchProcessing: React.Dispatch<React.SetStateAction<boolean>>;
-  clearSelection: () => void;
-  setSelectedIds: (ids: Set<string>) => void;
-  setMoveTargetIds: React.Dispatch<React.SetStateAction<Set<string> | null>>;
 }
 
-// 批量移动确认
 export async function confirmBatchMove(
   ctx: ConfirmBatchMoveContext,
   targetFolderId: string | null,
 ): Promise<void> {
-  const {
-    moveTargetIds, selectedIds, setIsBatchProcessing, t, isMountedRef,
-    clearSelection, setSelectedIds, handleRefresh, setMoveTargetIds,
-  } = ctx;
+  const { moveTargetIds, selectedIds, setIsBatchProcessing, isMountedRef } = ctx;
   const effectiveIds = moveTargetIds ?? selectedIds;
   if (effectiveIds.size === 0) return;
 
   setIsBatchProcessing(true);
-
   try {
-    const idsArray = Array.from(effectiveIds);
-    const results = await moveFinderItems(ctx, idsArray, targetFolderId, true);
-    const moveResults = results.map((result, index) => ({
-      id: idsArray[index],
-      ok: result.ok,
-      error: result.ok ? null : result.error.toUserMessage(),
-    }));
-
-    // ★ MEDIUM-005: 检查组件是否已卸载
-    if (!isMountedRef.current) return;
-
-    // ★ 单次遍历统计成功、失败和失败ID
-    const failedResults = moveResults.filter(r => !r.ok);
-    const succeeded = moveResults.length - failedResults.length;
-    const failed = failedResults.length;
-    const failedIds = failedResults.map(r => r.id);
-
-    if (failed === 0) {
-      // 全部成功（右键移动非选中项时不影响当前多选状态）
-      showGlobalNotification('success', t('finder.batch.moveSuccess'));
-      if (moveTargetIds === null) {
-        clearSelection();
-      }
-    } else if (succeeded > 0) {
-      // 部分成功 - 保留失败项的选择状态
-      showGlobalNotification('warning',
-        t('finder.batch.movePartial', { succeeded, failed }) +
-        ' ' + t('finder.batch.failedItemsSelected')
-      );
-
-      // ★ 只保留失败项的选择
-      const newSelected = new Set(failedIds);
-      setSelectedIds(newSelected);
-
-      debugLog.error('[LearningHub] 批量移动部分失败:', {
-        failedIds,
-        errors: failedResults.map(r => ({ id: r.id, error: r.error })),
-      });
-    } else {
-      // 全部失败
-      const firstError = failedResults[0];
-      showGlobalNotification('error', firstError?.error || t('finder.batch.moveFailed'));
-    }
-
-    handleRefresh();
+    await moveMultipleItems(ctx, Array.from(effectiveIds), targetFolderId, moveTargetIds ? 'context-item' : 'selection');
   } finally {
-    // ★ 使用 finally 确保状态恢复，即使操作失败
-    if (isMountedRef.current) {
-      setIsBatchProcessing(false);
-      setMoveTargetIds(null);
-    }
+    // 对话框关闭时已清除目标，下一次打开可能已有新的右键目标。
+    if (isMountedRef.current) setIsBatchProcessing(false);
   }
 }
 

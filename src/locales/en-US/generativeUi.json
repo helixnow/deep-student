@@ -50,7 +50,7 @@
     "flashcard_back": "Back",
     "flashcard_tags": "Tags",
     "review_day": "Day",
-    "review_due": "due",
+    "review_due": "to review",
     "review_done": "done",
     "mistake_error_rate": "Error rate",
     "mistake_count": "Mistake count",
@@ -69,7 +69,7 @@
   },
   "review_calendar": {
     "default_title": "Review calendar",
-    "due": "Due {{count}}",
+    "due": "{{count}} to review",
     "completed": "Done {{count}}"
   },
   "mistake": {
@@ -95,7 +95,7 @@
     "flashcard_back": "Flashcard back",
     "mindmap_label": "Mind map",
     "research_report_label": "Research report",
-    "review_day": "{{date}}, {{due}} due",
+    "review_day": "{{date}}, {{due}} to review",
     "step_pending": "Not started",
     "step_active": "In progress",
     "step_done": "Done",
@@ -272,8 +272,9 @@
   "workbench": {
     "briefing_label": "AI learning briefing",
     "briefing": {
-      "due_flashcards_title": "Due flashcards",
+      "due_flashcards_title": "Cards to study",
       "due_trend_due": "To review",
+      "flashcards_empty": "None available",
       "due_trend_none": "None due",
       "progress_title": "Todo progress",
       "todos_title": "To-dos",
@@ -282,14 +283,14 @@
       "pending_label": "{{count}} pending",
       "start_review": "Start review",
       "open_qbank": "Open exam set",
-      "due_review_title": "Due today",
+      "due_review_title": "Today’s review",
       "due_breakdown": "Cards {{cards}} · Questions {{mistakes}} · Notes {{notes}}",
       "tile_cards": "Cards",
       "tile_mistakes": "Questions",
       "tile_notes": "Notes",
       "overdue_short": "{{count}} late",
-      "due_total": "{{count}} due today",
-      "all_clear": "Nothing due today"
+      "due_total": "{{count}} to study today",
+      "all_clear": "Nothing to review today"
     },
     "dashboard": {
       "title": "AI learning dashboard",
@@ -302,11 +303,11 @@
       "anki_tasks_trend_idle": "No active tasks",
       "open_task_dashboard": "Open task dashboard",
       "review_calendar_title": "Review calendar",
-      "review_empty_title": "Due reviews",
-      "review_empty": "Nothing due today",
+      "review_empty_title": "Review queue",
+      "review_empty": "Nothing to review today",
       "idle_alert_title": "Learning queue is idle",
-      "idle_alert_description": "No due flashcards, todos, or card-generation tasks",
-      "workload_chart_title": "Due and todos",
+      "idle_alert_description": "No cards to study, todos, or card-generation tasks",
+      "workload_chart_title": "Study and todos",
       "chart_pending": "Pending todos",
       "chart_overdue": "Overdue todos",
       "workload_chart_series": "Count",

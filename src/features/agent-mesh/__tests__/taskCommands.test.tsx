@@ -1,6 +1,8 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { addAppEventListener, APP_EVENTS, type ChatV2SetInputDetail } from '@/events';
+import type { SettingsSectionRenderProps } from '@/ui-sdk';
 import { UiKernel } from '@/ui-kernel/kernel';
 import agentMeshPlugin from '@/ui-plugins/official/agent-mesh';
 import { ExternalCliApprovalBar } from '@/features/chat/components/input-bar/ExternalCliApprovalBar';
@@ -72,6 +74,108 @@ afterEach(async () => {
   resetAgentMeshStore();
   panel().resetStoreForTests();
   vi.clearAllMocks();
+});
+
+function createDraft(input: string, sessionId?: string) {
+  return { input, sessionId, getInput: () => input, setInput: vi.fn(), insertText: vi.fn(), send: vi.fn() };
+}
+
+function slashCommand(name: string) {
+  return kernel.slots.list('chat.composer.commands').find(({ id }) => id === name)!.value;
+}
+
+describe('registered Agent Mesh composer actions', () => {
+  it.each([
+    ['swarm', 'init', 'fix the tests'],
+    ['handoff', 'handoff_member', '@codex fix the tests'],
+  ])('keeps the draft and reports one formatted error if /%s fails', async (name, action, input) => {
+    const command = vi.fn().mockRejectedValue(new Error('{"message":"CLI offline"}'));
+    await connect(command);
+    panel().setActiveSessionId('another-session');
+    const draft = createDraft(input, chatSessionId);
+    await slashCommand(name).run(draft);
+    expect(command).toHaveBeenCalledExactlyOnceWith('swarmControl', expect.objectContaining({ chatSessionId, action }));
+    expect(showGlobalNotification).toHaveBeenCalledExactlyOnceWith('error', 'CLI offline');
+    expect(draft.send).not.toHaveBeenCalled();
+    expect(draft.setInput).not.toHaveBeenCalled();
+  });
+
+  it('uses the active session and waits for the host before prefilling an empty swarm goal', async () => {
+    const receipt = pending();
+    const command = vi.fn(() => receipt.promise);
+    await connect(command);
+    panel().setActiveSessionId(chatSessionId);
+    const draft = createDraft('   ');
+    const result = slashCommand('swarm').run(draft);
+    expect(draft.setInput).not.toHaveBeenCalled();
+    receipt.resolve({ ok: true });
+    await result;
+    expect(command).toHaveBeenCalledExactlyOnceWith('swarmControl', expect.objectContaining({ chatSessionId, action: 'init' }));
+    expect(draft.setInput).toHaveBeenCalledExactlyOnceWith('@all ');
+    expect(draft.send).not.toHaveBeenCalled();
+  });
+
+  it('hands off a multiline task from the session roster and clears only after delivery', async () => {
+    const receipt = pending();
+    const command = vi.fn(() => receipt.promise);
+    await connect(command);
+    const draft = createDraft('  @codex  first\nsecond  ', chatSessionId);
+    const result = slashCommand('handoff').run(draft);
+    expect(draft.setInput).not.toHaveBeenCalled();
+    receipt.resolve({ ok: true });
+    await result;
+    expect(command).toHaveBeenCalledExactlyOnceWith('swarmControl', {
+      chatSessionId, action: 'handoff_member', rosterName: 'worker', targetAgentId: 'codex',
+      summary: 'first\nsecond', nextTask: 'first\nsecond',
+    });
+    expect(draft.setInput).toHaveBeenCalledExactlyOnceWith('');
+    expect(draft.send).not.toHaveBeenCalled();
+  });
+
+  it('uses the current external CLI for drafts and targets only the originating message session', async () => {
+    const command = vi.fn();
+    await connect(command);
+    const handoff = slashCommand('handoff');
+    const action = kernel.slots.list('chat.message.actions').find(({ id }) => id === 'dispatch-external-cli')!.value;
+    const empty = createDraft('');
+    await handoff.run(empty);
+    expect(empty.setInput).toHaveBeenCalledExactlyOnceWith('@claude ');
+
+    push({ type: 'agents_probed', agents: [{ id: 'codex', available: true, handle: '@code' }] });
+    const draft = createDraft('  fix the tests  ');
+    await handoff.run(draft);
+    expect(draft.setInput).toHaveBeenCalledExactlyOnceWith('@code fix the tests');
+    const events: ChatV2SetInputDetail[] = [];
+    const remove = addAppEventListener(APP_EVENTS.CHAT_V2_SET_INPUT, (detail) => events.push(detail));
+    try {
+      const message = { messageId: 'source', role: 'assistant' as const, content: '  excerpt  ' };
+      action.run(message);
+      expect(events).toEqual([]);
+      action.run({ ...message, sessionId: chatSessionId });
+      expect(events).toEqual([{
+        content: 'excerpt',
+        handoff: { sessionId: chatSessionId, messageId: 'source', agentHandle: 'code' },
+      }]);
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      remove();
+    }
+  });
+});
+
+it('probes for agents when the desktop-only settings section renders', async () => {
+  const command = vi.fn().mockResolvedValue([]);
+  await connect(command);
+  const section = kernel.slots.get('settings.sections', 'agent-mesh')!.value;
+  expect(section.visible?.({ isMobile: true })).toBe(false);
+  expect(section.contentVisible?.({ isMobile: true })).toBe(false);
+  expect(section.visible?.({ isMobile: false })).toBe(true);
+  expect(section.contentVisible?.({ isMobile: false })).toBe(true);
+  expect(command).not.toHaveBeenCalled();
+  const Section = section.component;
+  render(<Section getProps={{} as SettingsSectionRenderProps['getProps']} />);
+  expect(await screen.findByTestId('mesh-settings-section')).toBeVisible();
+  expect(command).toHaveBeenCalledExactlyOnceWith('probeAgents', { forceRefresh: false });
 });
 
 describe('external task controls through the registered UI port', () => {

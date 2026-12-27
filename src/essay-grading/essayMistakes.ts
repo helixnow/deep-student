@@ -5,6 +5,7 @@
  */
 import i18next from 'i18next';
 import { invoke } from '@tauri-apps/api/core';
+import type { QuestionListResult } from '@/stores/questionBankStore';
 import { ensureNamedExam } from '@/utils/ensureNamedExam';
 import { refreshTodayLearning } from '@/features/learning-today';
 import {
@@ -32,35 +33,46 @@ export interface SaveEssayMistakesResult {
   savedTitles: string[];
 }
 
-const LIST_PAGE_SIZE = 200;
-const MAX_LIST_PAGES = 50;
+const LIST_PAGE_SIZE = 100;
+const FALLBACK_PAGE_LIMIT = 50;
 
 const inFlightSaves = new Map<string, Promise<SaveEssayMistakesResult>>();
 
-async function loadExistingQuestionContents(examId: string): Promise<Set<string>> {
-  const existing = new Set<string>();
-  for (let page = 1; page <= MAX_LIST_PAGES; page += 1) {
-    const result = await invoke<{ questions?: Array<{ content?: unknown }>; has_more?: boolean } | null | undefined>(
-      'qbank_list_questions',
-      {
-        request: {
-          exam_id: examId,
-          filters: {},
-          page,
-          page_size: LIST_PAGE_SIZE,
-        },
-      },
-    );
+async function findNewItems(
+  examId: string,
+  items: ClassifiedEssayMistakeItem[],
+): Promise<ClassifiedEssayMistakeItem[]> {
+  const pending = new Set(items.map((item) => item.draft.content.trim()));
+  let pageLimit = FALLBACK_PAGE_LIMIT;
+  let expectedTotal: number | undefined;
+  let checked = 0;
+  for (let page = 1; page <= pageLimit; page += 1) {
+    const result = await invoke<QuestionListResult | null | undefined>('qbank_list_questions', {
+      request: { exam_id: examId, filters: {}, page, page_size: LIST_PAGE_SIZE },
+    });
+    if (page > 1 && !Array.isArray(result?.questions)) break;
+    // 用首页的实际分页信息限定本次扫描，避免题库持续增长时一直追页。
+    if (page === 1 && result && Number.isSafeInteger(result.total) && result.total >= 0) {
+      expectedTotal = result.total;
+      if (Number.isSafeInteger(result.page_size) && result.page_size > 0) {
+        pageLimit = Math.ceil(expectedTotal / result.page_size);
+      }
+    }
     const questions = Array.isArray(result?.questions) ? result.questions : [];
     for (const q of questions) {
       if (typeof q?.content === 'string') {
-        const normalized = q.content.trim();
-        if (normalized) existing.add(normalized);
+        checked += 1;
+        pending.delete(q.content.trim());
       }
     }
-    if (!result?.has_more || questions.length < LIST_PAGE_SIZE) break;
+    if (pending.size === 0) return [];
+    // 后端可能压小每页条数或跳过异常行，短页和空页都不能代替 has_more。
+    if (!result?.has_more) {
+      if (expectedTotal !== undefined && checked !== expectedTotal) break;
+      return items.filter((item) => pending.has(item.draft.content.trim()));
+    }
   }
-  return existing;
+  throw new Error('Incomplete essay mistake duplicate check');
 }
 
 async function doSaveEssayMistakes(
@@ -77,8 +89,7 @@ async function doSaveEssayMistakes(
     return { count: 0, examId: null, examName, savedTitles: [] };
   }
   const examId = await ensureNamedExam(examName, 'essayGrading.mistakeExamId');
-  const existingContents = await loadExistingQuestionContents(examId);
-  const newItems = items.filter((item) => !existingContents.has(item.draft.content.trim()));
+  const newItems = await findNewItems(examId, items);
   if (newItems.length === 0) {
     return { count: 0, examId, examName, savedTitles: [] };
   }

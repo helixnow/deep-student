@@ -8,6 +8,7 @@
  * - 学习热力图并入分组容器
  */
 
+import { callerName } from '../llm-usage/callerName';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { useSettingsShellStore, type StatsRange as RangeDays } from '@/stores/settingsShellStore';
 import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -95,12 +96,6 @@ const formatModelName = (modelId: string, t: (key: string) => string): string =>
     return parts[parts.length - 1];
   }
   return modelId;
-};
-
-const getCallerDisplayName = (callerType: string, t: (key: string) => string): string => {
-  const key = `callerTypes.${callerType}`;
-  const translated = t(key);
-  return translated !== key ? translated : callerType;
 };
 
 const formatDuration = (ms: number | undefined): string => {
@@ -327,6 +322,7 @@ const TrendChart: React.FC<TrendChartProps> = ({
 // ============================================================================
 
 interface BarListItem {
+  key?: string;
   name: string;
   value: number;
   percent: string | null;
@@ -347,7 +343,7 @@ const BarList: React.FC<{
   return (
     <div className="py-1.5">
       {items.map((item) => (
-        <div key={item.name} className="px-4 py-2" title={item.name}>
+        <div key={item.key ?? item.name} className="px-4 py-2" title={item.name}>
           <div className="mb-1.5 flex items-baseline justify-between gap-3">
             <span className="min-w-0 truncate text-sm text-foreground">{item.name}</span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
@@ -567,28 +563,17 @@ export const DataChartsPanel: React.FC<{ className?: string; inSettings?: boolea
       .sort((a, b) => Number(b.requestCount) - Number(a.requestCount))
       .slice(0, 8)
       .map((c) => {
-        const localized = c.callerType ? getCallerDisplayName(c.callerType, tLlm) : '';
-        const hasLocalized =
-          Boolean(c.callerType) &&
-          Boolean(localized) &&
-          localized !== c.callerType &&
-          localized !== `callerTypes.${c.callerType}` &&
-          localized !== `llm_usage:callerTypes.${c.callerType}`;
-        const name = hasLocalized
-          ? localized
-          : c.displayName === '文本嵌入'
-            ? getCallerDisplayName('embedding', tLlm)
-            : c.displayName === '其他'
-              ? getCallerDisplayName('other', tLlm)
-              : c.displayName || localized;
         const cachedTokens = sanitizePositiveTokens(c.cachedTokens);
-        const promptTokens = sanitizeNonNegativeTokens(c.promptTokens);
+        const promptTokens = sanitizeNonNegativeTokens(
+          c.effectivePromptTokens === undefined ? c.promptTokens : c.effectivePromptTokens
+        );
         const metrics =
           cachedTokens !== undefined && promptTokens !== undefined
             ? computePromptCacheMetrics(promptTokens, cachedTokens, c.cacheWriteTokens)
             : null;
         return {
-          name,
+          key: c.customLabel ? `other:${c.customLabel}` : c.callerType,
+          name: callerName(c, tLlm),
           value: Number(c.requestCount),
           percent: formatPercentage(Number(c.requestCount), total),
           cacheHitPercent: metrics ? metrics.hitPercent : null,

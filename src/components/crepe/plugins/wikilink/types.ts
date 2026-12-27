@@ -2,7 +2,8 @@
  * Wikilink 插件类型与事件契约
  */
 
-import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
+import { CREPE_OPEN_NOTE_EVENT, dispatchCrepeNoteLink } from '@/events/crepe';
+import { dispatchTypedEvent } from '@/events/registry';
 
 /** 补全候选笔记（与 NotesSearchOverlay / DSTU note 字段对齐的最小子集） */
 export interface WikilinkNoteCandidate {
@@ -61,7 +62,7 @@ export interface WikilinkPluginConfig {
 /** 窗口事件名（复用既有打开机制 + 新建契约） */
 export const WIKILINK_EVENTS = {
   /** 已解析点击 → 打开笔记（detail: { noteId, source: 'wikilink', target }） */
-  OPEN_NOTE: 'DSTU_OPEN_NOTE',
+  OPEN_NOTE: CREPE_OPEN_NOTE_EVENT,
   /** 未解析点击 → 请求按标题创建（detail: { title }） */
   CREATE_FROM_WIKILINK: 'notes:create-from-wikilink',
 } as const;
@@ -88,17 +89,9 @@ export function normalizeResolve(
 }
 
 export function dispatchOpenNote(target: string, noteId: string, heading?: string): void {
-  window.dispatchEvent(
-    new CustomEvent<DstuOpenNoteDetail>(WIKILINK_EVENTS.OPEN_NOTE, {
-      detail: { noteId, source: 'wikilink', target, ...(heading ? { heading } : {}) },
-    }),
-  );
+  dispatchCrepeNoteLink({ noteId, source: 'wikilink', target }, heading);
 }
 
 export function dispatchCreateFromWikilink(title: string): void {
-  window.dispatchEvent(
-    new CustomEvent(WIKILINK_EVENTS.CREATE_FROM_WIKILINK, {
-      detail: { title },
-    }),
-  );
+  dispatchTypedEvent(WIKILINK_EVENTS.CREATE_FROM_WIKILINK, { title });
 }

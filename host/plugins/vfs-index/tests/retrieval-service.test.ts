@@ -1,8 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type {
@@ -15,50 +12,9 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import { resolveRetrievalMountScope, scopedVectorResourceIds } from '../repository/retrieval.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  blobsDir: string;
-  storage: ReturnType<typeof createStorageService>;
-}
+const freshDb = setupVfsDatabase('vfs-retrieval-', bindRealOwner);
 
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retrieval-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-retrieval-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = {
-    db: storage.database('vfs'),
-    base,
-    blobsDir: path.join(base, 'vfs_blobs'),
-    storage,
-  };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-  resetProfileCircuitsForTest();
-});
+afterEach(() => { resetProfileCircuitsForTest(); });
 
 function textRequest(query: string, topK = 10): UnifiedRetrievalRequest {
   return {
@@ -344,6 +300,53 @@ describe('Rust vfs/unified_retriever.rs runtime service', () => {
     }
     const snapshot = await retriever.inspectCapabilities();
     expect(snapshot.textEmbedding.circuitOpen).toBe(true);
+  });
+
+  it.each(['empty scope', 'vector miss', 'vector hit'])('tracks profile failures across searches (%s)', async outcome => {
+    const { db, blobsDir } = freshDb();
+    insertLexicalUnit(db);
+    const model = config();
+    insertActiveProfile(db, model);
+    const embed = vi.fn(async () => [new Array<number>(64).fill(0.25)]);
+    const store = lanceRows();
+    const retriever = new VfsUnifiedRetriever({
+      db, blobsDir, lanceStore: store,
+      runtime: runtime({ getApiConfigs: async () => [model], callEmbeddingApi: embed }),
+    });
+    const query = textRequest('quantum');
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      // Two dimension mismatches put the profile one failure away from opening.
+      for (let i = 0; i < 2; i++) {
+        expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      }
+      if (outcome === 'empty scope') {
+        expect((await retriever.search({ ...query, resourceIds: [] })).result.failures).toEqual([]);
+        expect(embed).toHaveBeenCalledTimes(2);
+      } else {
+        embed.mockResolvedValueOnce([new Array<number>(128).fill(0.25)]);
+        if (outcome === 'vector miss') vi.spyOn(store, 'vectorSearchProfileFull').mockResolvedValueOnce([]);
+        const { result } = await retriever.search(query);
+        expect(result.failures).toEqual([]);
+        expect(result.hits.some(h => h.provenance.some(p => p.routeKind === 'text_embedding')))
+          .toBe(outcome === 'vector hit');
+      }
+
+      expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      const calls = embed.mock.calls.length;
+      const next = await retriever.search(query);
+      expect(next.capabilitySnapshot.textEmbedding.circuitOpen).toBe(outcome !== 'vector hit');
+      expect(embed).toHaveBeenCalledTimes(outcome === 'vector hit' ? calls + 1 : calls);
+      if (outcome === 'vector hit') return;
+      expect(next.result.failures[0]?.error).toContain('profile circuit open');
+      expect(next.result.hits.map(h => h.hit.identity.resourceId)).toEqual(['res_note_1']);
+
+      // An empty probe after cooldown releases the half-open slot without clearing failures.
+      clock.mockReturnValue(31_000);
+      expect((await retriever.search({ ...query, resourceIds: [] })).result.failures).toEqual([]);
+      expect((await retriever.search(query)).result.failures[0]?.error).toContain('index mismatch');
+      expect((await retriever.inspectCapabilities()).textEmbedding.circuitOpen).toBe(true);
+    } finally { clock.mockRestore(); }
   });
 
   it('search_uses_multimodal_observation_as_image_fallback', async () => {

@@ -17,6 +17,7 @@ import type { Node as ProseNode } from '@milkdown/prose/model';
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@milkdown/prose/state';
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
+import { dispatchTypedEvent } from '@/events/registry';
 import { BLOCK_LINK_OPEN_EVENT, type BlockLinkTarget } from '../blockIdentity/links';
 import { BLOCK_ID_PATTERN, readBlockMarker } from '../blockIdentity/markdown';
 import { defaultWikilinkGetNotes } from '../wikilink/defaultGetNotes';
@@ -661,16 +662,12 @@ function resolveWithCache(
   return promise;
 }
 
-function defaultOpenSource(resolved: TransclusionResolvedEmbed): void {
-  if (resolved.blockId && BLOCK_ID_PATTERN.test(resolved.blockId)) {
-    window.dispatchEvent(
-      new CustomEvent<BlockLinkTarget>(BLOCK_LINK_OPEN_EVENT, {
-        detail: { noteId: resolved.noteId, blockId: resolved.blockId },
-      }),
-    );
-    return;
+function defaultOpenSource({ noteId, blockId, title, heading }: TransclusionResolvedEmbed): void {
+  if (blockId && BLOCK_ID_PATTERN.test(blockId)) {
+    // Embed jumps are notifications. Only block link requests need a cancellation response.
+    return dispatchTypedEvent(BLOCK_LINK_OPEN_EVENT, { noteId, blockId } satisfies BlockLinkTarget);
   }
-  dispatchOpenNote(resolved.title, resolved.noteId, resolved.heading);
+  dispatchOpenNote(title, noteId, heading);
 }
 
 function buildSourcePillLabel(spec: TransclusionTargetSpec, resolvedTitle?: string): string {

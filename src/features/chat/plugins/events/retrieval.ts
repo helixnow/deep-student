@@ -23,7 +23,7 @@ import {
   type EventStartPayload,
 } from '../../registry/eventRegistry';
 import type { ChatStore } from '../../core/types';
-import { resolveBlockWithPreparingCleanup } from './toolCall';
+import { startToolBlock } from './toolBlocks';
 
 // ============================================================================
 // 检索类型定义
@@ -104,22 +104,12 @@ function createRetrievalHandler(type: RetrievalType): EventHandler {
       store: ChatStore,
       messageId: string,
       payload: EventStartPayload,
-      backendBlockId?: string
+      backendBlockId?: string,
+      variantId?: string
     ): string => {
-      const rawToolCallId =
-        payload && typeof (payload as { toolCallId?: unknown }).toolCallId === 'string'
-          ? ((payload as { toolCallId: string }).toolCallId || undefined)
-          : undefined;
-      const blockId = resolveBlockWithPreparingCleanup(
-        store,
-        messageId,
-        type,
-        rawToolCallId,
-        backendBlockId,
-      );
-      if (rawToolCallId) {
-        store.updateBlock(blockId, { toolCallId: rawToolCallId });
-      }
+      const blockId = startToolBlock(store, messageId, {
+        type, backendBlockId, variantId, toolCallId: payload?.toolCallId,
+      });
 
       // 检索没有流式 chunk（不会经由 updateBlockContent 推进状态），
       // start 事件到达即表示检索已在执行，立即置为 running，

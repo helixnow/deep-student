@@ -1,6 +1,7 @@
 import { useEffect, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { addTypedEventListener } from '@/events';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
   type PracticeMode,
@@ -16,8 +17,8 @@ import {
   QBANK_CONTROL_EVENT,
   type QbankControlEventDetail,
   type QbankControlResult,
-} from '@/features/workbench/agent/drivers/qbankDriver';
-import { agentFlash } from '@/features/workbench/agent/visuals/agentFlash';
+} from '@/events/qbank';
+import { agentFlash } from '@/shared/utils/agentFlash';
 import {
   LAUNCHER_REQUIRED_MODES,
   matchesPracticeTag,
@@ -100,8 +101,7 @@ export function useExamQbankControlBridge({
         previousOpen?: boolean;
       }) => void;
     };
-    const handleSettingsChange = (event: Event) => {
-      const detail = (event as CustomEvent<SettingsRequest>).detail;
+    return addTypedEventListener<SettingsRequest>('exam:openSettings', detail => {
       if (detail?.targetResourceId && detail.targetResourceId !== sessionId) return;
 
       // 顶栏「更多→设置」不带 open（toggle 语义），而设置面板只在练习视图渲染：
@@ -143,9 +143,7 @@ export function useExamQbankControlBridge({
         changed: next !== settingsPanelOpen,
         previousOpen: settingsPanelOpen,
       });
-    };
-    window.addEventListener('exam:openSettings', handleSettingsChange);
-    return () => window.removeEventListener('exam:openSettings', handleSettingsChange);
+    });
   }, [csvImportingRef, hasQuestions, requestViewMode, sessionId, setPendingSettingsOpen, setSettingsPanelOpen, settingsPanelOpen, t, viewMode]);
 
   // ACR 4.0（A7）：setFocusMode 的表面 ACK。专注视图只在练习面存在意义，
@@ -162,8 +160,7 @@ export function useExamQbankControlBridge({
         previousEnabled?: boolean;
       }) => void;
     };
-    const handleFocusModeChange = (event: Event) => {
-      const detail = (event as CustomEvent<FocusModeRequest>).detail;
+    return addTypedEventListener<FocusModeRequest>('exam:setFocusMode', detail => {
       if (detail?.targetResourceId && detail.targetResourceId !== sessionId) return;
 
       const enabled = detail?.enabled;
@@ -198,9 +195,7 @@ export function useExamQbankControlBridge({
         changed: previous !== enabled,
         previousEnabled: previous,
       });
-    };
-    window.addEventListener('exam:setFocusMode', handleFocusModeChange);
-    return () => window.removeEventListener('exam:setFocusMode', handleFocusModeChange);
+    });
   }, [hasQuestions, requestViewMode, sessionId, setFocusMode, t, viewMode]);
 
   // Workbench activations must mutate this resource's local session. The
@@ -211,8 +206,7 @@ export function useExamQbankControlBridge({
       result: QbankControlResult,
     ) => detail?.acknowledge?.(result);
 
-    const onControl = (event: Event) => {
-      const detail = (event as CustomEvent<QbankControlEventDetail>).detail;
+    return addTypedEventListener<QbankControlEventDetail>(QBANK_CONTROL_EVENT, detail => {
       if (!detail || (detail.targetResourceId && detail.targetResourceId !== sessionId)) return;
 
       const scope = viewMode === 'practice' ? practiceQuestions : questions;
@@ -392,10 +386,7 @@ export function useExamQbankControlBridge({
         code: 'UNSUPPORTED_ACTION',
         hint: t('learningHub:exam.controlHints.unsupportedAction'),
       });
-    };
-
-    window.addEventListener(QBANK_CONTROL_EVENT, onControl);
-    return () => window.removeEventListener(QBANK_CONTROL_EVENT, onControl);
+    });
   }, [
     agentFlashRootRef,
     batchNavigateRef,

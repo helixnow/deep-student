@@ -87,6 +87,43 @@ it('extracts paragraph text, revisions, tables and image markers in document ord
   expect(result.images.map(image => [...image])).toEqual([[1, 2, 3], [4, 5]]);
 });
 
+it.each([
+  ['/lessons/text/chapter.xml', 'lessons/text/_rels/chapter.xml.rels', '../media/figure.png'],
+  ['chapter.xml', '_rels/chapter.xml.rels', './lessons/media/figure.png'],
+])('resolves image IDs and targets relative to the main part %s', async (part, relationships, target) => {
+  const body = `<w:p><w:r><w:t>图</w:t>${drawing('rId5')}${drawing('rId6')}${drawing('rId5')}</w:r></w:p>`;
+  const bytes = zipPackage([
+    ['[Content_Types].xml', CONTENT_TYPES],
+    ['_rels/.rels', ROOT_RELS.replace('word/document.xml', part)],
+    [part.replace(/^\//, ''), `<w:document ${W}><w:body>${body}</w:body></w:document>`],
+    [relationships, rels([['rId5', IMAGE_TYPE, target], ['rId6', IMAGE_TYPE, '/media/chart.png']])],
+    ['lessons/media/figure.png', IMG_A],
+    ['media/chart.png', IMG_B],
+    // Relationship IDs are scoped to a part. This other part reuses rId5.
+    ['word/document.xml', `<w:document ${W}><w:body/></w:document>`],
+    ['word/_rels/document.xml.rels', rels([['rId5', IMAGE_TYPE, '/media/chart.png']])],
+  ], { deflate: true });
+  const result = await withDocs(docs => docs.extractDocxWithImages(bytes));
+  expect(result.images).toEqual([IMG_A, IMG_B]);
+  expect(result.text).toBe('图<<IMG:0>><<IMG:1>><<IMG:0>>\n');
+});
+
+it('resolves dot segments in image targets from the default document directory', async () => {
+  const bytes = docx(`<w:p><w:r>${drawing('r1')}${drawing('r2')}</w:r></w:p>`,
+    rels([['r1', IMAGE_TYPE, './media/local.png'], ['r2', IMAGE_TYPE, '../media/shared.png']]),
+    [['word/media/local.png', IMG_A], ['media/shared.png', IMG_B]]);
+  expect(await withDocs(docs => docs.extractDocxWithImages(bytes))).toEqual({
+    text: '<<IMG:0>><<IMG:1>>\n', images: [IMG_A, IMG_B],
+  });
+});
+
+it('does not use a package entry for an external image target with the same name', async () => {
+  const external = rels([['r1', IMAGE_TYPE, 'media/figure.png']]).replace('Id="r1"', 'Id="r1" TargetMode="External"');
+  const bytes = docx(`<w:p><w:r><w:t>外链</w:t>${drawing('r1')}</w:r></w:p>`, external,
+    [['word/media/figure.png', IMG_A]]);
+  expect(await withDocs(docs => docs.extractDocxWithImages(bytes))).toEqual({ text: '外链\n', images: [] });
+});
+
 it('drops drawings without a known image relationship and ignores mc:Fallback / text boxes', async () => {
   const body = '<w:p><w:r><w:t>前</w:t>'
     + '<mc:AlternateContent><mc:Choice>' + drawing('rId5') + '</mc:Choice>'
@@ -117,6 +154,9 @@ it('reports docx-rs package failures and the image relationship limit', async ()
       .rejects.toThrow('DOCX解析错误: Failed to read from zip.');
     const many = Array.from({ length: 513 }, (_, i) => [`rId${i}`, IMAGE_TYPE, `media/${i}.png`] as [string, string, string]);
     await expect(docs.extractDocxWithImages(docx('<w:p/>', rels(many))))
+      .rejects.toThrow('DOCX解析错误: DOCX 图片 relationship 数量超过上限 512');
+    const mixed = rels(many).replace('Id="rId0"', 'Id="rId0" TargetMode="External"');
+    await expect(docs.extractDocxWithImages(docx('<w:p/>', mixed)))
       .rejects.toThrow('DOCX解析错误: DOCX 图片 relationship 数量超过上限 512');
     await expect(docs.extractDocxWithImages(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0])))
       .rejects.toThrow("文档已加密: 文件 'document.docx' 是加密的 Office 文档，请先解除密码保护后再上传");

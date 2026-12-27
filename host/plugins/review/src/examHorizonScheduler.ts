@@ -1,5 +1,6 @@
 import { forgettingCurveConstants, retrievability } from './fsrs-scheduler.ts';
 import { localDateKey } from './local-date.ts';
+import { nonNegativeInteger, nullableFiniteNumber } from './sprint-input.ts';
 
 export type ExamPhase =
   | 'foundation'
@@ -437,7 +438,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function round4(value: number): number {
+export function round4(value: number): number {
   const rounded = Math.round(value * 10000) / 10000;
   return Object.is(rounded, -0) ? 0 : rounded;
 }
@@ -660,6 +661,22 @@ export function forecastHorizonDays(daysUntilExam: number | null): number {
   return 7;
 }
 
+function projectReviewRetrievability(
+  stability: number,
+  elapsedDays: number,
+  horizonDays: number,
+  fsrsParams?: readonly number[],
+) {
+  const horizon = Number.isFinite(horizonDays) ? Math.max(0, horizonDays) : 7;
+  const [decay, factor] = forgettingCurveConstants(fsrsParams ?? []);
+  const rNow = clamp(retrievability(elapsedDays, stability, decay, factor), 0, 1);
+  const rExam = clamp(retrievability(elapsedDays + horizon, stability, decay, factor), 0, 1);
+  return {
+    currentRetrievability: round6(rNow),
+    examRetrievability: round6(rExam),
+  };
+}
+
 export function projectFsrsRetrievability(params: {
   state: number;
   stability: number | null | undefined;
@@ -667,28 +684,14 @@ export function projectFsrsRetrievability(params: {
   horizonDays: number;
   fsrsParams?: readonly number[];
 }): { currentRetrievability: number; examRetrievability: number } {
-  if (params.state === 0 || params.stability == null || !Number.isFinite(params.stability) || params.stability <= 0) {
+  const stability = nullableFiniteNumber(params.stability);
+  if (params.state === 0 || stability === null || stability <= 0) {
     return { currentRetrievability: 0.15, examRetrievability: 0.15 };
   }
-  const rawStability = params.stability;
-  const safeStability =
-    rawStability !== null &&
-    rawStability !== undefined &&
-    Number.isFinite(rawStability) &&
-    rawStability > 0
-      ? rawStability
-      : 0.5;
   const tNow = Number.isFinite(params.daysSinceLastReview)
     ? Math.max(0, params.daysSinceLastReview)
     : 0;
-  const horizon = Number.isFinite(params.horizonDays) ? Math.max(0, params.horizonDays) : 7;
-  const [decay, factor] = forgettingCurveConstants(params.fsrsParams ?? []);
-  const rNow = clamp(retrievability(tNow, safeStability, decay, factor), 0, 1);
-  const rExam = clamp(retrievability(tNow + horizon, safeStability, decay, factor), 0, 1);
-  return {
-    currentRetrievability: round6(rNow),
-    examRetrievability: round6(rExam),
-  };
+  return projectReviewRetrievability(stability, tNow, params.horizonDays, params.fsrsParams);
 }
 
 export function computeSm2EffectiveStability(params: {
@@ -722,23 +725,27 @@ export function projectMistakeRetrievability(params: {
     params.daysSinceLastReview !== null && Number.isFinite(params.daysSinceLastReview)
       ? Math.max(0, params.daysSinceLastReview)
       : Math.max(1, safeOverdue + 1);
-  const horizon = Number.isFinite(params.horizonDays) ? Math.max(0, params.horizonDays) : 7;
-  const [decay, factor] = forgettingCurveConstants(params.fsrsParams ?? []);
-  const rNow = clamp(retrievability(tNow, stability, decay, factor), 0, 1);
-  const rExam = clamp(retrievability(tNow + horizon, stability, decay, factor), 0, 1);
   return {
-    currentRetrievability: round6(rNow),
-    examRetrievability: round6(rExam),
+    ...projectReviewRetrievability(stability, tNow, params.horizonDays, params.fsrsParams),
     effectiveStability: stability,
   };
 }
 
+/** Harvest uses the unrounded rate. Only the public projection rounds to six decimals. */
+export function mindmapReviewStats(rawAttempts: number, rawMisses: number) {
+  const attempts = nonNegativeInteger(rawAttempts);
+  const reportedMisses = nonNegativeInteger(rawMisses);
+  const misses = Math.min(attempts, reportedMisses);
+  return {
+    attempts,
+    misses,
+    hasHistory: attempts > 0 || reportedMisses > 0,
+    errorRate: (misses + 1) / (attempts + 2),
+  };
+}
+
 export function computeMindmapSmoothedErrorRate(attempts: number, misses: number): number {
-  const safeAttempts = Number.isFinite(attempts) ? Math.max(0, Math.floor(attempts)) : 0;
-  const safeMisses = Number.isFinite(misses)
-    ? Math.min(safeAttempts, Math.max(0, Math.floor(misses)))
-    : 0;
-  return round6((safeMisses + 1) / (safeAttempts + 2));
+  return round6(mindmapReviewStats(attempts, misses).errorRate);
 }
 
 export function projectMindmapNodeRetrievability(params: {
@@ -753,14 +760,10 @@ export function projectMindmapNodeRetrievability(params: {
   smoothedErrorRate: number;
   effectiveStability: number;
 } {
-  const safeAttempts = Number.isFinite(params.attempts) ? Math.max(0, Math.floor(params.attempts)) : 0;
-  const safeMisses = Number.isFinite(params.misses)
-    ? Math.min(safeAttempts, Math.max(0, Math.floor(params.misses)))
-    : 0;
-  const errorRate = (safeMisses + 1) / (safeAttempts + 2);
+  const { attempts, misses, errorRate } = mindmapReviewStats(params.attempts, params.misses);
   const stability = Math.max(
     0.5,
-    1.5 * (1 + Math.max(0, safeAttempts - safeMisses)) * (1 - 0.55 * errorRate),
+    1.5 * (1 + Math.max(0, attempts - misses)) * (1 - 0.55 * errorRate),
   );
   const deltaT = Number.isFinite(params.daysSinceLastReview)
     ? Math.max(0, params.daysSinceLastReview)
@@ -851,7 +854,7 @@ export function estimateCandidateDurationSeconds(candidate: TriageSignal): numbe
   return 38;
 }
 
-function hasExamTag(tags: readonly string[]): boolean {
+export function hasExamTag(tags: readonly string[]): boolean {
   return tags.some((tag) => EXAM_TAG_RE.test(tag));
 }
 
@@ -859,13 +862,8 @@ export function computeCandidateImportance(
   candidate: TriageSignal,
   smoothedErrorRate = 0,
 ): number {
-  const masteryScore = candidate.conceptMasteryScore;
-  const deltaMastery =
-    masteryScore !== null &&
-    masteryScore !== undefined &&
-    Number.isFinite(masteryScore)
-      ? 0.55 * (1 - clamp(masteryScore, 0, 1))
-      : 0;
+  const masteryScore = nullableFiniteNumber(candidate.conceptMasteryScore);
+  const deltaMastery = masteryScore === null ? 0 : 0.55 * (1 - clamp(masteryScore, 0, 1));
 
   let isLeechOrDifficult = false;
   if (candidate.kind === 'fsrs_card') {
@@ -1051,6 +1049,8 @@ export function buildSprintQueueItem(entry: EvaluatedCandidate<TriageCandidateIn
   };
 
   if (candidate.kind === 'fsrs_card') {
+    const stability = nullableFiniteNumber(candidate.stability);
+    const difficulty = nullableFiniteNumber(candidate.difficulty);
     return {
       kind: 'fsrs_card',
       sprintItemId,
@@ -1065,18 +1065,8 @@ export function buildSprintQueueItem(entry: EvaluatedCandidate<TriageCandidateIn
       state: candidate.state,
       lapses: candidate.lapses,
       reps: candidate.reps,
-      stability:
-        candidate.stability !== null &&
-        candidate.stability !== undefined &&
-        Number.isFinite(candidate.stability)
-          ? Math.max(0, candidate.stability)
-          : null,
-      difficulty:
-        candidate.difficulty !== null &&
-        candidate.difficulty !== undefined &&
-        Number.isFinite(candidate.difficulty)
-          ? clamp(candidate.difficulty, 1, 10)
-          : null,
+      stability: stability === null ? null : Math.max(0, stability),
+      difficulty: difficulty === null ? null : clamp(difficulty, 1, 10),
       sourceAnchor: candidate.sourceAnchor ?? null,
       triage: triageMeta,
     };
@@ -1106,6 +1096,7 @@ export function buildSprintQueueItem(entry: EvaluatedCandidate<TriageCandidateIn
       triage: triageMeta,
     };
   } else {
+    const { attempts, misses } = mindmapReviewStats(candidate.attempts, candidate.misses);
     return {
       kind: 'mindmap_cloze',
       sprintItemId,
@@ -1119,9 +1110,8 @@ export function buildSprintQueueItem(entry: EvaluatedCandidate<TriageCandidateIn
       blankedRanges: candidate.blankedRanges.map((r) => ({ start: r.start, end: r.end })),
       noteExcerpt: candidate.noteExcerpt ?? null,
       smoothedErrorRate: mmErrorRate,
-      attempts: Number.isFinite(candidate.attempts) ? Math.max(0, Math.floor(candidate.attempts)) : 0,
-      misses: Number.isFinite(candidate.misses) && Number.isFinite(candidate.attempts)
-        ? Math.max(0, Math.min(Math.floor(candidate.attempts), Math.floor(candidate.misses))) : 0,
+      attempts,
+      misses,
       sourceAnchor: candidate.sourceAnchor,
       triage: triageMeta,
     };
@@ -1135,6 +1125,11 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     selectedItems: interleaveSprintQueue(selected.map(buildSprintQueueItem)),
     deferredBacklogCount: snapshot.deferredBacklogCount,
   };
+}
+
+function isWeakMindmapCandidate(candidate: MindmapTriageCandidate, errorRate: number): boolean {
+  return candidate.isWeakCandidate ??
+    (errorRate >= 0.45 || (candidate.attempts === 0 && candidate.blankedRanges.length > 0));
 }
 
 /** Select before loading playback data. Interleaving changes order only, never the snapshot. */
@@ -1165,10 +1160,7 @@ export function selectExamHorizonCandidates<C extends TriageSignal>(input: ExamH
       if (candidate.isDue && candidate.status !== 'suspended') mistakeDueCount += 1;
     } else {
       const errRate = computeMindmapSmoothedErrorRate(candidate.attempts, candidate.misses);
-      const isWeak =
-        candidate.isWeakCandidate ??
-        (errRate >= 0.45 || (candidate.attempts === 0 && candidate.blankedRanges.length > 0));
-      if (isWeak) mindmapWeakCount += 1;
+      if (isWeakMindmapCandidate(candidate, errRate)) mindmapWeakCount += 1;
     }
   }
 
@@ -1269,10 +1261,7 @@ export function selectExamHorizonCandidates<C extends TriageSignal>(input: ExamH
           candidate.consecutiveFailures >= 2 || candidate.lapsesCount >= 2 ? 1.35 : 1.22;
       }
     } else {
-      const isWeak =
-        candidate.isWeakCandidate ??
-        (mmErrorRate >= 0.45 || (candidate.attempts === 0 && candidate.blankedRanges.length > 0));
-      if (isWeak) {
+      if (isWeakMindmapCandidate(candidate, mmErrorRate)) {
         isDueCandidate = true;
         overdueDays = Number.isFinite(candidate.daysSinceLastReview)
           ? Math.max(0, candidate.daysSinceLastReview)

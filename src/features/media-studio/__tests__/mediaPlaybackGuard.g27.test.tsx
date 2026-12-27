@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { DstuNode } from '@/dstu/types';
 
 const {
@@ -316,6 +317,55 @@ describe('MediaStudyPage + FileContentView G27 false fatal playback banner regre
     expect(audioEl.getAttribute('src')).toContain('mime=audio%2Fmpeg');
     expect(screen.queryByTestId('media-playback-error-banner')).toBeNull();
     expect(showGlobalNotificationMock).not.toHaveBeenCalled();
+  });
+
+  function failPlayback(player: HTMLElement) {
+    Object.defineProperty(player, 'error', { configurable: true, value: { code: 3, message: '' } });
+    fireEvent.error(player);
+  }
+
+  it.each([
+    { kind: 'audio', node: mp3Node },
+    { kind: 'video', node: mp4Node },
+  ])('rereads the $kind file when the banner is tapped after the player was removed', async ({ kind, node }) => {
+    const user = userEvent.setup();
+    supportsStreamProtocolMock.mockReturnValue(false);
+    dstuGetMock.mockResolvedValue({ ok: true, value: node });
+    render(<MediaStudyPage resourceId={node.id} isActive isSmallScreen titlebarTarget={null} onBack={vi.fn()} />);
+
+    const player = await screen.findByTestId('g27-' + kind);
+    failPlayback(player);
+    expect(await screen.findByText('learningHub:file.mediaRenderFailed')).toBeInTheDocument();
+    expect(player).not.toBeInTheDocument();
+
+    const banner = screen.getByTestId('media-playback-error-banner');
+    await user.pointer({ target: within(banner).getByRole('button'), keys: '[TouchA]' });
+
+    expect(await screen.findByTestId('g27-' + kind)).toHaveAttribute('src', expect.stringMatching(/^blob:/));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'read_file_bytes')).toHaveLength(2);
+    expect(dstuGetMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('gives the stream another chance on keyboard retry after the blob fallback also failed', async () => {
+    const user = userEvent.setup();
+    dstuGetMock.mockResolvedValue({ ok: true, value: mp4Node });
+    render(<MediaStudyPage resourceId={mp4Node.id} isActive isSmallScreen={false} titlebarTarget={null} onBack={vi.fn()} />);
+
+    failPlayback(await screen.findByTestId('g27-video'));
+    const fallback = await screen.findByTestId('g27-video');
+    expect(fallback).toHaveAttribute('src', expect.stringMatching(/^blob:/));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    failPlayback(fallback);
+    const banner = await screen.findByTestId('media-playback-error-banner');
+    within(banner).getByRole('button').focus();
+    await user.keyboard('{Enter}');
+
+    expect(await screen.findByTestId('g27-video')).toHaveAttribute('src', expect.stringContaining('/api/protocol/filestream/'));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'read_file_bytes')).toHaveLength(1);
+    expect(showGlobalNotificationMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('surfaces terminal blob error and clears error banner cleanly on loadedmetadata, loadeddata, canplay, and playing', async () => {

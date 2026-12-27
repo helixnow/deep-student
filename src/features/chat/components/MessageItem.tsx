@@ -31,8 +31,8 @@ import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
 import { SourcePanelV2, hasSourcesInBlocks } from './panels';
-import { aggregateVariantUsage, sameMessageIds, extractMessageContentFromBlocks, extractNoteTitle as extractNoteTitleFromContent, suggestChatNoteTitle, isStandaloneToolBlock } from './message/messageItemUtils';
-import { ActivityTimelineWithStore, isTimelineBlockType } from './ActivityTimeline';
+import { aggregateVariantUsage, sameMessageIds, extractMessageContentFromBlocks, extractNoteTitle as extractNoteTitleFromContent, suggestChatNoteTitle, buildAssistantSegments } from './message/messageItemUtils';
+import { AssistantBlockSegments } from './message/AssistantBlockSegments';
 
 import type { ChatStore, Block } from '../core/types';
 import { sharedBlockIds } from '../core/store/sharedContext';
@@ -362,17 +362,23 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     : isLatest);
   const isStreamingThisMessage = !isUser && isStreamTarget
     && (sessionStatus === 'streaming' || sessionStatus === 'aborting');
-  const streamReconnectState = isStreamingThisMessage ? message?._meta?.streamReconnect : undefined;
-  const reconnectInlineText = streamReconnectState
-    ? t('messageItem.reconnect.inline', {
-        attempt: streamReconnectState.retryAttempt,
-        max: streamReconnectState.retryMax,
-      })
-    : '';
-
-  // 🆕 判断是否正在等待首次响应（助手消息 + 流式中 + 无内容块）
-  const isWaitingForContent = isStreamingThisMessage && displayBlockIds.length === 0;
+  const streamReconnectState = isStreamingThisMessage && sessionStatus !== 'aborting'
+    ? message?._meta?.streamReconnect : undefined;
   const shouldShowReconnectInline = !isUser && Boolean(streamReconnectState);
+  let reconnectStatus: React.ReactNode = null;
+  if (shouldShowReconnectInline && streamReconnectState) {
+    const reconnectInlineText = t('messageItem.reconnect.inline', {
+      attempt: streamReconnectState.retryAttempt,
+      max: streamReconnectState.retryMax,
+    });
+    reconnectStatus = (
+      <p role="status" className="m-0 chat-message-status__text">
+        <TextShimmer className="chat-message-status__text" spread={3}>
+          {reconnectInlineText}
+        </TextShimmer>
+      </p>
+    );
+  }
 
   // 📱 移动端适配：检测是否为小屏幕
   const { isSmallScreen } = useBreakpoint();
@@ -659,25 +665,33 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const hasAssistantFailure = useMemo(() => {
     if (isUser || isMultiVariant) return false;
     if (message?._meta?.terminalError) return true;
-    if (isManuallyStoppedTurn) return false;
-    return assistantBlocks.some((block) => block.status === 'error');
-  }, [assistantBlocks, isManuallyStoppedTurn, isMultiVariant, isUser, message?._meta?.terminalError]);
+    // A failed tool can be retried within the same turn. Its timeline row
+    // carries the error while the model is working and after a successful reply.
+    if (isManuallyStoppedTurn || isStreamingThisMessage || hasActiveBlock) return false;
+    return assistantBlocks.some(block => block.status === 'error' &&
+      (block.type !== 'mcp_tool' || !hasConsumableAssistantContent));
+  }, [
+    assistantBlocks, hasActiveBlock, hasConsumableAssistantContent, isManuallyStoppedTurn,
+    isMultiVariant, isStreamingThisMessage, isUser, message?._meta?.terminalError,
+  ]);
 
-  const hasZeroOutputFailure = useMemo(() => {
-    if (isUser || isMultiVariant) return false;
-    return hasAssistantFailure && !hasConsumableAssistantContent;
-  }, [hasAssistantFailure, hasConsumableAssistantContent, isMultiVariant, isUser]);
+  const hasZeroOutputFailure = hasAssistantFailure && !hasConsumableAssistantContent;
+  const segments = useMemo(
+    () => isUser || isMultiVariant ? [] : buildAssistantSegments(segmentMetas),
+    [isUser, isMultiVariant, segmentMetas],
+  );
+  const isWaitingForContent = isStreamingThisMessage && !isMultiVariant &&
+    segments.length === 0 && !hasZeroOutputFailure;
 
   const isFailedOrEmptyAssistantTurn = useMemo(() => {
     if (isUser || isMultiVariant) return false;
-    if (hasZeroOutputFailure || hasAssistantFailure) return true;
+    if (hasAssistantFailure) return true;
     const isSettled = !isStreamingThisMessage && !hasActiveBlock;
     return isSettled && !isManuallyStoppedTurn && !hasConsumableAssistantContent;
   }, [
     hasAssistantFailure,
     hasActiveBlock,
     hasConsumableAssistantContent,
-    hasZeroOutputFailure,
     isManuallyStoppedTurn,
     isMultiVariant,
     isUser,
@@ -1442,196 +1456,36 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                   isUser && 'flex flex-col items-end',
                   isUser && 'chat-message-user'
                 )}>
-                  {/* 🚀 P1 性能优化：分组渲染使用 BlockRendererWithStore 独立订阅 */}
-                  {(() => {
-                    if (isUser) {
-                      // 🚀 用户消息：气泡容器 + 截断
-                      const isSteered = message?._meta?.steered === true;
-                      return (
-                        <>
-                          {isSteered && (
-                            <div
-                              className="flex items-center justify-end gap-1 mb-1.5 text-xs text-muted-foreground/70 select-none"
-                              aria-label={t('queue.steeredBadge')}
-                            >
-                              <ArrowBendDownRight size={12} weight="regular" aria-hidden="true" />
-                              <span>{t('queue.steeredBadge')}</span>
-                            </div>
-                          )}
-                          <UserMessageBubble>
-                            {displayBlockIds.map((blockId) => (
-                              <BlockRendererWithStore
-                                key={blockId}
-                                store={store}
-                                blockId={blockId}
-                              />
-                            ))}
-                          </UserMessageBubble>
-                        </>
-                      );
-                    }
-
-                    // 助手消息：需要分组渲染（时间线块 vs 普通块）
-                    // 🚀 用分段结构指纹做归组（流式性能：正文增长不重跑归组）
-                    const blocks = segmentMetas;
-
-                    // 🆕 等待首次响应：displayBlockIds 为空且正在流式生成
-                    if (blocks.length === 0 && isStreamingThisMessage) {
-                      // 🔧 重连中：显示重连文本（正文样式），而非"正在思考"
-                      if (shouldShowReconnectInline && streamReconnectState) {
-                        return (
-                          <div className="chat-message-status">
-                            <p className="m-0 chat-message-status__text">
-                              <TextShimmer className="chat-message-status__text" duration={1.6} spread={3}>
-                                {reconnectInlineText}
-                              </TextShimmer>
-                            </p>
-                          </div>
-                        );
-                      }
-                      // 首 token 前只显示轻量状态文案，避免用未知正文结构做骨架占位
-                      return (
-                        <div className="chat-fade-in">
-                          <ThinkingIndicator />
-                        </div>
-                      );
-                    }
-
-                    // 中途停止生成且尚无内容块时，显示明确「已手动停止」提示，避免只剩空壳气泡
-                    if (
-                      blocks.length === 0 &&
-                      !isStreamingThisMessage &&
-                      !hasActiveBlock &&
-                      !hasZeroOutputFailure &&
-                      isManuallyStoppedTurn
-                    ) {
-                      return (
+                  {isUser ? (
+                    <>
+                      {message?._meta?.steered === true && (
                         <div
-                          className="inline-flex items-center gap-1.5 rounded-full border border-border/50 bg-muted/40 px-2.5 py-0.5 text-xs text-muted-foreground"
-                          role="status"
-                          data-testid="chat-message-stopped"
+                          className="flex items-center justify-end gap-1 mb-1.5 text-xs text-muted-foreground/70 select-none"
+                          aria-label={t('queue.steeredBadge')}
                         >
-                          {t('messageItem.stoppedByUser')}
+                          <ArrowBendDownRight size={12} weight="regular" aria-hidden="true" />
+                          <span>{t('queue.steeredBadge')}</span>
                         </div>
-                      );
-                    }
-
-                    // 收集分组信息：记录 blockId 和是否为时间线类型
-                    type RenderSegment = {
-                      type: 'timeline' | 'content';
-                      blockIds: string[];  // 🚀 改为存储 blockIds
-                      key: string;
-                      // 🔧 P4修复：附加的流式空 content 块，需要单独渲染但不分割时间线
-                      streamingEmptyBlockIds?: string[];
-                    };
-
-                    const segments: RenderSegment[] = [];
-                    let currentTimelineBlockIds: string[] = [];
-                    // 🔧 P4修复：收集流式空 content 块，附加到当前时间线 segment
-                    let currentStreamingEmptyBlockIds: string[] = [];
-
-                    for (const block of blocks) {
-                      if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
-                        // 时间线类型块，累积
-                        currentTimelineBlockIds.push(block.id);
-                      } else {
-                        // 非时间线类型块
-                        // 🔧 P2修复：如果是 content 块且内容为空或只有空白，视为时间线块的一部分
-                        // 避免 LLM 在工具调用之间返回的空内容分隔时间线
-                        // 🚀 流式性能：用指纹 isEmpty（标量）判定，正文内容不参与
-                        const isEmptyContent = block.type === 'content' && block.isEmpty;
-                        
-                        // 🔧 P3修复：流式进行中的块（pending/running）即使内容为空也必须渲染
-                        // 否则 BlockRenderer 不会挂载，无法订阅后续 chunk 更新
-                        const isStreamingBlock = block.status === 'pending' || block.status === 'running';
-
-                        if (isEmptyContent) {
-                          if (isStreamingBlock) {
-                            // 🔧 P4修复：流式空 content 块附加到时间线，不分割
-                            currentStreamingEmptyBlockIds.push(block.id);
-                          }
-                          // 空 content 块不分隔时间线
-                          continue;
-                        }
-                        // 1. 先把累积的时间线块作为一个段落
-                        if (currentTimelineBlockIds.length > 0) {
-                          segments.push({
-                            type: 'timeline',
-                            blockIds: currentTimelineBlockIds,
-                            key: `timeline-${currentTimelineBlockIds[0]}`,
-                            streamingEmptyBlockIds: currentStreamingEmptyBlockIds.length > 0 ? currentStreamingEmptyBlockIds : undefined,
-                          });
-                          currentTimelineBlockIds = [];
-                          currentStreamingEmptyBlockIds = [];
-                        }
-                        // 2. 当前块作为单独段落
-                        segments.push({
-                          type: 'content',
-                          blockIds: [block.id],
-                          key: `content-${block.id}`,
-                        });
-                      }
-                    }
-                    // 处理末尾可能残留的时间线块
-                    if (currentTimelineBlockIds.length > 0) {
-                      segments.push({
-                        type: 'timeline',
-                        blockIds: currentTimelineBlockIds,
-                        key: `timeline-${currentTimelineBlockIds[0]}`,
-                        streamingEmptyBlockIds: currentStreamingEmptyBlockIds.length > 0 ? currentStreamingEmptyBlockIds : undefined,
-                      });
-                    } else if (currentStreamingEmptyBlockIds.length > 0) {
-                      // 🔧 P5修复：没有时间线块但有流式空 content 块时，直接作为 content segment 渲染
-                      // 确保 BlockRendererWithStore 挂载，订阅后续 chunk 更新
-                      for (const blockId of currentStreamingEmptyBlockIds) {
-                        segments.push({
-                          type: 'content',
-                          blockIds: [blockId],
-                          key: `streaming-content-${blockId}`,
-                        });
-                      }
-                    }
-
-                    // 渲染所有段落
-                    return segments.map((segment, segmentIndex) => {
-                      if (segment.type === 'timeline') {
-                        const isLastSegmentInMessage = segmentIndex === segments.length - 1;
-                        // 仅当该时间线是本消息最后一段且非只读会话时才允许展示内联「继续执行」，
-                        // 防止继续生成产出后续内容后历史 tool_limit 块仍残留「继续执行」按钮。
-                        const timelineOnContinue =
-                          !isReadOnlySession && isLastSegmentInMessage ? handleContinue : undefined;
-                        // 🔧 P0修复：使用 ActivityTimelineWithStore 响应式订阅块状态变化
-                        return (
-                          <React.Fragment key={segment.key}>
-                            <ActivityTimelineWithStore
-                              store={store}
-                              blockIds={segment.blockIds}
-                              onContinue={timelineOnContinue}
-                              onOpenNote={handleOpenNote}
-                            />
-                            {/* 🔧 P4修复：渲染流式空 content 块（正常显示），BlockRenderer 内部订阅 chunk 更新 */}
-                            {segment.streamingEmptyBlockIds?.map((blockId) => (
-                              <BlockRendererWithStore
-                                key={blockId}
-                                store={store}
-                                blockId={blockId}
-                              />
-                            ))}
-                          </React.Fragment>
-                        );
-                      } else {
-                        // 🚀 普通块使用 BlockRendererWithStore 独立订阅
-                        return segment.blockIds.map((blockId) => (
-                          <BlockRendererWithStore
-                            key={blockId}
-                            store={store}
-                            blockId={blockId}
-                          />
-                        ));
-                      }
-                    });
-                  })()}
-                  {!isUser && !isMultiVariant && assistantBlocks.length > 0 && isManuallyStoppedTurn && !isStoppedResumable && (
+                      )}
+                      <UserMessageBubble>
+                        {displayBlockIds.map((blockId) => (
+                          <BlockRendererWithStore key={blockId} store={store} blockId={blockId} />
+                        ))}
+                      </UserMessageBubble>
+                    </>
+                  ) : isWaitingForContent ? (
+                    !reconnectStatus && (
+                      <ThinkingIndicator className="chat-fade-in" stopping={sessionStatus === 'aborting'} />
+                    )
+                  ) : (
+                    <AssistantBlockSegments
+                      store={store}
+                      segments={segments}
+                      onContinue={isReadOnlySession || isLocked ? undefined : handleContinue}
+                      onOpenNote={handleOpenNote}
+                    />
+                  )}
+                  {isManuallyStoppedTurn && !isStoppedResumable && (
                     <div
                       className="inline-flex items-center gap-1.5 rounded-full border border-border/50 bg-muted/40 px-2.5 py-0.5 text-xs text-muted-foreground"
                       role="status"
@@ -1679,14 +1533,8 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
             </div>
           )}
 
-          {!isInlineEditing && !isWaitingForContent && shouldShowReconnectInline && streamReconnectState && (
-            <div className="chat-message-status mt-2">
-              <p className="m-0 chat-message-status__text">
-                <TextShimmer className="chat-message-status__text" duration={1.6} spread={3}>
-                  {reconnectInlineText}
-                </TextShimmer>
-              </p>
-            </div>
+          {!isInlineEditing && reconnectStatus && (
+            <div className="chat-message-status mt-2">{reconnectStatus}</div>
           )}
 
           {showActions && !isReadOnlySession && !isInlineEditing && !isWaitingForContent && hasZeroOutputFailure && (

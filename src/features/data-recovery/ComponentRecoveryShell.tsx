@@ -152,8 +152,8 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
         {showDesktopWindowChrome && <WindowControls />}
       </header>
 
-      <CustomScrollArea className="min-h-0 flex-1">
-        <main className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
+      <CustomScrollArea role="main" className="min-h-0 flex-1">
+        <div className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
           <div className="rounded-[var(--radius-shell-panel)] border border-warning/30 bg-warning/5 p-5">
             <div className="flex items-start gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/10 text-warning">
@@ -276,7 +276,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
               </div>
             </TabsContent>
           </Tabs>
-        </main>
+        </div>
       </CustomScrollArea>
     </div>
   );

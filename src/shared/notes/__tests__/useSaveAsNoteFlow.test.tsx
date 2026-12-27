@@ -18,6 +18,7 @@ import { render, screen, act, cleanup, fireEvent } from '@testing-library/react'
 const saveTextAsNoteAndNotify = vi.fn();
 const appendTextToNoteAndNotify = vi.fn();
 const dstuList = vi.fn();
+const listStudySpaceProfiles = vi.fn();
 const getMemoryConfig = vi.fn();
 const getBreadcrumbs = vi.fn();
 let isSmallScreen = false;
@@ -35,6 +36,7 @@ vi.mock('@/dstu', () => ({
   folderApi: { getBreadcrumbs: (id: string) => getBreadcrumbs(id) },
 }));
 
+vi.mock('@/shared/study-space/studySpaceApi', () => ({ listStudySpaceProfiles: () => listStudySpaceProfiles() }));
 vi.mock('@/api/memoryApi', () => ({ getMemoryConfig: () => getMemoryConfig() }));
 
 vi.mock('@/hooks/useBreakpoint', () => ({
@@ -100,6 +102,7 @@ beforeEach(() => {
   appendTextToNoteAndNotify.mockReset();
   appendTextToNoteAndNotify.mockResolvedValue({ ok: true, noteId: 'note-5', title: '函数专题' });
   dstuList.mockReset();
+  listStudySpaceProfiles.mockReset().mockResolvedValue([]);
   getMemoryConfig.mockReset().mockResolvedValue({ memoryRootFolderId: null, memoryRootFolderTitle: null });
   getBreadcrumbs.mockReset().mockResolvedValue({ ok: true, value: [{ id: 'mem', name: '记忆' }] });
   dstuList.mockResolvedValue({
@@ -241,6 +244,158 @@ describe('useSaveAsNoteFlow — append to an existing note', () => {
     expect(screen.queryByTestId('append-note-picker')).toBeNull();
   });
 
+  it.each([false, true])('distinguishes notes with the same title, date and trailing folders before append (inline=%s)', async inline => {
+    isSmallScreen = inline;
+    const prefix = '概率论与数理统计/研究生课程/秋季学期';
+    const suffix = '课后练习/单元测验/期末复习/易错题汇总';
+    dstuList.mockResolvedValue({
+      ok: true,
+      value: ['甲班', '乙班'].map((folder, i) => ({
+        id: 'note_' + i, type: 'note', updatedAt: 2000, name: '错题整理',
+        path: '/' + prefix + '/' + folder + '/' + suffix + '/note_' + i,
+      })),
+    });
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+
+    const [first, second] = await screen.findAllByRole('option');
+    expect(first).toHaveAccessibleName(/概率论与数理统计.*甲班.*易错题汇总/);
+    expect(second).toHaveAccessibleName(/概率论与数理统计.*乙班.*易错题汇总/);
+    fireEvent.keyDown(first, { key: ' ' });
+    expect(screen.getByRole('status')).toHaveTextContent('甲班');
+    const summary = screen.getByRole('status').querySelector('summary')!;
+    fireEvent.click(summary);
+    expect(summary.parentElement).toHaveAttribute('open');
+    expect(summary.parentElement).toHaveTextContent('秋季学期 / 甲班 / 课后练习');
+    fireEvent.click(second);
+    expect(screen.getByRole('status').querySelector('details')).not.toHaveAttribute('open');
+    expect(screen.getByRole('status')).toHaveTextContent('乙班');
+    expect(screen.getByRole('status')).not.toHaveTextContent('甲班');
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(second, { key: 'Enter' }); });
+    expect(appendTextToNoteAndNotify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ noteId: 'note_1', content: '课堂摘录' }),
+      { openSource: 'pdf-selection' },
+    );
+  });
+
+  it('distinguishes same-folder namesakes in the row, accessible name and confirmation', async () => {
+    isSmallScreen = true;
+    const value = ['note_oneABCD', 'note_twoABCD', 'note_timeZZZZ', 'note_tagYYYY'].map((id, i) => ({
+      id, type: 'note', name: '错题整理', path: '/高考复习/' + id,
+      updatedAt: new Date(2026, 3, 1, 14, i === 2 ? 25 : 5).getTime(),
+      metadata: { tags: i === 3 ? ['积分'] : [] },
+    }));
+    dstuList.mockResolvedValue({ ok: true, value });
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+
+    const first = screen.getByRole('option', { name: /错题整理.*#ABCD·1.*高考复习/ });
+    const second = screen.getByRole('option', { name: /错题整理.*#ABCD·2.*高考复习/ });
+    expect(screen.getByRole('option', { name: /14:25/ })).not.toHaveTextContent('ZZZZ');
+    expect(screen.getByRole('option', { name: /积分/ })).not.toHaveTextContent('YYYY');
+    expect(second).not.toHaveTextContent('note_two');
+    fireEvent.keyDown(first, { key: ' ' });
+    expect(screen.getByRole('status')).toHaveTextContent('#ABCD·1');
+    fireEvent.keyDown(second, { key: 'Enter' });
+    expect(screen.getByRole('status').querySelector('summary')).toHaveAccessibleName(/#ABCD·2.*高考复习/);
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(second, { key: 'Enter' }); });
+    expect(appendTextToNoteAndNotify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ noteId: 'note_twoABCD', content: '课堂摘录' }),
+      { openSource: 'pdf-selection' },
+    );
+  });
+
+  it('rechecks bound memory on confirm after a space change without retargeting the excerpt', async () => {
+    const value = ['甲班', '乙班'].map((name, i) => ({
+      id: 'note_' + i, type: 'note', name: '错题整理', path: '/' + name + '/资料/错题/note_' + i, updatedAt: 2000,
+    }));
+    dstuList.mockResolvedValue({ ok: true, value });
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+    fireEvent.click(screen.getByRole('option', { name: /乙班/ }));
+    listStudySpaceProfiles.mockResolvedValue([{ memoryFolderId: 'bound' }, {}, { memoryFolderId: 'bound' }]);
+    getBreadcrumbs.mockResolvedValue({
+      ok: true, value: [{ id: 'b', name: '乙班' }, { id: 'bound', name: '资料' }],
+    });
+    act(() => { window.dispatchEvent(new CustomEvent('study-space:changed')); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '追加' })); });
+    expect(getBreadcrumbs).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('option', { name: /乙班/ })).toBeNull();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    const only = screen.getByRole('option', { name: /甲班/ });
+    expect(only).toHaveAttribute('aria-selected', 'false');
+    fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' });
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    fireEvent.click(only);
+    await act(async () => { fireEvent.keyDown(only, { key: 'Enter' }); });
+    expect(appendTextToNoteAndNotify.mock.calls[0][0]).toMatchObject({ noteId: 'note_0', content: '课堂摘录' });
+  });
+
+  it.each(['moved', 'renamed', 'replaced'])('requires a new choice for a silently %s target', async change => {
+    const note = { id: 'note_a', type: 'note', name: '复习', path: '甲班/资料/note_a' };
+    const next = change === 'moved' ? { ...note, path: '乙班/资料/note_a' }
+      : change === 'renamed' ? { ...note, name: '新名称' }
+        : { ...note, id: 'note_b', path: '甲班/资料/note_b' };
+    dstuList.mockResolvedValueOnce({ ok: true, value: [note] }).mockResolvedValue({ ok: true, value: [next] });
+    render(<Host />);
+    act(() => start({ content: '移动期间保留原文' }));
+    await openAppendStep();
+    await act(async () => { fireEvent.doubleClick(screen.getByRole('option')); });
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('button', { name: '追加' })).toBeDisabled();
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.doubleClick(screen.getByRole('option')); });
+    expect(appendTextToNoteAndNotify.mock.calls[0][0]).toMatchObject({ noteId: next.id, content: '移动期间保留原文' });
+  });
+
+  it.each(['query', 'back'])('discards a late confirmation after changing the %s', async change => {
+    const note = { id: 'note_a', type: 'note', name: '复习', path: '甲班/资料/note_a' };
+    let finish!: () => void;
+    dstuList.mockResolvedValueOnce({ ok: true, value: [note] })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true, value: [note] }); }));
+    render(<Host />);
+    act(() => start({ content: '不应写出' }));
+    await openAppendStep();
+    fireEvent.doubleClick(screen.getByRole('option'));
+    expect(screen.getByRole('button', { name: '追加' })).toBeDisabled();
+    if (change === 'query') fireEvent.change(screen.getByRole('searchbox'), { target: { value: '新查询' } });
+    else fireEvent.click(screen.getByRole('button', { name: '改为新建笔记' }));
+    await act(async () => { finish(); });
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    expect(screen.queryByRole('option', { name: /甲班/ })).toBeNull();
+  });
+
+  it('ignores composition and key repeat before accepting an explicit append', async () => {
+    isSmallScreen = true;
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+    const [first, second] = await screen.findAllByRole('option');
+    const input = screen.getByRole('searchbox');
+    fireEvent.keyDown(first, { key: ' ', isComposing: true });
+    expect(first).toHaveAttribute('aria-selected', 'false');
+    fireEvent.keyDown(second, { key: 'Enter' });
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(second, { key: 'Enter', repeat: true });
+    fireEvent.keyDown(second, { key: 'Enter', keyCode: 229 });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: '新搜索' } });
+    expect(screen.queryByRole('option')).toBeNull();
+    expect(screen.getByRole('button', { name: '追加' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+  });
+
   it('blocks append until memory folders can be checked, then retries the same search', async () => {
     getMemoryConfig.mockRejectedValueOnce(new Error('config unavailable'))
       .mockResolvedValue({ memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆' });
@@ -283,12 +438,15 @@ describe('useSaveAsNoteFlow — append to an existing note', () => {
   });
 
   it('refreshes invalid targets on failure and keeps the same excerpt for the next choice', async () => {
-    appendTextToNoteAndNotify.mockResolvedValueOnce({ ok: false, error: '已移入记忆目录' });
+    appendTextToNoteAndNotify.mockImplementationOnce(async () => {
+      // The target becomes unavailable after the confirmation read, during the write.
+      dstuList.mockResolvedValue({ ok: true, value: [{ id: 'other', type: 'note', name: '新选择', path: '/other' }] });
+      return { ok: false, error: '已移入记忆目录' };
+    });
     render(<Host />);
     act(() => start({ content: '原文' }));
     await openAppendStep();
     fireEvent.click(await screen.findByText('函数专题'));
-    dstuList.mockResolvedValue({ ok: true, value: [{ id: 'other', type: 'note', name: '新选择', path: '/other' }] });
     fireEvent.click(screen.getByRole('button', { name: '追加' }));
     const other = await screen.findByRole('option', { name: /新选择/ });
     expect(screen.queryByText('函数专题')).toBeNull();

@@ -12,14 +12,14 @@ import type {
 } from '../../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type {
   BrowserRemoteInputEvent, BrowserScreenshotOptions, BrowserScreenshotResult,
-  BrowserSurfaceHost, BrowserSurfaceCreateOptions, BrowserTabInfo, BrowserTarget, BrowserWaitOptions,
+  BrowserSurfaceHost, BrowserTabInfo, BrowserTarget, BrowserWaitOptions, OpenSessionOptions,
 } from '../api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import { BrowserDatabase } from './database.ts';
 import { BrowserFailure } from './error.ts';
 import { BrowserHostFactsTracker, type BrowserFactsMode, type BrowserHostFacts } from './host-facts.ts';
 import {
-  bridgeErrorMessage, mapBrowserError, stateResult, type BrowserError, type JsonValue,
+  mapBrowserError, stateResult, type BrowserError, type JsonValue,
 } from './command-result.ts';
 import {
   boundSharedTitle, BrowserSession, BROWSER_CONTENT_LABEL, MAX_HISTORY,
@@ -31,8 +31,7 @@ import {
   type LogicalRect, type MaskSignature,
 } from './macos-surface-clip.ts';
 import {
-  NavigationPolicyHandle, defaultProfileDir, surfaceHostMode,
-  DEFAULT_HEIGHT, DEFAULT_WIDTH, type AgentHostResolver,
+  NavigationPolicyHandle, defaultProfileDir, surfaceHostMode, type AgentHostResolver,
 } from './window-policy.ts';
 import {
   deriveBrowserEffectiveCapability, FLAG_BROWSER_AGENT,
@@ -44,7 +43,7 @@ import {
   PendingNavigation as NavigationAttempt, rollbackPendingNavigation, updateReusedDownloadOwner,
 } from './service.ts';
 import { DownloadRuntime } from './download-runtime.ts';
-import { initScriptForSession } from './bridge.ts';
+import { prepareBrowserSession } from './session-startup.ts';
 import { allowNavigationWithOptions, isLoopbackHost, navigationDenyMessage } from './policy.ts';
 import { validateLocalAccessGrant } from '../../../platform/net-policy/navigation.ts';
 import {
@@ -1272,23 +1271,25 @@ export class BrowserRuntimeService {
     };
   }
 
-  async openSession(options: {
-    url: string; displayName?: string | null; chatSessionId?: string | null;
-    width?: number | null; height?: number | null; focused?: boolean | null;
-    reuseExisting?: boolean | null; fromAgent?: boolean | null;
-    headless?: boolean | null;
-    ephemeral?: boolean | null;
-  }): Promise<BrowserSessionState> {
+  private async bindSessionTab(
+    session: BrowserSession, agentChatId: string | null, page: Pick<BrowserSessionState, 'url' | 'title'>,
+  ): Promise<void> {
+    const { tabId } = await this.resolveLiveActiveTab(session);
+    session.activeTabId = tabId;
+    if (!agentChatId) return;
+    const origin = sanitizeSharedOrigin(page.url);
+    if (origin !== null) {
+      session.setShareGrant({
+        kind: 'agent_session', chatSessionId: agentChatId, tabId, origin, title: page.title,
+      }, this.now());
+    }
+  }
+
+  async openSession(options: OpenSessionOptions): Promise<BrowserSessionState> {
     return this.withLifecycleLock(() => this.openSessionUnlocked(options));
   }
 
-  private async openSessionUnlocked(options: {
-    url: string; displayName?: string | null; chatSessionId?: string | null;
-    width?: number | null; height?: number | null; focused?: boolean | null;
-    reuseExisting?: boolean | null; fromAgent?: boolean | null;
-    headless?: boolean | null;
-    ephemeral?: boolean | null;
-  }): Promise<BrowserSessionState> {
+  private async openSessionUnlocked(options: OpenSessionOptions): Promise<BrowserSessionState> {
     await this.assertGatesOpen();
     await this.syncSurfaceHostMode();
     const allowHttp = this.allowInsecureHttp();
@@ -1329,17 +1330,7 @@ export class BrowserRuntimeService {
       }
       const state = await this.navigateInner(id, options.url, true);
       if (fromAgent && options.chatSessionId) {
-        const liveTab = await this.resolveLiveActiveTab(this.session);
-        const sanitizedOrigin = sanitizeSharedOrigin(state.url);
-        if (sanitizedOrigin !== null) {
-          this.session.setShareGrant({
-            kind: 'agent_session',
-            chatSessionId: options.chatSessionId,
-            tabId: liveTab.tabId,
-            origin: sanitizedOrigin,
-            title: state.title,
-          }, this.now());
-        }
+        await this.bindSessionTab(this.session, options.chatSessionId, state);
       }
       const refreshedState = this.snapshotOf(this.session);
       this.recordChatSessionFacts();
@@ -1348,40 +1339,42 @@ export class BrowserRuntimeService {
     }
 
     if (this.session !== null) await ignoreSurfaceError(() => this.closeSessionInner('replaced'));
-    const staleSurface = this.surface;
-    if (staleSurface !== null && staleSurface.hasContentWindow()) {
-      await ignoreSurfaceError(() => staleSurface.destroyContentWindow());
+    const surface = this.surface;
+    if (surface === null) throw validation(`window ${BROWSER_CONTENT_LABEL} is unavailable`);
+    if (surface.hasContentWindow()) await ignoreSurfaceError(() => surface.destroyContentWindow());
+
+    const { session, nonce, createOptions } = prepareBrowserSession(options, this.db.activeDir(), this.now());
+    const sessionId = session.id;
+    this.policy.setAgentPrivateNetworkGuard(fromAgent);
+    try {
+      this.attachSurface(surface, session);
+      await surfaceOp(() => surface.createContentWindow(createOptions));
+      if (surface.waitForReady !== undefined) await surfaceOp(() => surface.waitForReady!());
+      await this.bindSessionTab(session, session.chatSessionId, { url: options.url, title: session.title });
+      const mode = surface.hostMode();
+      this.sessionMode = mode === 'remote'
+        ? 'remote'
+        : (options.headless === true || mode === 'headless' ? 'headless' : 'interactive');
+    } catch (error) {
+      session.markClosed(this.now());
+      const unsubscribe = this.unsubscribe;
+      this.unsubscribe = null;
+      try { unsubscribe?.(); }
+      catch (detachError) { this.logWarn(`[browser] unsubscribe after failed open: ${String(detachError)}`); }
+      // A partially created surface may already own a CDP target before hasContentWindow() is true.
+      try { await this.destroySurface(surface); }
+      catch (destroyError) { this.logWarn(`[browser] destroy after failed open: ${String(destroyError)}`); }
+      this.policy.setAgentPrivateNetworkGuard(false);
+      throw error;
     }
 
-    let parsed: URL;
-    try { parsed = new URL(options.url); }
-    catch (error) {
-      throw validation(`invalid URL: ${error instanceof Error ? error.message : String(error)}`);
-    }
-
-    const profileDir = defaultProfileDir(this.db.activeDir());
-    const sessionId = `bs_${randomUUID()}`;
-    const nonce = Buffer.from(randomUUID().replace(/-/g, ''), 'hex').subarray(0, 16);
-    const boundScript = initScriptForSession(sessionId, nonce.toString('hex'));
-    if (!boundScript.ok) throw validation(bridgeErrorMessage(boundScript.error));
-    const initializationScript = boundScript.value;
-    const width = options.width ?? DEFAULT_WIDTH;
-    const height = options.height ?? DEFAULT_HEIGHT;
-    const focused = options.focused ?? true;
-    const title = options.displayName ?? 'Browser';
-
-    const session = new BrowserSession(
-      sessionId, options.url, profileDir,
-      fromAgent ? options.chatSessionId ?? null : null,
-      options.displayName ?? null, this.now(),
-    );
-
+    // Publish the session and its first history entry only after the initial tab is ready.
     try {
       upsertSessionRow(this.db, {
         id: sessionId,
         profileId: DEFAULT_PROFILE_ID,
-        title,
-        currentUrl: options.url,
+        title: createOptions.title,
+        currentUrl: session.url,
         faviconUrl: null,
         userAgentOverride: null,
         historyIndex: -1,
@@ -1391,33 +1384,11 @@ export class BrowserRuntimeService {
     } catch (error) { this.logWarn(`[browser] upsert_session failed (non-fatal): ${String(error)}`); }
     try {
       pushHistory(this.db, sessionId, {
-        url: options.url, title: null, transition: 'typed', typed: true,
+        url: session.url, title: null, transition: 'typed', typed: true,
       });
     } catch (error) { this.logWarn(`[browser] push_history failed (non-fatal): ${String(error)}`); }
 
-    this.policy.setAgentPrivateNetworkGuard(fromAgent);
-    if (this.surface === null) throw validation(`window ${BROWSER_CONTENT_LABEL} is unavailable`);
-    const createOptions: BrowserSurfaceCreateOptions = {
-      url: parsed.toString(), title, width, height, focused, profileDir,
-      initializationScript,
-      ...(options.headless === true ? { headless: true } : {}),
-      ...(ephemeral ? { ephemeral: true } : {}),
-    };
-    const surface = this.surface;
-    this.attachSurface(surface, session);
-    try {
-      await surfaceOp(() => surface.createContentWindow(createOptions));
-      if (surface.waitForReady !== undefined) await surfaceOp(() => surface.waitForReady!());
-    } catch (error) {
-      this.unsubscribe?.();
-      this.unsubscribe = null;
-      throw error;
-    }
-
     this.factsTracker.reset();
-    this.sessionMode = surface.hostMode() === 'remote'
-      ? 'remote'
-      : (options.headless === true || surface.hostMode() === 'headless' ? 'headless' : 'interactive');
     this.factsTracker.recordNavigation(session.url);
 
     this.surfaceSequence = null;
@@ -1425,23 +1396,6 @@ export class BrowserRuntimeService {
     this.surfaceInputOcclusions = null;
     this.trustedInput = { sessionId, nonce };
     this.session = session;
-
-    if (fromAgent && options.chatSessionId) {
-      const liveTab = await this.resolveLiveActiveTab(session);
-      const sanitizedOrigin = sanitizeSharedOrigin(options.url);
-      if (sanitizedOrigin !== null) {
-        session.setShareGrant({
-          kind: 'agent_session',
-          chatSessionId: options.chatSessionId,
-          tabId: liveTab.tabId,
-          origin: sanitizedOrigin,
-          title: session.title,
-        }, this.now());
-      }
-    } else {
-      const liveTab = await this.resolveLiveActiveTab(session);
-      session.activeTabId = liveTab.tabId;
-    }
 
     this.historyTabId = session.activeTabId;
     const state = fromAgent ? this.setAgentControl() : this.snapshotOf(session);

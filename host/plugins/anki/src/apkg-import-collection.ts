@@ -2,11 +2,10 @@
  * 集合库 SQLite 内省与卡片展开（legacy 与现代 anki21b 共用）。
  */
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
-import type { FsrsImportedReviewLog } from '../../review/api.ts';
+import { hostPath as path } from '../../../platform/util/path.ts';
 import { emptyApkgMediaReport } from './apkg-types.ts';
 import type { AnkiLogger } from './logger.ts';
 import {
-  cardsTableHasColumn,
   collectionObjectType,
   countCollectionCards,
   hasRevlogTable,
@@ -21,36 +20,28 @@ import {
   readCollectionCrt,
   readLegacyCollectionMetadata,
   type LegacyCollectionCardRow,
+  type AnkiRevlogRow,
 } from '../repository/apkg-import.ts';
-import { convertAnkiRevlog } from './apkg-import-fsrs.ts';
-
-declare module './apkg-import-types.ts' {
-  interface ParsedCard {
-    /** 由 Anki `revlog` 表解析的历史复习记录（缺表或无记录时省略）。 */
-    ankiRevlog?: FsrsImportedReviewLog[];
-  }
-}
+import { validDecay, validDesiredRetention } from './apkg-import-fsrs.ts';
+import { ankiLocalRuntime } from './local-runtime.ts';
 import {
   APKG_ERROR_COLLECTION_INVALID,
   APKG_ERROR_MODERN_SCHEMA,
   ANKI_DUE_TIMESTAMP_THRESHOLD,
-  DEFAULT_DECK_ID,
   MAX_CARDS,
   MAX_DECKS_JSON_BYTES,
   MAX_MODELS_JSON_BYTES,
   MAX_FIELDS_PER_MODEL,
-  MAX_TAG_BYTES,
-  MS_PER_DAY,
   byteLen,
   collectionSqlError,
   databaseError,
   errorMessage,
+  fileError,
   isAppErrorValue,
   limitError,
   trimWhitespace,
   validationError,
   compareUtf8,
-  type ApkgCollectionRuntime,
   type ApkgImportRuntime,
   type CardSchedState,
   type ModelDefinition,
@@ -63,7 +54,7 @@ import { dedupeSorted, parseDeckMap, parseDeckNames, parseModels } from './apkg-
 import { parseNotetypeKind } from './apkg-import-zstd.ts';
 import { sanitizeMediaFilename } from './apkg-import-media.ts';
 import { defaultOcclusionConfig, parseOcclusionField, validateSpec } from './image-occlusion.ts';
-import { ankiMediaMime } from './files.ts';
+import { ankiMediaMime, ioErrorText } from './files.ts';
 
 // ============================================================================
 // 集合库 schema 校验
@@ -206,7 +197,7 @@ function loadModernDecksForDisplay(db: DatabaseHandle): {
 // ============================================================================
 
 interface PendingCardRow {
-  cardId: number;
+  cardId: string;
   cardOrd: number;
   deckId: number;
   sched: CardSchedState | null;
@@ -214,7 +205,7 @@ interface PendingCardRow {
 
 interface PendingNoteGroup {
   modelId: number;
-  noteId: number;
+  noteId: string;
   guid: string;
   fieldNames: string;
   rawTags: string;
@@ -224,26 +215,17 @@ interface PendingNoteGroup {
   rows: PendingCardRow[];
 }
 
-function readRowNumber(row: Record<string, unknown>, key: string): number {
-  const value = row[key];
-  return typeof value === 'bigint' ? Number(value) : Number(value);
-}
-
-function readRowText(row: Record<string, unknown>, key: string): string {
-  const value = row[key];
-  return typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value);
-}
-
-function readRowOptionalNumber(row: Record<string, unknown>, key: string): number | null {
-  const value = row[key];
-  if (value === null || value === undefined) return null;
-  return typeof value === 'bigint' ? Number(value) : Number(value);
-}
-
-function readRowOptionalText(row: Record<string, unknown>, key: string): string | null {
-  const value = row[key];
-  if (value === null || value === undefined) return null;
-  return typeof value === 'string' ? value : String(value);
+// Anki 的 notes.data 和 cards.data 允许空串。缺失或无效的可选元数据不影响导入。
+function optionalData(raw: string): Record<string, unknown> | null {
+  if (raw === '') return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Anki `cards.data`（JSON）里的完整 FSRS 状态解析结果。 */
@@ -262,14 +244,8 @@ export function parseCardFsrsDataFull(raw: string): ParsedCardFsrsData {
     desiredRetention: null,
     decay: null,
   };
-  let value: unknown;
-  try {
-    value = JSON.parse(raw) as unknown;
-  } catch {
-    return empty;
-  }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return empty;
-  const record = value as Record<string, unknown>;
+  const record = optionalData(raw);
+  if (!record) return empty;
   const nestedMemory = typeof record.memory_state === 'object'
     && record.memory_state !== null
     && !Array.isArray(record.memory_state)
@@ -292,21 +268,13 @@ export function parseCardFsrsDataFull(raw: string): ParsedCardFsrsData {
     : null;
   const rawDr = record.dr ?? record.desired_retention ?? record.desiredRetention
     ?? nestedMemory?.dr ?? nestedMemory?.desired_retention;
-  const desiredRetention = typeof rawDr === 'number' && Number.isFinite(rawDr)
-    && rawDr > 0 && rawDr < 1
-    ? rawDr
-    : null;
   const rawDecay = record.decay ?? nestedMemory?.decay;
-  const decay = typeof rawDecay === 'number' && Number.isFinite(rawDecay)
-    && rawDecay > 0 && rawDecay <= 1
-    ? rawDecay
-    : null;
 
   return {
     memory: stability !== null && difficulty !== null ? [stability, difficulty] : null,
     lastReviewSecs,
-    desiredRetention,
-    decay,
+    desiredRetention: validDesiredRetention(rawDr),
+    decay: validDecay(rawDecay),
   };
 }
 
@@ -321,28 +289,50 @@ export function hasReviewProgress(sched: CardSchedState): boolean {
   return sched.cardType !== 0 || sched.reps > 0 || sched.ivl > 0 || sched.lapses > 0 || sched.queue < 0;
 }
 
-export function parseCollectionDatabase(
-  runtime: ApkgImportRuntime,
-  collectionPath: string,
-  maxMaterializedCardBytes: number,
-  mediaPaths: ReadonlyMap<string, string>,
-  modernSchema: boolean,
-): ParsedPackage {
-  let db: DatabaseHandle;
+function writeTemporaryCollection(tempDir: string, bytes: Uint8Array): string {
   try {
-    db = runtime.openDatabase(collectionPath);
+    ankiLocalRuntime().mkdirp(tempDir);
   } catch (error) {
-    throw validationError(
-      APKG_ERROR_COLLECTION_INVALID,
-      `Failed to open APKG collection as read-only SQLite: ${errorMessage(error)}`,
-    );
+    throw fileError(`Failed to create temporary APKG collection file: ${ioErrorText(error)}`);
+  }
+  const filePath = path.join(tempDir, `apkg_collection_${globalThis.crypto.randomUUID()}.anki2`);
+  try {
+    const local = ankiLocalRuntime();
+    if (local.collections) local.collections.write(filePath, bytes);
+    else local.writeBytes(filePath, bytes);
+  } catch (error) {
+    throw fileError(`Failed to write temporary APKG collection file: ${ioErrorText(error)}`);
+  }
+  return filePath;
+}
+
+/** 临时集合由一次导入持有，直到复习入队结束。解析或入库失败时也由入口统一释放。 */
+export class TemporaryApkgCollection {
+  private filePath?: string;
+  private handle?: DatabaseHandle;
+  readonly runtime: ApkgImportRuntime;
+
+  constructor(runtime: ApkgImportRuntime) {
+    this.runtime = runtime;
   }
 
-  try {
+  parse(
+    bytes: Uint8Array,
+    maxMaterializedCardBytes: number,
+    mediaPaths: ReadonlyMap<string, string>,
+    modernSchema: boolean,
+  ): ParsedPackage {
+    const runtime = this.runtime;
+    this.filePath = writeTemporaryCollection(runtime.tempDir, bytes);
+    let db: DatabaseHandle;
     try {
-      prepareReadOnlyCollection(db, modernSchema);
+      db = runtime.openDatabase(this.filePath);
+      this.handle = db;
     } catch (error) {
-      throw collectionSqlError(error);
+      throw validationError(
+        APKG_ERROR_COLLECTION_INVALID,
+        `Failed to open APKG collection as read-only SQLite: ${errorMessage(error)}`,
+      );
     }
 
     const warnings: string[] = [];
@@ -351,6 +341,7 @@ export function parseCollectionDatabase(
     let deckNames: string[];
     let deckNameById: Map<number, string>;
     try {
+      prepareReadOnlyCollection(db, modernSchema);
       if (modernSchema) {
         validateModernCollectionSchema(db);
         models = loadModernModels(db, warnings);
@@ -381,12 +372,9 @@ export function parseCollectionDatabase(
       }
 
       // 调度列在真实 Anki 包中始终存在；缺失时（极简合成包）静默退化为不读取调度信息。
-      const cardsColumns = listCardsTableColumnNames(db);
-      const cardsColumnSet = new Set(cardsColumns);
+      const cardsColumnSet = new Set(listCardsTableColumnNames(db));
       const hasSchedColumns = ['type', 'queue', 'due', 'ivl', 'factor', 'reps', 'lapses']
         .every((column) => cardsColumnSet.has(column));
-      let hasCardData = false;
-      if (hasSchedColumns) hasCardData = cardsTableHasColumn(db, 'data');
       const noteColumns = new Set(listTableColumns(db, 'notes').map(col => col.name));
 
       const cards: ParsedCard[] = [];
@@ -394,22 +382,25 @@ export function parseCollectionDatabase(
       let joinedCardRows = 0;
       let schedMetadataCards = 0;
       let currentGroup: PendingNoteGroup | null = null;
+      const flushGroup = (group: PendingNoteGroup) => {
+        flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, count => {
+          schedMetadataCards += count;
+        }, runtime.logger);
+      };
 
       const iterator = iterateLegacyCollectionCards(db, {
         hasSchedColumns,
-        hasCardData,
+        hasCardData: cardsColumnSet.has('data'),
         hasNoteData: noteColumns.has('data'),
         hasNoteGuid: noteColumns.has('guid'),
       });
       try {
-        for (const rawRow of iterator) {
-          const row = rawRow as unknown as Record<string, unknown>;
+        for (const row of iterator) {
           joinedCardRows += 1;
-          const cardId = readRowNumber(row, 'card_id');
-          const noteId = readRowNumber(row, 'note_id');
-          const deckId = readRowNumber(row, 'deck_id');
-          const cardOrd = readRowNumber(row, 'card_ord');
-          const modelId = readRowNumber(row, 'model_id');
+          const { card_id: cardId, note_id: noteId } = row;
+          const deckId = Number(row.deck_id);
+          const cardOrd = Number(row.card_ord);
+          const modelId = Number(row.model_id);
           const model = models.get(modelId);
           if (model === undefined) {
             throw validationError(
@@ -424,20 +415,14 @@ export function parseCollectionDatabase(
           // Deep Student Cloze 折叠：同 note 其余 card 行直接跳过（不计材料化预算）。
           if (sameGroup && currentGroup!.collapseClozeOrds) continue;
           if (!sameGroup) {
-            if (currentGroup !== null) {
-              const group = currentGroup;
-              currentGroup = null;
-              flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, (count) => {
-                schedMetadataCards += count;
-              }, runtime.logger);
-            }
-            const rawTags = readRowText(row, 'tags');
-            const rawFields = readRowText(row, 'flds');
-            const noteData = readRowText(row, 'note_data');
+            if (currentGroup !== null) flushGroup(currentGroup);
+            const rawTags = String(row.tags ?? '');
+            const rawFields = String(row.flds ?? '');
+            const noteData = String(row.note_data ?? '');
             const { scope, mask } = parseNoteData(noteData, mediaPaths);
             const collapseClozeOrds = model.modelType === 1
               && (scope === 'card' ? false : scope === 'note' ? true : model.collapseClozeOrds);
-            const guid = readRowText(row, 'note_guid');
+            const guid = String(row.note_guid ?? '');
             currentGroup = {
               guid: /^[!-~]{1,128}$/.test(guid) ? guid : '',
               fieldNames: JSON.stringify(Array.from(model.fieldsByOrd.values())),
@@ -453,32 +438,19 @@ export function parseCollectionDatabase(
 
           let sched: CardSchedState | null = null;
           if (hasSchedColumns) {
-            let fsrsMemory: readonly [number, number] | null = null;
-            let lastReviewSecs: number | null = null;
-            let desiredRetention: number | null = null;
-            let decay: number | null = null;
-            if (hasCardData) {
-              const cardData = readRowOptionalText(row, 'card_data');
-              if (cardData !== null) {
-                const parsed = parseCardFsrsDataFull(cardData);
-                fsrsMemory = parsed.memory;
-                lastReviewSecs = parsed.lastReviewSecs;
-                desiredRetention = parsed.desiredRetention;
-                decay = parsed.decay;
-              }
-            }
+            const parsed = parseCardFsrsDataFull(String(row.card_data ?? ''));
             sched = {
-              cardType: readRowNumber(row, 'sched_type'),
-              queue: readRowNumber(row, 'sched_queue'),
-              due: readRowNumber(row, 'sched_due'),
-              ivl: readRowNumber(row, 'sched_ivl'),
-              factor: readRowNumber(row, 'sched_factor'),
-              reps: readRowNumber(row, 'sched_reps'),
-              lapses: readRowNumber(row, 'sched_lapses'),
-              fsrsMemory,
-              lastReviewSecs,
-              desiredRetention,
-              decay,
+              cardType: Number(row.sched_type),
+              queue: Number(row.sched_queue),
+              due: Number(row.sched_due),
+              ivl: Number(row.sched_ivl),
+              factor: Number(row.sched_factor),
+              reps: Number(row.sched_reps),
+              lapses: Number(row.sched_lapses),
+              fsrsMemory: parsed.memory,
+              lastReviewSecs: parsed.lastReviewSecs,
+              desiredRetention: parsed.desiredRetention,
+              decay: parsed.decay,
             };
           }
 
@@ -496,20 +468,13 @@ export function parseCollectionDatabase(
       } finally {
         (iterator as Iterator<LegacyCollectionCardRow> & { return?: () => void }).return?.();
       }
-      if (currentGroup !== null) {
-        const group = currentGroup;
-        currentGroup = null;
-        flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, (count) => {
-          schedMetadataCards += count;
-        }, runtime.logger);
-      }
+      if (currentGroup !== null) flushGroup(currentGroup);
       if (joinedCardRows !== cardCount) {
         throw validationError(
           APKG_ERROR_COLLECTION_INVALID,
           `APKG has ${cardCount} card rows but only ${joinedCardRows} rows reference valid notes`,
         );
       }
-      attachCollectionRevlogs(db, cards);
       // col.crt 在 legacy 与现代 schema 中均存在；读取失败（极简合成包）时退化为立即到期。
       let collectionCrtSecs: number | null = null;
       try {
@@ -538,33 +503,41 @@ export function parseCollectionDatabase(
       if (isAppErrorValue(error)) throw error;
       throw collectionSqlError(error);
     }
-  } finally {
+  }
+
+  *reviewHistory(): IterableIterator<AnkiRevlogRow> {
+    const db = this.handle;
+    if (!db) throw databaseError('APKG collection is not open');
     try {
-      runtime.closeDatabase(db);
+      if (!hasRevlogTable(db)) return;
+      const cols = new Set(listTableColumns(db, 'revlog').map(col => col.name));
+      if (!REQUIRED_REVLOG_COLUMNS.every(name => cols.has(name))) return;
+      yield* iterateCollectionRevlogs(db);
     } catch (error) {
-      runtime.logger.warn(`[apkg_import] 关闭集合库句柄失败: ${errorMessage(error)}`);
+      throw collectionSqlError(error);
+    }
+  }
+
+  close(): void {
+    if (this.handle) {
+      try {
+        this.runtime.closeDatabase(this.handle);
+      } catch (error) {
+        this.runtime.logger.warn(`[apkg_import] 关闭集合库句柄失败: ${errorMessage(error)}`);
+      }
+    }
+    if (!this.filePath) return;
+    try {
+      const local = ankiLocalRuntime();
+      if (local.collections) local.collections.remove(this.filePath);
+      else local.remove(this.filePath);
+    } catch (error) {
+      this.runtime.logger.warn(`[apkg_import] 清理临时集合文件失败: ${ioErrorText(error)}`);
     }
   }
 }
 
 const REQUIRED_REVLOG_COLUMNS = ['id', 'cid', 'ease', 'ivl', 'lastIvl', 'time', 'type'] as const;
-
-function attachCollectionRevlogs(db: DatabaseHandle, cards: readonly ParsedCard[]): void {
-  if (!hasRevlogTable(db)) return;
-  const cols = new Set(listTableColumns(db, 'revlog').map(col => col.name));
-  if (!REQUIRED_REVLOG_COLUMNS.every(name => cols.has(name))) return;
-
-  const byId = new Map<number, ParsedCard>();
-  for (const card of cards) byId.set(Number(card.extraFields.AnkiCardId), card);
-  for (const row of iterateCollectionRevlogs(db)) {
-    const card = byId.get(row.cid);
-    if (!card) continue; // 已折叠的同笔记卡片和孤立日志不需要常驻内存。
-    const log = convertAnkiRevlog(row, card.ankiRevlog?.at(-1));
-    if (log === null) continue;
-    (card.ankiRevlog ??= []).push(log);
-    if (card.ankiSched) card.ankiSched.latestRevlogMs = log.reviewMs;
-  }
-}
 
 interface ImportedMask {
   imagePath: string;
@@ -577,11 +550,7 @@ interface ImportedMask {
 function parseNoteData(
   noteData: string, mediaPaths: ReadonlyMap<string, string>,
 ): { scope?: string; mask?: ImportedMask } {
-  let value: unknown;
-  try { value = JSON.parse(noteData) as unknown; }
-  catch { return {}; }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const { deepStudentCardScope, deepStudentOcclusion: mask } = value as Record<string, unknown>;
+  const { deepStudentCardScope, deepStudentOcclusion: mask } = optionalData(noteData) ?? {};
   const result = typeof deepStudentCardScope === 'string' ? { scope: deepStudentCardScope } : {};
   if (!mask || typeof mask !== 'object' || noteData.length > 16_384) return result;
   const spec = parseOcclusionField({ _occlusion: JSON.stringify(mask) });
@@ -684,7 +653,7 @@ function flushNoteGroup(
     return;
   }
 
-  rows.sort((left, right) => left.cardOrd - right.cardOrd || left.cardId - right.cardId);
+  // 集合查询已按笔记、序号和原始卡片 ID 排序。
   if (rows.length === 2 && rows[0]!.cardOrd === 0 && rows[1]!.cardOrd === 1) {
     pushCard(rows[0]!, false);
     pushCard(rows[1]!, true);

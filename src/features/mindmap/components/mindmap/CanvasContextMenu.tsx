@@ -54,6 +54,14 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { AppMenuItem, AppMenuSubLevelProvider } from '@/components/ui/app-menu';
+import { buildRootMenuContentStyle } from '@/components/ui/app-menu/AppMenuContentParts';
+import { useRevealOnResize } from '@/components/ui/app-menu/appMenuFocus';
+import {
+  computeRootMenuPosition,
+  isSameRootMenuPosition,
+  type RootMenuPosition,
+} from '@/components/ui/app-menu/useAppMenuPositioning';
+import { menuBounds, subscribeMenuBounds } from '@/components/ui/menuBounds';
 import { addVisualViewportChangeListener, getVisualViewportSize } from '@/components/ui/visualViewport';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { MindMapSubmenu } from '../shared/MindMapSubmenu';
@@ -158,7 +166,7 @@ interface CanvasContextMenuProps {
 
 /** 菜单外壳：对齐 AppMenu 的 --menu-shell-* 语言（与全局下拉/右键菜单同族） */
 const MENU_SHELL_CLASS = cn(
-  'mindmap-container fixed mm-node-menu min-w-[200px] max-w-[248px]',
+  'mindmap-container fixed mm-node-menu',
   'max-h-[calc(100vh-16px)] rounded-[var(--menu-shell-radius)]',
   'border border-[var(--menu-shell-border)] bg-[var(--menu-shell-surface)]',
   'text-[var(--menu-shell-foreground)] shadow-[var(--menu-shell-shadow)]',
@@ -315,7 +323,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const prefersReducedMotion = useReducedMotion();
   /** 钳位后的最终坐标；null = 尚未测量（隐藏渲染，避免越界闪跳） */
-  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
+  const [coords, setCoords] = useState<RootMenuPosition | null>(null);
+  useRevealOnResize(menuRef, coords);
 
   useEffect(() => {
     if (!isOpen || !isMindMapActive) return;
@@ -624,22 +633,38 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     const menu = menuRef.current;
     if (!menu) return;
     const place = () => {
-      const { width, height } = getVisualViewportSize();
-      const availableHeight = `${Math.max(0, height - 16)}px`;
-      menu.style.maxHeight = `min(${availableHeight}, var(--mm-touch-menu-height, ${availableHeight}))`;
-      // 不使用入场动画期间已缩放的包围盒。
-      const left = Math.max(8, Math.min(position.x, width - menu.offsetWidth - 8));
-      const top = Math.max(8, Math.min(position.y, height - menu.offsetHeight - 8));
-      setCoords(prev => prev?.left === left && prev.top === top ? prev : { left, top });
+      // Measure against the whole viewport first. A previous point's remaining space
+      // would otherwise keep a long menu short even after the keyboard closes.
+      const { top, bottom } = menuBounds(getVisualViewportSize().height, 8);
+      const available = Math.max(0, Math.floor(bottom - top));
+      const limitHeight = (height: number) => {
+        menu.style.maxHeight = `min(${height}px, var(--mm-touch-menu-height, ${height}px))`;
+      };
+      limitHeight(available);
+      const next = computeRootMenuPosition({
+        contentEl: menu,
+        triggerEl: null,
+        menuViewportEl: null,
+        menuMode: 'context',
+        contextPositionX: position.x,
+        contextPositionY: position.y,
+        align: 'start',
+        collisionPadding: 8,
+      });
+      if (!next) return;
+      if (next.constrained && next.availableHeight < available) limitHeight(next.availableHeight);
+      setCoords(prev => prev && isSameRootMenuPosition(prev, next) ? prev : next);
     };
     place();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
     observer?.observe(menu);
     const dispose = registerEventEntries([{ target: 'window', type: 'resize', listener: place }]);
     const unsubscribe = addVisualViewportChangeListener(place);
+    const removeBoundsListener = subscribeMenuBounds(place);
     return () => {
       observer?.disconnect();
       unsubscribe();
+      removeBoundsListener();
       dispose();
     };
   }, [isOpen, position.x, position.y, nodeId, associationId, paneMenu]);
@@ -672,13 +697,13 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     items[next]?.scrollIntoView?.({ block: 'nearest' });
   }, []);
 
-  const menuStyle: React.CSSProperties = {
-    position: 'fixed',
-    left: coords?.left ?? position.x,
-    top: coords?.top ?? position.y,
-    zIndex: Z_INDEX.contextMenu,
-    visibility: coords ? 'visible' : 'hidden',
+  const limits: React.CSSProperties = {
+    minWidth: 200,
+    maxWidth: 248,
   };
+  const menuStyle: React.CSSProperties = coords
+    ? buildRootMenuContentStyle({ position: coords, zIndex: Z_INDEX.contextMenu, style: limits })
+    : { ...limits, position: 'fixed', visibility: 'hidden' };
 
   const menuDataState = exiting ? 'closed' : 'open';
   const menuViewportClass =
@@ -1461,7 +1486,9 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     </ScrollArea>
   );
   return createPortal(
-    <AppMenuSubLevelProvider key={nodeId} hoverDelay={220}>{nodeMenu}</AppMenuSubLevelProvider>,
+    <AppMenuSubLevelProvider key={nodeId} hoverDelay={220} contextPoint={position}>
+      {nodeMenu}
+    </AppMenuSubLevelProvider>,
     window.document.body
   );
 };

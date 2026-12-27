@@ -17,7 +17,8 @@
  */
 
 import { eventRegistry, type EventHandler, type EventStartPayload } from '../../registry/eventRegistry';
-import type { ChatStore } from '../../core/types';
+import type { BlockType, ChatStore } from '../../core/types';
+import { startToolBlock } from './toolBlocks';
 // 🆕 工作区状态（用于自动设置 currentWorkspaceId）
 import { useWorkspaceStore } from '../../workspace/workspaceStore';
 import type { WorkspaceAgent } from '../../workspace/types';
@@ -61,119 +62,14 @@ export function isSubagentEmbedToolName(toolName: string | undefined | null): bo
   return SUBAGENT_EMBED_TOOL_NAMES.has(stripToolNamePrefix(toolName));
 }
 
-/**
- * 按 toolCallId 查找仍处于 preparing 的占位块（同一 toolCallId 一条逻辑工具调用）。
- *
- * 返回顺序：同消息的块优先（按 blockIds 顺序），其后为其它消息中的匹配块
- * （向后兼容旧行为：消息 ID 异常时仍能复用占位块）。
- */
-function findPreparingBlockIds(
-  store: ChatStore,
-  messageId: string,
-  toolCallId: string
-): string[] {
-  if (!store.blocks) return [];
-  const attempt = store.continuation;
-  if (attempt) {
-    // A new round can reuse a toolCallId. Only promote placeholders created
-    // by this continuation, never one from an earlier answer or another row.
-    if (messageId !== attempt.messageId) return [];
-    const message = store.messageMap.get(messageId);
-    const ids = attempt.variantId
-      ? message?.variants?.find(v => v.id === attempt.variantId)?.blockIds : message?.blockIds;
-    return (ids ?? []).filter(id => {
-      const block = store.blocks.get(id);
-      return !attempt.original.blockIds.has(id) && block?.messageId === messageId
-        && block.toolCallId === toolCallId && block.isPreparing;
-    });
-  }
-  const sameMessage: string[] = [];
-  const otherMessages: string[] = [];
-  const message = store.messageMap?.get(messageId);
-  const orderedIds = message?.blockIds ?? [];
-  const seen = new Set<string>();
-  for (const id of orderedIds) {
-    const block = store.blocks.get(id);
-    if (block && block.toolCallId === toolCallId && block.isPreparing) {
-      sameMessage.push(id);
-      seen.add(id);
-    }
-  }
-  for (const [id, block] of store.blocks) {
-    if (seen.has(id)) continue;
-    if (block.toolCallId === toolCallId && block.isPreparing) {
-      if (block.messageId === messageId) {
-        sameMessage.push(id);
-      } else {
-        otherMessages.push(id);
-      }
-    }
-  }
-  return [...sameMessage, ...otherMessages];
-}
-
-/**
- * 为自定义工具事件（retrieval / generative_ui / image_gen）解析目标块 ID，
- * 若关联了原始 toolCallId，则同步替换或清理对应的 tool_call_preparing 占位块，
- * 并幂等复用已存在的 backendBlockId（避免瞬时重试重复推入 blockIds）。
- */
-export function resolveBlockWithPreparingCleanup(
-  store: ChatStore,
-  messageId: string,
-  blockType: string,
-  toolCallId: string | undefined,
-  backendBlockId: string | undefined,
-): string {
-  let preparingBlockId: string | undefined;
-  if (toolCallId) {
-    const preparingIds = findPreparingBlockIds(store, messageId, toolCallId);
-    preparingBlockId = preparingIds[0];
-    const primaryMessageId = preparingBlockId
-      ? store.blocks?.get(preparingBlockId)?.messageId
-      : undefined;
-    for (const extraId of preparingIds.slice(1)) {
-      if (store.blocks?.get(extraId)?.messageId !== primaryMessageId) continue;
-      if (extraId === backendBlockId) continue;
-      store.deleteBlock?.(extraId);
-    }
-    if (preparingIds.length > 0) {
-      store.clearPreparingToolCall?.(messageId);
-    }
-  }
-
-  const hasBackendBlock = Boolean(backendBlockId && store.blocks?.has(backendBlockId));
-  let blockId: string;
-
-  if (preparingBlockId && backendBlockId && !hasBackendBlock) {
-    if (store.replaceBlockId) {
-      store.replaceBlockId(preparingBlockId, backendBlockId);
-      blockId = backendBlockId;
-    } else {
-      store.deleteBlock?.(preparingBlockId);
-      blockId = store.createBlockWithId(messageId, blockType as any, backendBlockId);
-    }
-  } else if (preparingBlockId && !backendBlockId) {
-    blockId = preparingBlockId;
-  } else if (backendBlockId) {
-    if (preparingBlockId && preparingBlockId !== backendBlockId) {
-      store.deleteBlock?.(preparingBlockId);
-    }
-    blockId = hasBackendBlock
-      ? backendBlockId
-      : store.createBlockWithId(messageId, blockType as any, backendBlockId);
-  } else {
-    blockId = store.createBlock(messageId, blockType as any);
-  }
-
-  store.updateBlock?.(blockId, {
-    type: blockType as any,
-    isPreparing: false,
-    content: '',
-    error: undefined,
-    endedAt: undefined,
-  });
-
-  return blockId;
+function toolBlockType(toolName: string, preparing = false): BlockType {
+  const name = stripToolNamePrefix(toolName);
+  if (name === 'coordinator_sleep') return 'sleep';
+  if (name === 'ask_user') return 'ask_user';
+  if (SUBAGENT_EMBED_TOOL_NAMES.has(name)) return 'subagent_embed';
+  if (isWorkbenchOpsToolName(toolName)) return 'workbench_ops';
+  if (!preparing && name === 'qbank_generate_questions') return 'qbank_questions';
+  return 'mcp_tool';
 }
 
 /**
@@ -256,119 +152,27 @@ const toolCallEventHandler: EventHandler = {
     store: ChatStore,
     messageId: string,
     payload: EventStartPayload,
-    backendBlockId?: string
+    backendBlockId?: string,
+    variantId?: string
   ): string => {
     const { toolName, toolInput, toolCallId } = payload as ToolCallStartPayload & { toolCallId?: string };
 
     // 🆕 调试：工具调用开始执行
     emitToolCallDebug('info', 'backend:start', `${toolName} 开始执行`, () => ({
       toolName, toolCallId, blockId: backendBlockId,
-      detail: { toolInput, preparingBlockFound: false /* updated below */ },
+      detail: { toolInput },
     }));
     if (toolCallId) trackStart(toolCallId, backendBlockId, toolName);
 
-    // 🆕 2026-01-21: 判断是否是 coordinator_sleep 工具，需要创建 sleep 类型块
-    // 这样 SleepBlockComponent 才能渲染，展示嵌入的子代理 ChatContainer
-    // 🆕 subagent_call 创建 subagent_embed 块，与后端历史加载映射（context.rs
-    // get_block_type_for_tool_static）保持一致，使嵌入卡片在实时流式时也能出现
-    const strippedToolName = stripToolNamePrefix(toolName);
-    const isSleepTool = strippedToolName === 'coordinator_sleep';
-    const isAskUserTool = strippedToolName === 'ask_user';
-    const isSubagentCallTool = SUBAGENT_EMBED_TOOL_NAMES.has(strippedToolName);
-    // 与后端持久化的 QBANK_QUESTIONS 映射一致，实时展示可勾选的题目草稿。
-    const isQbankGenerationTool = strippedToolName === 'qbank_generate_questions';
-    // ACR R1-09 / R2-05 / R3-01: workbench_* 与域委托写 → workbench_ops（撤销入口）
-    const blockType = isSleepTool
-      ? 'sleep'
-      : isAskUserTool
-        ? 'ask_user'
-        : isSubagentCallTool
-          ? 'subagent_embed'
-          : isWorkbenchOpsToolName(toolName)
-            ? 'workbench_ops'
-            : isQbankGenerationTool
-              ? 'qbank_questions'
-              : 'mcp_tool';
-
-    // 🆕 2026-01-16: 尝试复用已存在的 preparing 块
-    // 幂等：同一 toolCallId 只保留一个块。若因重复 preparing 事件 / 流重试残留
-    // 了多个占位块，复用第一个（保持其在时间线中的位置），其余同消息的占位块
-    // 直接移除——否则它们会以「准备中/执行中」孤儿行停留到 stream_complete。
-    let preparingBlockId: string | undefined;
-    if (toolCallId) {
-      const preparingIds = findPreparingBlockIds(store, messageId, toolCallId);
-      preparingBlockId = preparingIds[0];
-      const primaryMessageId = preparingBlockId
-        ? store.blocks.get(preparingBlockId)?.messageId
-        : undefined;
-      for (const extraId of preparingIds.slice(1)) {
-        if (store.blocks.get(extraId)?.messageId !== primaryMessageId) continue;
-        if (extraId === backendBlockId) continue;
-        console.warn(
-          `[ToolCall] Removing duplicate preparing block ${extraId} for toolCallId=${toolCallId}`
-        );
-        store.deleteBlock?.(extraId);
-      }
-    }
-
-    // 🔧 2026-02-16 修复：preparing 块 → 执行块转换时保持 blockIds 顺序
-    // 旧方案 deleteBlock+createBlockWithId 会把新块 push 到 blockIds 末尾，
-    // 导致多工具并发时 UI 顺序错乱（preparing 块在前，完成块在后）。
-    // 新方案使用 replaceBlockId 原地替换，保持原始顺序。
-    let blockId: string;
-    
-    if (preparingBlockId && backendBlockId) {
-      // 情况 1: 有 preparing 块 + 有后端 block_id
-      // 原地替换块 ID，保持在 blockIds 中的位置不变
-      if (store.replaceBlockId) {
-        store.replaceBlockId(preparingBlockId, backendBlockId);
-        blockId = backendBlockId;
-      } else {
-        // 降级：replaceBlockId 不可用时回退到旧方案
-        store.deleteBlock?.(preparingBlockId);
-        blockId = store.createBlockWithId(messageId, blockType, backendBlockId);
-      }
-    } else if (preparingBlockId) {
-      // 情况 2: 有 preparing 块 + 无后端 block_id，直接复用
-      // 🆕 2026-01-21: 如果 preparing 块类型与目标块类型不一致（sleep/subagent_embed 等），更新块类型
-      const preparingBlock = store.blocks.get(preparingBlockId);
-      if (preparingBlock && preparingBlock.type !== blockType) {
-        store.updateBlock(preparingBlockId, { type: blockType } as any);
-      }
-      blockId = preparingBlockId;
-    } else if (backendBlockId) {
-      // 情况 3: 无 preparing 块 + 有后端 block_id
-      // 工具的瞬时失败重试会对同一逻辑块再次发 start。已存在时直接复用，
-      // 否则 createBlockWithId 会把同一 ID 再次追加到 message.blockIds。
-      blockId = store.blocks.has(backendBlockId)
-        ? backendBlockId
-        : store.createBlockWithId(messageId, blockType, backendBlockId);
-    } else {
-      // 情况 4: 无 preparing 块 + 无后端 block_id
-      // 前端生成 block_id
-      blockId = store.createBlock(messageId, blockType);
-    }
-
-    // ACR R2-05：桥 runId 现为 block_id；workbench 卡把 toolCallId 与 block.id 都保留，
-    // 撤销经 resolveWorkbenchRunId(hasRun) 选账本实际键。流式仍写 LLM toolCallId。
-    // 设置完整的工具信息，清空 preparing 阶段积累的 args 预览 content
-    store.updateBlock(blockId, {
-      type: blockType,
-      toolName,
-      toolInput,
-      toolCallId,
-      isPreparing: false,
-      content: '',
-      error: undefined,
-      toolOutput: undefined,
-      endedAt: undefined,
+    const blockType = toolBlockType(toolName);
+    const blockId = startToolBlock(store, messageId, {
+      type: blockType, backendBlockId, variantId, toolCallId,
+      fields: { toolName, toolInput, toolOutput: undefined },
     });
-
-    // 🔧 修复：立即将状态更新为 running
     store.updateBlockStatus(blockId, 'running');
 
     // 🆕 ask_user 阻塞交互：设置输入栏接管状态
-    if (isAskUserTool && toolInput) {
+    if (blockType === 'ask_user' && toolInput) {
       const askInput = toolInput as {
         question?: string;
         // LLM 实际可能返回 string[] 或 { label, value }[]，需做归一化
@@ -434,13 +238,8 @@ const toolCallEventHandler: EventHandler = {
       });
     }
 
-    // 清除消息级别的 preparingToolCall 状态
-    store.clearPreparingToolCall?.(messageId);
-
-    // 🆕 调试：记录 blockId 映射
     emitToolCallDebug('debug', 'frontend:blockUpdate', `${toolName} 块 → running`, () => ({
       toolName, toolCallId, blockId,
-      detail: { hadPreparingBlock: !!preparingBlockId, usedReplaceBlockId: !!(preparingBlockId && backendBlockId && store.replaceBlockId) },
     }));
 
     return blockId;
@@ -724,7 +523,8 @@ const imageGenEventHandler: EventHandler = {
     store: ChatStore,
     messageId: string,
     payload: EventStartPayload,
-    backendBlockId?: string
+    backendBlockId?: string,
+    variantId?: string
   ): string => {
     const payloadObj = (payload ?? {}) as ImageGenStartPayload & { toolCallId?: string };
     const { prompt, width, height, model } = payloadObj;
@@ -741,19 +541,9 @@ const imageGenEventHandler: EventHandler = {
     }));
     trackStart(syntheticToolCallId, backendBlockId, 'image_gen');
 
-    const blockId = resolveBlockWithPreparingCleanup(
-      store,
-      messageId,
-      'image_gen',
-      rawToolCallId,
-      backendBlockId,
-    );
-
-    // 设置输入信息（使用 toolInput 字段）
-    store.updateBlock(blockId, {
-      toolInput: { prompt, width, height, model },
-      toolCallId: syntheticToolCallId, // 🆕 关联 toolCallId 以便 onEnd/onError 追踪
-      toolOutput: undefined,
+    const blockId = startToolBlock(store, messageId, {
+      type: 'image_gen', backendBlockId, variantId, toolCallId: rawToolCallId,
+      fields: { toolInput: { prompt, width, height, model }, toolCallId: syntheticToolCallId, toolOutput: undefined },
     });
 
     // 🔧 修复：立即将状态更新为 running，让前端显示生成中状态
@@ -830,7 +620,8 @@ const toolCallPreparingEventHandler: EventHandler = {
     store: ChatStore,
     messageId: string,
     payload: EventStartPayload,
-    backendBlockId?: string
+    backendBlockId?: string,
+    variantId?: string
   ): string => {
     const { toolCallId, toolName } = payload as ToolCallPreparingPayload;
 
@@ -844,61 +635,10 @@ const toolCallPreparingEventHandler: EventHandler = {
     }));
     if (toolCallId) trackPreparing(toolCallId, toolName);
 
-    // 🆕 2026-01-21: 判断是否是 coordinator_sleep 工具，需要创建 sleep 类型块
-    // 🆕 subagent_call 创建 subagent_embed 块（与实时/历史两条路径的块类型保持一致）
-    const strippedToolName = stripToolNamePrefix(toolName);
-    const isSleepTool = strippedToolName === 'coordinator_sleep';
-    const isAskUserTool = strippedToolName === 'ask_user';
-    const isSubagentCallTool = SUBAGENT_EMBED_TOOL_NAMES.has(strippedToolName);
-    // ACR R1-09 / R2-05 / R3-01: workbench_* 与域委托写 → workbench_ops
-    const blockType = isSleepTool
-      ? 'sleep'
-      : isAskUserTool
-        ? 'ask_user'
-        : isSubagentCallTool
-          ? 'subagent_embed'
-          : isWorkbenchOpsToolName(toolName)
-            ? 'workbench_ops'
-            : 'mcp_tool';
-
-    // 幂等：同一 toolCallId 已有 preparing 占位块时不再新建（否则 tool_call start
-    // 只会提升其中一个，其余成为孤儿行）。后端换了 block_id 时原地改名，
-    // 让后续以新 block_id 寻址的参数预览 chunk 仍能落到这个占位块上。
-    const existingPreparingId = toolCallId
-      ? findPreparingBlockIds(store, messageId, toolCallId).find(
-          (id) => store.blocks.get(id)?.messageId === messageId
-        )
-      : undefined;
-    if (existingPreparingId) {
-      console.warn(
-        `[ToolCallPreparing] Duplicate preparing for toolCallId=${toolCallId}, reusing block ${existingPreparingId}`
-      );
-      if (backendBlockId && backendBlockId !== existingPreparingId && store.replaceBlockId) {
-        store.replaceBlockId(existingPreparingId, backendBlockId);
-        return backendBlockId;
-      }
-      return existingPreparingId;
-    }
-
-    // 创建预渲染的工具块（使用后端 block_id 或前端生成）
-    const blockId = backendBlockId
-      ? store.createBlockWithId(messageId, blockType, backendBlockId)
-      : store.createBlock(messageId, blockType);
-
-    // 设置 preparing 状态和工具信息
-    store.updateBlock(blockId, {
-      toolName,
-      toolCallId,
-      isPreparing: true,
+    return startToolBlock(store, messageId, {
+      type: toolBlockType(toolName, true), backendBlockId, variantId, toolCallId,
+      preparing: true, fields: { toolName },
     });
-
-    // 状态设为 pending（区别于 running）
-    store.updateBlockStatus(blockId, 'pending');
-
-    // 同时保留消息级别的状态（向后兼容）
-    store.setPreparingToolCall?.(messageId, { toolCallId, toolName });
-
-    return blockId;
   },
 
   /**
@@ -913,32 +653,21 @@ const toolCallPreparingEventHandler: EventHandler = {
    * 准备阶段被正常放弃（如上下文压缩重跑、轮次重置）时清除未晋升的 preparing 占位块
    */
   onEnd: (store: ChatStore, blockId: string): void => {
-    const block = store.blocks?.get(blockId);
-    if (!block) return;
-    if (block.toolCallId) {
-      trackEnd(block.toolCallId, true);
-    }
-    if (block.isPreparing) {
-      store.deleteBlock?.(blockId);
-    }
-    if (block.messageId) {
-      store.clearPreparingToolCall?.(block.messageId);
-    }
+    const block = store.blocks.get(blockId);
+    if (!block?.isPreparing) return;
+    if (block.toolCallId) trackEnd(block.toolCallId, true);
+    store.deleteBlock?.(blockId);
   },
 
   /**
    * 准备阶段因流中断、取消或上游错误未进入执行阶段时，将占位块推进为终态错误
    */
   onError: (store: ChatStore, blockId: string, error: string): void => {
-    const block = store.blocks?.get(blockId);
-    if (block?.toolCallId) {
-      trackEnd(block.toolCallId, false);
-    }
+    const block = store.blocks.get(blockId);
+    if (!block?.isPreparing) return;
+    if (block.toolCallId) trackEnd(block.toolCallId, false);
     store.updateBlock(blockId, { isPreparing: false });
     store.setBlockError(blockId, error || 'Tool preparation failed');
-    if (block?.messageId) {
-      store.clearPreparingToolCall?.(block.messageId);
-    }
   },
 };
 

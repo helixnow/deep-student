@@ -570,7 +570,12 @@ async function handleMediaSeek(ctx: ActivationContext): Promise<ActivationResult
       hint: "seekMedia 需要 payload.seconds（秒）或 payload.time（'mm:ss' / 'h:mm:ss'）",
     };
   }
-  const ok = await requestMediaSeekWithAck({ resourceId, seconds, play: p.play !== false });
+  const ok = await requestMediaSeekWithAck({
+    resourceId,
+    seconds,
+    targetScopeId: ctx.windowId,
+    play: p.play !== false,
+  });
   return ok
     ? { handled: true, acknowledged: true }
     : { handled: false, code: 'ACTION_UNAVAILABLE', hint: '媒体播放器未确认跳转（非音视频文件或尚未加载）' };

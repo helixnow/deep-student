@@ -358,8 +358,14 @@ describe('block shortcuts in the assembled editor', () => {
     expect(press('/', mod)).toBe(false);
     const show = vi.fn((event: Event) => event.preventDefault());
     view.dom.addEventListener(CREPE_OPEN_BLOCK_MENU_EVENT, show);
+    expect(press('/', { ...mod, isComposing: true })).toBe(false);
+    expect(press('/', { ...mod, keyCode: 229 })).toBe(false);
+    expect(show).not.toHaveBeenCalled();
     expect(press('/', mod)).toBe(true);
     expect(show).toHaveBeenCalledTimes(1);
+    const request = show.mock.calls[0][0];
+    expect(request.target).toBe(view.dom);
+    expect(request).toMatchObject({ detail: null, bubbles: true, cancelable: true, defaultPrevented: true });
     expect(selected()).toBe('two');
   });
 });

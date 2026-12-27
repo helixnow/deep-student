@@ -49,6 +49,11 @@ export function isPlayerInputEvent(event: KeyboardEvent<HTMLElement>): boolean {
   );
 }
 
+/** 打开时浮层尚未定位，避免原生 autoFocus 滚走缩放视口。定位后由 Popover 滚动显示当前项。 */
+export function focusPlaybackMenuSelection(menu: HTMLDivElement | null): void {
+  menu?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus({ preventScroll: true });
+}
+
 /** 倍速可能按三列排列，清晰度始终为单列。只在菜单内移动焦点，不触发播放器快进。 */
 export function handlePlaybackMenuKeyDown(event: KeyboardEvent<HTMLElement>): void {
   if (hasShortcutModifier(event) || isComposingKeyEvent(event)) return;

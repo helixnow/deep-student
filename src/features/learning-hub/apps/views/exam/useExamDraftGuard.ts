@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useLayoutEffect, useRef, type RefObje
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { registerContentDirtyChecker } from '@/features/workbench/apps/content/contentDirtyRegistry';
+import { registerContentDirtyChecker } from '@/shared/content/contentDirtyRegistry';
 import {
   useQuestionBankStore,
   getPracticeSessionKey,

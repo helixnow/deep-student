@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContentViewProps } from '@/features/learning-hub/apps/UnifiedAppPanel';
 import { TextFilePreview } from '@/features/learning-hub/apps/views/TextFilePreview';
@@ -97,6 +97,25 @@ describe('file preview window', () => {
     }));
   });
 
+  it('keeps selections local to the originating window when two file readers are mounted', async () => {
+    get.mockImplementation(async (path: string) => ({
+      ok: true, value: { id: path.slice(1), type: 'file', name: 'same.csv' },
+    }));
+    const left = render(<FilePreviewAppWindow {...props} instanceKey="left" />);
+    const right = render(<FilePreviewAppWindow {...props} windowId="preview-2" instanceKey="right" />);
+    const a = within(left.container);
+    const b = within(right.container);
+    fireEvent.click(await a.findByRole('cell', { name: 'B2 12' }));
+    fireEvent.click(await b.findByRole('cell', { name: 'B3 27' }));
+    fireEvent.click(a.getByRole('button', { name: 'learningHub:filePreview.csvClear' }));
+    expect(a.getByRole('button', { name: 'filePreview.referenceToChat' })).toBeEnabled();
+    fireEvent.click(b.getByRole('button', { name: 'filePreview.attachCells' }));
+    await waitFor(() => expect(attach).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: '27', source: expect.objectContaining({ sourceId: 'right', locator: 'cells:B3' }),
+    })));
+    expect(referenceToChat).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['short', 'csvStale'],
     ['x'.repeat(20_001), 'csvTooLarge'],
@@ -135,6 +154,21 @@ describe('file preview window', () => {
     await waitFor(() => expect(button('openExternal')).toBeEnabled());
     fireEvent.click(button('openExternal'));
     expect(open).toHaveBeenCalledWith('/blob/b');
+  });
+
+  it('clears print mode on afterprint and when a printing reader unmounts', async () => {
+    const view = render(<FilePreviewAppWindow {...props} instanceKey="a" />);
+    await screen.findByText('a.txt');
+    const root = view.container.querySelector('[data-file-preview-root]')!;
+    const print = () => fireEvent.keyDown(window, { key: 'p', ctrlKey: true });
+    print();
+    expect(root).toHaveAttribute('data-file-preview-printing');
+    fireEvent(window, new Event('afterprint'));
+    expect(root).not.toHaveAttribute('data-file-preview-printing');
+    print();
+    expect(root).toHaveAttribute('data-file-preview-printing');
+    view.unmount();
+    expect(root).not.toHaveAttribute('data-file-preview-printing');
   });
 
   it('serializes embedded and keyboard actions and releases the lock after a failure', async () => {

@@ -74,16 +74,6 @@ export function listCardsTableColumnNames(db: SqlExecutor): string[] {
     .map((row) => String(row.name));
 }
 
-/** `SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = ?1)`。 */
-export function cardsTableHasColumn(db: SqlExecutor, column: string): boolean {
-  return Number(
-    db.pluck<number>(
-      "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = ?1)",
-      [column],
-    ) ?? 0,
-  ) !== 0;
-}
-
 /** `SELECT models, decks FROM col LIMIT 1`（legacy schema 的模型/牌组 JSON）。 */
 export function readLegacyCollectionMetadata(db: SqlExecutor): { models: string; decks: string } {
   const row = db.one<{ models: string; decks: string }>('SELECT models, decks FROM col LIMIT 1');
@@ -102,7 +92,7 @@ export function hasRevlogTable(db: SqlExecutor): boolean {
 
 export interface AnkiRevlogRow {
   id: number;
-  cid: number;
+  cid: string;
   ease: number;
   ivl: number;
   lastIvl: number;
@@ -110,15 +100,16 @@ export interface AnkiRevlogRow {
   type: number;
 }
 
-/** 按 `(cid, id)` 升序读取集合库 `revlog` 行，上限 `maxRows`（默认 500,000）。 */
+/** 按原始数值 (cid, id) 排序，保留 revlog(cid) 索引。cid 与卡片使用同样的文本键。 */
 export function* iterateCollectionRevlogs(db: SqlExecutor, maxRows = 500_000): IterableIterator<AnkiRevlogRow> {
   const limit = Math.max(0, Math.trunc(maxRows));
   if (limit === 0) return;
   for (const row of db.iterate<AnkiRevlogRow>(
-    `SELECT id, cid, ease, ivl, lastIvl, time, type FROM revlog ORDER BY cid, id LIMIT ?1`, [limit],
+    `SELECT id, CAST(cid AS TEXT) AS cid, ease, ivl, lastIvl, time, type
+     FROM revlog ORDER BY revlog.cid, id LIMIT ?1`, [limit],
   )) {
     yield {
-      id: Number(row.id), cid: Number(row.cid), ease: Number(row.ease), ivl: Number(row.ivl),
+      id: Number(row.id), cid: row.cid, ease: Number(row.ease), ivl: Number(row.ivl),
       lastIvl: Number(row.lastIvl), time: Number(row.time), type: Number(row.type),
     };
   }
@@ -131,8 +122,8 @@ export function readCollectionCrt(db: SqlExecutor): number | undefined {
 
 /** legacy 卡片联表行（列别名避免 `notes.data` / `cards.data` 同名冲突）。 */
 export interface LegacyCollectionCardRow {
-  card_id: number;
-  note_id: number;
+  card_id: string;
+  note_id: string;
   deck_id: number;
   card_ord: number;
   model_id: number;
@@ -162,7 +153,7 @@ export interface LegacyCardQueryShape {
  *  FROM cards c JOIN notes n ON n.id = c.nid
  *  ORDER BY c.nid, c.ord, c.id`
  *
- * Rust 按列序号读取；这里逐列加别名（better-sqlite3 按列名取行）。
+ * ID 在 SQLite 中排序，转成文本后再交给 JS，避免相邻的 64 位笔记或卡片被合并。
  * 调度列只在真实 Anki 包中存在（极简合成包静默退化）。
  */
 export function iterateLegacyCollectionCards(
@@ -180,7 +171,7 @@ export function iterateLegacyCollectionCards(
          c.ivl AS sched_ivl, c.factor AS sched_factor, c.reps AS sched_reps,
          c.lapses AS sched_lapses`
     : '';
-  const sql = `SELECT c.id AS card_id, c.nid AS note_id, c.did AS deck_id,
+  const sql = `SELECT CAST(c.id AS TEXT) AS card_id, CAST(c.nid AS TEXT) AS note_id, c.did AS deck_id,
                       c.ord AS card_ord, n.mid AS model_id, n.tags AS tags,
                       n.flds AS flds, ${guidSelect}, ${noteDataSelect}${schedSelect}
                FROM cards c

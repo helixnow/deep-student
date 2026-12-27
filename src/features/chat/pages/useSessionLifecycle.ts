@@ -23,15 +23,12 @@ import { retainSessionListStore, useSessionListStore } from '../stores/sessionLi
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getSuperAgentSessionId, useSuperAgentEnabledStore } from '@/stores/superAgentEnabledStore';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
-import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 import type { TFunction } from 'i18next';
 import {
   buildHiddenDraftSessionMetadata,
   getDraftSessionScope,
   getHiddenDraftSessionScope,
   getStoredDraftSessionId,
-  isHiddenDraftSessionId,
-  isHiddenDraftSessionMetadata,
   clearHiddenDraftSessionId,
   DRAFT_SESSION_METADATA_KEY,
   isLocalDraftPlaceholder,
@@ -47,6 +44,8 @@ import {
 import {
   persistLastActiveSessionId,
   pickFallbackResumableSessionId,
+  pickPendingDraftSessionId,
+  pickStartupHistorySessionId,
   isResumableSession,
 } from './lastActiveSession';
 import { awaitChatPrefillRender, peekPendingChatNavigation, type NewSessionPrefill } from '../navigation/pendingChatNavigation';
@@ -366,13 +365,13 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       || earlyNewSessionIntentRef.current
       || pendingNavAtStart !== null;
 
-    const initialDraftGroupId = useStudySpaceStore.getState().activeSpaceId;
+    const initialSpaceId = useStudySpaceStore.getState().activeSpaceId;
 
     // ★ 性能（首屏瀑布消除）：无待恢复历史会话（或已有显式新会话/导航意图）时，
     // 启动 draft 获取与列表加载并行发起；有待恢复会话时延迟到确实回退时再创建，
     // 避免每次刷新恢复历史会话都多发一次后端 draft IPC。
     const draftSessionPromise: Promise<ChatSession> | null = shouldEagerlyPrepareDraft
-      ? getOrCreateHiddenDraftSession(initialDraftGroupId)
+      ? getOrCreateHiddenDraftSession(initialSpaceId)
       : null;
     // 列表加载失败走 catch 分支时，这里的错误由下方 await 统一处理；
     // 提前挂一个空 catch 防止 unhandled rejection 噪音
@@ -394,7 +393,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
             return;
           }
         }
-        const request = draftSessionPromise && groupId === initialDraftGroupId
+        const request = draftSessionPromise && groupId === initialSpaceId
           ? draftSessionPromise
           : getOrCreateHiddenDraftSession(groupId);
         let draft: ChatSession | undefined;
@@ -454,42 +453,23 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       const pendingNav = peekPendingChatNavigation();
       const hasExplicitNewSessionIntent =
         earlyNewSessionIntentRef.current || pendingNav?.kind === 'new-session';
-      const hasPendingSessionNav = pendingNav?.kind === 'session';
+      const explicitNavigation = hasExplicitNewSessionIntent || pendingNav?.kind === 'session';
 
       if (hasExplicitNewSessionIntent) {
         earlyNewSessionIntentRef.current = false;
         clearLastActiveSessionId(LAST_SESSION_KEY);
       }
 
-      let sessionToSelect: string | null = null;
+      // Explicit navigation takes precedence over an externally prepared draft.
+      const currentId = sessionManager.getCurrentSessionId();
+      let sessionToSelect = explicitNavigation ? null : pickPendingDraftSessionId(
+        currentId ? sessionManager.peek(currentId)?.getState() : undefined,
+        useStudySpaceStore.getState().activeSpaceId,
+      );
 
-      // 1. 外部入口（如学习资源「引用到对话」ensureActiveChatSession）提前激活并注入内容的草稿会话优先保留
-      if (!hasExplicitNewSessionIntent && !hasPendingSessionNav) {
-        const existingManagerSessionId = sessionManager.getCurrentSessionId();
-        if (existingManagerSessionId && sessionManager.has(existingManagerSessionId)) {
-          const existingState = sessionManager.peek(existingManagerSessionId)?.getState();
-          const isDraftWithPendingContent = Boolean(
-            existingState
-            && (isHiddenDraftSessionMetadata(existingState.sessionMetadata)
-              || isHiddenDraftSessionId(existingManagerSessionId))
-            && (
-              existingState.pendingContextRefs.length > 0
-              || existingState.attachments.length > 0
-              || existingState.inputValue.trim().length > 0
-              || existingState.messageOrder.length > 0
-            )
-          );
-          if (isDraftWithPendingContent) {
-            sessionToSelect = existingManagerSessionId;
-          }
-        }
-      }
-
-      // 2. P3-2 自动恢复上次活跃会话：先在已加载会话中匹配；若不在首屏列表，单独向后端查验一次，
-      // 防止分页/冷启动导致误清 lastActiveSessionId 而跌回空白新建草稿。
-      // 若当前处于特定学习空间且 lastActiveSessionId 属于其它空间，优先恢复当前空间内的会话，
-      // 避免冷启动把对话拉回旧空间。
-      if (!sessionToSelect && !hasExplicitNewSessionIntent && !hasPendingSessionNav) {
+      // A valid last session can be outside the first page. Verify it before
+      // falling back, then read the selected space again after the lookup.
+      if (!explicitNavigation && !sessionToSelect) {
         const storedId = readLastActiveSessionId(LAST_SESSION_KEY);
         let stored = allSessions.find((session) => session.id === storedId);
         if (storedId && !stored) {
@@ -511,18 +491,18 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
           clearLastActiveSessionIdIfMatches(storedId, LAST_SESSION_KEY);
           stored = undefined;
         }
-        const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
-        if (stored && (activeSpaceId === INBOX_SPACE_ID || stored.groupId === activeSpaceId)) {
-          sessionToSelect = stored.id;
-        } else if (activeSpaceId !== INBOX_SPACE_ID) {
-          sessionToSelect = pickFallbackResumableSessionId(allSessions, activeSpaceId);
-        }
+        sessionToSelect = pickStartupHistorySessionId(
+          useSessionListStore.getState().sessions,
+          stored,
+          initialSpaceId,
+          useStudySpaceStore.getState().activeSpaceId,
+        );
       }
 
       if (sessionToSelect) {
         setCurrentSessionId(sessionToSelect);
       } else {
-        await openStartupDraft(false, hasExplicitNewSessionIntent || hasPendingSessionNav);
+        await openStartupDraft(false, explicitNavigation);
       }
     } catch (error) {
       console.error('[ChatV2Page] Failed to load sessions:', getErrorMessage(error));

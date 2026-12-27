@@ -7,6 +7,9 @@ import { isBackTargetActive, isMouseBack } from '@/platform/navigation/backTarge
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
+import { overlaySpace } from '../menuBounds';
+import { alignedEdge, clamp, overlayPortal, trackOverlay } from '../overlayPlacement';
+import { getVisualViewportSize } from '../visualViewport';
 import './Tooltip.css';
 
 /**
@@ -52,8 +55,6 @@ interface TooltipContextValue {
   setOpen: (value: boolean) => void;
   /** 主动收起（Escape / 浮层打开 / 触发器激活时由内容与触发器共用）。 */
   dismiss: () => void;
-  triggerRect: DOMRect | null;
-  setTriggerRect: (rect: DOMRect | null) => void;
   triggerElRef: React.MutableRefObject<HTMLElement | null>;
   delayDuration: number;
   /** 气泡 id：触发器用它写 aria-describedby。 */
@@ -72,23 +73,14 @@ export interface TooltipProps {
 
 export const Tooltip: React.FC<TooltipProps>
   = ({ children, delayDuration, disabled = false }) => {
-    const [open, setOpenState] = useState(false);
-    const [triggerRect, setTriggerRect] = useState<DOMRect | null>(null);
+    const [open, setOpen] = useState(false);
     const triggerElRef = useRef<HTMLElement | null>(null);
     const inheritedDelay = useContext(TooltipDelayContext);
     const resolvedDelay = delayDuration ?? inheritedDelay;
     const contentId = useId();
     const { tooltipsSuppressed, tooltipDismissVersion } = useOverlayCoordinator();
 
-    const setOpen = useCallback((value: boolean) => {
-      setOpenState(value);
-      if (!value) setTriggerRect(null);
-    }, []);
-
-    const dismiss = useCallback(() => {
-      setOpenState(false);
-      setTriggerRect(null);
-    }, []);
+    const dismiss = useCallback(() => setOpen(false), []);
 
     // 交互浮层（AppMenu / Popover）打开或触发器显式 disabled 时立即收起并清零 open，
     // 防止浮层关闭（disabled 恢复 false）后残留的旧 open=true 状态重新弹出孤立 tooltip。
@@ -109,13 +101,11 @@ export const Tooltip: React.FC<TooltipProps>
         open: effectiveOpen,
         setOpen,
         dismiss,
-        triggerRect,
-        setTriggerRect,
         triggerElRef,
         delayDuration: resolvedDelay,
         contentId,
       }),
-      [contentId, dismiss, effectiveOpen, resolvedDelay, setOpen, triggerRect],
+      [contentId, dismiss, effectiveOpen, resolvedDelay],
     );
     return <TooltipContext.Provider value={value}>{children}</TooltipContext.Provider>;
   };
@@ -157,7 +147,6 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
     const show = useCallback((el: HTMLElement) => {
       if (!context || !el.isConnected) return;
       context.triggerElRef.current = el;
-      context.setTriggerRect(el.getBoundingClientRect());
       context.setOpen(true);
     }, [context]);
 
@@ -284,12 +273,15 @@ interface TooltipPosition {
   top: number;
   left: number;
   side: TooltipSide;
+  anchor: number;
+  origin: string;
+  maxWidth?: number;
+  maxHeight: number;
 }
 
 const VIEWPORT_PADDING = 8;
-
-const clamp = (value: number, min: number, max: number) =>
-  Math.min(Math.max(value, min), Math.max(min, max));
+const opposite = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' } as const;
+const isVertical = (side: TooltipSide) => side === 'top' || side === 'bottom';
 
 export interface TooltipContentProps extends React.HTMLAttributes<HTMLDivElement> {
   side?: TooltipSide;
@@ -334,76 +326,67 @@ export const TooltipContent: React.FC<TooltipContentProps>
     const context = useContext(TooltipContext);
     const contentRef = useRef<HTMLDivElement>(null);
     const [position, setPosition] = useState<TooltipPosition | null>(null);
-    const lastRectRef = useRef(context?.triggerRect ?? null);
-    if (context?.triggerRect) lastRectRef.current = context.triggerRect;
-
     const presence = useMotionPresence(!!context?.open, {
       exitMs: readCssDurationMs('--dropdown-close-dur', 150),
       enter: 'animation',
     });
 
-    const updatePosition = useCallback(() => {
-      const rect = context?.triggerRect ?? lastRectRef.current;
-      const content = contentRef.current;
-      if (!rect || !content) return;
-
-      const width = content.offsetWidth;
-      const height = content.offsetHeight;
-      const viewportWidth = window.innerWidth;
-      const viewportHeight = window.innerHeight;
-      let resolvedSide = side;
-      let top: number;
-      let left: number;
-
-      if (side === 'top' || side === 'bottom') {
-        const above = rect.top - height - sideOffset;
-        const below = rect.bottom + sideOffset;
-        const fitsAbove = above >= VIEWPORT_PADDING;
-        const fitsBelow = below + height <= viewportHeight - VIEWPORT_PADDING;
-        if (side === 'top') resolvedSide = fitsAbove || !fitsBelow ? 'top' : 'bottom';
-        else resolvedSide = fitsBelow || !fitsAbove ? 'bottom' : 'top';
-        top = resolvedSide === 'top' ? above : below;
-        if (align === 'start') left = rect.left + alignOffset;
-        else if (align === 'end') left = rect.right - width + alignOffset;
-        else left = rect.left + rect.width / 2 - width / 2 + alignOffset;
-      } else {
-        const before = rect.left - width - sideOffset;
-        const after = rect.right + sideOffset;
-        const fitsBefore = before >= VIEWPORT_PADDING;
-        const fitsAfter = after + width <= viewportWidth - VIEWPORT_PADDING;
-        if (side === 'left') resolvedSide = fitsBefore || !fitsAfter ? 'left' : 'right';
-        else resolvedSide = fitsAfter || !fitsBefore ? 'right' : 'left';
-        left = resolvedSide === 'left' ? before : after;
-        if (align === 'start') top = rect.top + alignOffset;
-        else if (align === 'end') top = rect.bottom - height + alignOffset;
-        else top = rect.top + rect.height / 2 - height / 2 + alignOffset;
-      }
-
-      const next = {
-        top: clamp(top, VIEWPORT_PADDING, viewportHeight - height - VIEWPORT_PADDING),
-        left: clamp(left, VIEWPORT_PADDING, viewportWidth - width - VIEWPORT_PADDING),
-        side: resolvedSide,
-      };
-      setPosition((current) => (
-        current?.top === next.top && current.left === next.left && current.side === next.side
-          ? current
-          : next
-      ));
-    }, [align, alignOffset, context?.triggerRect, side, sideOffset]);
-
-    // 在浏览器绘制前定位，避免气泡先闪现在 (-9999, -9999)。
-    useLayoutEffect(() => {
-      if (!presence.mounted) return;
-      updatePosition();
-    }, [presence.mounted, updatePosition]);
-
-    const closeTooltip = useCallback(() => {
-      context?.setOpen(false);
-    }, [context]);
-
-    // DsDialog 会让行给打开的提示。系统返回也要在此结束，不能继续退出背景页面。
     const dismiss = context?.dismiss;
     const trigger = context?.triggerElRef;
+    useLayoutEffect(() => {
+      const target = trigger?.current;
+      const content = contentRef.current;
+      if (!context?.open || !presence.mounted || !target || !content) return;
+
+      const update = () => {
+        const bounds = overlaySpace(content, getVisualViewportSize(), VIEWPORT_PADDING);
+        const rect = bounds.rect(target);
+        const width = Math.min(content.offsetWidth, bounds.width);
+        const height = Math.min(content.offsetHeight, bounds.height);
+        const room = {
+          top: rect.top - bounds.top - sideOffset,
+          bottom: bounds.bottom - rect.bottom - sideOffset,
+          left: rect.left - bounds.left - sideOffset,
+          right: bounds.right - rect.right - sideOffset,
+        };
+        // On narrow screens a side hint can be wider than both horizontal gaps.
+        const cross: TooltipSide = isVertical(side) ? 'right' : 'top';
+        const candidates = [side, opposite[side], cross, opposite[cross]];
+        const resolved = candidates.find(edge => room[edge] >= (isVertical(edge) ? height : width))
+          ?? (room[side] >= room[opposite[side]] ? side : opposite[side]);
+        const vertical = isVertical(resolved);
+        const left = clamp(
+          vertical ? alignedEdge(rect.left, rect.right, width, align) + alignOffset
+            : resolved === 'left' ? rect.left - width - sideOffset : rect.right + sideOffset,
+          bounds.left, bounds.right - width,
+        );
+        const top = clamp(
+          !vertical ? alignedEdge(rect.top, rect.bottom, height, align) + alignOffset
+            : resolved === 'top' ? rect.top - height - sideOffset : rect.bottom + sideOffset,
+          bounds.top, bounds.bottom - height,
+        );
+
+        // The arrow lives inside the border, the zoom origin is in border-box coordinates.
+        const size = vertical ? width : height;
+        const center = vertical ? (rect.left + rect.right) / 2 - left : (rect.top + rect.bottom) / 2 - top;
+        const inset = Math.min(VIEWPORT_PADDING, size / 2);
+        const point = clamp(center, inset, size - inset);
+        const anchor = point - (vertical ? content.clientLeft : content.clientTop);
+        const origin = vertical ? `${point}px ${opposite[resolved]}` : `${opposite[resolved]} ${point}px`;
+        const limit = content.offsetWidth >= bounds.width ? bounds.width : undefined;
+        const maxHeight = Math.max(0, bounds.height - (content.offsetHeight - content.clientHeight));
+        setPosition(current => (
+          current?.top === top && current.left === left && current.side === resolved
+          && current.anchor === anchor && current.origin === origin
+          && current.maxWidth === limit && current.maxHeight === maxHeight
+            ? current
+            : { top, left, side: resolved, anchor, origin, maxWidth: limit, maxHeight }
+        ));
+      };
+      return trackOverlay(target, content, update, { dismiss, closeOnScroll });
+    }, [align, alignOffset, closeOnScroll, context?.open, dismiss, presence.mounted, side, sideOffset, trigger]);
+
+    // DsDialog 会让行给打开的提示。系统返回也要在此结束，不能继续退出背景页面。
     useEffect(() => {
       if (!context?.open || !dismiss || !trigger) return;
       return registerBackHandler(() => {
@@ -416,14 +399,6 @@ export const TooltipContent: React.FC<TooltipContentProps>
     useEventRegistry(
       context?.open
         ? [
-            { target: 'window', type: 'resize', listener: updatePosition as EventListener, options: { passive: true } },
-            // 跟随滚动重定位；若 triggerRect 失效则如实关闭，避免悬浮在旧位置。
-            {
-              target: 'window',
-              type: 'scroll',
-              listener: (closeOnScroll ? closeTooltip : updatePosition) as EventListener,
-              options: { capture: true, passive: true },
-            },
             // 抽屉在 document 捕获 Escape。可见提示先接手，避免一次关闭两层。
             {
               target: 'window',
@@ -434,7 +409,7 @@ export const TooltipContent: React.FC<TooltipContentProps>
                 if (!isBackTargetActive(trigger?.current ?? null) || !isBackTargetActive(contentRef.current)) return;
                 event.preventDefault();
                 event.stopPropagation();
-                closeTooltip();
+                dismiss?.();
               }) as EventListener,
             },
             // 触屏：点按触发器以外的任意位置关闭（tooltip 自身 pointer-events: none）
@@ -445,15 +420,15 @@ export const TooltipContent: React.FC<TooltipContentProps>
                 if (isMouseBack(event)) return;
                 const target = event.target as Node | null;
                 if (target && context?.triggerElRef.current?.contains(target)) return;
-                closeTooltip();
+                dismiss?.();
               }) as EventListener,
             },
           ]
         : [],
-      [closeOnScroll, closeTooltip, context?.open, trigger, updatePosition],
+      [context?.open, dismiss, trigger],
     );
 
-    if (!context || !presence.mounted || !lastRectRef.current) return null;
+    if (!context || !presence.mounted) return null;
 
     const resolvedSide = position?.side ?? side;
     const shellClassName = [
@@ -497,12 +472,18 @@ export const TooltipContent: React.FC<TooltipContentProps>
           left: position?.left ?? -9999,
           visibility: position ? 'visible' : 'hidden',
           pointerEvents: 'none',
+          ...(position && {
+            '--tooltip-anchor': `${position.anchor}px`,
+            '--tooltip-available-height': `${position.maxHeight}px`,
+            transformOrigin: position.origin,
+          }),
           ...(maxWidth === undefined
             ? null
             : { maxWidth: typeof maxWidth === 'number' ? `${maxWidth}px` : maxWidth }),
           // 曾为 z-50：弹窗(3000)内使用时 tooltip 被盖住（M-2/H-2）
           zIndex: Z_INDEX.tooltip,
-          ...(style ?? {}),
+          ...style,
+          ...(position?.maxWidth !== undefined && { maxWidth: position.maxWidth }),
         }}
         {...props}
       >
@@ -511,5 +492,5 @@ export const TooltipContent: React.FC<TooltipContentProps>
       </div>
     );
 
-    return createPortal(node, document.body);
+    return createPortal(node, overlayPortal(trigger?.current));
   };

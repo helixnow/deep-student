@@ -1,16 +1,76 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createTestHost } from './host.ts';
 import plugin from '../index.ts';
 import { OpenAIAdapter } from '../../llm-providers/api.ts';
 import { makeConfig } from './support.ts';
-import type { PreparedOcrRequest } from '../src/exam_engine.ts';
+import {
+  LocalOcrRequests, nextOcrResult, type OcrRequestResult, type OcrResultChannel, type PreparedOcrRequest,
+} from '../src/exam_engine.ts';
 import { OcrCircuitBreaker } from '../src/ocr_circuit_breaker.ts';
 import { createOcrHedgeService } from '../src/ocr_hedge_service.ts';
 import { createLlmStreamingService } from '../src/streaming_service.ts';
 
+describe('OCR result selection during progressive hedging', () => {
+  it.each(['success', 'failure'])('receives a local %s added while waiting on the remote channel', async outcome => {
+    const local = new LocalOcrRequests();
+    let complete!: (result: OcrRequestResult) => void;
+    const remote = new Promise<OcrRequestResult>(resolve => { complete = resolve; });
+    const channel: OcrResultChannel = { next: () => remote };
+    const waiting = nextOcrResult(channel, local);
+    local.add(1, outcome === 'success' ? Promise.resolve('earlier') : Promise.reject(new Error('retry')));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    complete([0, { ok: true, value: 'later' }]);
+    expect(await waiting).toEqual([1, outcome === 'success' ? { ok: true, value: 'earlier' } : { ok: false, error: 'retry' }]);
+    expect(await nextOcrResult(channel, local)).toEqual([0, { ok: true, value: 'later' }]);
+  });
+
+  it('returns end of channel without a local request', async () => {
+    expect(await nextOcrResult({ next: async () => null }, new LocalOcrRequests())).toBeNull();
+  });
+});
+
 describe('OCR progressive hedging production transport', () => {
+  it.each([2, 3])('uses an already completed Codex hedge before another paid request (%i candidates)', async count => {
+    vi.useFakeTimers();
+    const hits: string[] = [];
+    const adapters = { createAdapter: () => new OpenAIAdapter() };
+    let finish!: (response: Response) => void;
+    const held = new Promise<Response>(resolve => { finish = resolve; });
+    let firstSignal: AbortSignal | null | undefined;
+    const runner = createOcrHedgeService({
+      adapters,
+      fetch: async (input, init) => {
+        const id = new URL(String(input)).hostname;
+        hits.push(id);
+        if (id === 'first.invalid') { firstSignal = init?.signal; return held; }
+        return Response.json({ choices: [{ message: { content: 'third' }, finish_reason: 'stop' }] });
+      },
+    }, {
+      async singleShotCompletion() {
+        hits.push('codex');
+        return { content: 'recognized', mode: 'stream', finishReason: 'stop', usage: null,
+          reasoningBytes: 0, attempts: 1, interrupted: null, aborted: false };
+      },
+    }, { decryptApiKey: async key => key }, { isOcrThinkingEnabled: () => false }, new OcrCircuitBreaker());
+    try {
+      const candidates = ['first', 'codex', 'third'].slice(0, count).map((id, idx) => ({
+        kind: 'remote' as const, request: { ...prepared(idx, `https://${id}.invalid/v1`), isCodex: id === 'codex' },
+      }));
+      const result = runner.runPrepared(candidates);
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(hits).toEqual(['first.invalid']);
+      await vi.advanceTimersByTimeAsync(1);
+      const cancelledAtHedge = firstSignal?.aborted;
+      await vi.advanceTimersByTimeAsync(10000);
+      finish(Response.json({ choices: [{ message: { content: ' ' }, finish_reason: 'stop' }] }));
+      expect(await result).toBe('recognized');
+      expect(cancelledAtHedge).toBe(true);
+      expect(hits).toEqual(['first.invalid', 'codex']);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('advances immediately on failure and resolves via the provided service', async () => {
     const hits: string[] = [];
     const server = createServer((request, response) => {

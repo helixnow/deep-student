@@ -37,7 +37,7 @@ let kernel: UiKernel;
 beforeAll(async () => {
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
   Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 });
-  const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
+  const { createAppUiKernel } = await import('@/app/createAppUiKernel');
   kernel = await createAppUiKernel();
 }, 30_000);
 

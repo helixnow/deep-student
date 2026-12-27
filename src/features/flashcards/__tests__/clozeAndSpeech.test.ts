@@ -67,6 +67,25 @@ describe('cardSpeechText helpers', () => {
 });
 
 describe('speech for imported and edited questions', () => {
+  it('cleans the plain text fallback without overriding named sides or reading media cues', () => {
+    const card = {
+      id: 'text-only', front: '', back: '',
+      text: 'Earth &amp; Moon [sound:moon.mp3] [media@lecture:01:30]',
+    };
+    expect(getReviewCardSpeechText(card, false)).toBe('Earth & Moon');
+    expect(getReviewCardSpeechText(card, true)).toBe('Earth & Moon');
+    const named = { ...card, extraFields: { Question: 'Prompt', Answer: 'Explanation' } };
+    expect(getReviewCardSpeechText(named, false)).toBe('Prompt');
+    expect(getReviewCardSpeechText(named, true)).toBe('Explanation');
+    expect(getReviewCardSpeechText({ ...card, text: '[sound:moon.mp3]' }, false)).toBe('');
+  });
+
+  it('does not expose an answer stored in text behind an audio prompt or a custom template', () => {
+    const card = { id: 'hidden', front: '', back: 'Answer', text: 'Answer' };
+    expect(getReviewCardSpeechText({ ...card, front: '[sound:question.mp3]' }, false)).toBe('');
+    expect(getReviewCardSpeechText({ ...card, templateId: 'custom' }, false)).toBe('');
+  });
+
   const front = '{{C01::氧::气体}} / {{c3::碳::固体}} / {{c01::O::符号}}';
   it('reads the context of a sparse sibling while masking the active answer on a front-only legacy row', () => {
     const row = { id: 'legacy', front, back: '元素', extraFields: { AnkiCardOrd: '2' } };

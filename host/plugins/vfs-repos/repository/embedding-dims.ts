@@ -1,17 +1,17 @@
 /** Port of dstu-vfs embedding_dim_repo.rs. All functions take the caller's connection. */
 import { logWarn } from './logger.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
-import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type DimensionCascadeCleanup,
-  type EmbeddingDimRepository,
-  type EmbeddingModelConfig,
-  type VfsEmbeddingDim,
-  type VfsIndexProfile,
+import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import type {
+  DimensionCascadeCleanup,
+  EmbeddingDimRepository,
+  EmbeddingModelConfig,
+  VfsEmbeddingDim,
+  VfsIndexProfile,
 } from '../api.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, invalidArgument, invalidState, notFound } from './errors.ts';
+import { integerOrNull, readInteger, readText, textOrNull } from './sql-columns.ts';
 
 export const MIN_DIMENSION = 64;
 export const MAX_DIMENSION = 8192;
@@ -32,49 +32,8 @@ function sha256(parts: readonly string[]): string {
   return hash.digestHex();
 }
 
-function invalidArgument(param: string, reason: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_ARGUMENT', `Invalid argument '${param}': ${reason}`, { param });
-}
-function invalidState(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_OPERATION', `INVALID_STATE: ${message}`);
-}
-function notFound(resourceType: string, id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `${resourceType} not found: ${id}`, { resourceType, id });
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
-}
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
-function optionalText(value: SqlValue | undefined): string | null {
-  return typeof value === 'string' ? value : null;
-}
-function optionalInteger(value: SqlValue | undefined): number | null {
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  return typeof number === 'number' && Number.isInteger(number) ? number : null;
 }
 
 function rowToDim(row: Row): VfsEmbeddingDim {
@@ -85,14 +44,14 @@ function rowToDim(row: Row): VfsEmbeddingDim {
     recordCount: readInteger(row, 'record_count', 3),
     createdAt: readInteger(row, 'created_at', 4),
     lastUsedAt: readInteger(row, 'last_used_at', 5),
-    modelConfigId: optionalText(row.model_config_id),
-    modelName: optionalText(row.model_name),
-    activeProfileId: optionalText(row.active_profile_id),
-    modelFingerprint: optionalText(row.model_fingerprint),
-    embeddingProtocol: optionalText(row.embedding_protocol) ?? 'legacy',
-    activeGeneration: optionalInteger(row.active_generation) ?? 0,
-    annMetric: optionalText(row.ann_metric) ?? 'legacy_l2',
-    annIndexVersion: optionalInteger(row.ann_index_version) ?? 0,
+    modelConfigId: textOrNull(row.model_config_id),
+    modelName: textOrNull(row.model_name),
+    activeProfileId: textOrNull(row.active_profile_id),
+    modelFingerprint: textOrNull(row.model_fingerprint),
+    embeddingProtocol: textOrNull(row.embedding_protocol) ?? 'legacy',
+    activeGeneration: integerOrNull(row.active_generation) ?? 0,
+    annMetric: textOrNull(row.ann_metric) ?? 'legacy_l2',
+    annIndexVersion: integerOrNull(row.ann_index_version) ?? 0,
   };
 }
 
@@ -100,8 +59,8 @@ function rowToProfile(row: Row): VfsIndexProfile {
   return {
     id: readText(row, 'id', 0),
     modelFingerprint: readText(row, 'model_fingerprint', 1),
-    modelConfigId: optionalText(row.model_config_id),
-    modelName: optionalText(row.model_name),
+    modelConfigId: textOrNull(row.model_config_id),
+    modelName: textOrNull(row.model_name),
     dimension: readInteger(row, 'dimension', 4),
     modality: readText(row, 'modality', 5),
     embeddingProtocol: readText(row, 'embedding_protocol', 6),

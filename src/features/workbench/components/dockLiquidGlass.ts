@@ -7,8 +7,8 @@ import type { RefObject } from 'react';
 import {
   buildSurfaceDisplacementImageData,
   buildSurfaceDisplacementMapDataUrl,
-  useLiquidGlassSurfaceFilter,
 } from '../core/liquidGlassSurface';
+import { useLiquidGlassSurfaceFilter } from '../core/liquidGlassLens';
 
 export function buildPillDisplacementImageData(
   cssWidth: number,
@@ -30,5 +30,5 @@ export function useDockLiquidGlassFilter(
   dockRef: RefObject<HTMLElement | null>,
   enabled = true,
 ): void {
-  useLiquidGlassSurfaceFilter(dockRef, enabled, { variant: 'clear' });
+  useLiquidGlassSurfaceFilter(dockRef, enabled, 'clear');
 }

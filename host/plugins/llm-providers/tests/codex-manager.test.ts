@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { stringifyJsonLossless, type DbJson } from '../../sync/api.ts';
 import { CodexAuthManager, generatePkce, parseJwtClaims, accountIdFromClaims, mergeRefreshSession, validateRefreshIdentity, oauthRejection, buildAuthorizationUrl, requiredStringAlias, parseUsageSnapshot } from '../src/openai-codex/manager.ts';
 import { CodexEndpointConfig, OPENAI_OAUTH_SCOPE, CODEX_ORIGINATOR } from '../src/openai-codex/protocol.ts';
@@ -189,6 +189,81 @@ it('logout_holds_commit_gate_until_old_token_revocation_finishes', async () => {
     expect((await store.load())!.accessToken).toBe('new-login-access'); expect((await auth.status()).phase).toBe('authenticated');
   } finally { release.resolve(); await http.close(); }
 });
+it('logout_aborts_revoke_at_five_seconds_and_releases_the_next_login', async () => {
+  vi.useFakeTimers();
+  const store = new MemoryStore(), started = deferred<AbortSignal>(), pending = deferred<Response>();
+  store.value = stored();
+  const endpoints = CodexEndpointConfig.forTest('https://fixture.invalid/');
+  try {
+    const auth = await CodexAuthManager.create(store, 'test', endpoints, {
+      fetch: (url, init) => {
+        expect(url).toBe(endpoints.revokeUrl);
+        const signal = init!.signal!;
+        signal.addEventListener('abort', () => pending.reject(signal.reason), { once: true });
+        started.resolve(signal);
+        return pending.promise;
+      },
+    });
+    const logout = auth.logout(), signal = await started.promise;
+    expect(store.value).toBeNull();
+    expect((await auth.status()).phase).toBe('signed_out');
+    auth.installAttempt(attempt('next'));
+    const persist = auth.persistAndInstall('next', stored('account-2'));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(signal.aborted).toBe(false);
+    expect(store.saveCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    await Promise.all([logout, persist]);
+    expect((await store.load())?.accountId).toBe('account-2');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { pending.resolve(new Response(null)); vi.useRealTimers(); }
+});
+
+it('cancelling_device_login_aborts_the_initial_request_while_reading_the_body', async () => {
+  const reading = deferred<AbortSignal>();
+  const auth = await CodexAuthManager.create(new MemoryStore(), 'test', CodexEndpointConfig.forTest('https://fixture.invalid/'), {
+    fetch: async (_url, init) => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const signal = init!.signal!;
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+        reading.resolve(signal);
+      },
+    }, { highWaterMark: 0 })),
+  });
+  const login = auth.startDeviceLogin(), signal = await reading.promise;
+  await auth.cancelLogin((await auth.status()).activeAttemptId!);
+  await expect(login).rejects.toThrow(kind('Cancelled'));
+  expect(signal.aborted).toBe(true);
+  expect((await auth.status()).phase).toBe('signed_out');
+});
+
+it('cancelled_device_poll_finishes_without_starting_an_exchange', async () => {
+  vi.useFakeTimers();
+  const endpoints = CodexEndpointConfig.forTest('https://fixture.invalid/');
+  const poll = deferred<Response>(), started = deferred<AbortSignal>(), urls: string[] = [];
+  try {
+    const auth = await CodexAuthManager.create(new MemoryStore(), 'test', endpoints, {
+      fetch: async (url, init) => {
+        urls.push(String(url));
+        if (url === endpoints.deviceUserCodeUrl) return Response.json({ device_auth_id: 'fixture', user_code: 'fixture', interval: 1 });
+        if (url === endpoints.deviceTokenUrl) { started.resolve(init!.signal!); return poll.promise; }
+        return new Response(null, { status: 400 });
+      },
+    });
+    const login = await auth.startDeviceLogin();
+    await vi.advanceTimersByTimeAsync((login.pollIntervalSeconds + 3) * 1000);
+    const signal = await started.promise;
+    await auth.cancelLogin(login.attemptId);
+    expect(signal.aborted).toBe(false);
+    poll.resolve(Response.json({ authorization_code: 'fixture', code_verifier: 'fixture' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(urls).toEqual([endpoints.deviceUserCodeUrl, endpoints.deviceTokenUrl]);
+    expect((await auth.status()).phase).toBe('signed_out');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
 it('stale_reauthentication_signal_cannot_poison_newer_session', async () => {
   const store = new MemoryStore(); store.value = stored('account-1', 'old-access'); const auth = await manager(store);
   const generation = (await auth.requestAuth(false)).generation();

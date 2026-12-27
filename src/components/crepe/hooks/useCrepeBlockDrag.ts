@@ -14,7 +14,7 @@ import { extendToBlock } from '../plugins/blockSelection/gutter';
 import { useCallback, useRef, useEffect, useState } from 'react';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { setDragSource } from '../plugins/blockSelection/dragSource';
-import { CREPE_OPEN_BLOCK_MENU_EVENT } from '../plugins/blockSelection/events';
+import { requestCrepeBlockMenu } from '../plugins/blockSelection/events';
 import type { Crepe } from '@milkdown/crepe';
 import { hoveredBlockTargets, isBlockTargetCurrent, resolveBlockHandleTarget, type BlockTarget } from '../blockTarget';
 import { resolveCrepeEditorView } from '../crepeViewAccess';
@@ -553,8 +553,7 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
       cleanup();
       if (enabled && target && handle && Math.hypot(e.clientX - start.x, e.clientY - start.y) < DRAG_THRESHOLD
         && isBlockTargetCurrent(target.view, target)) {
-        handle.dispatchEvent(new CustomEvent(CREPE_OPEN_BLOCK_MENU_EVENT,
-          { bubbles: true, cancelable: true, detail: target }));
+        requestCrepeBlockMenu(handle, target);
       }
       return;
     }
@@ -606,19 +605,18 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     const onScroll = () => {
       if (isDraggingRef.current) startAutoScroll();
     };
-    wrapper?.addEventListener('lostpointercapture', onPointerCancel);
     const unsubscribe = registerEventEntries([
       { target: 'window', type: 'pointercancel', listener: onPointerCancel },
       { target: 'window', type: 'blur', listener: cancelActiveDrag },
       { target: 'window', type: 'keydown', options: true, listener: onKeyDown },
       ...(wrapper ? [
+        { target: wrapper, type: 'lostpointercapture', listener: onPointerCancel },
         { target: wrapper, type: 'compositionstart', options: true, listener: cancelActiveDrag },
         { target: wrapper, type: 'beforeinput', options: true, listener: onBeforeInput as EventListener },
       ] : []),
       { target: 'window', type: 'scroll', options: true, listener: onScroll },
     ]);
     return () => {
-      wrapper?.removeEventListener('lostpointercapture', onPointerCancel);
       unsubscribe();
       cleanup();
     };

@@ -14,67 +14,43 @@
  * - 输入框使用 16px 最小字号防止缩放
  */
 
-/* 全局禁止文字大小自动调整 */
+/* 固定 WebView 的字体缩放比例，消除触屏双击缩放延迟。 */
 html {
   -webkit-text-size-adjust: 100%;
   -moz-text-size-adjust: 100%;
   text-size-adjust: 100%;
-}
-
-/* ★ 全局移动端触控优化：消除双击缩放的 300ms 延迟 */
-html {
   touch-action: manipulation;
 }
 
-/* ---- 1. 小字体元素保护（10px-15px 全覆盖）---- */
-
-/* 10px-11px 字体保护 */
-.text-\[10px\],
-.text-\[11px\],
+/* 小字号、标签和复选框沿用相同的 WebView 缩放保护。
+   属性子串同时匹配 Tailwind 的基础类和带前缀的变体。 */
 [class*="text-[10px]"],
-[class*="text-[11px]"] {
-  -webkit-text-size-adjust: 100% !important;
-  text-size-adjust: 100% !important;
-  line-height: 1.2;
-}
-
-/* 12px-15px 字体保护（扩展覆盖） */
-.text-\[12px\],
-.text-\[13px\],
-.text-\[14px\],
-.text-\[15px\],
+[class*="text-[11px]"],
 [class*="text-[12px]"],
 [class*="text-[13px]"],
 [class*="text-[14px]"],
-[class*="text-[15px]"] {
-  -webkit-text-size-adjust: 100% !important;
-  text-size-adjust: 100% !important;
-}
-
-/* Tailwind text-xs (12px) 和 text-sm (14px) 保护 */
+[class*="text-[15px]"],
 .text-xs,
-.text-sm {
-  -webkit-text-size-adjust: 100% !important;
-  text-size-adjust: 100% !important;
-}
-
-/* ---- 2. Badge/Chip/Tag 类元素固定尺寸保护 ---- */
-
+.text-sm,
 .inline-flex.items-center.rounded-full,
-.inline-flex.items-center.rounded-md {
-  -webkit-text-size-adjust: 100% !important;
-  text-size-adjust: 100% !important;
-  flex-shrink: 0;
-}
-
-/* ---- 3. 小尺寸 UI 组件保护 ---- */
-
-/* Checkbox 组件 (16x16) */
+.inline-flex.items-center.rounded-md,
 [data-state="checked"],
 [data-state="unchecked"] {
   -webkit-text-size-adjust: 100% !important;
   text-size-adjust: 100% !important;
 }
+
+[class*="text-[10px]"],
+[class*="text-[11px]"] {
+  line-height: 1.2;
+}
+
+.inline-flex.items-center.rounded-full,
+.inline-flex.items-center.rounded-md {
+  flex-shrink: 0;
+}
+
+/* ---- 小尺寸 UI 组件保护 ---- */
 
 .peer.h-4.w-4,
 [class*="h-4"][class*="w-4"].rounded {
@@ -94,7 +70,7 @@ html {
   min-height: 8px !important;
 }
 
-/* ---- 4. 小图标保护 (12px-16px) ---- */
+/* ---- 小图标保护 (12px-16px) ---- */
 
 /* w-3 h-3 (12px) 图标 - 精确匹配 */
 .w-3.h-3 {
@@ -104,7 +80,7 @@ html {
 }
 
 /* w-3.5 h-3.5 (14px) 图标 */
-.w-3\.5.h-3\.5 {
+[class~="w-3.5"][class~="h-3.5"] {
   min-width: 14px !important;
   min-height: 14px !important;
   flex-shrink: 0 !important;
@@ -164,7 +140,7 @@ svg.h-4 {
   min-height: 20px !important;
 }
 
-/* ---- 5. 输入框防缩放 ---- */
+/* ---- 输入框防缩放 ---- */
 
 /* 按 pointer: coarse 判定而非 max-width: 1024px：iPad Pro 等宽视口触屏上 <16px
    输入框聚焦同样会触发 iOS Safari/WKWebView 自动捏合缩放页面。 */
@@ -198,68 +174,51 @@ html.is-android-webview [contenteditable="true"] {
   font-size: 16px !important;
 }
 
-/* ---- 6. 固定高度小元素保护 ---- */
+/* ---- 固定高度小元素保护 ---- */
 
-/* h-[14px] - ModelMentionChip 等 */
-.h-\[14px\] {
+/* class~= 精确匹配 Tailwind 的任意值类，不影响 md: 等带前缀的变体。 */
+[class~="h-[14px]"],
+[class~="h-[18px]"],
+[class~="h-[20px]"],
+[class~="h-[22px]"],
+[class~="h-[24px]"],
+[class~="h-[25px]"] {
+  flex-shrink: 0 !important;
+}
+
+[class~="h-[14px]"],
+[class~="min-h-[14px]"] {
   min-height: 14px !important;
-  flex-shrink: 0 !important;
 }
 
-.min-h-\[14px\] {
-  min-height: 14px !important;
-}
-
-/* h-[18px] - Badge, Chip 等 */
-.h-\[18px\] {
-  min-height: 18px !important;
-  flex-shrink: 0 !important;
-}
-
-.min-h-\[18px\] {
+[class~="h-[18px]"],
+[class~="min-h-[18px]"] {
   min-height: 18px !important;
 }
 
-/* h-[20px] - NotesEditorHeader 等 */
-.h-\[20px\] {
-  min-height: 20px !important;
-  flex-shrink: 0 !important;
-}
-
-.min-h-\[20px\] {
+[class~="h-[20px]"],
+[class~="min-h-[20px]"] {
   min-height: 20px !important;
 }
 
-/* h-[22px] - ModelMentionChip 等 */
-.h-\[22px\] {
-  min-height: 22px !important;
-  flex-shrink: 0 !important;
-}
-
-.min-h-\[22px\] {
+[class~="h-[22px]"],
+[class~="min-h-[22px]"] {
   min-height: 22px !important;
 }
 
-/* h-[24px] - QuestionBankManageView 等 */
-.h-\[24px\] {
-  min-height: 24px !important;
-  flex-shrink: 0 !important;
-}
-
-.min-h-\[24px\] {
+[class~="h-[24px]"],
+[class~="min-h-[24px]"] {
   min-height: 24px !important;
 }
 
-/* h-[25px] - Select 组件 */
-.h-\[25px\] {
+[class~="h-[25px]"] {
   min-height: 25px !important;
-  flex-shrink: 0 !important;
 }
 
-/* ---- 6b. coarse 触控契约恢复（必须置于上方全部小尺寸基线之后） ---- */
+/* ---- coarse 触控契约恢复（必须置于上方全部小尺寸基线之后） ---- */
 
 /*
- * 第 3/4/6 节的小尺寸基线（.w-5.h-5 / .w-6.h-6 特异性 (0,2,0)；.size-5 /
+ * 上方的小尺寸基线（.w-5.h-5 / .w-6.h-6 特异性 (0,2,0)；.size-5 /
  * .h-[20px] 等 (0,1,0) 但源序晚于 Tailwind utilities）会压过
  * [@media(pointer:coarse)]:!min-h-11（(0,1,0)），令同时携带尺寸类与
  * coarse !min 的可点元素在触屏塌回 20–24px。这里用三重类名把 coarse
@@ -282,7 +241,7 @@ html.is-android-webview [contenteditable="true"] {
   }
 }
 
-/* ---- 7. backdrop-filter 兼容性 fallback ---- */
+/* ---- backdrop-filter 兼容性 fallback ---- */
 
 @supports not (backdrop-filter: blur(1px)) {
   /* 毛玻璃效果降级为半透明背景 */
@@ -304,7 +263,7 @@ html.is-android-webview [contenteditable="true"] {
   }
 }
 
-/* ---- 8. env() 安全区域 fallback ---- */
+/* ---- env() 安全区域 fallback ---- */
 
 @supports not (padding: env(safe-area-inset-bottom)) {
   .pb-safe,
@@ -318,20 +277,9 @@ html.is-android-webview [contenteditable="true"] {
   }
 }
 
-/* Android 专用安全区域类 - 始终使用 CSS 变量 */
-html.is-android .android-safe-bottom {
-  padding-bottom: var(--android-safe-area-bottom, 48px);
-}
-
-html.is-android .android-safe-top {
-  padding-top: var(--android-safe-area-top, 24px);
-}
-
 /* =================== 移动端响应式适配 =================== */
 
 :root {
-  /* --mobile-topbar-height 已删除（2026-07）：旧版 Topbar 移除后全仓无消费者，
-     移动端顶栏高度统一走 --mobile-header-total-height */
   /* 桌面固定标题栏高度（统一管理） */
   --desktop-titlebar-height: 40px;
   --shell-titlebar-height: var(--desktop-titlebar-height);
@@ -525,37 +473,6 @@ div[style*="position: absolute"][style*="top: 0"][style*="right: 0"][id*="debug"
 
 /* =================== Shared component styles =================== */
 
-/* nav-item: used by EnhancedTemplateEditor, MinimalTemplateEditor */
-.nav-item {
-  width: 100%;
-  padding: 0.4rem 0.75rem;
-  border: none;
-  background: transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.8rem;
-  font-weight: 500;
-  color: hsl(var(--muted-foreground)) !important;
-  text-align: left;
-  transition: background-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
-  margin-bottom: 0;
-  position: relative;
-}
-
-.nav-item:hover {
-  background: hsl(var(--muted));
-  color: hsl(var(--foreground)) !important;
-}
-
-.nav-item.active {
-  background: hsl(var(--accent));
-  color: hsl(var(--accent-foreground)) !important;
-  font-weight: 600;
-}
-
 /* logo-icon: used by LoadingScreen */
 .logo-icon {
   width: 26px;
@@ -572,82 +489,6 @@ div[style*="position: absolute"][style*="top: 0"][style*="right: 0"][id*="debug"
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-/* =================== Form group styles (TemplateManager) =================== */
-
-.form-group {
-  margin-bottom: 1.5rem;
-  max-width: 100%;
-  box-sizing: border-box;
-}
-
-.form-group label {
-  display: block;
-  margin-bottom: 0.75rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  font-size: 0.9rem;
-}
-
-.form-group select,
-.form-group input,
-.form-group textarea {
-  width: 100%;
-  padding: 0.875rem 1rem;
-  border: 1px solid var(--input-shell-border);
-  border-radius: 10px;
-  font-size: 0.9rem;
-  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
-  background: var(--input-shell-surface);
-  box-shadow: none;
-  color: var(--text-primary);
-}
-
-.form-group select:focus,
-.form-group input:focus,
-.form-group textarea:focus {
-  outline: none;
-  border-color: var(--input-shell-focus);
-  box-shadow: 0 0 0 3px var(--input-shell-focus);
-}
-
-/* Modern Select styling */
-.form-group select {
-  appearance: none !important;
-  -webkit-appearance: none !important;
-  -moz-appearance: none !important;
-  background-color: hsl(var(--muted)) !important;
-  background-image: url("data:image/svg+xml,%3Csvg fill='none' stroke='%23667eea' stroke-width='2' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") !important;
-  background-repeat: no-repeat !important;
-  background-position: right 1rem center !important;
-  background-size: 1rem !important;
-  padding-right: 3rem !important;
-  cursor: pointer !important;
-  border: 2px solid hsl(var(--border)) !important;
-  border-radius: 10px !important;
-  font-weight: 500 !important;
-  transition: all 0.2s ease !important;
-}
-
-.form-group select:hover {
-  border-color: hsl(var(--primary)) !important;
-}
-
-.form-group select:focus {
-  outline: none !important;
-  border-color: hsl(var(--primary)) !important;
-  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.15) !important;
-}
-
-.form-group select::-ms-expand {
-  display: none !important;
-}
-
-.form-group select:disabled {
-  background-color: hsl(var(--muted)) !important;
-  cursor: not-allowed !important;
-  opacity: 0.6 !important;
 }
 
 /* =================== Utility keyframes =================== */

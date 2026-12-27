@@ -30,6 +30,7 @@ import {
     ArrowClockwise,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isIOS, isMacOS } from '@/utils/platform';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { TranslationStreamRenderer } from '../../translation/TranslationStreamRenderer';
@@ -288,9 +289,8 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
         <Copy size={16} />
     );
 
-    const isMac =
-        typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
-    const translateShortcut = isMac ? '⌘ + Enter' : 'Ctrl + Enter';
+    const usesCommandKey = typeof navigator !== 'undefined' && (isMacOS() || isIOS());
+    const translateShortcut = usesCommandKey ? '⌘ + Enter' : 'Ctrl + Enter';
     const hasSourceText = sourceText.trim().length > 0;
 
     return (

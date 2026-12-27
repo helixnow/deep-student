@@ -567,19 +567,22 @@ export async function streamTranslate(request: StreamTranslateRequest): Promise<
     }
     adapter = createAdapter(request.config);
     const body = buildTranslationRequestBody(request.config, request.systemPrompt, request.userPrompt, options);
-    const built = await prepareProviderRequest({}, runtime.codex, adapter, request.config, body as JsonValue,
-      request.apiKey, cacheKey, '翻译请求构建失败');
-    const prepared: PreparedRequest = { ...built.request, body: built.request.body as JsonObject,
-      ...(built.codexRequest === null ? {} : { codexRequest: built.codexRequest }) };
     let failure: StreamError;
     const requestTimer = setTimeout(() => controller.abort('timeout_total'),
       Math.max(0, deadline - runtime.now()));
     try {
+      // Async provider preparation shares the attempt's cancellation and total deadline.
+      controller.signal.throwIfAborted();
+      const built = await abortable(prepareProviderRequest({}, runtime.codex, adapter, request.config,
+        body as JsonValue, request.apiKey, cacheKey, '翻译请求构建失败'), controller.signal);
+      controller.signal.throwIfAborted();
+      const prepared: PreparedRequest = { ...built.request, body: built.request.body as JsonObject,
+        ...(built.codexRequest === null ? {} : { codexRequest: built.codexRequest }) };
       response = await abortable(requestOnce(prepared, runtime, options, deadline, controller), controller.signal);
       break;
     } catch (error) {
       if (controller.signal.aborted && controller.signal.reason === 'cancel') return 'cancelled';
-      if (controller.signal.aborted && controller.signal.reason === 'timeout_total') {
+      if (controller.signal.reason === 'timeout_total' || runtime.now() >= deadline) {
         throw new StreamError('翻译总时长超限，请缩短文本或稍后重试', 'timeout_total', true);
       }
       if (!(error instanceof StreamError)) throw error;

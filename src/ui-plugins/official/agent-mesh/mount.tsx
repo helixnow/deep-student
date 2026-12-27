@@ -6,21 +6,14 @@ import {
   Sparkle,
   TerminalWindow,
 } from '@phosphor-icons/react';
-import type { SettingsSectionRegistration, SettingsSectionRenderProps } from '@/ui-kernel/contracts/settings';
-import type { SurfaceIcon } from '@/ui-kernel/contracts/surfaces';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { getErrorMessage } from '@/utils/errorUtils';
+import type { SettingsSectionRenderProps, SurfaceIcon } from '@/ui-sdk';
 import {
   connectMeshWorkbenchPlugin,
-  useAgentMeshWorkbenchStore,
+  LazyMeshSettingsSection,
+  prefillExternalCliHandoff,
+  runHandoffCommand,
+  runSwarmCommand,
 } from '@/features/agent-mesh';
-
-const LazyMeshSettingsSection = React.lazy(() =>
-  import('@/features/agent-mesh/components/MeshSettingsSection').then((m) => ({
-    default: m.MeshSettingsSection,
-  })),
-);
 
 function MeshSettingsSectionSlot(props: SettingsSectionRenderProps) {
   return (
@@ -32,18 +25,6 @@ function MeshSettingsSectionSlot(props: SettingsSectionRenderProps) {
 MeshSettingsSectionSlot.displayName = 'MeshSettingsSection';
 
 export const AGENT_MESH_SETTINGS_SECTION_ID = 'agent-mesh';
-
-function parseLeadingMention(text: string): { target: string | null; rest: string } {
-  const match = /^\s*@([A-Za-z0-9_-]+)\s*(.*)$/s.exec(text);
-  if (!match) return { target: null, rest: text.trim() };
-  return { target: match[1] ?? null, rest: (match[2] ?? '').trim() };
-}
-
-function pickPreferredExternalHandle(): string {
-  const agents = useAgentMeshWorkbenchStore.getState().agents;
-  const available = agents.find((a) => a.driver !== 'builtin' && a.available);
-  return available ? available.handle : '@claude';
-}
 
 export function mountAgentMeshPlugin(ctx: Context): void {
   // 1. Connect `ctx.ui.host` RPC & backend event stream (0 direct `invoke` calls, 0 standalone modal)
@@ -74,22 +55,7 @@ export function mountAgentMeshPlugin(ctx: Context): void {
       label: '多智能体蜂群协作',
       description: '在当前对话开启主智能体与外部编程 CLI 共享上下文协作',
       icon: Sparkle as SurfaceIcon,
-      run: async (composer) => {
-        const store = useAgentMeshWorkbenchStore.getState();
-        const sessionId = composer.sessionId || store.activeSessionId || 'default-session';
-        const goal = composer.input.trim();
-        try {
-          await store.initializeSwarm({ chatSessionId: sessionId, goal });
-        } catch (error) {
-          showGlobalNotification('error', getErrorMessage(error));
-          return;
-        }
-        if (goal) {
-          composer.send(`[蜂群协作目标] ${goal}`);
-        } else {
-          composer.setInput('@all ');
-        }
-      },
+      run: runSwarmCommand,
     },
   });
 
@@ -101,34 +67,7 @@ export function mountAgentMeshPlugin(ctx: Context): void {
       label: '交接给其他编程 CLI',
       description: '释放当前文件租约、保存快照并交给指定 @agent 接续处理',
       icon: ArrowsLeftRight as SurfaceIcon,
-      run: async (composer) => {
-        const store = useAgentMeshWorkbenchStore.getState();
-        const sessionId = composer.sessionId || store.activeSessionId || 'default-session';
-        const { target, rest } = parseLeadingMention(composer.input);
-        if (target) {
-          const members = store.membersBySession[sessionId] ?? [];
-          const fromRoster =
-            store.workbench.selectedRosterName ??
-            members.find((m) => m.rosterName !== target && m.rosterName !== 'deepstudent')?.rosterName ??
-            'claude';
-          try {
-            await store.handoffMemberToCli({
-              chatSessionId: sessionId,
-              fromRosterName: fromRoster,
-              targetAgentId: target,
-              summary: rest || undefined,
-              nextTask: rest || undefined,
-            });
-          } catch (error) {
-            showGlobalNotification('error', getErrorMessage(error));
-            return;
-          }
-          composer.setInput('');
-          return;
-        }
-        const preferred = pickPreferredExternalHandle();
-        composer.setInput(rest ? `${preferred} ${rest}` : `${preferred} `);
-      },
+      run: runHandoffCommand,
     },
   });
 
@@ -139,24 +78,12 @@ export function mountAgentMeshPlugin(ctx: Context): void {
     value: {
       label: '派发给外部编程 CLI',
       icon: TerminalWindow as SurfaceIcon,
-      run: (message) => {
-        const preferred = pickPreferredExternalHandle();
-        const excerpt = (message.content ?? '').trim();
-        if (!message.sessionId) return;
-        dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, {
-          content: excerpt,
-          handoff: {
-            sessionId: message.sessionId,
-            messageId: message.messageId,
-            agentHandle: preferred.replace(/^@/, ''),
-          },
-        });
-      },
+      run: prefillExternalCliHandoff,
     },
   });
 
   // 5. Contribute native quiet `编程 CLI` section to `settings.sections` under `integrations`
-  const settingsSection: SettingsSectionRegistration = {
+  ctx.ui.settings.register({
     id: AGENT_MESH_SETTINGS_SECTION_ID,
     group: 'integrations',
     order: 55,
@@ -197,6 +124,5 @@ export function mountAgentMeshPlugin(ctx: Context): void {
         ],
       },
     ],
-  };
-  ctx.ui.settings.register(settingsSection);
+  });
 }

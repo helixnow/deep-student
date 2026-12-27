@@ -103,7 +103,7 @@ export interface SingleShotResponse {
 }
 
 export type SingleShotSender =
-  (mode: TransportMode, requestTimeoutMs: number) => Promise<SingleShotResponse>;
+  (mode: TransportMode, requestTimeoutMs: number, signal?: AbortSignal) => Promise<SingleShotResponse>;
 
 export type DeltaCallback = (delta: string) => boolean;
 
@@ -211,7 +211,7 @@ function isJsonContentType(response: SingleShotResponse): boolean {
 // ---------------------------------------------------------------------------
 
 type SentOutcome =
-  | { kind: 'response'; response: SingleShotResponse }
+  | { kind: 'response'; response: SingleShotResponse; controller: AbortController }
   | { kind: 'timeout' }
   | { kind: 'cancelled' }
   | { kind: 'error'; error: unknown };
@@ -221,11 +221,13 @@ function awaitSend(
   headerBound: number, signal: AbortSignal | undefined,
 ): Promise<SentOutcome> {
   return new Promise<SentOutcome>((resolve) => {
+    const controller = new AbortController();
     let settled = false;
     const finish = (outcome: SentOutcome): void => {
       if (settled) return;
       settled = true;
       clearTimeout(headerTimer);
+      if (outcome.kind !== 'response') controller.abort();
       signal?.removeEventListener('abort', onAbort);
       resolve(outcome);
     };
@@ -235,10 +237,24 @@ function awaitSend(
       if (signal.aborted) { finish({ kind: 'cancelled' }); return; }
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    send(mode, timeoutMs).then(
-      (response) => finish({ kind: 'response', response }),
-      (error: unknown) => finish({ kind: 'error', error }),
-    );
+    const start = async (): Promise<void> => {
+      let response: SingleShotResponse;
+      try {
+        const attempt = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+        response = await send(mode, timeoutMs, attempt);
+      } catch (error) {
+        finish({ kind: 'error', error });
+        return;
+      }
+      if (!settled) {
+        finish({ kind: 'response', response, controller });
+        return;
+      }
+      // A sender may still resolve after the header deadline or cancellation.
+      try { await response.close?.(); }
+      catch (error) { logWarn(`[SingleShot] 关闭迟到的响应流失败: ${String(error)}`); }
+    };
+    void start();
   });
 }
 
@@ -273,8 +289,8 @@ type AttemptOutcome =
  * Run a single-shot completion with streaming transport, retries and the
  * stream-unsupported fallback.
  *
- * `send(mode, requestTimeoutMs)` must build a *fresh* provider request for the
- * given transport mode (with `stream` set accordingly) and send it.
+ * `send(mode, requestTimeoutMs, signal)` builds a fresh request per attempt.
+ * The signal covers preparation, fetching headers and consuming the response.
  */
 export async function runSingleShot(
   opts: SingleShotOptions,
@@ -352,7 +368,10 @@ export async function runSingleShot(
           outcome = { partial: emptyAccumulated(), failure: read.failure };
         }
       }
-      } finally { await response.close?.(); }
+      } finally {
+        sent.controller.abort();
+        await response.close?.();
+      }
     }
 
     if ('ok' in outcome) return intoCompletion(outcome.ok, mode, attempts);

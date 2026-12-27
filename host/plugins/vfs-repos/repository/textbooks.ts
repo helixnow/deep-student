@@ -3,18 +3,19 @@ import { logError, logWarn } from './logger.ts';
 import { nanoid } from 'nanoid';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type JsonValue,
-  type PageIndexMeta,
-  type ResourceLocation,
-  type TextbookRepository,
-  type VfsFolderItem,
-  type VfsTextbook,
+import { VfsRepositoryError } from '../types/common.ts';
+import type {
+  JsonValue,
+  PageIndexMeta,
+  ResourceLocation,
+  TextbookRepository,
+  VfsFolderItem,
+  VfsTextbook,
 } from '../api.ts';
 import { BlobRepo } from './blobs.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, invalidArgument, invalidState, notFound } from './errors.ts';
+import { integerOrNull, readInteger, readText, textOrNull } from './sql-columns.ts';
 import { FolderRepo } from './folders.ts';
 import { parsePdfPreviewJson } from './pdf-preview-json.ts';
 import { purgeIndexArtifactsByResource } from './index-artifacts.ts';
@@ -29,56 +30,22 @@ const MAX_ANNOTATION_METADATA_BYTES = 512 * 1024;
 
 function nowMillis(): number { return Date.now(); }
 
-function invalidArgument(param: string, reason: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_ARGUMENT', `Invalid argument '${param}': ${reason}`, { param });
-}
-function notFound(resourceType: string, id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `${resourceType} not found: ${id}`, { resourceType, id });
-}
 function conflict(message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_CONFLICT',
     `CONFLICT(textbooks.annotations_conflict): ${message}`, { key: 'textbooks.annotations_conflict' });
 }
-function invalidState(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_OPERATION', `INVALID_STATE: ${message}`);
-}
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
 }
 function serializationMessage(message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_SERIALIZATION', `Serialization error: ${message}`);
 }
 
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
 function optionalText(value: SqlValue | undefined): string | undefined {
-  return typeof value === 'string' ? value : undefined;
+  return textOrNull(value) ?? undefined;
 }
 function optionalInteger(value: SqlValue | undefined): number | undefined {
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  return typeof number === 'number' && Number.isInteger(number) ? number : undefined;
+  return integerOrNull(value) ?? undefined;
 }
 
 function parseJsonArray(raw: string): JsonValue[] {

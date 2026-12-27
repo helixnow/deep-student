@@ -16,15 +16,12 @@ vi.mock('@/dstu', () => ({
   },
   updatedAtToVersionToken: (ms: number) => new Date(ms).toISOString(),
 }));
-vi.mock('@/features/notes/NotesContextPanel', () => ({
-  NotesContextPanel: ({ beforeOutline }: { beforeOutline: React.ReactNode }) => <div>{beforeOutline}</div>,
-}));
 import { NotesPropertiesTab } from '../NotesPropertiesTab';
 
 describe('learning properties through the existing DSTU host', () => {
   beforeEach(() => {
     repository.node = {
-      id: 'note_1', path: '/note_1', name: '课程笔记', type: 'note', createdAt: 1000, updatedAt: 1000,
+      id: 'note_1', sourceId: 'note_1', path: '/note_1', name: '课程笔记', type: 'note', createdAt: 1000, updatedAt: 1000,
       metadata: { props: { status: 'draft', score: 9, study_mastery: '旧自定义值' } },
     };
     repository.setMetadata.mockReset();
@@ -35,6 +32,33 @@ describe('learning properties through the existing DSTU host', () => {
     });
   });
   afterEach(cleanup);
+
+  it('keeps system tags through add, rename and removal in the real context panel', async () => {
+    const system = ['_type:study', '_important'];
+    repository.node.metadata = { tags: [system[0], '旧标签', system[1]] };
+    const onRefresh = vi.fn();
+    render(<NotesPropertiesTab activeResource={repository.node} hideOutline onRefresh={onRefresh} />);
+    expect(screen.queryByText('_important')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '添加标签' }));
+    const add = screen.getByPlaceholderText('添加标签');
+    fireEvent.change(add, { target: { value: '新标签' } });
+    fireEvent.keyDown(add, { key: 'Enter' });
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(repository.node.metadata?.tags).toEqual([...system, '旧标签', '新标签']);
+
+    fireEvent.click(screen.getByRole('button', { name: '重命名标签: 旧标签' }));
+    const rename = screen.getByRole('textbox', { name: '重命名标签' });
+    fireEvent.change(rename, { target: { value: '改名' } });
+    fireEvent.keyDown(rename, { key: 'Enter' });
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2));
+    expect(repository.node.metadata?.tags).toEqual([...system, '改名', '新标签']);
+
+    fireEvent.click(screen.getByRole('button', { name: '移除标签 新标签' }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(3));
+    expect(repository.setMetadata).toHaveBeenLastCalledWith('/note_1', { tags: [...system, '改名'] },
+      new Date(3000).toISOString());
+  });
 
   it('writes typed properties with a version token and reloads them without rewriting legacy values', async () => {
     const { unmount } = render(<NotesPropertiesTab activeResource={repository.node} />);

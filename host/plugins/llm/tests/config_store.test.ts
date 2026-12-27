@@ -715,6 +715,83 @@ describe('llm_manager/mod.rs configuration', () => {
     expect(hidden).not.toContain('builtin-gemini-3-flash');
   });
 
+  describe('built-in profile snapshots', () => {
+    const key = 'builtin_model_profiles_snapshot';
+
+    class SnapshotSettings extends MemorySettings {
+      reads = 0;
+      writes = 0;
+      failNextSave = false;
+
+      override get(name: string): string | null {
+        if (name === key) this.reads++;
+        return super.get(name);
+      }
+
+      override save(name: string, value: string): void {
+        if (name === key) {
+          this.writes++;
+          if (this.failNextSave) {
+            this.failNextSave = false;
+            throw new Error('snapshot temporarily unavailable');
+          }
+        }
+        super.save(name, value);
+      }
+    }
+
+    it('reads the shared row on every call but saves identical bytes only once across windows', async () => {
+      const settings = new SnapshotSettings();
+      seedConfigs(settings, [], []);
+      const a = makeStore(settings).store, b = makeStore(settings).store;
+      const [first, second] = await Promise.all([a.getModelProfiles(), b.getModelProfiles()]);
+      const original = second[0]!.label;
+      first[0]!.label = 'local edit';
+      expect((await a.getModelProfiles())[0]!.label).toBe(original);
+      expect(second[0]!.label).toBe(original);
+      expect(settings.reads).toBe(3);
+      expect(settings.writes).toBe(1);
+    });
+
+    it('uses a replaced snapshot to upgrade old defaults and keeps later user edits', async () => {
+      const settings = new SnapshotSettings();
+      seedConfigs(settings, [], []);
+      const a = makeStore(settings).store, b = makeStore(settings).store;
+      const [current] = await a.getModelProfiles();
+      const canonical = settings.plain.get(key)!;
+      const old = { ...current!, label: 'previous default' };
+      settings.plain.set(key, JSON.stringify([old]));
+      settings.plain.set('model_profiles', JSON.stringify([old]));
+      expect((await b.getModelProfiles())[0]!.label).toBe(current!.label);
+      expect(settings.plain.get(key)).toBe(canonical);
+      settings.plain.set('model_profiles', JSON.stringify([{ ...old, label: 'custom' }]));
+      expect((await a.getModelProfiles())[0]!.label).toBe('custom');
+      expect(settings.writes).toBe(2);
+    });
+
+    it('retries failed repairs and restores canonical f32 text even for equivalent JSON', async () => {
+      const settings = new SnapshotSettings();
+      const { store } = makeStore(settings);
+      await store.getModelProfiles();
+      expect(settings.plain.get('builtin_caps_migration_v2')).toBe('done');
+      expect(settings.writes).toBe(2); // Migration placeholder, then the full snapshot.
+      const canonical = settings.plain.get(key)!;
+      settings.plain.set(key, '{');
+      settings.failNextSave = true;
+      expect((await store.getModelProfiles()).length).toBeGreaterThan(0);
+      expect(settings.plain.get(key)).toBe('{');
+      await store.getModelProfiles();
+      expect(settings.plain.get(key)).toBe(canonical);
+      const alternate = canonical.replace('"temperature":1.0,', '"temperature":1,');
+      expect(alternate).not.toBe(canonical);
+      settings.plain.set(key, alternate);
+      await store.getModelProfiles();
+      expect(settings.plain.get(key)).toBe(canonical);
+      await store.getModelProfiles();
+      expect(settings.writes).toBe(5);
+    });
+  });
+
   it('model profile rows serialize like serde_json Vec<ModelProfile>: struct field order and f32 floats', async () => {
     const rustOrder = [
       'id', 'vendorId', 'label', 'model', 'providerScope', 'apiProtocol', 'modelAdapter',

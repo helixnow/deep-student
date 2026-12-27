@@ -125,14 +125,14 @@ node tests/visual/lib/boot-check.mjs --static --dist DIR        # 只扫环，�
 - 不一致时，断言消息里带着差异行（`harness.tsx` 的 `describeTextDiff`）：首个不同的行号、两边的行号范围、前后各 2 行上下文，最多 30 行。服务器的 JSON 报告只保留断言消息、不保留 vitest 的 diff，只在 Linux 上红的 golden 靠这段消息就能定位。
 - W18/W19 迁移这些模块时，全部套件必须照旧通过。
 
-#### UI 验收基准 v2 / v3
+#### UI 验收基准 v2 / v3 / v4
 
 下表列出五个套件默认读取的文件。路径相对于 `src/ui-plugins/testing/__golden__/evidence/`。关闭采集时，文件缺失或内容不符都会导致验收失败，测试不会回退到旧版本。
 
 | 套件 | 版本化基准 | 验收内容 |
 |---|---|---|
-| `dashboardDom` | `v3/today-center.*.txt`、`v3/today-center.clicks.json`、`v3/overview.*.txt` | 今日与总览页面结构、周报和 AI 复盘按钮的触控尺寸与换行样式 |
-| `dashboard.golden` | `v3/dashboard.*.dom.txt`、`v3/dashboard.actions.json` | 桌面和移动端的不同数据状态、周报弹窗结构及按钮行为 |
+| `dashboardDom` | `v4/today-center.*.txt`、`v4/today-center.clicks.json`、`v4/overview.*.txt` | 今日与总览页面结构、可练闪卡数量、周报和 AI 复盘按钮的触控尺寸与换行样式 |
+| `dashboard.golden` | `v4/dashboard.*.dom.txt`、`v4/dashboard.actions.json` | 桌面和移动端的不同数据状态、周报中可练与已复习的口径、弹窗结构及按钮行为 |
 | `editorExtensions.golden` | `v3/editor.*.assembly.json`、`v3/editor.*.slash-menu.dom.txt` | 笔记与纯文本模板编辑器的插件顺序、快捷键处理和斜杠菜单。表格粘贴先于通用剪贴板处理 |
 | `markdownPluginOrder.golden` | `v2/markdown-plugin-order.json` | 96 种组合的插件顺序、参数及重复渲染稳定性。参数摘要包含题目目标 ID 的正则表达式 |
 | `workbenchContextMenus.golden` | `v2/workbench-context-menus.json` | 程序坞菜单的可访问名称、桌面菜单的尺寸与键盘焦点。先验证名称引用，再替换每次挂载生成的 ID |

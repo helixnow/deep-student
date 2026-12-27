@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '@/api/memoryApi';
+import { addTypedEventListener } from '@/events/registry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
 import { MemoryView } from '../MemoryView';
@@ -48,6 +49,43 @@ describe('MemoryView visible records', () => {
     vi.spyOn(api, 'searchMemory').mockResolvedValue([hit('甲'), hit('乙')]);
   });
   afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+  it('refreshes configuration exactly once for a frequency change and stops listening on unmount', async () => {
+    const user = userEvent.setup();
+    const save = vi.spyOn(api, 'setMemoryAutoExtractFrequency').mockResolvedValue(undefined);
+    const { unmount } = render(<MemoryView />);
+    await screen.findByText('记忆甲');
+    vi.mocked(api.getMemoryConfig).mockClear().mockResolvedValue({ ...config, autoExtractFrequency: 'aggressive' });
+    await user.click(screen.getByTestId('memory-toolbar-more'));
+    await user.click(await screen.findByText('积极'));
+    expect(save).toHaveBeenCalledWith('aggressive');
+    expect(api.getMemoryConfig).toHaveBeenCalledTimes(1);
+    await configChanged();
+    expect(api.getMemoryConfig).toHaveBeenCalledTimes(2);
+    unmount();
+    await configChanged();
+    expect(api.getMemoryConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('opens the selected note by event only when the app callback is unavailable', async () => {
+    const open = vi.fn();
+    const { rerender } = render(<MemoryView />);
+    fireEvent.click(await screen.findByText('记忆甲'));
+    const editor = await screen.findByRole('button', { name: '编辑器' });
+    const event = vi.fn();
+    const dispose = addTypedEventListener('learningHubOpenNote', event);
+    try {
+      fireEvent.click(editor);
+      expect(event).toHaveBeenCalledTimes(1);
+      expect(event.mock.calls[0][1]).toMatchObject({ detail: { noteId: '甲' }, bubbles: false, cancelable: false });
+      rerender(<MemoryView onOpenApp={open} />);
+      fireEvent.click(editor);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: '甲', type: 'note' }));
+      expect(event).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+    }
+  });
 
   it('does not offer setup while configuration is pending or lose a failed list on a same-root refresh', async () => {
     const pending = deferred<api.MemoryConfig>();

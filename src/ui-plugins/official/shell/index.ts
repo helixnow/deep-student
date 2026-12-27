@@ -1,6 +1,7 @@
-import { createElement, lazy, Suspense, type ComponentType } from 'react';
+import { createElement, Suspense, type ComponentType } from 'react';
 import { defineUiPlugin } from '@/ui-kernel/kernel';
-import type { ShellNavItem, ShellView, ShellViewProps } from '@/ui-kernel/contracts/shell';
+import type { ShellNavItem, ShellView, ShellViewProps } from '@/ui-sdk';
+import { HostUnavailablePanel } from '@/ui-sdk/host-unavailable';
 import {
   StudyBlocksIcon, StudyBooksIcon, StudyCardsIcon, StudyChatIcon,
   StudyMagicWandIcon, StudyMediaIcon, StudySettingsIcon, StudyTodoIcon,
@@ -55,8 +56,6 @@ const nav: ShellNavItem[] = ([
   { id: 'settings', viewId: 'settings', labelKey: 'sidebar:navigation.settings', fallback: '设置', icon: StudySettingsIcon,
     desktop: { placement: 'settings' }, mobile: { placement: 'settings' } },
 ] satisfies ShellNavItem[]).map((item, index) => ({ ...item, order: (index + 1) * 10 }));
-
-const HostUnavailablePanel = lazy(() => import('@/components/system-status/HostUnavailablePanel'));
 
 function hostUnavailableView(hostId: string, titleKey: string, reason: string | undefined): ComponentType<ShellViewProps> {
   return function HostUnavailableView() {

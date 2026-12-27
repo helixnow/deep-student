@@ -11,7 +11,7 @@ import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { usePracticeShortcuts, type PracticeShortcutOptions } from './practice/usePracticeShortcuts';
 import { ImageCropDialog } from '@/components/ImageCropDialog';
-import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
+import { useQuestionBankImages } from './QuestionBankImageCache';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { QuestionExplanation } from './practice/QuestionExplanation';
 import {
@@ -30,14 +30,11 @@ import type {
   Question,
   QuestionBankStats,
   SubmitResult,
-  ImageAnswerPayload,
 } from '@/api/questionBankApi';
 import {
   getNextQuestionIndex,
   parseNumericInput,
   encodeImageAnswerUserAnswer,
-  isAnswerQuestionImage,
-  normalizeQuestionImageRole,
   isSubjectiveQuestionType,
   parseImageAnswerEnvelope,
   IMAGE_ANSWER_MAX_IMAGES,
@@ -78,6 +75,7 @@ import {
   type NoteSaveState,
 } from './question-bank/QuestionUserNoteAndJumper';
 import { QuestionAnswerInputSection } from './question-bank/QuestionAnswerInputSection';
+import { useQuestionBankSubmission } from './QuestionBankSubmission';
 import { QuestionEditorStage } from './question-bank/QuestionEditorStage';
 
 export interface QuestionBankEditorProps {
@@ -197,7 +195,6 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const deleteInFlightRef = useRef(false);
-  const [submitResult, setSubmitResult] = useState<SubmitResult | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>(selectedTagProp ?? '');
 
   // AI 评判 Hook（解构出稳定回调，供 useCallback/useEffect 依赖使用）
@@ -316,17 +313,9 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const [isUploadingAnswerImage, setIsUploadingAnswerImage] = useState(false);
   const answerImageInputRef = useRef<HTMLInputElement | null>(null);
   const answerImageUploadRef = useRef<symbol | null>(null);
-  // 已提交的信封回显（结果卡只读缩略图；切题/重做时清空）
-  const [submittedImageAnswer, setSubmittedImageAnswer] = useState<ImageAnswerPayload | null>(null);
 
-  // 题目图片预览
-  const [questionImageUrls, setQuestionImageUrls] = useState<Record<string, string>>({});
-  // ref 镜像：题目切换 effect 里读取最新缓存，避免把 questionImageUrls 放进依赖导致循环
-  const questionImageUrlsRef = useRef(questionImageUrls);
-  questionImageUrlsRef.current = questionImageUrls;
   // 原始图片裁剪（内联工具，非模态）
   const [cropDialogOpen, setCropDialogOpen] = useState(false);
-  const [imageRefreshKey, setImageRefreshKey] = useState(0);
 
   // 题目切换方向（用于滑动过渡动画）：>=0 下一题（从右滑入），<0 上一题（从左滑入）
   const prevIndexForAnimRef = useRef(currentIndex);
@@ -482,8 +471,10 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     () => (orderingData ? orderingData.items.map((item) => item.key).join('\u0000') : ''),
     [orderingData]
   );
-  const orderingDataRef = useRef(orderingData);
-  orderingDataRef.current = orderingData;
+  // 仅在切题时读取最新初值，刷新同一题的笔记、收藏等信息不重置正在填写的草稿。
+  const defaults = { orderingData, note: currentQuestion?.userNote || '' };
+  const draftDefaults = useRef(defaults);
+  draftDefaults.current = defaults;
   const numericData = useMemo(
     () => (qType === 'numeric' ? parseNumericData(structuredRaw) : null),
     [qType, structuredRaw]
@@ -508,30 +499,30 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     [qType]
   );
 
+  const { attempt, submitResult, submittedImageAnswer, submit, revise, retry } = useQuestionBankSubmission(
+    { sessionId, practiceSessionKey, questionId: currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature },
+    imageAnswerEnabled ? currentQuestion?.userAnswer : null,
+  );
+
   // 题目切换时重置答题状态
   // 切题同时取消进行中的 AI 判分流（resetAiGrading 内部会向后端发送取消），避免上一题的流串到新题
   useEffect(() => {
     setSelectedAnswer('');
     setSelectedOptions(new Set());
-    setSubmitResult(null);
-    setFillBlankAnswers(new Array(fillBlankCount).fill(''));
+    setFillBlankAnswers(new Array(attempt.fillBlankCount).fill(''));
     // 结构化题型作答状态重置：排序题按题面 items 顺序初始化
     // （经 ref 读取，避免 orderingData 引用变化触发本 effect —— 见 orderingItemsSignature 注释）
     setMatchingPairs([]);
-    setOrderingOrder(orderingDataRef.current ? orderingDataRef.current.items.map((item) => item.key) : []);
-    // 图片作答状态重置；切回有已提交图片信封的题时按信封回显（只读）
+    const { orderingData: initialOrder, note } = draftDefaults.current;
+    setOrderingOrder(initialOrder?.items.map(item => item.key) ?? []);
+    // 清除尚未提交的图片草稿。
     answerImageUploadRef.current = null;
     setIsUploadingAnswerImage(false);
     setAnswerImages([]);
-    setSubmittedImageAnswer(
-      isSubjectiveQuestionType(qType)
-        ? parseImageAnswerEnvelope(currentQuestion?.userAnswer ?? null)
-        : null
-    );
     resetAiGrading();
     // 初始化笔记文本
-    setNoteText(currentQuestion?.userNote || '');
-    setLastSavedNote(currentQuestion?.userNote || '');
+    setNoteText(note);
+    setLastSavedNote(note);
     setIsEditingNote(false);
     setNoteSaveState('idle');
     // 关闭上一题遗留的内联删除确认，避免误删旧题
@@ -541,49 +532,14 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     return () => {
       answerImageUploadRef.current = null;
     };
-  }, [sessionId, practiceSessionKey, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, resetAiGrading]);
+  }, [attempt, resetAiGrading]);
 
   // 答案配图仅在浏览模式或交卷且非流式判分中按需加载，防止客观题暗记揭示选项时或答题前提前预取剧透
   const canRevealAnswerImages =
     browseMode || Boolean(submitResult && !(submitResult.needsManualGrading && aiGrading.state.isGrading));
-  useEffect(() => {
-    let cancelled = false;
-    const allImages = currentQuestion?.images ?? [];
-    const eligibleImages = allImages.filter((img) =>
-      normalizeQuestionImageRole(img.role) !== 'source' && (canRevealAnswerImages || !isAnswerQuestionImage(img)));
-    if (eligibleImages.length === 0) return;
-
-    const loadImages = async () => {
-      const cachedSnapshot = questionImageUrlsRef.current;
-      const imagesToLoad = eligibleImages.filter(
-        (img) => !cachedSnapshot[img.id] || cachedSnapshot[img.id] === QUESTION_IMAGE_LOAD_ERROR,
-      );
-      const cachedUrls: Record<string, string> = {};
-      eligibleImages.forEach((img) => {
-        if (cachedSnapshot[img.id] && cachedSnapshot[img.id] !== QUESTION_IMAGE_LOAD_ERROR) {
-          cachedUrls[img.id] = cachedSnapshot[img.id];
-        }
-      });
-      if (imagesToLoad.length === 0) return;
-      // 失败也写入 'error' 哨兵，占位显示加载失败而不是无限转圈（#465）
-      const loadedUrls = await loadQuestionImageUrls(imagesToLoad);
-      if (cancelled) return;
-      const urls: Record<string, string> = { ...cachedUrls, ...loadedUrls };
-      setQuestionImageUrls((prev) => {
-        const merged = { ...prev, ...urls };
-        const keys = Object.keys(merged);
-        if (keys.length > 50) {
-          const toRemove = keys.slice(0, keys.length - 50);
-          toRemove.forEach((k) => delete merged[k]);
-        }
-        return merged;
-      });
-    };
-    void loadImages();
-    return () => {
-      cancelled = true;
-    };
-  }, [currentQuestion?.id, currentQuestion?.images, canRevealAnswerImages, imageRefreshKey]);
+  const { urls: questionImageUrls, refresh: reloadImages } = useQuestionBankImages(
+    currentQuestion?.id, currentQuestion?.images, canRevealAnswerImages,
+  );
 
   // 题目搜索过滤
   const filteredQuestionIndices = useMemo(() => {
@@ -724,8 +680,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       const result = onRestartDrill
         ? await onSubmitAnswer(currentQuestion.id, answer, currentQuestion.questionType, currentQuestion)
         : await onSubmitAnswer(currentQuestion.id, answer, currentQuestion.questionType);
-      setSubmitResult(result);
-      setSubmittedImageAnswer(pendingEnvelope);
+      submit(result, pendingEnvelope);
 
       // 主观题：自动触发 AI 评判
       if (result.needsManualGrading && result.submissionId) {
@@ -745,13 +700,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               const resolvedScore = score != null
                 ? Math.max(0, Math.min(100, Math.round(score)))
                 : (verdict === 'correct' ? 100 : verdict === 'incorrect' ? 0 : 60);
-              setSubmitResult(prev => prev ? {
-                ...prev,
-                isCorrect,
-                needsManualGrading: false,
-                aiScore: resolvedScore,
-                aiVerdict: verdict,
-              } : null);
+              revise({ isCorrect, needsManualGrading: false, aiScore: resolvedScore, aiVerdict: verdict });
               // verdict 已由后端落库（grading_method='ai'）：通知宿主回写
               // 练习进度（首答按 null 记的差量修正）与模拟考成绩，否则
               // 成绩单把 AI 已判对的主观题/填空题按错统计。
@@ -760,7 +709,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               if (onRefreshQuestion) {
                 onRefreshQuestion(questionId).catch((err) => {
                   debugLog.error('[QuestionBankEditor] refresh after AI grading failed:', err);
-                  setSubmitResult(prev => prev ? { ...prev, isCorrect: null, needsManualGrading: true } : null);
+                  revise({ isCorrect: null, needsManualGrading: true });
                   showGlobalNotification('error', t('exam_sheet:errors.manual_grade_failed'));
                 });
               }
@@ -824,7 +773,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       submitInFlightRef.current = false;
       setIsSubmitting(false);
     }
-  }, [navigationBlocked, currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, onRestartDrill, t, isSubmitting]);
+  }, [navigationBlocked, currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, onRestartDrill, t, isSubmitting, submit, revise]);
 
   // 重做当前题目
   const handleRetry = useCallback(() => {
@@ -834,7 +783,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     }
     setSelectedAnswer('');
     setSelectedOptions(new Set());
-    setSubmitResult(null);
+    retry();
     setFillBlankAnswers(new Array(fillBlankCount).fill(''));
     setMatchingPairs([]);
     setOrderingOrder(orderingData ? orderingData.items.map((item) => item.key) : []);
@@ -842,9 +791,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     answerImageUploadRef.current = null;
     setIsUploadingAnswerImage(false);
     setAnswerImages([]);
-    setSubmittedImageAnswer(null);
     resetAiGrading();
-  }, [completionStats, onRestartDrill, fillBlankCount, orderingData, resetAiGrading]);
+  }, [completionStats, onRestartDrill, fillBlankCount, orderingData, resetAiGrading, retry]);
 
   // 保存用户笔记（失焦自动保存 + 保存状态指示）
   // blur 与点击"完成"可能同帧触发，用 ref 记录进行中的保存内容避免重复请求
@@ -895,7 +843,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     try {
       await onMarkCorrect(currentQuestion.id, isCorrect);
       recordPracticeSessionAnswer(practiceSessionOwner, currentQuestion.id, isCorrect, true);
-      setSubmitResult(prev => prev ? { ...prev, isCorrect, needsManualGrading: false } : null);
+      revise({ isCorrect, needsManualGrading: false });
     } catch (err) {
       debugLog.error('Manual grade failed:', err);
       showGlobalNotification('error', t(onRestartDrill ? 'batch.drillRegradeConflict' : 'exam_sheet:errors.manual_grade_failed'));
@@ -903,7 +851,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       manualGradeInFlightRef.current = false;
       setIsManualGrading(false);
     }
-  }, [currentQuestion, onMarkCorrect, practiceSessionOwner, recordPracticeSessionAnswer, onRestartDrill, t]);
+  }, [currentQuestion, onMarkCorrect, practiceSessionOwner, recordPracticeSessionAnswer, onRestartDrill, t, revise]);
 
   const handleModeChange = useCallback((mode: PracticeMode) => {
     onModeChange?.(mode, mode === 'by_tag' ? selectedTag : undefined);
@@ -964,11 +912,6 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const handleCropImageAdded = useCallback(() => {
     if (!currentQuestion?.id) return;
 
-    const reloadImages = () => {
-      setQuestionImageUrls({});
-      setImageRefreshKey(k => k + 1);
-    };
-
     if (onRefreshQuestion) {
       onRefreshQuestion(currentQuestion.id)
         .catch((err) => {
@@ -979,7 +922,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     }
 
     reloadImages();
-  }, [currentQuestion?.id, onRefreshQuestion]);
+  }, [currentQuestion?.id, onRefreshQuestion, reloadImages]);
 
   // 从 question 数据读取收藏状态（SSOT: store -> question -> UI）
   const isFavorite = currentQuestion?.isFavorite ?? false;

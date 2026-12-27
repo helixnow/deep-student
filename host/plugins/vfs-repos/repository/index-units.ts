@@ -2,19 +2,19 @@
 import { logWarn } from './logger.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
 import { nanoid } from 'nanoid';
-import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type CreateUnitInput,
-  type IndexState,
-  type IndexUnitRepository,
-  type SyncMultimodalUnitsResult,
-  type SyncUnitsResult,
-  type UnitStats,
-  type VfsIndexUnit,
+import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import type {
+  CreateUnitInput,
+  IndexState,
+  IndexUnitRepository,
+  SyncMultimodalUnitsResult,
+  SyncUnitsResult,
+  UnitStats,
+  VfsIndexUnit,
 } from '../api.ts';
 import { purgeIndexArtifactsByResource } from './index-artifacts.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, internalError, invalidArgument, invalidState, notFound } from './errors.ts';
+import { integerOrNull, readInteger, readText, textOrNull } from './sql-columns.ts';
 import { IndexSegmentRepo } from './index-segments.ts';
 import { exactInteger, safeIntegerQuery } from './sql-integers.ts';
 
@@ -50,56 +50,6 @@ const KNOWN_STATES = new Set<IndexState>(['pending', 'indexing', 'indexed', 'fai
 function nowMs(): number { return Date.now(); }
 function generateUnitId(): string { return `unit_${nanoid(10)}`; }
 
-function invalidArgument(param: string, reason: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_ARGUMENT', `Invalid argument '${param}': ${reason}`, { param });
-}
-function invalidState(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INVALID_OPERATION', `INVALID_STATE: ${message}`);
-}
-function notFound(resourceType: string, id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `${resourceType} not found: ${id}`, { resourceType, id });
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
-}
-function otherMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INTERNAL', message);
-}
-
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
-function optionalText(value: SqlValue | undefined): string | null {
-  return typeof value === 'string' ? value : null;
-}
-function optionalInteger(value: SqlValue | undefined): number | null {
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  return typeof number === 'number' && Number.isInteger(number) ? number : null;
-}
-function readOptionalText(row: Row, name: string): string | null {
-  return optionalText(row[name]);
-}
-function readOptionalInteger(row: Row, name: string): number | null {
-  return optionalInteger(row[name]);
-}
 function readBoolean(row: Row, name: string): boolean {
   return readInteger(row, name, 0) !== 0;
 }
@@ -123,25 +73,25 @@ function rowToUnit(row: Row): VfsIndexUnit {
     id: readText(row, 'id', 0),
     resourceId: readText(row, 'resource_id', 1),
     unitIndex: readInteger(row, 'unit_index', 2),
-    imageBlobHash: readOptionalText(row, 'image_blob_hash'),
-    imageMimeType: readOptionalText(row, 'image_mime_type'),
-    textContent: readOptionalText(row, 'text_content'),
-    textSource: readOptionalText(row, 'text_source'),
-    contentHash: readOptionalText(row, 'content_hash'),
+    imageBlobHash: textOrNull(row.image_blob_hash),
+    imageMimeType: textOrNull(row.image_mime_type),
+    textContent: textOrNull(row.text_content),
+    textSource: textOrNull(row.text_source),
+    contentHash: textOrNull(row.content_hash),
     textRequired: readBoolean(row, 'text_required'),
     textState: parseState(readText(row, 'text_state', 9)),
-    textError: readOptionalText(row, 'text_error'),
-    textIndexedAt: readOptionalInteger(row, 'text_indexed_at'),
-    textChunkCount: optionalInteger(row.text_chunk_count) ?? 0,
-    textEmbeddingDim: readOptionalInteger(row, 'text_embedding_dim'),
-    textProfileId: readOptionalText(row, 'text_profile_id'),
+    textError: textOrNull(row.text_error),
+    textIndexedAt: integerOrNull(row.text_indexed_at),
+    textChunkCount: integerOrNull(row.text_chunk_count) ?? 0,
+    textEmbeddingDim: integerOrNull(row.text_embedding_dim),
+    textProfileId: textOrNull(row.text_profile_id),
     textGeneration: exactInteger(row.text_generation) ?? 0,
     mmRequired: readBoolean(row, 'mm_required'),
     mmState: parseState(readText(row, 'mm_state', 17)),
-    mmError: readOptionalText(row, 'mm_error'),
-    mmIndexedAt: readOptionalInteger(row, 'mm_indexed_at'),
-    mmEmbeddingDim: readOptionalInteger(row, 'mm_embedding_dim'),
-    mmProfileId: readOptionalText(row, 'mm_profile_id'),
+    mmError: textOrNull(row.mm_error),
+    mmIndexedAt: integerOrNull(row.mm_indexed_at),
+    mmEmbeddingDim: integerOrNull(row.mm_embedding_dim),
+    mmProfileId: textOrNull(row.mm_profile_id),
     mmGeneration: exactInteger(row.mm_generation) ?? 0,
     createdAt: readInteger(row, 'created_at', 23),
     updatedAt: readInteger(row, 'updated_at', 24),
@@ -595,11 +545,11 @@ export class IndexUnitRepo implements IndexUnitRepository {
 
       for (const input of inputs) {
         if (seen.has(input.unitIndex)) {
-          throw otherMessage(`duplicate multimodal page index ${input.unitIndex} for resource ${resourceId}`);
+          throw internalError(`duplicate multimodal page index ${input.unitIndex} for resource ${resourceId}`);
         }
         seen.add(input.unitIndex);
         if (input.imageBlobHash === null) {
-          throw otherMessage(`multimodal page ${input.unitIndex} for resource ${resourceId} is missing blob_hash`);
+          throw internalError(`multimodal page ${input.unitIndex} for resource ${resourceId} is missing blob_hash`);
         }
         const existingUnit = existingMap.get(input.unitIndex);
         if (existingUnit !== undefined) {

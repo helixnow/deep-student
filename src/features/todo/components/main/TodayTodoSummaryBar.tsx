@@ -67,7 +67,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
   onOpenTodos,
   className,
 }) => {
-  const { t } = useTranslation(['learningHub', 'review']);
+  const { t } = useTranslation(['learningHub', 'review', 'data']);
   const today = useSyncExternalStore(
     safeSubscribeTodayLearning,
     safeGetTodayLearningSnapshot,
@@ -126,7 +126,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
       testId: 'today-summary-cards',
       icon: <Cards size={14} aria-hidden="true" />,
       shortLabel: t('learningHub:todaySummary.cardsShort', { defaultValue: '闪卡' }),
-      fullLabel: t('learningHub:todaySummary.cardsFull', { defaultValue: '待复习闪卡' }),
+      fullLabel: t('data:today_center.cards_available'),
       count: today.cards,
       onClick: () => openTodayReviewTarget('cards'),
     },

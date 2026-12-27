@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupVfsDatabase } from './support/migrated-storage.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { EmbeddingRuntime, TextChunk } from '../api.ts';
 import { VfsEmbeddingPipeline } from '../src/embedding.ts';
@@ -17,44 +15,9 @@ import { getIndexState, INDEX_STATE_FAILED } from '../repository/index-state.ts'
 import { invalidState } from '../src/lance-types.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 
-interface Harness {
-  db: DatabaseHandle;
-  base: string;
-  storage: ReturnType<typeof createStorageService>;
-}
+const freshDb = setupVfsDatabase('vfs-mismatch-', bindRealOwner);
 
-const harnesses: Harness[] = [];
-let templateDir = '';
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mismatch-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('vfs migration failed');
-  storage.dispose();
-}, 180_000);
-
-function freshDb(): Harness {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-mismatch-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  const harness = { db: storage.database('vfs'), base, storage };
-  bindRealOwner(harness.db);
-  harnesses.push(harness);
-  return harness;
-}
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  while (harnesses.length > 0) {
-    const harness = harnesses.pop()!;
-    harness.storage.dispose();
-    fs.rmSync(harness.base, { recursive: true, force: true });
-  }
-});
+afterEach(() => { vi.restoreAllMocks(); });
 
 function noopLanceAdapter(): LanceAdapter {
   const connection: LanceConnection = {

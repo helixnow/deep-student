@@ -5,11 +5,6 @@
   box-sizing: border-box;
 }
 
-/* 全局字体应用 */
-body {
-  font-family: var(--font-family);
-}
-
 :where(:root) {
   --shell-titlebar-height: var(--desktop-titlebar-height, 40px);
   --shell-navigation-width: var(--sidebar-width, 272px);
@@ -59,15 +54,10 @@ body {
     --shell-navigation-surface-width var(--resize-dur) var(--resize-ease);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  [data-shell-role="app-shell"][data-sidebar-visible] {
-    transition: none;
-  }
-}
-
 [data-shell-role="app-shell"][data-sidebar-resizing="true"] {
   cursor: col-resize;
   user-select: none;
+
   /* 拖拽改宽期间关闭全部过渡（含渐变分界变量），保证手柄拖动即时跟随 */
   transition: none;
 }
@@ -97,8 +87,7 @@ body {
 
 .desktop-shell-header-cell {
   min-width: 0;
-  /* The shell height includes the native macOS inset; the header row does not. */
-  min-height: var(--shell-titlebar-content-height, 40px);
+  min-height: var(--shell-titlebar-content-height, 40px); /* 不计 macOS 原生标题栏留空。 */
   background: transparent;
 }
 
@@ -293,43 +282,6 @@ body {
   font-weight: 400 !important;
 }
 
-/* ─── Scroll-fade: generic edge-fade utility ─── */
-.scroll-fade-shell {
-  --scroll-fade-size: 28px;
-  --scroll-fade-surface: hsl(var(--background));
-  position: relative;
-  isolation: isolate;
-}
-
-.scroll-fade {
-  position: absolute;
-  left: 0;
-  right: 0;
-  z-index: 45;
-  height: var(--scroll-fade-size, 28px);
-  pointer-events: none;
-}
-
-.scroll-fade--top {
-  top: 0;
-  background: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--scroll-fade-surface) 96%, transparent) 0%,
-    color-mix(in srgb, var(--scroll-fade-surface) 70%, transparent) 38%,
-    transparent 100%
-  );
-}
-
-.scroll-fade--bottom {
-  bottom: 0;
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--scroll-fade-surface) 96%, transparent) 0%,
-    color-mix(in srgb, var(--scroll-fade-surface) 72%, transparent) 38%,
-    transparent 100%
-  );
-}
-
 .desktop-shell-header-title {
   min-width: 0;
   max-width: 100%;
@@ -395,17 +347,17 @@ body {
   padding-bottom: 0;
   font: inherit;
   color: inherit;
-  border-color: hsl(var(--primary) / 0.55);
+  border-color: hsl(var(--primary) / 55%);
 }
 
 .desktop-shell-header-title-input:hover {
-  border-color: hsl(var(--primary) / 0.75);
+  border-color: hsl(var(--primary) / 75%);
 }
 
 .desktop-shell-header-title-input:focus,
 .desktop-shell-header-title-input:focus-visible {
   border-color: hsl(var(--ring));
-  box-shadow: 0 0 0 2px hsl(var(--ring) / 0.18);
+  box-shadow: 0 0 0 2px hsl(var(--ring) / 18%);
 }
 
 .desktop-shell-workspace {
@@ -435,7 +387,8 @@ body {
   }
 }
 
-.desktop-shell-content-enter {
+.desktop-shell-content-enter,
+.desktop-shell-content-enter-rev {
   animation: desktop-shell-content-enter var(--page-slide-dur, 200ms) var(--page-slide-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
@@ -445,18 +398,28 @@ body {
   visibility: hidden;
 }
 
-.desktop-shell-content-enter-rev {
-  animation: desktop-shell-content-enter var(--page-slide-dur, 200ms) var(--page-slide-ease, cubic-bezier(0.22, 1, 0.36, 1));
-}
-
 @keyframes desktop-shell-sidebar-enter {
-  from { opacity: 0; transform: translateX(calc(100% * var(--sidebar-nav-direction))); }
-  to { opacity: 1; transform: translateX(0); }
+  from {
+    opacity: 0;
+    transform: translateX(calc(100% * var(--sidebar-nav-direction)));
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 @keyframes desktop-shell-sidebar-exit {
-  from { opacity: 1; transform: translateX(0); }
-  to { opacity: 0; transform: translateX(calc(-100% * var(--sidebar-nav-direction))); }
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  to {
+    opacity: 0;
+    transform: translateX(calc(-100% * var(--sidebar-nav-direction)));
+  }
 }
 
 [data-sidebar-phase="enter"] {
@@ -469,7 +432,11 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   [data-sidebar-phase="enter"] { animation: none; }
-  [data-sidebar-phase="exit"] { animation: none; visibility: hidden; }
+
+  [data-sidebar-phase="exit"] {
+    animation: none;
+    visibility: hidden;
+  }
 }
 
 /*
@@ -568,7 +535,7 @@ body {
 .sidebar-shell-surface {
   background: var(--shell-navigation-surface);
   border-right: 1px solid var(--shell-sidebar-divider);
-  box-shadow: 10px 0 24px -26px hsl(var(--foreground) / 0.32);
+  box-shadow: 10px 0 24px -26px hsl(var(--foreground) / 32%);
 }
 
 .desktop-shell-sidebar-top-accessory {
@@ -728,7 +695,7 @@ body {
 .study-shell-sidebar-frame {
   background: var(--shell-navigation-surface);
   border-right: 1px solid var(--shell-seam);
-  box-shadow: 14px 0 28px -24px hsl(var(--foreground) / 0.4);
+  box-shadow: 14px 0 28px -24px hsl(var(--foreground) / 40%);
 }
 
 .study-shell-toolbar {
@@ -739,10 +706,6 @@ body {
 .study-shell-toolbar--seamless {
   background: transparent;
   border-bottom: 0;
-}
-
-.study-shell-toolbar--floating {
-  background: var(--shell-toolbar-floating-surface);
 }
 
 .study-shell-secondary-card {
@@ -918,19 +881,15 @@ body {
 html, body, #root {
   max-width: 100vw;
   overflow-x: hidden;
-  /* SC-1: 抑制 Android WebView 整页下拉 overscroll 辉光/回弹 */
-  overscroll-behavior: none;
+  overscroll-behavior: none; /* 抑制 Android WebView 整页下拉回弹。 */
 }
 
 @media (max-width: 767.98px) {
-  /* 移动端全局溢出控制 - 仅在根级别应用 */
+  /* 移动端只约束根容器和表单元素的宽度。 */
   html, body, #root {
-    overflow-x: hidden;
     width: 100%;
-    max-width: 100vw;
   }
 
-  /* 移动端表单元素宽度限制 */
   input,
   select,
   textarea {
@@ -938,37 +897,30 @@ html, body, #root {
   }
 }
 
-/*
- * Global scrollbar styling moved to src/styles/native-feel/scrollbars.css
- * (Phase C of native-feel migration, 2026-05-14). The previous rules here
- * always-visible chunky 8px web scrollbars across the app; the new file
- * implements macOS-style overlay scrollbars (hidden until hover/focus).
- */
-
-html {
-  background-color: transparent !important;
+html,
+body {
   background: transparent !important;
-  height: 100%;
   overflow: hidden;
 }
 
+html {
+  height: 100%;
+}
+
 body {
-  background-color: transparent !important;
-  background: transparent !important;
+  font-family: var(--font-family);
   margin: 0;
   padding: 0;
-  overflow: hidden;
-  /* 让 body 占满视口，但实际内容高度由容器按标题栏扣减。
-     dvh 优先（Android 软键盘/动态工具栏下取真实可视高度），vh 兜底旧内核 */
+
+  /* 软键盘或动态工具栏可改变可视高度，旧内核回退到 vh。 */
   height: 100vh;
   height: 100dvh;
-  /* Windows下使用系统窗口装饰，不应有圆角 */
-  /* 在macOS等平台会通过media query覆盖 */
   border-radius: 0;
 }
 
 #root {
   background-color: var(--surface-root);
+
   /*
    * 根容器是结构边界，绝不能成为可编程滚动容器。
    * overflow:hidden 仍允许 focus/scrollIntoView 改写 scrollTop；一旦异常内容
@@ -976,11 +928,9 @@ body {
    */
   overflow: hidden; /* 旧 WebView 回退；useShellScrollGuard 仍会强制归零 */
   overflow: clip;
-  /* 交由 .app 进行高度扣减，root 保持视口高（dvh 优先，vh 兜底） */
   height: 100vh;
   height: 100dvh;
   width: 100vw;
-  /* Windows下使用系统窗口装饰，不应有圆角 */
   border-radius: 0;
   position: relative;
   box-shadow: 0 0 0 1px var(--border-soft);
@@ -989,11 +939,9 @@ body {
 }
 
 .app {
-  /* Windows下使用系统窗口装饰，不应有圆角 */
   border-radius: 0;
   overflow: hidden;
   background-color: var(--surface-elevated);
-  /* 保持视口高度，页面内部通过 absolute top/bottom 扣除标题栏空间（dvh 优先） */
   height: 100vh;
   height: 100dvh;
   max-height: 100vh;
@@ -1001,13 +949,11 @@ body {
 }
 
 .sidebar {
-  /* Windows下使用系统窗口装饰，不应有圆角 */
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
 }
 
 main {
-  /* Windows下使用系统窗口装饰，不应有圆角 */
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
   overflow: hidden;
@@ -1016,23 +962,22 @@ main {
   max-height: 100vh;
   max-height: 100dvh;
 }
-/* 设置页面样式 */
+
 .settings {
   background: var(--shell-workspace-panel);
   border-radius: 0;
-  /* 滚动由内部 CustomScrollArea 处理，外层禁止溢出 */
-  overflow: hidden;
+  overflow: hidden; /* 滚动由内部 CustomScrollArea 处理。 */
   border: 0;
   box-shadow: none;
 }
 
-/* 暗色模式下：卡片与背景色接近，增强边界与圆角可见性 */
 .dark .settings {
-  /* 暗色下也不使用阴影，防止产生渐变带 */
+  /* 暗色下也不使用阴影，防止产生渐变带。 */
   box-shadow: none;
   border: 0;
   border-radius: 0;
 }
+
 /* 现代图片查看器样式 */
 .modern-image-viewer-overlay {
   position: fixed;
@@ -1040,10 +985,10 @@ main {
   left: 0;
   right: 0;
   bottom: 0;
-  background: hsl(var(--background) / 0.45);
-  /* 保留整体背景模糊强度，增强沉浸感，适配亮暗主题 */
+  background: hsl(var(--background) / 45%);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
+
   /* 全屏图片查看器独立档位（= Z_INDEX.imageViewer 6000）：
      曾用 --z-modal 导致被移动顶栏(1100)/弹窗(3000)盖住（H-2） */
   z-index: var(--z-image-viewer, 6000);
@@ -1064,77 +1009,31 @@ main {
   background: transparent !important;
 }
 
-/* 让所有聊天编辑模态使用统一遮罩风格 */
-.edit-modal-overlay {
-  position: fixed;
-  inset: 0 !important;
-  background: transparent !important;
-  backdrop-filter: blur(12px) !important;
-  -webkit-backdrop-filter: blur(12px) !important;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: var(--z-modal);
-}
-
-/* 统一其他自定义遮罩类为现代预览器风格
-   （2026-07 清理：modal-overlay / tag-selector-modal / create-tag-modal /
-   scm__overlay / template-manager-backdrop / tag-tree-modal-backdrop /
-   anki-preview-modal-overlay 对应组件已删或改用 UnifiedModal，选择器移除） */
-:where(.image-viewer-overlay) {
-  position: fixed !important;
-  top: 0 !important;
-  left: 0 !important;
-  right: 0 !important;
-  bottom: 0 !important;
-  padding: 0 !important;
-  background: transparent !important;
-  backdrop-filter: blur(12px) !important;
-  -webkit-backdrop-filter: blur(12px) !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  z-index: var(--z-modal) !important;
-}
-
-/* 材质档位降级：reduced/minimal 档下全屏遮罩改用半透明 scrim 替代 backdrop 模糊
-   （全屏 backdrop-filter 是 WebView2 上单帧成本最高的操作之一） */
-:root[data-wb-material='reduced'] .edit-modal-overlay,
-:root[data-wb-material='minimal'] .edit-modal-overlay,
-:root[data-wb-material='reduced'] .image-viewer-overlay,
-:root[data-wb-material='minimal'] .image-viewer-overlay {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  background: var(--overlay) !important;
-}
-
 :root[data-wb-material='reduced'] .modern-image-viewer-overlay,
 :root[data-wb-material='minimal'] .modern-image-viewer-overlay {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  background: hsl(var(--background) / 0.88);
+  background: hsl(var(--background) / 88%);
 }
 
 :root[data-wb-material='reduced'] .modern-image-viewer-container,
 :root[data-wb-material='minimal'] .modern-image-viewer-container {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  background: hsl(var(--card) / 0.97);
+  background: hsl(var(--card) / 97%);
 }
-
 
 .modern-image-viewer-container {
   position: relative;
   width: 100vw;  /* 全屏铺满 */
   height: 100vh; /* 全屏铺满（dvh 优先，vh 兜底） */
   height: 100dvh;
-  /* 玻璃态质感：依赖主题变量实现亮暗自适应 */
-  background: hsl(var(--card) / 0.62);
+  background: hsl(var(--card) / 62%);
   backdrop-filter: blur(28px);
   -webkit-backdrop-filter: blur(28px);
   border-radius: 0; /* 去掉圆角，避免角落出现遮罩背景 */
-  box-shadow: 0 32px 88px -40px hsl(var(--foreground) / 0.28);
-  border: 1px solid hsl(var(--border) / 0.55);
+  box-shadow: 0 32px 88px -40px hsl(var(--foreground) / 28%);
+  border: 1px solid hsl(var(--border) / 55%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1159,9 +1058,8 @@ main {
   container-name: viewer-toolbar;
   display: flex;
   align-items: center;
-  /* N-6 补丁：居中改由首尾子元素的 auto margin 承担（见下）。
-     justify-content:center 在内容溢出滚动容器时会把两端都推出裁剪区
-     （左端不可滚达，实测 400px 宽下首个按钮被裁 4px），flex-start 无此问题 */
+
+  /* 用首尾 auto margin 居中。内容溢出时从左侧起排，确保最左侧的按钮仍可滚动到达。 */
   justify-content: flex-start;
   gap: 2px;
   width: 100%;
@@ -1171,10 +1069,9 @@ main {
   padding: 0 8px;
   box-sizing: border-box;
   background: hsl(var(--card));
-  border-top: 1px solid hsl(var(--border) / 0.5);
+  border-top: 1px solid hsl(var(--border) / 50%);
   color: hsl(var(--foreground));
   flex-shrink: 0;
-  /* N-6: 窄屏控件溢出时允许横向滚动，隐藏滚动条避免挤压与遮挡 */
   overflow: auto hidden;
   scrollbar-width: none;
 }
@@ -1183,9 +1080,6 @@ main {
   flex-shrink: 0;
 }
 
-/* N-6: 溢出时保证最左侧控件可滚动到达 ——
-   justify-content: center 在内容溢出时会把起始端裁到滚动区外，
-   改用首尾 auto margin：空间充足时等分居中，溢出时退化为可完整滚动的左对齐 */
 .modern-viewer-toolbar > *:first-child {
   margin-left: auto;
 }
@@ -1205,7 +1099,7 @@ main {
 .modern-viewer-divider {
   width: 1px;
   height: 16px;
-  background: hsl(var(--border) / 0.4);
+  background: hsl(var(--border) / 40%);
   margin: 0 2px;
   flex-shrink: 0;
 }
@@ -1237,7 +1131,7 @@ main {
 }
 
 .modern-viewer-icon-button:focus-visible {
-  outline: 2px solid hsl(var(--primary) / 0.65);
+  outline: 2px solid hsl(var(--primary) / 65%);
   outline-offset: 1px;
 }
 
@@ -1270,7 +1164,7 @@ main {
 }
 
 .modern-viewer-icon-button--primary:hover:not([disabled]) {
-  background: hsl(var(--primary) / 0.15);
+  background: hsl(var(--primary) / 15%);
   color: hsl(var(--primary));
 }
 
@@ -1279,7 +1173,7 @@ main {
 }
 
 .modern-viewer-icon-button--danger:hover:not([disabled]) {
-  background: hsl(var(--destructive) / 0.15);
+  background: hsl(var(--destructive) / 15%);
   color: hsl(var(--destructive));
 }
 
@@ -1292,21 +1186,19 @@ main {
   line-height: 1;
 }
 
-/* ---- 统一预览工具栏（UnifiedPreviewToolbar）玻璃质感升级 ---- */
-
 /* 玻璃底栏修饰类：半透明 + 背景模糊 + 顶部内亮线，参考 wb-browser 玻璃做法 */
 .modern-viewer-toolbar--glass {
   gap: 4px;
-  background: hsl(var(--card) / 0.82);
+  background: hsl(var(--card) / 82%);
   backdrop-filter: blur(12px) saturate(1.35);
   -webkit-backdrop-filter: blur(12px) saturate(1.35);
-  border-top: 1px solid hsl(var(--border) / 0.45);
-  box-shadow: inset 0 1px 0 hsl(var(--background) / 0.35);
+  border-top: 1px solid hsl(var(--border) / 45%);
+  box-shadow: inset 0 1px 0 hsl(var(--background) / 35%);
 }
 
 .dark .modern-viewer-toolbar--glass {
-  background: hsl(var(--card) / 0.72);
-  box-shadow: inset 0 1px 0 hsl(var(--foreground) / 0.06);
+  background: hsl(var(--card) / 72%);
+  box-shadow: inset 0 1px 0 hsl(var(--foreground) / 6%);
 }
 
 /* 让查询容器的内容宽度等于可用宽度，内层负责留白和分组。 */
@@ -1368,7 +1260,7 @@ main {
 }
 
 .modern-viewer-zoom-trigger:focus-visible {
-  outline: 2px solid hsl(var(--primary) / 0.65);
+  outline: 2px solid hsl(var(--primary) / 65%);
   outline-offset: 1px;
 }
 
@@ -1501,18 +1393,17 @@ main {
 /* 数学公式错误样式 */
 .math-error {
   color: hsl(var(--destructive));
-  background: hsl(var(--destructive) / 0.12);
+  background: hsl(var(--destructive) / 12%);
   padding: 0.2rem 0.4rem;
   border-radius: 6px;
   font-family: monospace;
-  border: 1px solid hsl(var(--destructive) / 0.22);
+  border: 1px solid hsl(var(--destructive) / 22%);
   display: inline-block;
 }
 
 /* 增强KaTeX样式 */
 .katex {
   font-size: 1.1em;
-  /* 使用 KaTeX 官方字体族，避免被全局等宽或无衬线覆盖 */
   font-family: KaTeX_Main, KaTeX_Math, 'Times New Roman', Times, STIXGeneral, 'STIX Two Math', 'Noto Serif Math', serif;
 }
 
@@ -1526,48 +1417,36 @@ main {
 
 .katex-error {
   color: hsl(var(--destructive)) !important;
-  border: 1px solid hsl(var(--destructive) / 0.22);
-  background: hsl(var(--destructive) / 0.12);
+  border: 1px solid hsl(var(--destructive) / 22%);
+  background: hsl(var(--destructive) / 12%);
   padding: 0.1em 0.3em;
   border-radius: 0.375rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
 }
+
 .app-content {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-height: 0;
   position: relative;
-  background-color: hsl(var(--card)); /* 统一改为纯白 */
-  /* 移除左侧圆角，避免与侧边栏圆角重叠 */
+  background-color: hsl(var(--card));
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
-  /* 移除左边框，避免覆盖侧边栏圆角遮罩 */
   border-left: none;
-  /* 溢出裁剪，确保子元素不会超出圆角 */
   overflow: hidden;
 }
 
-/* 暗色：主内容背景与侧边栏一致，使用主题变量 */
-/* 注意：亮色模式下 app-content 使用 --sidebar-bg 以确保圆角外侧区域颜色一致 */
-/* 暂时移除背景色定义，让背景色继承父元素，测试效果 */
-/* .dark .app-content {
-  background-color: hsl(var(--background) / 0.98);
-} */
-
 .dark .content-body {
   background: var(--shell-workspace-surface);
-  /* 暗色模式同样保持无左描边，避免侧边栏交界处出现竖线 */
   border-left: none;
   border-top: none;
 }
 
 /* 暗色模式下的顶栏边框 */
 .dark .content-header {
-  border-bottom: 1px solid hsl(var(--background) / 0.1);
+  border-bottom: 1px solid hsl(var(--background) / 10%);
 }
-
-/* 移除内容层遮罩，统一改由侧边栏提供永久遮罩 */
 
 .content-header {
   display: flex;
@@ -1576,58 +1455,19 @@ main {
   padding: 0.5rem; /* 全局略微收紧 */
   background: hsl(var(--background)); /* 与侧边栏一致 */
   z-index: 10;
-  /* 底部细边框 - 亮色模式深灰，暗色模式浅灰，增强对比度 */
-  border-bottom: 1px solid hsl(var(--border) / 0.5);
-}
-
-/* 虚拟标题栏模式：更紧凑的内边距 */
-.content-header.virtual-titlebar {
-  padding: 0 4px;
-}
-
-/* 历史导航按钮样式，贴合现有风格（进一步压缩尺寸与间距） */
-.content-header .nav-history-button {
-  width: 26px;
-  height: 26px;
-  border: none;
-  background: transparent; /* 去掉背景 */
-  border-radius: 6px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
-  color: hsl(var(--muted-foreground));
-  margin-right: 0.15rem;
-}
-
-.content-header .nav-history-button:hover:not(:disabled) {
-  background: hsl(var(--accent) / 0.1); /* 半透明背景 */
-  color: hsl(var(--accent-foreground));
-}
-
-.content-header .nav-history-button:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
+  border-bottom: 1px solid hsl(var(--border) / 50%);
 }
 
 .content-body {
   flex: 1;
-  /* 彻底禁用content-body的滚动条，因为所有page-container都是绝对定位 */
-  overflow: hidden !important;
+  overflow: hidden !important; /* 绝对定位的页面容器自行滚动。 */
   padding: 0;
   position: relative;
   min-height: 0;
-  /* 移除 max-height 和 height，让 flex: 1 自动计算 */
-  /* max-height: 100%; */
-  /* height: 100%; */
   background: hsl(var(--background));
-  /* 移除左边框，避免覆盖侧边栏圆角遮罩 */
   border-left: none;
-  /* 为固定定位的 content-header 留出空间（桌面端 40px，由内联样式动态控制） */
   margin-top: 0;
   border-top: none;
-  /* 确保内容区域可以正确显示，避免被裁剪 */
   contain: layout style;
 }
 
@@ -1639,43 +1479,32 @@ main {
 .content-body.content-body--workbench {
   contain: style;
 }
-@media (prefers-reduced-motion: no-preference) {
-  @keyframes chatMessageEnter {
-    from {
-      opacity: 0;
-      transform: translateY(8px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
 
+@media (prefers-reduced-motion: no-preference) {
   @keyframes attachmentRowEnter {
     from {
       opacity: 0;
       transform: translateY(4px);
     }
+
     to {
       opacity: 1;
       transform: translateY(0);
     }
-  }
-
-  .chat-message-wrapper {
-    animation: chatMessageEnter 0.24s ease-out;
   }
 
   .attachment-row {
     animation: attachmentRowEnter 0.18s ease-out;
   }
 }
+
 /* OverlayScrollbars print preservation (milestone v1.1). Ensure printing expands
    overlay-scroll containers so content is never clipped at print time. */
 @media print {
   [data-overlayscrollbars],
   [data-overlayscrollbars-padding],
-  [data-overlayscrollbars-viewport] {
+  [data-overlayscrollbars-viewport],
+  .scroll-area--native {
     overflow: visible !important;
     height: auto !important;
     max-height: none !important;
@@ -1683,12 +1512,6 @@ main {
 
   .os-scrollbar {
     display: none !important;
-  }
-
-  .scroll-area--native {
-    overflow: visible !important;
-    height: auto !important;
-    max-height: none !important;
   }
 }
 

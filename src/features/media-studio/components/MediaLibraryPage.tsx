@@ -68,11 +68,10 @@ import { mediaTranscriptApi } from '@/features/learning-hub/apps/views/media/med
 import {
   BilibiliLinkDialog,
   summarizeBilibiliBatch,
-  type BilibiliLinkDialogMode,
+  useBilibiliLinkSelection,
   type BilibiliLinkDialogResult,
 } from '@/features/learning-hub/apps/views/media/BilibiliLinkDialog';
 import {
-  bilibiliLinkApi,
   stripBilibiliExtension,
 } from '@/features/learning-hub/apps/views/media/bilibiliLinkApi';
 import type { MediaLibraryItem } from '../api';
@@ -320,7 +319,10 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
   const [renaming, setRenaming] = useState<{ item: MediaLibraryItem; name: string } | null>(null);
   const [deleting, setDeleting] = useState<MediaLibraryItem | null>(null);
   const [busy, setBusy] = useState(false);
-  const [bilibiliMode, setBilibiliMode] = useState<BilibiliLinkDialogMode | null>(null);
+  const { mode: bilibiliMode, select: selectSubtitle, create: createLink, onOpenChange: onLinkOpenChange } =
+    useBilibiliLinkSelection((error) => {
+      showGlobalNotification('error', getErrorMessage(error), t('learningHub:mediaBilibili.loadFailed'));
+    });
   const [viewMode, setViewModeState] = useState<MediaLibraryViewMode>(readViewMode);
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
   const [internalSelectMode, setInternalSelectMode] = useState(false);
@@ -347,9 +349,9 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
   useEffect(() => {
     if (bilibiliRequestSeq > lastBilibiliSeqRef.current) {
       lastBilibiliSeqRef.current = bilibiliRequestSeq;
-      setBilibiliMode({ kind: 'create' });
+      createLink();
     }
-  }, [bilibiliRequestSeq]);
+  }, [bilibiliRequestSeq, createLink]);
 
   const counts = useMemo(() => countByFilter(items), [items]);
   const visible = useMemo(() => selectLibraryItems(items, filter, query), [items, filter, query]);
@@ -427,24 +429,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
         })();
         return;
       case 'bilibiliSubtitle':
-        if (!item.isLink) {
-          setBilibiliMode({ kind: 'attach', resourceId: item.id, name: item.name });
-          return;
-        }
-        void (async () => {
-          try {
-            const link = await bilibiliLinkApi.getLink(item.id);
-            setBilibiliMode({
-              kind: 'refetch',
-              resourceId: item.id,
-              name: stripBilibiliExtension(item.name),
-              url: link.url,
-              page: link.page,
-            });
-          } catch (err: unknown) {
-            showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaBilibili.loadFailed'));
-          }
-        })();
+        selectSubtitle(item);
         return;
       case 'exportSubtitle':
         void (async () => {
@@ -458,9 +443,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
               return;
             }
             if (readShellPlatform()?.kind === 'mobile' || isWebUiShell() || !isTauriEnvironment()) {
-              const transcript = await mediaTranscriptApi.get(item.id);
-              const { formatTranscriptForWebExport } = await import('@/features/learning-hub');
-              const content = formatTranscriptForWebExport(transcript.segments, action.format);
+              const content = await mediaTranscriptApi.getWebExport(item.id, action.format);
               const saved = await fileManager.saveTextFile({
                 defaultFileName: `${base}.${action.format}`,
                 content,
@@ -484,7 +467,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
         })();
         return;
     }
-  }, [refresh, t]);
+  }, [refresh, selectSubtitle, t]);
 
   const confirmRename = useCallback(async () => {
     if (busy || !renaming) return;
@@ -686,30 +669,19 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
     await moveSelected(created.value.id, created.value.title || name);
   }, [batchBusy, moveSelected, newGroup, t]);
 
-  const handleBilibiliDone = useCallback((result: BilibiliLinkDialogResult) => {
-    const mode = bilibiliMode;
+  const handleBilibiliDone = ({ batch, created, name, segments: count, fileId }: BilibiliLinkDialogResult) => {
     void refresh();
-    if (result.batch) {
-      const { batch } = result;
-      showGlobalNotification(
-        batch.failed.length > 0 || batch.remaining > 0 ? 'warning' : 'success',
-        summarizeBilibiliBatch(batch, t, i18n.resolvedLanguage ?? i18n.language),
-      );
-      return;
+    if (batch) {
+      const severity = batch.failed.length || batch.remaining ? 'warning' : 'success';
+      showGlobalNotification(severity, summarizeBilibiliBatch(batch, t, i18n.resolvedLanguage ?? i18n.language));
+    } else if (bilibiliMode?.kind === 'create') {
+      const message = created ? 'learningHub:mediaBilibili.created' : 'learningHub:mediaBilibili.updated';
+      showGlobalNotification('success', t(message, { name: stripBilibiliExtension(name), count }));
+      onOpenId?.(fileId);
+    } else {
+      showGlobalNotification('success', t('learningHub:mediaBilibili.attached', { count }));
     }
-    if (mode?.kind === 'create') {
-      const name = stripBilibiliExtension(result.name);
-      showGlobalNotification(
-        'success',
-        result.created
-          ? t('learningHub:mediaBilibili.created', { name, count: result.segments })
-          : t('learningHub:mediaBilibili.updated', { name, count: result.segments }),
-      );
-      onOpenId?.(result.fileId);
-      return;
-    }
-    showGlobalNotification('success', t('learningHub:mediaBilibili.attached', { count: result.segments }));
-  }, [bilibiliMode, i18n.language, i18n.resolvedLanguage, onOpenId, refresh, t]);
+  };
 
   // ---------------------------------------------------------------- 导入
   const onFilesDropped = useCallback((files: File[]) => {
@@ -741,7 +713,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
     <DsButton
       variant="ghost"
       size="sm"
-      onClick={() => setBilibiliMode({ kind: 'create' })}
+      onClick={createLink}
       data-media-bilibili=""
       className={inTitlebar ? TITLEBAR_CONTROL_CLASS : 'gap-1.5'}
     >
@@ -1121,7 +1093,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
         </AppMenuItem>
         <AppMenuItem
           icon={<Television size={15} aria-hidden="true" />}
-          onClick={() => setBilibiliMode({ kind: 'create' })}
+          onClick={createLink}
         >
           {t('mediaStudio:import.bilibili')}
         </AppMenuItem>
@@ -1327,7 +1299,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
       <BilibiliLinkDialog
         open={bilibiliMode !== null}
         mode={bilibiliMode ?? { kind: 'create' }}
-        onOpenChange={(open) => { if (!open) setBilibiliMode(null); }}
+        onOpenChange={onLinkOpenChange}
         onDone={handleBilibiliDone}
       />
 

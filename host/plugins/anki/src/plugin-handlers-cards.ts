@@ -60,11 +60,10 @@ import {
   cancelDocumentProcessing,
   deleteDocumentSessionLifecycle,
   documentRunRegistry,
+  enhancedServiceDepsFor,
   getDocumentState,
   pauseDocumentProcessing,
-  type EnhancedServiceDeps,
 } from './enhanced-service.ts';
-import { cancelStreaming, clearCancelSender, isStreaming } from './streaming-anki.ts';
 import { requireFsrsTransactionOwner } from './fsrs-owner.ts';
 
 export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, CommandHandler> {
@@ -77,13 +76,7 @@ export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, Comman
     },
   };
 
-  const enhancedDeps = (): EnhancedServiceDeps => ({
-    db: db(),
-    registry: documentRunRegistry,
-    logger: ctx.logger,
-    streaming: { cancelStreaming, clearCancelSender, isStreaming },
-    fsrsOwner: requireFsrsTransactionOwner(ctx),
-  });
+  const enhancedDeps = () => enhancedServiceDepsFor(ctx, db());
 
   return {
       // ---------------------------------------------------------------- 卡片与任务

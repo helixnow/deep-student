@@ -42,7 +42,7 @@ describe('weekly report', () => {
     expect(md).toContain('番茄专注：50 分钟（完成 2 个番茄）（上周无记录）');
     expect(md).toContain('洛必达法则：掌握度 42%');
     // Whole question sets can be scheduled before any answer has been marked wrong.
-    expect(md).toContain('当前待复习：卡片 3 张、题目 2 道、笔记 1 篇');
+    expect(md).toContain('当前可练闪卡 3 张（含可提前复习的卡和限额内的新卡），待复习题目 2 道、笔记 1 篇');
     expect(md).toContain('正确率偏低');
     expect(md).toContain('学习天数偏少');
     // 同输入同输出

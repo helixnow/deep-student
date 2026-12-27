@@ -34,7 +34,6 @@ const DEFAULT_CONFIG: ChunkBufferConfig = {
 
 interface BufferedChunk {
   content: string;
-  timestamp: number;
 }
 
 type ChunkBufferStoreWriter = Pick<
@@ -46,10 +45,7 @@ type ChunkBufferStoreWriter = Pick<
  * 🔧 P1修复：按会话分组的缓冲结构
  * 每个会话维护独立的 store 引用、缓冲区和定时器
  *
- * 注意：store 字段持有的是 ChatStore 状态快照（含 actions）。
- * eventBridge 在每次 push 前都会调用 setStore 刷新此引用，且
- * updateBlockContent / batchUpdateBlockContent 是绑定到 zustand set 的
- * 稳定闭包，因此即使 flush 时快照字段已过期，写入仍作用于当前 store。
+ * eventBridge 每次 push 前都会刷新写入方法，不保留整份 ChatStore 快照。
  */
 interface SessionBuffer {
   store: ChunkBufferStoreWriter;
@@ -88,16 +84,16 @@ class ChunkBufferImpl {
       updateBlockContent: store.updateBlockContent,
       batchUpdateBlockContent: store.batchUpdateBlockContent,
     };
-    
-    if (!this.sessions.has(sessionId)) {
+
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.store = writer;
+    } else {
       this.sessions.set(sessionId, {
         store: writer,
         buffers: new Map(),
         flushTimerId: null,
       });
-    } else {
-      const session = this.sessions.get(sessionId)!;
-      session.store = writer;
     }
   }
 
@@ -117,40 +113,22 @@ class ChunkBufferImpl {
       return;
     }
 
-    const existing = session.buffers.get(blockId);
-
-    if (existing) {
-      existing.content += chunk;
+    let buffer = session.buffers.get(blockId);
+    if (buffer) {
+      buffer.content += chunk;
     } else {
-      session.buffers.set(blockId, {
-        content: chunk,
-        timestamp: Date.now(),
-      });
+      buffer = { content: chunk };
+      session.buffers.set(blockId, buffer);
     }
 
-    const buffer = session.buffers.get(blockId)!;
     if (buffer.content.length >= this.config.maxBufferSize) {
       this.flushBlock(sessionId, blockId);
-    } else {
-      this.scheduleSessionFlush(sessionId);
+    } else if (session.flushTimerId === null) {
+      session.flushTimerId = setTimeout(() => {
+        session.flushTimerId = null;
+        this.flushSession(sessionId);
+      }, this.config.bufferWindowMs);
     }
-  }
-
-  /**
-   * 调度指定会话的延迟刷新
-   */
-  private scheduleSessionFlush(sessionId: string): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-
-    if (session.flushTimerId !== null) {
-      return; // 已有调度
-    }
-
-    session.flushTimerId = setTimeout(() => {
-      session.flushTimerId = null;
-      this.flushSession(sessionId);
-    }, this.config.bufferWindowMs);
   }
 
   /**
@@ -227,26 +205,13 @@ class ChunkBufferImpl {
    * 立即刷新所有会话并清理定时器
    */
   forceFlush(): void {
-    for (const [sessionId, session] of this.sessions) {
-      if (session.flushTimerId !== null) {
-        clearTimeout(session.flushTimerId);
-        session.flushTimerId = null;
-      }
-      this.flushSession(sessionId);
-    }
+    this.flushAll();
   }
 
   /**
    * 刷新并清理指定会话
    */
   flushAndCleanupSession(sessionId: string): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-
-    if (session.flushTimerId !== null) {
-      clearTimeout(session.flushTimerId);
-      session.flushTimerId = null;
-    }
     this.flushSession(sessionId);
     this.sessions.delete(sessionId);
   }

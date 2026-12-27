@@ -147,6 +147,30 @@ describe('index_segment_repo.rs', { timeout: 120_000 }, () => {
       .toEqual(['res_new', 99, 0, null]);
   });
 
+  it('rejects malformed segment columns but defaults invalid optional unit metadata', () => {
+    const { unitId } = seedUnit();
+    const { id } = segments().create(db, { ...segmentInput(unitId, 'mm_checked'), startPos: 0 });
+    expect(segments().getById(db, id)).toMatchObject({ startPos: 0, endPos: null, contentText: null });
+
+    db.run("UPDATE vfs_index_units SET text_source = X'01', text_embedding_dim = 1.5 WHERE id = ?1", [unitId]);
+    expect(host.ctx.vfsRepo.embeddingUnits.getById(db, unitId)).toMatchObject({
+      textSource: null, textEmbeddingDim: null,
+    });
+
+    db.run('UPDATE vfs_index_segments SET start_pos = 1.5 WHERE id = ?1', [id]);
+    expect(() => segments().getById(db, id)).toThrow(expect.objectContaining({
+      code: 'VFS_STORAGE', message: 'Database error: Invalid column type Real at index: 8, name: start_pos',
+    }));
+    db.run("UPDATE vfs_index_segments SET start_pos = NULL, content_text = X'01' WHERE id = ?1", [id]);
+    expect(() => segments().getById(db, id)).toThrow(expect.objectContaining({
+      code: 'VFS_STORAGE', message: 'Database error: Invalid column type Blob at index: 6, name: content_text',
+    }));
+    db.run("UPDATE vfs_index_segments SET content_text = NULL, embedding_dim = 'bad' WHERE id = ?1", [id]);
+    expect(() => segments().getById(db, id)).toThrow(expect.objectContaining({
+      code: 'VFS_STORAGE', message: 'Database error: Invalid column type Text at index: 4, name: embedding_dim',
+    }));
+  });
+
   // R12-09: Rust i64 generation is copied unit -> segment without f64 rounding.
   it('R12-09 segment writes and reads keep unit i64 generation exact', () => {
     const exactGeneration = defineQuery<[string], { generation: bigint }>(

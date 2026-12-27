@@ -12,7 +12,7 @@
  */
 
 import type { ChatStore, VariantStatus, TokenUsage } from '../types';
-import { eventRegistry, type EventStartPayload } from '../../registry/eventRegistry';
+import { eventRegistry, type EventHandler } from '../../registry/eventRegistry';
 import { autoSave, streamingBlockSaver } from './autoSave';
 import { chunkBuffer } from './chunkBuffer';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
@@ -128,21 +128,10 @@ function mergeEndResultWithMeta(event: BackendEvent): unknown {
 // 事件处理上下文
 // ============================================================================
 
-/**
- * 打开中的块记录（块生命周期状态机的最小单元）
- *
- * 生命周期：start（注册）→ chunk*（查询）→ end/error（注销）。
- * 以 blockId（后端提供的 backendBlockId 或前端生成的 ID）为主键。
- */
-export interface OpenBlockRecord {
-  /** 块 ID（主键） */
+export interface OpenBlockRecord extends Pick<BackendEvent, 'type' | 'variantId' | 'roundId' | 'streamGeneration' | 'streamRequestId'> {
   blockId: string;
-  /** 事件类型 */
-  type: string;
-  /** 所属变体 ID（主链为 undefined） */
-  variantId?: string;
-  /** 注册时间 */
-  startedAt: number;
+  /** A retry reuses the execution id. Keep the latest error sequence until the execution settles. */
+  errorSequenceId?: number;
   /** 同一批事件可能共用 start 之前的 Store 快照，首段应按块生命周期判断。 */
   receivedText?: boolean;
 }
@@ -157,14 +146,7 @@ export interface OrphanTerminalEvent {
 }
 
 /**
- * 事件处理上下文
- * 用于在多个事件之间共享状态（如 blockId）
- *
- * 🔧 P0 重构：blockIdMap 由「事件类型 → 单个块 ID」改为
- * 「事件类型 → 未完成块 ID 的 FIFO 队列」。同类型并发块（工具环二次 rag、
- * 并行检索等）后到的 start 不再覆盖前者；无 blockId 的 chunk/end 按 FIFO
- * 回退到该类型最早的未完成块。openBlocks 以 blockId 为主键记录所有
- * 打开中的块，作为生命周期 SSOT。
+ * Map 保留 start 的插入顺序。没有 blockId 时，按类型和变体选取最早未关闭的块。
  */
 export interface EventContext {
   /** 当前消息 ID */
@@ -174,23 +156,14 @@ export interface EventContext {
   blockStarts?: Map<string, number>;
   startsReordered?: boolean;
 
-  /** blockId 主键 → 打开中的块记录（生命周期 SSOT） */
+  /** 按执行 ID 保存路由。已失败的工具不参与无 ID 回退。 */
   openBlocks: Map<string, OpenBlockRecord>;
-
-  /** 事件类型 → 未完成块 ID FIFO 队列（主链，无 blockId 事件的回退解析） */
-  blockIdMap: Map<string, string[]>;
-
-  /** 变体 ID → (事件类型 → 未完成块 ID FIFO 队列)（多变体时使用） */
-  variantBlockIdMap: Map<string, Map<string, string[]>>;
 
   /** 孤儿终止事件缓冲（end/error 早于 start 到达） */
   orphanTerminals: OrphanTerminalEvent[];
 
   /** 孤儿终止事件超时定时器 */
   orphanTimer: ReturnType<typeof setTimeout> | null;
-
-  /** block_id 到工具轮次的映射 */
-  blockRoundMap: Map<string, string>;
 
   /** 当前主链工具轮次 */
   currentRoundId?: string;
@@ -283,11 +256,8 @@ function getOrCreateContext(sessionId: string, messageId: string): EventContext 
     context = {
       messageId,
       openBlocks: new Map(),
-      blockIdMap: new Map(),
-      variantBlockIdMap: new Map(),
       orphanTerminals: [],
       orphanTimer: null,
-      blockRoundMap: new Map(),
       currentRoundId: undefined,
       variantRoundMap: new Map(),
     };
@@ -465,29 +435,9 @@ function shouldDropEventBySkillVersion(store: ChatStore, event: BackendEvent): b
 }
 
 function resolveExpectedRound(context: EventContext, event: BackendEvent): string | undefined {
-  if (event.blockId && context.blockRoundMap.has(event.blockId)) {
-    return context.blockRoundMap.get(event.blockId);
-  }
-  if (event.variantId) {
-    return context.variantRoundMap.get(event.variantId);
-  }
-  return context.currentRoundId;
-}
-
-function updateRoundContext(context: EventContext, event: BackendEvent): void {
-  if (!isToolEvent(event) || !event.roundId) {
-    return;
-  }
-
-  if (event.variantId) {
-    context.variantRoundMap.set(event.variantId, event.roundId);
-  } else {
-    context.currentRoundId = event.roundId;
-  }
-
-  if (event.blockId) {
-    context.blockRoundMap.set(event.blockId, event.roundId);
-  }
+  const block = event.blockId ? context.openBlocks.get(event.blockId) : undefined;
+  if (block?.roundId && block.errorSequenceId === undefined) return block.roundId;
+  return event.variantId ? context.variantRoundMap.get(event.variantId) : context.currentRoundId;
 }
 
 function shouldDropEventByRound(context: EventContext, event: BackendEvent): boolean {
@@ -878,8 +828,6 @@ function processEventInternal(snapshot: ChatStore, event: BackendEvent): void {
     return;
   }
 
-  updateRoundContext(context, event);
-
   // 🔧 调试打点：追踪多变体相关事件（content/thinking chunk 按 1/10 采样）
   if (
     shouldLogVariantEvent(type, phase)
@@ -903,7 +851,7 @@ function processEventInternal(snapshot: ChatStore, event: BackendEvent): void {
   }
 
   if (type === EVENT_TYPE_VARIANT_END) {
-    handleVariantEnd(store, event);
+    handleVariantEnd(store, event, context);
     return;
   }
 
@@ -953,15 +901,7 @@ function handleVariantStart(store: ChatStore, event: BackendEvent): void {
       sequenceId: event.sequenceId,
     });
   } else {
-    // 如果 Store 还没有实现，打印警告并创建上下文
-    console.warn(
-      '[EventBridge] Store.handleVariantStart not implemented, creating context only'
-    );
-    const context = getOrCreateContext(store.sessionId, messageId);
-    // 为该变体初始化 blockIdMap
-    if (!context.variantBlockIdMap.has(variantId)) {
-      context.variantBlockIdMap.set(variantId, new Map());
-    }
+    console.warn('[EventBridge] Store.handleVariantStart not implemented');
   }
 
   // 触发自动保存
@@ -972,8 +912,8 @@ function handleVariantStart(store: ChatStore, event: BackendEvent): void {
  * 处理 variant_end 事件
  * 发射此事件时必须在变体的所有 block 事件之后
  */
-function handleVariantEnd(store: ChatStore, event: BackendEvent): void {
-  const { variantId, status, error, usage } = event;
+function handleVariantEnd(store: ChatStore, event: BackendEvent, context: EventContext): void {
+  const { type, variantId, status, error, usage, sequenceId } = event;
 
   logMultiVariant('adapter', 'handleVariantEnd_called', {
     variantId,
@@ -989,18 +929,15 @@ function handleVariantEnd(store: ChatStore, event: BackendEvent): void {
     return;
   }
 
-  // 调用 Store 的 handleVariantEnd 方法
   if (typeof store.handleVariantEnd === 'function') {
-    // 🔧 Prompt 7: 传递 BackendVariantEvent 兼容的事件对象
-    // 🆕 P0修复：传递 usage 到 Store
-    store.handleVariantEnd({
-      type: event.type,
-      variantId,
-      status: event.status,
-      error,
-      sequenceId: event.sequenceId,
-      usage,
-    });
+    // Once the store settles this variant, addBlockToVariant rejects late blocks.
+    if (status) {
+      flushOrphanTerminals(store, variantId);
+      for (const [id, block] of context.openBlocks) {
+        if (block.variantId === variantId && block.errorSequenceId !== undefined) context.openBlocks.delete(id);
+      }
+    }
+    store.handleVariantEnd({ type, variantId, status, error, sequenceId, usage });
   } else {
     logMultiVariant('adapter', 'handleVariantEnd_not_implemented', { variantId }, 'warning');
   }
@@ -1010,107 +947,116 @@ function handleVariantEnd(store: ChatStore, event: BackendEvent): void {
 }
 
 // ============================================================================
-// 块生命周期追踪（P0 重构：blockId 主键 + type FIFO 回退队列 + 孤儿终止事件）
+// 块生命周期追踪
 // ============================================================================
 
-/**
- * 获取（主链或指定变体的）type → FIFO 队列映射
- */
-function getFallbackQueues(
-  context: EventContext,
-  variantId?: string
-): Map<string, string[]> {
-  if (variantId === undefined) {
-    return context.blockIdMap;
-  }
-  let queues = context.variantBlockIdMap.get(variantId);
-  if (!queues) {
-    queues = new Map();
-    context.variantBlockIdMap.set(variantId, queues);
-  }
-  return queues;
-}
-
-/**
- * start：以 blockId 为主键注册打开中的块，并加入该 type 的 FIFO 回退队列
- */
-function trackBlockStart(
-  context: EventContext,
-  type: string,
-  blockId: string,
-  variantId?: string
-): void {
-  context.openBlocks.set(blockId, { blockId, type, variantId, startedAt: Date.now() });
-  const queues = getFallbackQueues(context, variantId);
-  const queue = queues.get(type);
-  if (queue) {
-    if (!queue.includes(blockId)) queue.push(blockId);
-  } else {
-    queues.set(type, [blockId]);
+function resolveOpenBlockId(context: EventContext, event: BackendEvent): string | undefined {
+  if (event.blockId) return event.blockId;
+  // Only legacy packets without an id need a scan. Map iteration is in start order.
+  for (const block of context.openBlocks.values()) {
+    if (block.errorSequenceId !== undefined || block.type !== event.type || block.variantId !== event.variantId) continue;
+    if (event.roundId && block.roundId && event.roundId !== block.roundId) continue;
+    return block.blockId;
   }
 }
 
-/**
- * chunk：显式 blockId 优先；否则回退到该 type 最早的未完成块（FIFO 头）
- */
-function resolveOpenBlockId(
-  context: EventContext,
-  type: string,
-  blockId?: string,
-  variantId?: string
-): string | undefined {
-  if (blockId) return blockId;
-  return getFallbackQueues(context, variantId).get(type)?.[0];
-}
-
-/**
- * end/error：注销块。显式 blockId 按值移除（并以 openBlocks 记录中的
- * variantId 为准定位队列）；无 blockId 时按 FIFO 头出队。
- */
-function untrackBlock(
-  context: EventContext,
-  type: string,
-  blockId?: string,
-  variantId?: string
-): string | undefined {
-  let resolved = blockId;
-  let effectiveVariantId = variantId;
-  if (resolved !== undefined) {
-    const record = context.openBlocks.get(resolved);
-    if (record) {
-      effectiveVariantId = record.variantId;
-    }
-  } else {
-    resolved = getFallbackQueues(context, effectiveVariantId).get(type)?.[0];
-  }
-  if (resolved === undefined) return undefined;
-
-  const queues = getFallbackQueues(context, effectiveVariantId);
-  const queue = queues.get(type);
-  if (queue) {
-    const index = queue.indexOf(resolved);
-    if (index !== -1) queue.splice(index, 1);
-    if (queue.length === 0) queues.delete(type);
-  }
-  context.openBlocks.delete(resolved);
-  return resolved;
-}
-
-/**
- * 块是否为「已知块」：正在追踪中，或已存在于 Store（restore 后继续流式等场景）
- */
 function isBlockKnown(store: ChatStore, context: EventContext, blockId: string): boolean {
-  if (context.openBlocks.has(blockId)) return true;
-  const blocks = (store as { blocks?: Map<string, unknown> }).blocks;
-  return blocks instanceof Map && blocks.has(blockId);
+  return context.openBlocks.has(blockId) || !!store.blocks?.has(blockId);
 }
 
-/**
- * 应用终止事件（end/error）到指定块并注销追踪
- */
+function resolveTerminalBlockId(store: ChatStore, context: EventContext, event: BackendEvent): string | undefined {
+  const id = resolveOpenBlockId(context, event);
+  if (!id || !isBlockKnown(store, context, id)) return undefined;
+  // An execution terminal can overtake a start that promotes the same id.
+  if (event.type === 'tool_call' && store.blocks?.get(id)?.isPreparing) return undefined;
+  return id;
+}
+
+// A replay cannot reopen a finished tool or apply preparation data to its execution.
+// Check again on orphan flush: another packet may have settled the block in the meantime.
+function staleToolEvent(store: ChatStore, context: EventContext, event: BackendEvent): boolean {
+  if (!isToolEvent(event) || !event.blockId) return false;
+  const { sequenceId, variantId, payload } = event;
+  // A retry can arrive first. Earlier packets for the same execution id
+  // belong to the previous attempt, even when its start was delayed too.
+  if (event.type === 'tool_call' && sequenceId !== undefined
+    && (context.blockStarts?.get(event.blockId) ?? -1) > sequenceId) return true;
+
+  // The first packet may be the execution start. An earlier preparation with
+  // a different id must not recreate a row when the sequence gap closes.
+  if (event.type === 'tool_call_preparing' && event.phase === 'start'
+    && context.startsReordered && sequenceId !== undefined && payload?.toolCallId) {
+    const message = store.messageMap.get(context.messageId);
+    const ids = variantId ? message?.variants?.find(v => v.id === variantId)?.blockIds : message?.blockIds;
+    if (ids?.some(id => (context.blockStarts?.get(id) ?? -1) > sequenceId
+      && store.blocks.get(id)?.toolCallId === payload.toolCallId)) return true;
+  }
+  const open = context.openBlocks.get(event.blockId);
+  if (open && event.variantId && open.variantId !== event.variantId) return true;
+  const block = store.blocks?.get(event.blockId);
+  if (!block) return false;
+  if (event.type === 'tool_call_preparing' && !block.isPreparing) return true;
+  if (block.status !== 'error') return block.status === 'success';
+
+  // Stop can finish locally before the host's cancellation event clears the route.
+  if (block.aborted || (!store.currentStreamingMessageId && store.lastStreamOutcome === 'cancelled')) return true;
+
+  // Only start carries retryAttempt. A later terminal may arrive without that start.
+  if (open?.errorSequenceId !== undefined) {
+    if (event.type !== 'tool_call' || block.messageId !== context.messageId
+      || open.variantId !== variantId || open.roundId !== event.roundId
+      || open.streamGeneration !== event.streamGeneration || open.streamRequestId !== event.streamRequestId
+      || open.roundId !== resolveExpectedRound(context, event)
+      || sequenceId === undefined || sequenceId <= open.errorSequenceId) return true;
+    if (event.phase === 'end' && event.result != null) return false;
+    if (event.phase === 'error' && typeof event.error === 'string' && event.error.trim()) return false;
+  }
+  return event.phase !== 'start' || payload?.retry !== true;
+}
+
+function startBlock(
+  store: ChatStore,
+  messageId: string,
+  event: BackendEvent,
+  onStart: NonNullable<EventHandler['onStart']>,
+): string {
+  const { variantId, blockId } = event;
+  const payload = event.payload ?? {};
+  if (variantId) return onStart(store, messageId, payload, blockId, variantId);
+  return blockId ? onStart(store, messageId, payload, blockId) : onStart(store, messageId, payload);
+}
+
+function trackBlockStart(store: ChatStore, context: EventContext, event: BackendEvent, blockId: string): void {
+  // A start may rename, promote or discard one or more placeholders in place.
+  // Let the store decide which survived, including for custom tool handlers.
+  if (event.payload?.toolCallId) {
+    const { blocks } = resolveFreshStore(store);
+    for (const [id, block] of context.openBlocks) {
+      if (block.type === 'tool_call_preparing' && !blocks?.get(id)?.isPreparing) context.openBlocks.delete(id);
+    }
+  }
+  const { type, variantId, roundId, streamGeneration, streamRequestId } = event;
+  if (roundId && isToolEvent(event)) {
+    if (variantId) context.variantRoundMap.set(variantId, roundId);
+    else context.currentRoundId = roundId;
+  }
+  // Restart at the back of the FIFO, after siblings still in flight.
+  if (event.payload?.retry === true) context.openBlocks.delete(blockId);
+  context.openBlocks.set(blockId, { blockId, type, variantId, roundId, streamGeneration, streamRequestId });
+
+  // A failed attempt may have emitted an error without ever emitting a start.
+  // Preserve newer terminals that overtook the retry and unrelated calls.
+  const seq = event.sequenceId;
+  if (type === 'tool_call' && event.payload?.retry === true && seq !== undefined && context.orphanTerminals.length) {
+    context.orphanTerminals = context.orphanTerminals.filter(({ event: prior }) =>
+      prior.type !== type || prior.variantId !== variantId || prior.blockId !== blockId
+      || prior.sequenceId === undefined || prior.sequenceId >= seq);
+  }
+}
+
 function applyTerminalEvent(
   store: ChatStore,
-  handler: NonNullable<ReturnType<typeof eventRegistry.get>>,
+  handler: EventHandler,
   context: EventContext,
   event: BackendEvent,
   blockId: string
@@ -1118,10 +1064,16 @@ function applyTerminalEvent(
   streamingBlockSaver.cancelBlock?.(blockId);
   if (event.phase === 'error') {
     handler.onError?.(store, blockId, event.error ?? 'Unknown error');
+    const open = context.openBlocks.get(blockId);
+    if (event.type === 'tool_call' && open?.type === event.type
+      && event.blockId === blockId && event.sequenceId !== undefined) {
+      open.errorSequenceId = event.sequenceId;
+      return;
+    }
   } else {
     handler.onEnd?.(store, blockId, mergeEndResultWithMeta(event));
   }
-  untrackBlock(context, event.type, blockId, event.variantId);
+  context.openBlocks.delete(blockId);
 }
 
 /**
@@ -1166,6 +1118,7 @@ function tryApplyOrphanTerminal(
     (orphan) =>
       orphan.event.type === type
       && orphan.event.variantId === variantId
+      && !shouldDropEventByRound(context, orphan.event)
       && (orphan.event.blockId === undefined || orphan.event.blockId === blockId)
   );
   if (index === -1) return;
@@ -1190,41 +1143,42 @@ function tryApplyOrphanTerminal(
  * 在孤儿窗口超时或流式终点（stream_complete）调用，保证检索结果等
  * end 数据不会因 start 丢失而静默消失。
  */
-export function flushOrphanTerminals(snapshot: ChatStore): void {
+export function flushOrphanTerminals(snapshot: ChatStore, endingVariantId?: string): void {
   const context = activeContexts.get(snapshot.sessionId);
   if (!context) return;
-  if (context.orphanTimer) {
+  const pending = context.orphanTerminals;
+  if (endingVariantId && !pending.length) return;
+  const belongsToVariant = ({ event }: OrphanTerminalEvent) =>
+    event.variantId === endingVariantId && event.type === 'tool_call' && !!event.blockId;
+  const orphans = endingVariantId ? pending.filter(belongsToVariant) : pending;
+  context.orphanTerminals = endingVariantId ? pending.filter(o => !belongsToVariant(o)) : [];
+  if (context.orphanTimer && !context.orphanTerminals.length) {
     clearTimeout(context.orphanTimer);
     context.orphanTimer = null;
   }
-  if (context.orphanTerminals.length === 0) return;
+  if (!orphans.length) return;
 
-  const orphans = context.orphanTerminals.splice(0, context.orphanTerminals.length);
   for (const { event } of orphans) {
     // 定时器回调传入的是定时器启动时的快照：逐个事件取最新状态
     const store = resolveFreshStore(snapshot);
     const handler = eventRegistry.get(event.type);
-    if (!handler) continue;
+    if (!handler || staleToolEvent(store, context, event)) continue;
+    // The sequence handler checked the round on arrival. A later round
+    // cannot invalidate an already accepted result for a missing tool id.
+    const missingTool = event.type === 'tool_call' && event.sequenceId !== undefined
+      && event.blockId && !isBlockKnown(store, context, event.blockId);
+    if (!missingTool && shouldDropEventByRound(context, event)) continue;
 
-    // 再次尝试解析：等待窗口内可能已有同类型块 start
-    let blockId: string | undefined;
-    if (event.blockId && isBlockKnown(store, context, event.blockId)) {
-      blockId = event.blockId;
-    } else {
-      blockId = resolveOpenBlockId(context, event.type, undefined, event.variantId);
-    }
-
+    // A missing explicit id must never consume another parallel call's FIFO slot.
+    let blockId = resolveTerminalBlockId(store, context, event);
     if (!blockId) {
-      // late block 兜底：为孤儿终止事件补建块
-      if (!handler.onStart) continue;
-      const effectiveMessageId =
-        event.messageId ?? context.messageId ?? store.currentStreamingMessageId ?? '';
-      if (!effectiveMessageId) continue;
-      const startPayload: EventStartPayload = event.payload ?? {};
-      blockId = event.blockId
-        ? handler.onStart(store, effectiveMessageId, startPayload, event.blockId)
-        : handler.onStart(store, effectiveMessageId, startPayload);
+      // A retired preparation has no result to recover. Never recreate it.
+      if (!handler.onStart || event.type === 'tool_call_preparing') continue;
+      const messageId = event.messageId ?? context.messageId;
+      if (!messageId) continue;
+      blockId = startBlock(store, messageId, event, handler.onStart);
       if (!blockId) continue;
+      if (event.variantId) store.addBlockToVariant?.(messageId, event.variantId, blockId);
       console.warn(
         `[EventBridge] Created late block ${blockId} for orphan '${event.phase}' (type=${event.type})`
       );
@@ -1244,11 +1198,8 @@ export function flushOrphanTerminals(snapshot: ChatStore): void {
  *
  * 主链与变体块事件共用此实现：
  * - event.variantId 存在时，块归属到指定变体（addBlockToVariant）
- * - 块生命周期由 openBlocks（blockId 主键）+ type FIFO 队列追踪，
- *   同类型并发块不再互相覆盖
+ * - openBlocks 同时提供显式 ID 查找与无 ID 的 FIFO 回退
  * - 无法解析的 end/error 进入孤儿缓冲，等待 start 或超时兜底
- *
- * 注意：eventRegistry 插件接口保持不变（onStart/onChunk/onEnd/onError 签名不动）。
  */
 function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
   const { type, phase, messageId, blockId, variantId, chunk, payload } = event;
@@ -1315,22 +1266,17 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
 
   const context = getOrCreateContext(store.sessionId, effectiveMessageId);
 
-  // 3. 根据 phase 调用对应的 Handler 方法
+  if (staleToolEvent(store, context, event)) return;
+
   switch (phase) {
     case 'start': {
       if (handler.onStart) {
-        const startPayload: EventStartPayload = payload ?? {};
-
-        // 🔧 重复 start 防护：断流重连/事件重放可能再次发送 start，且该
-        // blockId 已存在于 store（restore 后继续流式、同事件重复到达）。
-        // 此时复用已有块，不再创建克隆块追加到 blockIds 末尾；
-        // 若是工具瞬时重试（payload.retry === true 或原块处于 error），允许重置并重启同一逻辑块。
         const existingBlock = blockId ? store.blocks?.get(blockId) : undefined;
-        const isRetryRestart =
-          (startPayload && typeof startPayload === 'object' && 'retry' in startPayload && (startPayload as { retry?: unknown }).retry === true) ||
-          existingBlock?.status === 'error';
+        const isRetryRestart = payload?.retry === true || existingBlock?.status === 'error';
+        const promoting = existingBlock?.isPreparing && type !== 'tool_call_preparing'
+          && payload?.toolCallId === existingBlock.toolCallId;
         let effectiveBlockId: string | undefined;
-        if (blockId && isBlockKnown(store, context, blockId) && !isRetryRestart) {
+        if (blockId && isBlockKnown(store, context, blockId) && !isRetryRestart && !promoting) {
           effectiveBlockId = blockId;
           console.warn(
             `[EventBridge] Duplicate '${type}' start for known block, reusing existing: blockId=${blockId}`
@@ -1346,10 +1292,7 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
             && (context.blockStarts || (bridgeStates.get(store.sessionId)?.initialBaselineSeqId ?? 0) > 0)) {
             (context.blockStarts ??= new Map()).set(blockId, event.sequenceId);
           }
-          // 如果后端传了 blockId，直接使用（多工具并发场景）；否则由前端创建
-          effectiveBlockId = blockId
-            ? handler.onStart(store, effectiveMessageId, startPayload, blockId)
-            : handler.onStart(store, effectiveMessageId, startPayload);
+          effectiveBlockId = startBlock(store, effectiveMessageId, event, handler.onStart);
         }
 
         if (variantId) {
@@ -1358,43 +1301,13 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
             variantId,
             messageId: effectiveMessageId,
             blockId: effectiveBlockId,
-            hasAddBlockToVariant: typeof (store as any).addBlockToVariant === 'function',
+            hasAddBlockToVariant: typeof store.addBlockToVariant === 'function',
           }, effectiveBlockId ? 'success' : 'warning');
         }
 
         if (effectiveBlockId) {
-          // 以 blockId 为主键注册生命周期；同类型并发块进入 FIFO 队列
-          trackBlockStart(context, type, effectiveBlockId, variantId);
-          if (event.roundId) {
-            context.blockRoundMap.set(effectiveBlockId, event.roundId);
-          }
-
-          if (variantId) {
-            // 将 block 添加到变体
-            // 注意：handler.onStart 调用 store.createBlock 会将 block 添加到 message.blockIds
-            // addBlockToVariant (Prompt 7) 需要负责：
-            // 1. 从 message.blockIds 移除该 block（避免重复）
-            // 2. 将 block 添加到 variant.blockIds
-            if (typeof (store as any).addBlockToVariant === 'function') {
-              (store as any).addBlockToVariant(
-                effectiveMessageId,
-                variantId,
-                effectiveBlockId
-              );
-              logMultiVariant('adapter', 'addBlockToVariant_called', {
-                messageId: effectiveMessageId,
-                variantId,
-                blockId: effectiveBlockId,
-              }, 'success');
-            } else {
-              // Prompt 7 未实现时，block 仍然保留在 message.blockIds（降级兼容）
-              logMultiVariant('adapter', 'addBlockToVariant_not_implemented', {
-                messageId: effectiveMessageId,
-                variantId,
-                blockId: effectiveBlockId,
-              }, 'warning');
-            }
-          }
+          trackBlockStart(store, context, event, effectiveBlockId);
+          if (variantId) store.addBlockToVariant?.(effectiveMessageId, variantId, effectiveBlockId);
 
           // 孤儿终止事件回放：end/error 先到、start 后到的场景
           tryApplyOrphanTerminal(store, context, type, effectiveBlockId, variantId);
@@ -1408,7 +1321,7 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
     case 'chunk': {
       if (handler.onChunk) {
         // 优先使用事件中的 blockId，否则回退到该 type 最早的未完成块
-        const effectiveBlockId = resolveOpenBlockId(context, type, blockId, variantId);
+        const effectiveBlockId = resolveOpenBlockId(context, event);
 
         if (!effectiveBlockId) {
           console.warn(
@@ -1461,18 +1374,7 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
       const hasTerminalHandler = phase === 'end' ? !!handler.onEnd : !!handler.onError;
       if (!hasTerminalHandler) break;
 
-      // 解析目标块：
-      // - 显式 blockId 且为已知块（追踪中 / 已在 Store）→ 直接使用
-      // - 无 blockId → 该 type 最早未完成块（FIFO，与 start 顺序对齐）
-      let effectiveBlockId: string | undefined;
-      if (blockId) {
-        if (isBlockKnown(store, context, blockId)) {
-          effectiveBlockId = blockId;
-        }
-      } else {
-        effectiveBlockId = resolveOpenBlockId(context, type, undefined, variantId);
-      }
-
+      const effectiveBlockId = resolveTerminalBlockId(store, context, event);
       if (!effectiveBlockId) {
         // 虚拟块（如审批）终止事件直投：此类 handler 只依赖 blockId 解析目标，
         // 不要求块真实存在。后端的 end/error 事件不携带 messageId，流结束后

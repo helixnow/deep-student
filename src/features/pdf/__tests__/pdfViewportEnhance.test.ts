@@ -233,4 +233,27 @@ describe('computeSafeRenderDpr and large-format A1 CAD pixel caps', () => {
     expect(2543 * dpr).toBeLessThanOrEqual(LARGE_FORMAT_MAX_CANVAS_EDGE_PX);
     expect(3600 * dpr * 2543 * dpr).toBeLessThanOrEqual(LARGE_FORMAT_MAX_CANVAS_PIXELS);
   });
+
+  it.each([
+    [18000, 14400],
+    [25500, 25500],
+    [42000, 720],
+    [720, 42000],
+    [800000, 500000],
+  ])('keeps the pixel and edge budgets hard at %i × %i even below the usual DPR floor', (width, height) => {
+    const dpr = computeSafeRenderDpr({
+      renderWidth: width, renderHeight: height, requestedDpr: 2,
+      intrinsicWidth: width / 3, intrinsicHeight: height / 3,
+    });
+    expect(dpr).toBeGreaterThan(0);
+    expect(Math.max(width, height) * dpr).toBeLessThanOrEqual(LARGE_FORMAT_MAX_CANVAS_EDGE_PX);
+    expect(Math.floor(width * dpr) * Math.floor(height * dpr)).toBeLessThanOrEqual(LARGE_FORMAT_MAX_CANVAS_PIXELS);
+  });
+
+  it('honors a custom minimum only while the backing store fits both limits', () => {
+    const options = { renderWidth: 2000, renderHeight: 1000, requestedDpr: 0.5, minDpr: 1 };
+    expect(computeSafeRenderDpr(options)).toBe(1);
+    expect(computeSafeRenderDpr({ ...options, maxCanvasPixels: 125000 })).toBe(0.25);
+    expect(computeSafeRenderDpr({ ...options, maxEdgePx: 250 })).toBe(0.125);
+  });
 });

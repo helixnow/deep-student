@@ -74,8 +74,8 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
         {showDesktopWindowChrome && <WindowControls />}
       </header>
 
-      <CustomScrollArea className="min-h-0 flex-1">
-        <main className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
+      <CustomScrollArea role="main" className="min-h-0 flex-1">
+        <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
           {mobileIncident ? (
             <MobileRestoreRecovery key={mobileIncident.id} incident={mobileIncident} />
           ) : (
@@ -87,7 +87,7 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
               onDebugExit={onDebugExit}
             />
           )}
-        </main>
+        </div>
       </CustomScrollArea>
     </div>
   );

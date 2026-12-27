@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -13,6 +13,7 @@ import i18n from '@/i18n';
 import { requestFlashcardsDueRefresh } from '@/features/flashcards/events';
 import {
   mapFsrsRow,
+  stopFsrsDayRolloverTimer,
   useFsrsReviewStore,
 } from '@/features/flashcards/store/fsrsReviewStore';
 
@@ -30,6 +31,8 @@ function mockInvokeByCommand(handlers: Record<string, unknown | (() => unknown)>
 
 
 describe('fsrsReviewStore rate completion', () => {
+  afterEach(stopFsrsDayRolloverTimer);
+
   beforeEach(async () => {
     await i18n.changeLanguage('en-US');
     await vi.waitFor(() => {
@@ -37,30 +40,7 @@ describe('fsrsReviewStore rate completion', () => {
     });
     invokeMock.mockReset();
     refreshDueMock.mockClear();
-    useFsrsReviewStore.setState({
-      screen: 'today',
-      sessionMode: null,
-      learnAheadMinutes: 15,
-      pendingRateOp: null,
-      dueCards: [],
-      dueTotal: 0,
-      queue: [],
-      queueIndex: 0,
-      flipped: false,
-      loading: false,
-      ratingBusy: false,
-      error: null,
-      errorKind: null,
-      lastRated: null,
-      lastReview: null,
-      lastSuspended: null,
-      retryBatchRequest: null,
-      sessionRatedCount: 0,
-      sessionAgainCount: 0,
-      remainingDueAfterSession: null,
-      ratingPreviews: null,
-      lastSchedule: null,
-    });
+    useFsrsReviewStore.setState(useFsrsReviewStore.getInitialState(), true);
   });
 
   it('localizes store-generated review errors while preserving backend error details', async () => {

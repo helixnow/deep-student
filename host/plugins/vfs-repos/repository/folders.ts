@@ -2,23 +2,24 @@
 import { logWarn } from './logger.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type FolderCascadeDependencies,
-  type FolderEntityAdapter,
-  type FolderResourceInfo,
-  type FolderRepository,
-  type FolderResourcesResult,
-  type FolderTreeNode,
-  type VfsBreadcrumbItem,
-  type ResourceLocation,
-  type VfsFolder,
-  type VfsFolderItem,
-  type VfsFolderTreeSnapshot,
+import { VfsRepositoryError } from '../types/common.ts';
+import type {
+  FolderCascadeDependencies,
+  FolderEntityAdapter,
+  FolderResourceInfo,
+  FolderRepository,
+  FolderResourcesResult,
+  FolderTreeNode,
+  VfsBreadcrumbItem,
+  ResourceLocation,
+  VfsFolder,
+  VfsFolderItem,
+  VfsFolderTreeSnapshot,
 } from '../api.ts';
 import { parseNaiveDateTime, parseRfc3339 } from '../../../platform/time/index.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
-import { databaseResult } from './errors.ts';
+import { databaseResult, internalError, notFound } from './errors.ts';
+import { columnError, readInteger, readOptionalText, readText } from './sql-columns.ts';
 import { getBreadcrumbs } from './folder-breadcrumbs.ts';
 import { PathCacheRepo } from './path-cache.ts';
 import { utcNow } from './timestamps.ts';
@@ -44,9 +45,6 @@ function folderNotFound(folderId: string): VfsRepositoryError {
 function itemNotFound(itemType: string, itemId: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_NOT_FOUND', `ITEM_NOT_FOUND: ${itemType}:${itemId}`, { resourceType: itemType, id: itemId });
 }
-function resourceNotFound(resourceType: string, id: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `${resourceType} not found: ${id}`, { resourceType, id });
-}
 function invalidParent(folderId: string, reason: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_INVALID_ARGUMENT', `INVALID_PARENT: ${folderId} - ${reason}`);
 }
@@ -61,34 +59,9 @@ function conflict(key: string, message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_CONFLICT', `CONFLICT(${key}): ${message}`, { key });
 }
 
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE',
-    `Database error: Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number, nullable: false): string;
-function readText(row: Row, name: string, index: number, nullable: true): string | null;
-function readText(row: Row, name: string, index: number, nullable: boolean): string | null {
-  const value = row[name];
-  if (value === null || value === undefined) {
-    if (nullable) return null;
-    throw columnError(index, name, value);
-  }
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
 function readI32(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number) || number < -2147483648 || number > 2147483647) {
-    throw columnError(index, name, value);
-  }
+  const number = readInteger(row, name, index);
+  if (number < -2147483648 || number > 2147483647) throw columnError(index, name, row[name]);
   return number;
 }
 function readI64(row: Row, name: string, index: number): number {
@@ -137,34 +110,34 @@ function readFolderItemTimestamp(row: Row, index: number, columnName: string): n
 
 function rowToFolder(row: Row): VfsFolder {
   const folder: VfsFolder = {
-    id: readText(row, 'id', 0, false),
-    title: readText(row, 'title', 2, false),
+    id: readText(row, 'id', 0),
+    title: readText(row, 'title', 2),
     isExpanded: readBool(row, 'is_expanded', 5),
     isFavorite: readBool(row, 'is_favorite', 6),
     sortOrder: readI32(row, 'sort_order', 7),
     createdAt: readI64(row, 'created_at', 8),
     updatedAt: readI64(row, 'updated_at', 9),
   };
-  const parentId = readText(row, 'parent_id', 1, true);
+  const parentId = readOptionalText(row, 'parent_id', 1);
   if (parentId !== null) folder.parentId = parentId;
-  const icon = readText(row, 'icon', 3, true);
+  const icon = readOptionalText(row, 'icon', 3);
   if (icon !== null) folder.icon = icon;
-  const color = readText(row, 'color', 4, true);
+  const color = readOptionalText(row, 'color', 4);
   if (color !== null) folder.color = color;
   return folder;
 }
 
 function rowToFolderItem(row: Row, createdIndex = 5): VfsFolderItem {
   const item: VfsFolderItem = {
-    id: readText(row, 'id', 0, false),
-    itemType: readText(row, 'item_type', 2, false),
-    itemId: readText(row, 'item_id', 3, false),
+    id: readText(row, 'id', 0),
+    itemType: readText(row, 'item_type', 2),
+    itemId: readText(row, 'item_id', 3),
     sortOrder: readI32(row, 'sort_order', 4),
     createdAt: readFolderItemTimestamp(row, createdIndex, 'created_at'),
   };
-  const folderId = readText(row, 'folder_id', 1, true);
+  const folderId = readOptionalText(row, 'folder_id', 1);
   if (folderId !== null) item.folderId = folderId;
-  const cachedPath = readText(row, 'cached_path', 6, true);
+  const cachedPath = readOptionalText(row, 'cached_path', 6);
   if (cachedPath !== null) item.cachedPath = cachedPath;
   return item;
 }
@@ -649,8 +622,7 @@ export class FolderRepo implements FolderRepository {
     const adapter = this.deps.adapters?.[key];
     if (adapter !== undefined) return adapter;
     if (SUPPORTED_CASCADE_TYPES.has(key)) {
-      throw new VfsRepositoryError('VFS_INTERNAL',
-        `Folder cascade for item type '${key}' requires a repository adapter that is not wired`);
+      throw internalError(`Folder cascade for item type '${key}' requires a repository adapter that is not wired`);
     }
     return null;
   }
@@ -1011,7 +983,7 @@ export class FolderRepo implements FolderRepository {
   getAllResources(conn: SqlExecutor, folderId: string, includeSubfolders: boolean, includeContent: boolean): FolderResourcesResult {
     return databaseResult(() => {
       const folder = this.getFolder(conn, folderId);
-      if (folder === null) throw resourceNotFound('Folder', folderId);
+      if (folder === null) throw notFound('Folder', folderId);
       const folderPath = this.buildFolderPath(conn, folderId);
       const folderIds = includeSubfolders ? this.getFolderIdsRecursive(conn, folderId) : [folderId];
       const items = this.getItemsByFolders(conn, folderIds);

@@ -25,6 +25,7 @@
 
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isMobileToolbarTarget } from '../constants/shortcuts';
 import { useMindMapStoreApi } from '../store';
 import { getCachedNodeIndex } from '../store/mindmapStoreHelpers';
 import { useMindMapIsActive } from '../MindMapActiveContext';
@@ -42,7 +43,7 @@ export function useMindMapClipboard(): void {
   useEffect(() => {
     if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || isMobileToolbarTarget(e.target)) return;
       // IME 组字期间短路，避免组字确认键误触发剪贴板操作
       if (e.isComposing || e.keyCode === 229) return;
       // 全局应用面板或模态弹窗开启时，不拦截剪贴板快捷键

@@ -444,7 +444,9 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
     setCompactPanel(null);
     // 窄栏目录收起后再定位，避免按展开时的章节位置滚动。
     window.requestAnimationFrame(() => {
-      sectionRefs.current[sectionId]?.scrollIntoView?.({
+      const section = sectionRefs.current[sectionId];
+      section?.focus({ preventScroll: true });
+      section?.scrollIntoView?.({
         behavior: prefersReducedMotion() ? 'auto' : 'smooth',
         block: 'start',
       });
@@ -1119,33 +1121,29 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                 const isActive = activeSectionId === id;
                 const isCompleted = completedSections.has(id);
                 return (
-                  <div
+                  <DsButton
                     key={id}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleSelectTocSection(id)}
+                    aria-current={isActive ? 'location' : undefined}
                     className={cn(
-                      'group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border transition-colors duration-150 motion-reduce:transition-none',
+                      'w-full min-w-0 justify-start rounded-md px-2.5 text-left text-xs',
                       isActive
-                        ? 'bg-primary/10 border-primary/30 text-foreground'
+                        ? 'bg-primary/10 border-primary/30 text-foreground hover:bg-primary/10'
                         : 'border-transparent hover:bg-muted/50 text-muted-foreground hover:text-foreground',
                     )}
                   >
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleSelectTocSection(id)}
-                      aria-current={isActive ? 'location' : undefined}
-                      className="!h-auto !min-h-0 !justify-start gap-2 !px-0 !py-0.5 text-left text-xs min-w-0 flex-1 bg-transparent hover:bg-transparent text-inherit motion-reduce:transition-none"
-                    >
-                      {isCompleted && (
-                        <Check className="w-3 h-3 shrink-0 text-success" aria-hidden="true" />
-                      )}
-                      <span className="truncate font-medium">
-                        {formatHandoutSectionHeading(index, section.heading)}
-                      </span>
-                    </DsButton>
+                    {isCompleted && (
+                      <Check className="w-3 h-3 shrink-0 text-success" aria-hidden="true" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">
+                      {formatHandoutSectionHeading(index, section.heading)}
+                    </span>
                     <span className="text-2xs px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground shrink-0">
                       {difficultyLabels[difficulty]}
                     </span>
-                  </div>
+                  </DsButton>
                 );
               })
             )}
@@ -1154,9 +1152,10 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         )}
 
         {/* 右侧印刷级讲义正文（打印预览态切换单栏纸墨排版） */}
-        <main
+        <article
+          aria-labelledby={panelId + '-title'}
           className={cn(
-            'flex flex-col gap-6 @[520px]/handout:gap-8',
+            'flex min-w-0 flex-col gap-6 @[520px]/handout:gap-8',
             isPrintPreview
               ? 'col-span-full mx-auto w-full max-w-3xl p-6 @[520px]/handout:p-8 print:max-w-none print:p-0'
               : '@[720px]/handout:col-span-9 p-3.5 @[520px]/handout:p-6 @[720px]/handout:p-8',
@@ -1164,7 +1163,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         >
           {/* 讲义标题与导读摘要 */}
           <div className="pb-6 border-b border-border/35">
-            <h1 className="text-lg @[520px]/handout:text-2xl font-bold tracking-tight text-foreground mb-3">
+            <h1 id={panelId + '-title'} className="text-lg @[520px]/handout:text-2xl font-bold tracking-tight text-foreground mb-3">
               {doc.title}
             </h1>
             {doc.summary && (
@@ -1190,6 +1189,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
               <section
                 key={id}
                 id={id}
+                tabIndex={-1}
+                aria-labelledby={panelId + '-heading-' + index}
                 ref={(node) => {
                   sectionRefs.current[id] = node;
                 }}
@@ -1204,7 +1205,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                 {/* 章节标题行 */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <h2 className="text-lg font-semibold text-foreground">
+                    <h2 id={panelId + '-heading-' + index} className="text-lg font-semibold text-foreground">
                       {formatHandoutSectionHeading(index, section.heading)}
                     </h2>
                     <span
@@ -1722,7 +1723,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
               </section>
             );
           })}
-        </main>
+        </article>
       </div>
     </div>
   );

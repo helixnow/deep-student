@@ -95,8 +95,9 @@ async function drainRefreshes(): Promise<void> {
         const now = new Date();
         const midnight = new Date(now).setHours(24, 0, 0, 0);
         const next = await loadTodayLearning(now, snapshot, sources);
-        // Reading a large note library can itself span the day boundary.
-        if (Date.now() >= midnight) {
+        // A read spanning midnight or a new subscription cannot seed the
+        // next snapshot, even as a fallback if a source fails on retry.
+        if (Date.now() >= midnight || (subscriptionGap && listeners.size > 0)) {
           pending = 'all';
           continue;
         }

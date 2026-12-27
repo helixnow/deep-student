@@ -942,13 +942,13 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // 两份旧稿没有可比较的版本号，默认展示共享稿，允许核对并复制本机内容。
   useEffect(() => {
     const resuming = draftRestoredRef.current;
+    const hasEdits = () => bodyEditedRef.current || topicEditedRef.current;
+    const canRefresh = () => isActive && !pendingDraftRef.current && !gradingInFlightRef.current && !lastGradedInputRef.current;
     if (resuming) {
-      // 移动端返回资料库会保留工作台。仅重读已确认保存且未再编辑的初稿。
-      if (!isActive || pendingDraftRef.current || gradingInFlightRef.current || lastGradedInputRef.current) return;
-      if ((bodyEditedRef.current || topicEditedRef.current) && !matchesSharedDraft()) return;
+      // 切回时仅后台刷新已保存的初稿。读取途中可能完成轮次恢复，不重置首次加载状态。
+      if (!canRefresh() || (hasEdits() && !matchesSharedDraft())) return;
       bodyEditedRef.current = false;
       topicEditedRef.current = false;
-      setDraftHydrationDone(false);
     }
     const generation = historyGenerationRef.current;
     let cancelled = false;
@@ -1002,7 +1002,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       })
       .then((stored) => {
         if (cancelled || generation !== historyGenerationRef.current) return;
-        if (resuming && (stored === undefined || bodyEditedRef.current || topicEditedRef.current)) return;
+        if (resuming && (stored === undefined || !canRefresh() || hasEdits())) return;
         const shared = stored ? parseEssayDraft(stored) : null;
         const previousShared = lastSharedDraftRef.current;
         lastSharedDraftRef.current = shared;
@@ -1018,7 +1018,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         // 离线仍可继续写本机稿。在线时未读到共享稿不能分辨旧备份与尚未同步的编辑。
         const draft = shared ?? (navigator.onLine ? null : local);
         if (!draft) return;
-        if ((!differentLocal || !shared) && !bodyEditedRef.current && !topicEditedRef.current) {
+        if ((!differentLocal || !shared) && !hasEdits()) {
           try {
             const serialized = stored ?? JSON.stringify(draft);
             if (serialized !== localRaw && localStorage.getItem(draftKey) === localRaw) {

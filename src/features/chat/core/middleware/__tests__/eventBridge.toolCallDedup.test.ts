@@ -17,6 +17,8 @@ import {
   clearBridgeState,
   clearEventContext,
   clearProcessedEventIds,
+  flushOrphanTerminals,
+  flushPendingBackendEvents,
   handleBackendEventWithSequence,
   registerBridgeStoreResolver,
   resetBridgeState,
@@ -280,6 +282,347 @@ describe('eventBridge tool call dedup (one timeline row per tool_call_id)', () =
       status: 'error',
       error: 'stream aborted',
     });
+  });
+
+  function send(event: BackendEvent) {
+    handleBackendEventWithSequence(store.getState(), event);
+  }
+
+  it('keeps identical call ids in parallel variants independent through reversed promotion', () => {
+    send({ ...preparingStart(0, 'pa', 'shared'), variantId: 'A' });
+    send({ ...preparingStart(1, 'pb', 'shared'), variantId: 'B' });
+    send({ ...preparingChunk(2, 'pa', 'left'), variantId: 'A' });
+    send({ ...preparingChunk(3, 'pb', 'right'), variantId: 'B' });
+    send({ ...toolStart(4, 'b', 'shared'), variantId: 'B' });
+    expect(store.getState().blocks.get('pa')).toMatchObject({ content: 'left', isPreparing: true });
+    send({ ...toolStart(5, 'a', 'shared'), variantId: 'A', type: 'rag' });
+    send({ ...toolEnd(6, 'a'), variantId: 'A', type: 'rag' });
+    send({ ...toolEnd(7, 'b'), variantId: 'B', phase: 'error', error: 'offline' });
+
+    const message = store.getState().messageMap.get(MSG)!;
+    expect(message.blockIds).toEqual([]);
+    expect(message.variants?.map(v => [v.id, v.blockIds])).toEqual([['A', ['a']], ['B', ['b']]]);
+    expect(store.getState().blocks.get('a')).toMatchObject({ type: 'rag', status: 'success' });
+    expect(store.getState().blocks.get('b')).toMatchObject({ status: 'error', error: 'offline' });
+    expect(store.getState().activeBlockIds.size).toBe(0);
+  });
+
+  it('ignores overtaken preparation starts only in the variant that already executed', () => {
+    send({ ...toolStart(3, 'exec-b', 'shared'), variantId: 'B' });
+    send({ ...toolEnd(4, 'exec-b'), variantId: 'B' });
+    send({ ...preparingStart(1, 'prep-a', 'shared'), variantId: 'A' });
+    send({ ...preparingStart(2, 'prep-b', 'shared'), variantId: 'B' });
+    expect(store.getState().blocks.get('exec-b')?.status).toBe('success');
+    expect(store.getState().blocks.has('prep-b')).toBe(false);
+    expect(store.getState().blocks.get('prep-a')?.isPreparing).toBe(true);
+    expect([...store.getState().activeBlockIds]).toEqual(['prep-a']);
+  });
+
+  it('never promotes a matching placeholder from an earlier answer', () => {
+    send(preparingStart(0, 'prior', 'reused'));
+    const original = store.getState().blocks.get('prior');
+    store.setState({ currentStreamingMessageId: 'next' });
+    send({ ...toolStart(1, 'next-tool', 'reused'), messageId: 'next' });
+    expect(store.getState().blocks.get('prior')).toBe(original);
+    expect(store.getState().messageMap.get('next')?.blockIds).toEqual(['next-tool']);
+  });
+
+  it('keeps only live placeholders in fallback order after promotion and a late error', () => {
+    send(preparingStart(0, 'old', 'first'));
+    send(preparingStart(1, 'live', 'second'));
+    expect(store.getState().messageMap.get(MSG)?._meta?.preparingToolCall).toBeUndefined();
+    send(toolStart(2, 'exec', 'first'));
+    send({ ...preparingChunk(3, 'old', ''), phase: 'error', error: 'late' });
+    flushOrphanTerminals(store.getState());
+    send({ ...preparingChunk(4, 'live', 'next'), blockId: undefined });
+    expect(store.getState().blocks.get('live')).toMatchObject({ content: 'next', isPreparing: true });
+    expect(store.getState().blocks.has('old')).toBe(false);
+    expect(store.getState().blocks.get('exec')?.status).toBe('running');
+  });
+
+  it('promotes a reused block id and rejects preparation packets after execution starts', () => {
+    send(preparingStart(0, 'same', 'call'));
+    send(preparingChunk(1, 'same', 'args'));
+    send(toolStart(2, 'same', 'call'));
+    send(preparingChunk(3, 'same', 'late args'));
+    send({ ...preparingChunk(4, 'same', ''), phase: 'error', error: 'late' });
+    expect(store.getState().blocks.get('same')).toMatchObject({
+      isPreparing: false, status: 'running', content: '', toolInput: { note_id: 'n1' },
+    });
+    send({ ...toolEnd(5, 'same'), blockId: undefined });
+    expect(store.getState().blocks.get('same')?.status).toBe('success');
+  });
+
+  it('never assigns an explicit orphan result to a running sibling on timeout', () => {
+    vi.useFakeTimers();
+    send({ ...toolStart(0, 'running', 'first'), variantId: 'A' });
+    send({ ...toolEnd(1, 'missing'), variantId: 'A' });
+    vi.advanceTimersByTime(2500);
+    expect(store.getState().blocks.get('running')?.status).toBe('running');
+    expect(store.getState().blocks.get('missing')).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    expect(store.getState().messageMap.get(MSG)?.variants?.[0].blockIds).toEqual(['running', 'missing']);
+    expect(store.getState().messageMap.get(MSG)?.blockIds).toEqual([]);
+    send({ ...toolEnd(2, 'running'), variantId: 'A', blockId: undefined });
+    expect(store.getState().blocks.get('running')?.status).toBe('success');
+  });
+
+  it('keeps a replayed orphan terminal final and routes id-less traffic to the pending call', () => {
+    send(toolStart(0, 'pending', 'one'));
+    send(toolEnd(1, 'finished'));
+    send(toolStart(2, 'finished', 'two'));
+    const finished = store.getState().blocks.get('finished');
+    expect(finished?.status).toBe('success');
+    send(toolStart(3, 'finished', 'two'));
+    send({ ...toolEnd(4, 'finished'), phase: 'error', error: 'late' });
+    send({ ...toolEnd(5, 'finished'), phase: 'chunk', chunk: 'late' });
+    send({ ...toolEnd(6, 'pending'), blockId: undefined });
+    expect(store.getState().blocks.get('finished')).toBe(finished);
+    expect(store.getState().blocks.get('pending')?.status).toBe('success');
+  });
+
+  it('waits for promotion before applying a terminal and ignores a second orphan after settlement', () => {
+    send(preparingStart(0, 'same', 'call'));
+    send(toolEnd(1, 'same'));
+    send({ ...toolEnd(2, 'same'), phase: 'error', error: 'late' });
+    expect(store.getState().blocks.get('same')?.status).toBe('pending');
+    send(toolStart(3, 'same', 'call'));
+    flushOrphanTerminals(store.getState());
+    expect(store.getState().blocks.get('same')).toMatchObject({
+      isPreparing: false, status: 'success', toolOutput: { ok: true }, toolInput: { note_id: 'n1' },
+    });
+  });
+
+  it('keeps explicit tools bound to their own round without rewinding id-less routing', () => {
+    send({ ...toolStart(0, 'a', 'one'), roundId: 'first' });
+    send({ ...toolStart(1, 'b', 'two'), roundId: 'second' });
+    send({ ...toolEnd(2, 'a'), phase: 'chunk', chunk: 'first', roundId: 'first' });
+    send({ ...toolEnd(3, 'b'), blockId: undefined, roundId: 'second' });
+    expect(store.getState().blocks.get('b')?.status).toBe('success');
+    expect(store.getState().blocks.get('a')).toMatchObject({ status: 'running', content: 'first' });
+    send({ ...toolEnd(4, 'a'), roundId: 'first' });
+    expect(store.getState().activeBlockIds.size).toBe(0);
+  });
+
+  it.each(['missing', 'reordered'])('keeps the retry live when the first start is %s', mode => {
+    const start = toolStart(2, 'exec', 'call');
+    const retry = { ...start, payload: { ...start.payload, retry: true, retryAttempt: 1 } };
+    const error: BackendEvent = {
+      type: 'tool_call', phase: 'error', sequenceId: 1, blockId: 'exec', error: 'connection timeout',
+    };
+    if (mode === 'missing') {
+      send(preparingStart(0, 'prep', 'call'));
+      send(error);
+      send(retry);
+    } else {
+      send(retry);
+      send(toolStart(0, 'exec', 'call'));
+      send(error);
+    }
+    expect([...store.getState().activeBlockIds]).toEqual(['exec']);
+    send(toolEnd(3, 'exec'));
+    flushOrphanTerminals(store.getState());
+    expect(store.getState().messageMap.get(MSG)?.blockIds).toEqual(['exec']);
+    expect(store.getState().blocks.get('exec')).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    expect(store.getState().activeBlockIds.size).toBe(0);
+  });
+
+  function toolFailure(sequenceId: number, blockId: string): BackendEvent {
+    return { type: 'tool_call', phase: 'error', blockId, sequenceId, error: 'timeout' };
+  }
+
+  it.each([true, false])('keeps the delivered parallel result when retry start is missing: %s', missing => {
+    for (const [sequenceId, variantId] of ['B', 'A'].entries()) {
+      send({ type: 'variant_start', phase: 'start', messageId: MSG, sequenceId, variantId, modelId: variantId });
+    }
+    const a = { variantId: 'A', roundId: 'ra', streamGeneration: 7 };
+    const b = { variantId: 'B', roundId: 'rb', streamGeneration: 7 };
+    const start = toolStart(2, 'exec', 'shared');
+    send({ ...start, ...a });
+    send({ ...toolStart(3, 'other', 'shared'), ...b });
+    send({ ...toolFailure(4, 'exec'), ...a });
+    if (!missing) {
+      send({ ...start, ...a, sequenceId: 5, payload: { ...start.payload, retry: true, retryAttempt: 1 } });
+    }
+    send({ ...toolEnd(6, 'exec'), ...a });
+    send({ ...toolEnd(7, 'other'), ...b, result: { result: { receipt: 'B' } } });
+    send({ type: 'variant_end', phase: 'end', variantId: 'A', sequenceId: 8, status: 'success' });
+    send({ type: 'variant_end', phase: 'end', variantId: 'B', sequenceId: 9, status: 'success' });
+    expect(flushPendingBackendEvents(store.getState())).toBe(missing);
+    flushOrphanTerminals(store.getState());
+
+    const { messageMap, blocks, activeBlockIds } = store.getState();
+    const message = messageMap.get(MSG)!;
+    expect(message.variants?.map(v => [v.id, v.blockIds])).toEqual([['B', ['other']], ['A', ['exec']]]);
+    expect(message.activeVariantId).toBe('B');
+    expect(blocks.get('other')).toMatchObject({ status: 'success', toolOutput: { receipt: 'B' } });
+    expect(blocks.get('exec')).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    expect(blocks.get('exec')?.error).toBeUndefined();
+    expect(activeBlockIds.size).toBe(0);
+  });
+
+  it('accepts a later result for the same execution without guessing a retry from a gap', () => {
+    send(toolStart(0, 'exec', 'call'));
+    send(toolFailure(1, 'exec'));
+    send(toolEnd(2, 'exec'));
+    const result = store.getState().blocks.get('exec');
+    expect(result).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    send(toolFailure(3, 'exec'));
+    expect(store.getState().blocks.get('exec')).toBe(result);
+  });
+
+  it.each(['success', 'cancelled'] as const)('keeps the delivered retry error before variant %s', status => {
+    for (const [sequenceId, variantId] of ['B', 'A'].entries()) {
+      send({ type: 'variant_start', phase: 'start', messageId: MSG, sequenceId, variantId, modelId: variantId });
+    }
+    const a = { variantId: 'A', roundId: 'ra', streamGeneration: 7 };
+    const b = { ...a, variantId: 'B' };
+    send({ ...toolStart(2, 'exec', 'shared'), ...a });
+    send({ ...toolStart(3, 'other', 'shared'), ...b });
+    // The retry start (5) was lost and its diagnostic overtook the initial timeout.
+    send({ ...toolFailure(6, 'exec'), ...a, error: 'resource not found' });
+    send({ ...toolFailure(4, 'exec'), ...a });
+    send({ ...toolEnd(7, 'other'), ...b });
+    send({ type: 'variant_end', phase: 'end', variantId: 'A', sequenceId: 8, status });
+    send({ ...toolFailure(9, 'exec'), ...a, error: 'after settlement' });
+    send({ type: 'variant_end', phase: 'end', variantId: 'B', sequenceId: 10, status: 'success' });
+    expect(flushPendingBackendEvents(store.getState())).toBe(true);
+    const { blocks, activeBlockIds, messageMap } = store.getState();
+    expect(blocks.get('exec')).toMatchObject({ status: 'error', error: 'resource not found' });
+    expect(blocks.get('other')).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    expect(messageMap.get(MSG)?.activeVariantId).toBe('B');
+    expect(messageMap.get(MSG)?.variants?.find(v => v.id === 'A')?.status).toBe(status);
+    expect(activeBlockIds.size).toBe(0);
+  });
+
+  it('isolates later retry errors by execution, sequence and current round', () => {
+    const a = { variantId: 'A', roundId: 'first', streamGeneration: 7, streamRequestId: 'request' };
+    send({ ...toolStart(0, 'exec', 'one'), ...a });
+    send({ ...toolFailure(1, 'exec'), ...a });
+    const original = store.getState().blocks.get('exec');
+    const failure = { ...toolFailure(1, 'exec'), ...a, error: 'wrong owner' };
+    send(failure);
+    send({ ...failure, sequenceId: undefined });
+    send({ ...failure, sequenceId: 2, variantId: 'B' });
+    send({ ...failure, sequenceId: 3, streamGeneration: 8 });
+    send({ ...failure, sequenceId: 4, streamRequestId: 'different' });
+    send({ ...failure, sequenceId: 5, roundId: 'second' });
+    send({ ...failure, sequenceId: 6, error: '  ' });
+    expect(store.getState().blocks.get('exec')).toBe(original);
+    send({ ...toolStart(7, 'next', 'two'), ...a, roundId: 'second' });
+    send({ ...failure, sequenceId: 8 });
+    expect(store.getState().blocks.get('exec')).toBe(original);
+  });
+
+  it('keeps a cancelled tool closed when a delayed retry start and error arrive', () => {
+    store.setState({ sessionStatus: 'streaming' });
+    const start = toolStart(0, 'exec', 'one');
+    send(start);
+    store.getState().completeStream('cancelled');
+    const cancelled = store.getState().blocks.get('exec');
+    expect(cancelled).toMatchObject({ status: 'error', aborted: true });
+    send({ ...start, sequenceId: 1, payload: { ...start.payload, retry: true, retryAttempt: 1 } });
+    send(toolFailure(2, 'exec'));
+    expect(store.getState().blocks.get('exec')).toBe(cancelled);
+    expect(store.getState().activeBlockIds.size).toBe(0);
+  });
+
+  it('does not use a gap to accept an unowned result or consume a failed FIFO slot', () => {
+    const a = { variantId: 'A', roundId: 'first', streamGeneration: 7 };
+    send({ ...toolStart(0, 'exec', 'call'), ...a });
+    send({ ...toolFailure(1, 'exec'), ...a });
+    const failure = store.getState().blocks.get('exec');
+    send({ ...toolStart(3, 'other', 'other'), ...a });
+    send({ ...toolEnd(4, 'exec'), ...a, variantId: 'B' });
+    send({ ...toolEnd(5, 'exec'), ...a, streamGeneration: 8 });
+    send({ ...toolEnd(6, 'exec'), ...a, roundId: 'second' });
+    send({ ...toolEnd(7, 'exec'), ...a, result: undefined });
+    send({ ...toolEnd(8, 'exec'), ...a, blockId: undefined });
+    flushPendingBackendEvents(store.getState());
+    expect(store.getState().blocks.get('other')?.status).toBe('success');
+    expect(store.getState().blocks.get('exec')).toBe(failure);
+    send({ ...toolStart(9, 'next', 'next'), ...a, roundId: 'second' });
+    send({ ...toolEnd(10, 'exec'), ...a });
+    send({ ...toolEnd(11, 'exec'), ...a, roundId: 'second' });
+    expect(store.getState().blocks.get('exec')).toBe(failure);
+  });
+
+  it('leaves an explicit retry behind a sibling that stayed active', () => {
+    const start = toolStart(0, 'exec', 'one');
+    send(start);
+    send(toolStart(1, 'sibling', 'two'));
+    send(toolFailure(2, 'exec'));
+    send({ ...start, sequenceId: 3, payload: { ...start.payload, retry: true, retryAttempt: 1 } });
+    send({ ...toolEnd(4, 'sibling'), blockId: undefined });
+    expect(store.getState().blocks.get('sibling')?.status).toBe('success');
+    expect([...store.getState().activeBlockIds]).toEqual(['exec']);
+  });
+
+  it('requires an ordered result from the original request and variant', () => {
+    const scope = { variantId: 'A', streamRequestId: 'request' };
+    send({ ...toolStart(0, 'exec', 'one'), ...scope });
+    send({ ...toolFailure(1, 'exec'), ...scope });
+    send({ ...toolEnd(2, 'exec'), ...scope, sequenceId: undefined });
+    send({ ...toolEnd(2, 'exec'), ...scope, streamRequestId: 'other' });
+    send({ ...toolEnd(3, 'exec'), ...scope, variantId: undefined });
+    expect(store.getState().blocks.get('exec')?.status).toBe('error');
+    send({ ...toolEnd(4, 'exec'), ...scope });
+    expect(store.getState().blocks.get('exec')?.status).toBe('success');
+  });
+
+  it('expires the right to correct an error at variant settlement and on stream reset', () => {
+    send({ ...toolStart(0, 'a', 'one'), variantId: 'A' });
+    send({ ...toolStart(1, 'b', 'two'), variantId: 'B' });
+    send({ ...toolFailure(2, 'a'), variantId: 'A' });
+    send({ ...toolFailure(3, 'b'), variantId: 'B' });
+    send({ type: 'variant_end', phase: 'end', variantId: 'A', status: 'success', sequenceId: 4 });
+    send({ ...toolEnd(5, 'a'), variantId: 'A' });
+    resetBridgeState(sessionId);
+    send({ ...toolEnd(6, 'b'), variantId: 'B' });
+    flushPendingBackendEvents(store.getState());
+    expect(store.getState().blocks.get('a')?.status).toBe('error');
+    expect(store.getState().blocks.get('b')?.status).toBe('error');
+  });
+
+  it('replays a newer terminal that overtook the retry start', () => {
+    send(toolStart(3, 'sibling', 'other'));
+    send(toolEnd(4, 'exec'));
+    const retry = toolStart(2, 'exec', 'call');
+    send({ ...retry, payload: { ...retry.payload, retry: true, retryAttempt: 1 } });
+    expect(store.getState().blocks.get('exec')).toMatchObject({ status: 'success', toolOutput: { ok: true } });
+    expect([...store.getState().activeBlockIds]).toEqual(['sibling']);
+  });
+
+  it('keeps an orphan admitted in its round but rejects old errors arriving in the next round', () => {
+    send({ ...preparingStart(0, 'prep', 'call'), variantId: 'A', roundId: 'first' });
+    const failure: BackendEvent = {
+      type: 'tool_call', phase: 'error', variantId: 'A', roundId: 'first', blockId: 'lost',
+      sequenceId: 1, error: 'timeout',
+    };
+    send(failure);
+    send({ ...toolStart(2, 'live', 'other'), variantId: 'A', roundId: 'second' });
+    send({ ...failure, blockId: 'stale', sequenceId: 3 });
+    flushOrphanTerminals(store.getState());
+    expect(store.getState().blocks.get('lost')).toMatchObject({ status: 'error', error: 'timeout' });
+    expect(store.getState().blocks.has('stale')).toBe(false);
+    expect(store.getState().blocks.get('live')?.status).toBe('running');
+  });
+
+  it('attaches a missing tool to its variant before settlement without draining siblings', () => {
+    send({ ...preparingStart(0, 'prep', 'call'), variantId: 'A' });
+    send({ ...toolStart(1, 'b', 'other'), variantId: 'B' });
+    send({ type: 'tool_call', phase: 'error', blockId: 'lost', variantId: 'A', sequenceId: 2, error: 'timeout' });
+    send({ ...toolEnd(3, 'late'), variantId: 'B' });
+    send({ type: 'variant_end', phase: 'end', variantId: 'A', status: 'success', sequenceId: 4 });
+    expect(store.getState().blocks.has('late')).toBe(false);
+    send({ ...toolStart(5, 'late', 'late-call'), variantId: 'B' });
+    send({ ...toolEnd(6, 'b'), variantId: 'B' });
+    flushOrphanTerminals(store.getState());
+    const msg = store.getState().messageMap.get(MSG)!;
+    expect(msg.blockIds).toEqual([]);
+    expect(msg.variants?.map(v => [v.id, v.blockIds])).toEqual([['A', ['lost']], ['B', ['b', 'late']]]);
+    expect(store.getState().blocks.get('lost')).toMatchObject({ status: 'error', error: 'timeout' });
+    expect(store.getState().blocks.get('late')).toMatchObject({ status: 'success', toolCallId: 'late-call' });
+    expect(store.getState().activeBlockIds.size).toBe(0);
   });
 
   it('restarts an errored block on transient retry start without duplicating blockIds', () => {

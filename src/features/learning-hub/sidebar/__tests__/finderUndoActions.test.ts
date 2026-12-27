@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { emptyTrashBin, permanentlyDeleteTrashBatch, permanentlyDeleteTrashItem, restoreTrashBatch, restoreTrashItem, showSoftDeleteUndo } from '../trashActions';
 import { confirmBatchMove, moveMultipleItems, moveSingleItem, undoLastFinderOperation } from '../moveActions';
+import { createFinderStore } from '../../stores/finderStore';
 import { finderUndoStack } from '../../utils/finderUndoStack';
 import { toVfsError } from '@/shared/result';
 import type { SidebarT } from '../sidebarConstants';
@@ -10,6 +11,7 @@ const host = vi.hoisted(() => ({
   permanentlyDelete: vi.fn(), emptyTrash: vi.fn(), getResourceLocation: vi.fn(),
   pruneShortcutsForTargets: vi.fn((ids: string[]) => ids.map(resourceId => ({ target: { resourceId } }))),
 }));
+vi.mock('@/dstu/api', () => ({ dstu: {} }));
 vi.mock('@/dstu', () => ({
   dstu: { restoreMany: host.restoreMany }, trashApi: {
     restoreItem: host.restoreItem,
@@ -36,6 +38,11 @@ describe('finder undo entry points', () => {
   const trashItems = (...ids: string[]) => ids.map(id => ({
     id, name: id, path: `/${id}`, type: 'note' as const, createdAt: 0, updatedAt: 0,
   }));
+  const moveStore = (...ids: string[]) => {
+    const store = createFinderStore('move');
+    store.setState({ selectedIds: new Set(ids) });
+    return store;
+  };
   const rename = (id: string, oldName: string, newName: string) =>
     finderUndoStack.push({ kind: 'rename', targetType: 'folder', id, path: null, oldName, newName });
   const undoTwice = () => Promise.all([undoLastFinderOperation(ctx), undoLastFinderOperation(ctx)]);
@@ -62,11 +69,13 @@ describe('finder undo entry points', () => {
       dirs[id] = folder ?? null;
       return { ok: true };
     });
-    const setSelectedIds = vi.fn();
+    const finderStore = moveStore(...Object.keys(dirs));
+    const setSelectedIds = vi.fn(finderStore.getState().setSelectedIds);
+    finderStore.setState({ setSelectedIds });
     await confirmBatchMove({
-      ...ctx, items: trashItems(...Object.keys(dirs)), selectedIds: new Set(Object.keys(dirs)),
-      moveTargetIds: null, setIsBatchProcessing: vi.fn(), setMoveTargetIds: vi.fn(),
-      canRecordMoveUndo: true, moveUndoSourceFolderId: undefined, clearSelection: vi.fn(), setSelectedIds,
+      ...ctx, items: trashItems(...Object.keys(dirs)), selectedIds: finderStore.getState().selectedIds,
+      moveTargetIds: null, setIsBatchProcessing: vi.fn(), finderStore,
+      canRecordMoveUndo: true, moveUndoSourceFolderId: undefined,
     }, 'C');
     expect(dirs).toEqual({ a: 'C', b: 'C', c: 'C', d: 'C', e: 'E' });
     expect(setSelectedIds).toHaveBeenCalledWith(new Set(['e']));
@@ -85,12 +94,49 @@ describe('finder undo entry points', () => {
     expect(host.moveItem).toHaveBeenLastCalledWith('file', 'file_photo', 'A', expect.objectContaining({ expectedFolderId: 'C' }));
   });
 
+  it.each(['drag', 'dialog'])('leaves a later selection alone after a partial %s move', async via => {
+    const finderStore = moveStore('a', 'b');
+    const { selectedIds, select } = finderStore.getState();
+    const move = {
+      ...ctx, items: trashItems('a', 'b', 'c'), canRecordMoveUndo: true, moveUndoSourceFolderId: 'A',
+      finderStore, selectedIds, moveTargetIds: null, setIsBatchProcessing: vi.fn(),
+    };
+    host.moveItem.mockRejectedValueOnce(new Error('busy'));
+    const pending = via === 'drag' ? moveMultipleItems(move, [...selectedIds], 'C') : confirmBatchMove(move, 'C');
+    select('c', 'single');
+    if (via === 'dialog') {
+      select('a', 'single');
+      select('b', 'toggle');
+    }
+    await pending;
+    expect(finderStore.getState().selectedIds).toEqual(via === 'drag' ? new Set(['c']) : selectedIds);
+    expect(host.notify).toHaveBeenCalledWith('warning', 'finder.batch.movePartial');
+    expect(finderUndoStack.pop()).toMatchObject({ entries: [{ id: 'b' }] });
+    expect(ctx.handleRefresh).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the selection and previous undo entry when every dragged item fails', async () => {
+    rename('f', 'A', 'B');
+    const finderStore = moveStore('a', 'b');
+    host.moveItem.mockRejectedValueOnce(new Error('busy')).mockRejectedValueOnce(new Error('busy'));
+    await moveMultipleItems({
+      ...ctx, items: trashItems('a', 'b'), canRecordMoveUndo: true, moveUndoSourceFolderId: 'A', finderStore,
+    }, ['a', 'b'], 'C');
+    expect(finderStore.getState().selectedIds).toEqual(new Set(['a', 'b']));
+    expect(host.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String));
+    expect(finderUndoStack.pop()).toMatchObject({ kind: 'rename', id: 'f' });
+  });
+
   it('records the actual parent of each resource dragged to the root', async () => {
     host.getResourceLocation.mockImplementation(async (id: string) => ({ folderId: id === 'a' ? 'A' : 'B' }));
-    await moveMultipleItems({
-      ...ctx, items: trashItems('a', 'b'), canRecordMoveUndo: true, moveUndoSourceFolderId: undefined,
-      clearSelection: vi.fn(),
+    const finderStore = moveStore('a', 'b');
+    const items = trashItems('a', 'b');
+    const pending = moveMultipleItems({
+      ...ctx, items, canRecordMoveUndo: true, moveUndoSourceFolderId: undefined, finderStore,
     }, ['a', 'b'], null);
+    finderStore.getState().setItems(items);
+    await pending;
+    expect(finderStore.getState().selectedIds.size).toBe(0);
     expect(finderUndoStack.pop()).toMatchObject({
       kind: 'move', toFolderId: null,
       entries: [{ id: 'a', fromFolderId: 'A' }, { id: 'b', fromFolderId: 'B' }],

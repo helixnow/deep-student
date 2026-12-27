@@ -36,7 +36,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/shad/Input';
 import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { localCalendarDate } from '@/features/notes/noteLearningProps';
+import { formatLocalDateKey } from '@/shared/utils/localDate';
 import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -110,7 +110,7 @@ interface EditingCellState {
 
 function formatUpdatedDate(timestampMs: number): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
-  return localCalendarDate(new Date(timestampMs));
+  return formatLocalDateKey(new Date(timestampMs));
 }
 
 interface KanbanCardItemProps {

@@ -33,7 +33,6 @@ import {
   type HandoutSection,
   type MediaStudyCompanionRenderContext,
 } from '@/features/learning-hub';
-import type { MiniChatContextAnchor } from '@/features/chat';
 import { useReferenceToChat } from '@/features/learning-hub/useReferenceToChat';
 import {
   mediaTranscriptApi,
@@ -70,9 +69,12 @@ import {
   askMediaCompanionQa,
   cancelCompanionQaRequest,
   openMediaAiModelSettings,
-  type CompanionQaTurn,
 } from '../mediaCompanionQa';
-import { MediaCompanionQaCard } from './MediaCompanionQaCard';
+import {
+  MediaCompanionQaCard,
+  type MediaCompanionAnchor,
+  type MediaCompanionQaCardProps,
+} from './MediaCompanionQaCard';
 
 export interface MediaTabMeta {
   name: string;
@@ -847,7 +849,7 @@ export const MediaAskTab: React.FC<{
 
   const [anchorDismissed, setAnchorDismissed] = useState(false);
 
-  const anchorAt = useCallback((seconds: number): MiniChatContextAnchor => {
+  const anchorAt = useCallback((seconds: number): MediaCompanionAnchor => {
     const chapter = ctx.chapters[chapterIndexAt(ctx.chapters, seconds)];
     return {
       kind: 'video_timestamp',
@@ -867,14 +869,8 @@ export const MediaAskTab: React.FC<{
     setAnchorDismissed(true);
   }, []);
 
-  const handleCompanionAsk = useCallback(
-    async (payload: {
-      text: string;
-      anchor: MiniChatContextAnchor | null;
-      presetId?: string;
-      history: CompanionQaTurn[];
-      requestId: string;
-    }) => {
+  const handleCompanionAsk = useCallback<MediaCompanionQaCardProps['onAskQuestion']>(
+    async (payload) => {
       const target = findFirstMediaRef([payload.anchor?.referenceId]);
       return askMediaCompanionQa({
         ctx: {

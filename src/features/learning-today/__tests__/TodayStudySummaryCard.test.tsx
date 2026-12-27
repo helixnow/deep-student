@@ -43,7 +43,7 @@ describe('TodayStudySummaryCard', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('aggregates due flashcards, mistake FSRS, review notes, and today todos with one-click navigation', () => {
+  it('aggregates available flashcards, mistake FSRS, review notes, and today todos with one-click navigation', () => {
     Object.assign(snapshot, { cards: 5, mistakes: 3, notes: 2 });
     sprintState.readiness = { selectedSprintCount: 8, estimatedSprintMinutes: 5 };
     const onOpenTodos = vi.fn();
@@ -52,6 +52,7 @@ describe('TodayStudySummaryCard', () => {
 
     const card = screen.getByTestId('today-study-summary-card');
     expect(card.textContent).toContain('14');
+    expect(screen.getByTestId('today-summary-cards')).toHaveAccessibleName('可练闪卡 5');
     expect(screen.getByTestId('today-summary-cards')).toHaveAttribute('data-active', 'true');
     expect(screen.getByTestId('today-summary-mistakes')).toHaveAttribute('data-active', 'true');
     expect(screen.getByTestId('today-summary-notes')).toHaveAttribute('data-active', 'true');

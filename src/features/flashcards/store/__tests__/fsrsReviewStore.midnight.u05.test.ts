@@ -24,44 +24,7 @@ const refreshDueMock = vi.mocked(requestFlashcardsDueRefresh);
 
 function resetFsrsStore() {
   stopFsrsDayRolloverTimer();
-  useFsrsReviewStore.setState({
-    screen: 'today',
-    sessionMode: null,
-    dayRolloverHour: 4,
-    dueDateKey: null,
-    dueLogicalDayKey: null,
-    dueTimezoneOffset: null,
-    learnAheadMinutes: 15,
-    maxAnswerMs: 60_000,
-    dueCards: [],
-    dueTotal: 0,
-    queue: [],
-    queueIndex: 0,
-    flipped: false,
-    flippedAtMs: null,
-    loading: false,
-    ratingBusy: false,
-    error: null,
-    errorKind: null,
-    lastRated: null,
-    lastReview: null,
-    reviewHistory: [],
-    lastSuspended: null,
-    retryBatchRequest: null,
-    sessionRatedCount: 0,
-    sessionAgainCount: 0,
-    sessionAgainCardIds: [],
-    sessionRatingCounts: { 1: 0, 2: 0, 3: 0, 4: 0 },
-    sessionStreak: 0,
-    sessionBestStreak: 0,
-    sessionStartedAtMs: null,
-    remainingDueAfterSession: null,
-    ratingPreviews: null,
-    lastSchedule: null,
-    recentLocalLogIds: [],
-    pendingExternalRateIds: [],
-    pendingRateOp: null,
-  });
+  useFsrsReviewStore.setState(useFsrsReviewStore.getInitialState(), true);
 }
 
 describe('U05 fsrsReviewStore midnight crossover & cross-timezone date boundaries', () => {

@@ -86,7 +86,7 @@ export function profileCircuitRejection(profileId: string): string | null {
   return PROFILE_CIRCUITS.get(profileId)?.rejectionReason(circuitNowMs()) ?? null;
 }
 
-function acquireProfileCircuit(profileId: string): void {
+function acquireProfileCircuit(profileId: string): ProfileCircuitBreaker {
   const breaker = PROFILE_CIRCUITS.get(profileId) ?? new ProfileCircuitBreaker();
   PROFILE_CIRCUITS.set(profileId, breaker);
   const decision = breaker.decision(circuitNowMs());
@@ -96,18 +96,7 @@ function acquireProfileCircuit(profileId: string): void {
   if (decision.kind === 'reject_half_open') {
     throw new Error('profile circuit half-open probe already in flight; route skipped');
   }
-}
-
-function recordProfileCircuitSuccess(profileId: string): void {
-  const breaker = PROFILE_CIRCUITS.get(profileId) ?? new ProfileCircuitBreaker();
-  PROFILE_CIRCUITS.set(profileId, breaker);
-  breaker.recordSuccess();
-}
-
-function recordProfileCircuitFailure(profileId: string): void {
-  const breaker = PROFILE_CIRCUITS.get(profileId) ?? new ProfileCircuitBreaker();
-  PROFILE_CIRCUITS.set(profileId, breaker);
-  breaker.recordFailure(circuitNowMs());
+  return breaker;
 }
 
 /** Test helper mirroring the process-global Rust registry. */
@@ -477,9 +466,10 @@ export class VfsUnifiedRetriever {
     mountScope: RetrievalMountScope | null,
   ): Promise<(RetrievalRouteResult | RetrievalRouteFailure)[]> {
     return Promise.all(routes.map(async (route): Promise<RetrievalRouteResult | RetrievalRouteFailure> => {
+      let circuit: ProfileCircuitBreaker | undefined;
       if (route.profileId !== null) {
         try {
-          acquireProfileCircuit(route.profileId);
+          circuit = acquireProfileCircuit(route.profileId);
         } catch (error) {
           return {
             routeId: route.routeId,
@@ -511,9 +501,10 @@ export class VfsUnifiedRetriever {
           ...(route.queryDerivation !== undefined ? { queryDerivation: route.queryDerivation } : {}),
         };
       }
-      if (route.profileId !== null) {
-        if ('error' in outcome) recordProfileCircuitFailure(route.profileId);
-        else recordProfileCircuitSuccess(route.profileId);
+      if (circuit) {
+        if ('error' in outcome) circuit.recordFailure(circuitNowMs());
+        else if (outcome.hits.length === 0) circuit.recordEmptySuccess();
+        else circuit.recordSuccess();
       }
       return outcome;
     }));

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OpenAIAdapter, OpenAIResponsesAdapter } from '../../llm-providers/api.ts';
+import { createStreamEventsService } from '../src/model2_stream_events.ts';
+import { readModel2 } from '../src/model2_transport.ts';
 import {
   DEFAULT_RAW_PROMPT_OPTIONS, SseEventBuffer, processSseStreamInput,
   providerStreamFailureMessage, rawPromptThinkingOverride, validateStreamPayload,
@@ -10,6 +12,72 @@ import { llmErrorCode, classifyLlmError, attachLlmErrorCode,
 import { AppError } from '../../../platform/errors/api.ts';
 
 describe('llm_manager/model2_pipeline.rs', () => {
+  it('does not publish an already assembled call when completion is cancelled', () => {
+    const events = createStreamEventsService();
+    const onToolCall = vi.fn();
+    const onComplete = vi.fn();
+    events.registerStreamHooks('cancel', { onToolCall, onComplete });
+    const collector = events.create({ streamEvent: 'cancel', requestId: 'r', sink: { emit() {} },
+      requireTerminalSuccess: false, isCodex: false });
+    collector.dispatch([{ type: 'ToolCall', value: { index: 0, id: 'a', function: { name: 'lookup', arguments: '{}' } } },
+      { type: 'Done' }]);
+    expect(collector.snapshot().toolCalls).toHaveLength(1);
+    collector.complete(true, false);
+    expect(onToolCall).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it.each(['same frame', 'next frame', 'pending tool'])('honors Stop within one buffered SSE read (%s)', async scenario => {
+    const events = createStreamEventsService();
+    const streamEvent = 'chat_v2_event_example';
+    const chunks: string[] = [];
+    const starts: string[] = [];
+    const tools = vi.fn();
+    const completed = vi.fn();
+    const sink = { emit: vi.fn() };
+    const manager = { consumePendingCancel: async () => false, clearCancelStream: vi.fn(async () => {}) };
+    const data = (delta: unknown) => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`;
+    const read = async (requestId: string, body: string, stop: boolean) => {
+      const controller = new AbortController();
+      events.registerStreamHooks(streamEvent, {
+        onContentChunk: text => { chunks.push(text); if (stop) controller.abort(); },
+        onToolCallStart: id => starts.push(id),
+        onToolCall: tools, onComplete: completed,
+      });
+      const collector = events.create({ streamEvent, requestId, sink, requireTerminalSuccess: true, isCodex: false });
+      const response = new Response(body);
+      const result = await readModel2(response, {
+        request: { url: 'https://example.invalid', headers: [], body: {}, codex: false, opencodeGo: false },
+        adapter: new OpenAIAdapter(), codexRequest: null, requiresExplicitStreamCompletion: true,
+      }, { context: {}, chatHistory: [], subject: '', enableChainOfThought: false, enableThinking: false,
+        taskContext: 'chat_v2', streamEvent, sink }, requestId, manager, controller.signal, collector);
+      collector.complete(result.cancelled, false);
+      expect(response.body?.locked).toBe(false);
+      return { ...result, ...collector.snapshot() };
+    };
+    const tool = { tool_calls: [{ index: 0, id: 'lookup', function: { name: 'search', arguments: '{}' } }] };
+    const done = 'data: [DONE]\n\n';
+    const prefix = scenario === 'pending tool'
+      ? data({ tool_calls: [{ index: 0, id: 'partial', function: { name: 'search', arguments: '{"q":' } }] })
+      : '';
+    const first = await read('first', prefix + data({ content: 'partial', ...(scenario === 'same frame' ? tool : {}) })
+      + data({ content: 'late' }) + data(tool) + done, true);
+    expect(first).toMatchObject({ cancelled: true, content: 'partial', terminalSuccess: false, toolCalls: [] });
+    expect(chunks).toEqual(['partial']);
+    expect(starts).toEqual(scenario === 'pending tool' ? ['partial'] : []);
+    expect(tools).not.toHaveBeenCalled();
+    expect(completed).not.toHaveBeenCalled();
+    expect(sink.emit).toHaveBeenCalledOnce();
+    expect(sink.emit).toHaveBeenCalledWith(streamEvent + '_cancelled', expect.objectContaining({ id: 'first' }));
+
+    const second = await read('second', data({ content: 'continued' }) + data(tool) + done, false);
+    expect(second).toMatchObject({ cancelled: false, content: 'continued', terminalSuccess: true });
+    expect(chunks).toEqual(['partial', 'continued']);
+    expect(tools).toHaveBeenCalledOnce();
+    expect(completed).toHaveBeenCalledWith('continued', null);
+    expect(manager.clearCancelStream).toHaveBeenCalledTimes(2);
+  });
+
   it('responses_eof_without_trailing_newline_keeps_terminal_events', () => {
     const buffer = new SseEventBuffer();
     const terminal = 'data: {"type":"response.completed","response":{'

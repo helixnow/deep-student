@@ -16,8 +16,8 @@ interface ReplayEntry {
   error?: string;
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function cancellationError(): Error {
+  return new Error('ptc_run script error: Evaluation cancelled');
 }
 
 async function executeHost(
@@ -26,46 +26,50 @@ async function executeHost(
   options: StarlarkEvaluateOptions,
 ): Promise<ReplayEntry> {
   try {
+    let value: StarlarkJson;
     if (kind === 'call') {
-      try {
-        const output = await options.call(
-          String(request.tool),
-          request.args as StarlarkJson,
-        );
-        return { kind, reply: 'value', value: output };
-      } catch (error) {
-        if (error instanceof StarlarkToolFailure) {
-          return { kind, reply: 'tool_error', error: error.message };
-        }
-        return { kind, reply: 'fatal', error: messageOf(error) };
-      }
+      value = await options.call(String(request.tool), request.args as StarlarkJson);
+    } else {
+      const object = request.object as StarlarkJson;
+      const hostOptions = request.options as StarlarkJson;
+      value = kind === 'object_read'
+        ? await options.objectRead(object, hostOptions)
+        : await options.objectWrite(object, hostOptions);
     }
-    const object = request.object as StarlarkJson;
-    const hostOptions = request.options as StarlarkJson;
-    if (kind === 'object_read') {
-      try {
-        const page = await options.objectRead(object, hostOptions);
-        return { kind, reply: 'value', value: page };
-      } catch (error) {
-        return {
-          kind,
-          reply: 'fatal',
-          error: `ptc_run: object_read failed: ${messageOf(error)}`,
-        };
-      }
-    }
-    try {
-      const result = await options.objectWrite(object, hostOptions);
-      return { kind, reply: 'value', value: result };
-    } catch (error) {
-      return {
-        kind,
-        reply: 'fatal',
-        error: `ptc_run: object_write failed: ${messageOf(error)}`,
-      };
-    }
+    return { kind, reply: 'value', value };
   } catch (error) {
-    return { kind, reply: 'fatal', error: messageOf(error) };
+    if (kind === 'call' && error instanceof StarlarkToolFailure) {
+      return { kind, reply: 'tool_error', error: error.message };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { kind, reply: 'fatal', error: kind === 'call' ? message : `ptc_run: ${kind} failed: ${message}` };
+  }
+}
+
+// The guest cannot enforce its deadline while waiting for a host callback.
+async function waitForHost(kind: HostKind, request: Record<string, unknown>, options: StarlarkEvaluateOptions): Promise<ReplayEntry> {
+  const { signal, deadlineMs } = options;
+  const remaining = deadlineMs - Date.now();
+  if (signal.aborted || remaining <= 0) throw cancellationError();
+
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    cancel = () => reject(cancellationError());
+  });
+  // Node turns out-of-range delays into a 1 ms timer. Recheck the absolute
+  // deadline after a long wait instead of shortening the caller's budget.
+  const schedule = (delay: number): ReturnType<typeof setTimeout> => setTimeout(() => {
+    const left = deadlineMs - Date.now();
+    if (left > 0) timer = schedule(left);
+    else cancel();
+  }, Math.min(delay, 2_147_483_647));
+  let timer = schedule(remaining);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await Promise.race([cancelled, executeHost(kind, request, options)]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
   }
 }
 
@@ -73,9 +77,7 @@ export const starlark: NativeStarlark = {
   async evaluate(script: string, options: StarlarkEvaluateOptions): Promise<StarlarkJson> {
     const replay: ReplayEntry[] = [];
     for (;;) {
-      if (options.signal.aborted) {
-        throw new Error('ptc_run script error: Evaluation cancelled');
-      }
+      if (options.signal.aborted || Date.now() >= options.deadlineMs) throw cancellationError();
       const run = await runWasm({
         engine: 'starlark',
         script,
@@ -83,7 +85,7 @@ export const starlark: NativeStarlark = {
         deadline_ms: options.deadlineMs,
         replay,
       }, { signal: options.signal }).catch((error: unknown) => {
-        if (error instanceof WasmCancelledError) throw new Error('ptc_run script error: Evaluation cancelled');
+        if (error instanceof WasmCancelledError) throw cancellationError();
         throw error;
       });
       let response: Record<string, unknown>;
@@ -104,18 +106,7 @@ export const starlark: NativeStarlark = {
           `ptc_run: host bridge replay mismatch at call ${index} (expected ${replay.length})`,
         );
       }
-      replay.push(await withCancellation(executeHost(kind, response.request as Record<string, unknown>, options), options.signal));
+      replay.push(await waitForHost(kind, response.request as Record<string, unknown>, options));
     }
   },
 };
-
-async function withCancellation<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  let cancel!: () => void;
-  const cancelled = new Promise<never>((_resolve, reject) => {
-    cancel = () => reject(new Error('ptc_run script error: Evaluation cancelled'));
-    signal.addEventListener('abort', cancel, { once: true });
-    if (signal.aborted) cancel();
-  });
-  try { return await Promise.race([operation, cancelled]); }
-  finally { signal.removeEventListener('abort', cancel); }
-}

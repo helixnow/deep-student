@@ -1,16 +1,16 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Folder, CaretRight, CaretLeft, House, CircleNotch, ArrowClockwise, FolderOpen as FolderInputIcon } from '@phosphor-icons/react';
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogFooter } from '@/components/ui/DsDialog';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { folderApi } from '@/dstu';
 import type { FolderTreeNode } from '@/dstu/types/folder';
-import { isErr } from '@/shared/result';
+import { useFolderPicker } from '../../hooks/useFolderPicker';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { BACK_PRIORITY, hasOpenRadixOverlayBesides, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useMobileSubviewChrome } from '@/components/layout';
+import { ResourceName } from '../ResourceName';
 import { TouchTarget } from '@/components/ui/TouchTarget';
 import './finder-animations.css';
 
@@ -38,12 +38,7 @@ interface FolderPickerDialogProps {
   confirmLabel?: string;
 }
 
-/** 递归去掉内部保留目录（__system__ 可能挂在任意层级，如记忆根目录下） */
-function withoutReservedFolders(nodes: FolderTreeNode[]): FolderTreeNode[] {
-  return nodes
-    .filter((node) => node.folder.title.trim().toLowerCase() !== '__system__')
-    .map((node) => ({ ...node, children: withoutReservedFolders(node.children ?? []) }));
-}
+const isSystemFolder = (title: string) => title.trim().toLowerCase() === '__system__';
 
 interface FolderNodeProps {
   node: FolderTreeNode;
@@ -94,12 +89,13 @@ function FolderNode({
       <TouchTarget asChild>
         <div
           role="treeitem"
+          aria-label={node.folder.title}
           aria-selected={isSelected && !isExcluded}
           aria-expanded={hasChildren ? isExpanded : undefined}
           aria-disabled={isExcluded || undefined}
           tabIndex={isExcluded ? -1 : 0}
           className={cn(
-            'flex min-w-0 items-center justify-start gap-1.5 py-2 px-2 rounded-md cursor-pointer',
+            'flex w-full min-w-0 items-center justify-start gap-1.5 py-2 px-2 rounded-md cursor-pointer',
             'transition-all duration-150 ease-out',
             'active:scale-[0.99]',
             'focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.35)]',
@@ -107,7 +103,7 @@ function FolderNode({
             !isSelected && !isExcluded && 'hover:bg-[var(--interactive-hover)]',
             isExcluded && 'opacity-40 cursor-not-allowed'
           )}
-          style={{ paddingLeft: `${level * 16 + 12}px` }}
+          style={{ paddingInlineStart: `min(25%, ${level * 16 + 12}px)` }}
           onClick={() => !isExcluded && onSelect(node.folder.id)}
           onKeyDown={(e) => {
             if (isExcluded) return;
@@ -149,7 +145,7 @@ function FolderNode({
           'shrink-0 transition-colors duration-150',
           isSelected ? 'text-primary' : 'text-warning'
         )} />
-          <span className="min-w-0 flex-1 truncate text-sm" title={node.folder.title}>{node.folder.title}</span>
+          <ResourceName name={node.folder.title} title={node.folder.title} className="flex-1 text-sm" />
         </div>
       </TouchTarget>
       {hasChildren && (
@@ -194,40 +190,15 @@ export function FolderPickerDialog({
   confirmLabel,
 }: FolderPickerDialogProps) {
   const { t } = useTranslation('learningHub');
-  const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const {
+    tree: folderTree, isLoading, error, retry, selectedId, setSelectedId, expandedIds, handleToggleExpand,
+  } = useFolderPicker(open, isSystemFolder, 'first');
 
   const excludeSet = useMemo(() => new Set(excludeFolderIds), [excludeFolderIds]);
   const inlinePresence = useMotionPresence(inline && open, {
     exitMs: readCssDurationMs('--page-slide-dur', 200),
     enter: 'animation',
   });
-
-  const loadFolderTree = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-    const treeResult = await folderApi.getFolderTree();
-    if (!isErr(treeResult)) {
-      // 内部保留目录（__system__）不给用户选
-      setFolderTree(withoutReservedFolders(treeResult.value));
-      // 默认展开第一层
-      const firstLevelIds = new Set(treeResult.value.map((n) => n.folder.id));
-      setExpandedIds(firstLevelIds);
-    } else {
-      setError(treeResult.error.toUserMessage());
-    }
-    setIsLoading(false);
-  }, []);
-
-  useEffect(() => {
-    if (open) {
-      loadFolderTree();
-      setSelectedId(null);
-    }
-  }, [open, loadFolderTree]);
 
   // 回调随宿主重渲染而变时保留原来的栈位置，避免越过后来打开的菜单。
   const inlineRoot = useRef<HTMLDivElement>(null);
@@ -243,20 +214,9 @@ export function FolderPickerDialog({
     }, BACK_PRIORITY.overlay);
   }, [open, inline]);
 
-  const handleToggleExpand = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  }, []);
-
+  const canConfirm = open && !isLoading && !error;
   const handleConfirm = () => {
-    if (isLoading || error) return;
+    if (!canConfirm) return;
     onConfirm(selectedId);
     onOpenChange(false);
   };
@@ -283,11 +243,13 @@ export function FolderPickerDialog({
     </div>
   ) : error ? (
     <div className="flex flex-col items-center justify-center gap-3 h-32 px-5 text-center" role="alert">
-      <p className="text-sm text-destructive break-words">{error}</p>
+      <p className="text-sm text-destructive break-words">
+        {error.toUserMessage() || t('finder.folderPicker.loadFailed')}
+      </p>
       <DsButton
         variant="ghost"
         size="sm"
-        onClick={() => void loadFolderTree()}
+        onClick={retry}
         className="gap-1.5"
       >
         <ArrowClockwise size={14} aria-hidden="true" />
@@ -394,7 +356,7 @@ export function FolderPickerDialog({
             variant="primary"
             size="sm"
             onClick={handleConfirm}
-            disabled={isLoading || Boolean(error)}
+            disabled={!canConfirm}
             className="px-4"
           >
             {confirmLabel ?? t('finder.folderPicker.confirm')}
@@ -426,7 +388,7 @@ export function FolderPickerDialog({
           <DsButton variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             {t('common:cancel')}
           </DsButton>
-          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={isLoading || Boolean(error)}>
+          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={!canConfirm}>
             {confirmLabel ?? t('finder.folderPicker.confirm')}
           </DsButton>
         </DsDialogFooter>

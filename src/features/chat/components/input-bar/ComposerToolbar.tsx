@@ -785,6 +785,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
         {contextWindowUsage && (
           /* ★ 点击水位环展开用量明细弹层（逻辑在 ContextUsagePopover，这里只挂载） */
           <ContextUsagePopover
+            key={sessionId}
             usage={contextWindowUsage}
             sessionUsage={sessionUsage}
             onCompactContext={onCompactContext}

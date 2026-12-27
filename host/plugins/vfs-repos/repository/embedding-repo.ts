@@ -12,6 +12,7 @@ import {
 import { EmbeddingDimRepo } from './embedding-dims.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseResult } from './errors.ts';
+import { MISSING_TEXT_INDEX_SQL } from './index-artifacts.ts';
 import { withSavepoint } from './todo-utils.ts';
 
 export const INDEX_STATE_PENDING = 'pending';
@@ -404,18 +405,9 @@ export class IndexStateRepo implements IndexStateRepository {
          OR (r.index_state = 'indexed' AND NOT EXISTS (SELECT 1 FROM vfs_index_units WHERE resource_id = r.id))
          OR (r.index_state = 'indexed' AND EXISTS (
              SELECT 1 FROM vfs_index_units u
-             WHERE u.resource_id = r.id AND u.text_required = 1 AND u.text_state = 'pending'
+             WHERE u.resource_id = r.id
+               AND ((u.text_required = 1 AND u.text_state = 'pending') OR ${MISSING_TEXT_INDEX_SQL})
          ))
-         OR (r.index_state = 'indexed'
-             AND EXISTS (
-               SELECT 1 FROM vfs_index_units u
-               WHERE u.resource_id = r.id AND u.text_required = 1 AND u.text_state = 'indexed'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM vfs_index_segments s
-               JOIN vfs_index_units u ON s.unit_id = u.id
-               WHERE u.resource_id = r.id AND s.modality = 'text'
-             ))
       ORDER BY r.updated_at DESC LIMIT ?3`, [nowMs(), maxRetries, limit])));
   }
 

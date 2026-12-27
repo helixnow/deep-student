@@ -13,7 +13,16 @@
   container-name: essay-grading;
 }
 
-.essay-input-pane,
+.essay-input-pane {
+  container: essay-pane / size;
+}
+
+@container essay-pane (max-height: 8rem) {
+  .essay-input-text {
+    padding-block: 0.25rem;
+  }
+}
+
 .essay-result-pane {
   container-type: inline-size;
   container-name: essay-pane;
@@ -50,7 +59,6 @@
 /* ── Narrow Essay Input & Settings Panes (<= 560px container) ── */
 @container essay-pane (max-width: 560px) {
   .essay-input-toolbar {
-    flex-wrap: wrap;
     gap: 4px;
     padding-inline: 10px;
   }

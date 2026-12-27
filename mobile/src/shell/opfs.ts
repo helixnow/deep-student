@@ -19,6 +19,7 @@ export interface OpfsFileSnapshot {
 export interface OpfsWritableFileStream {
   write(data: Blob | BufferSource | string): Promise<void>;
   close(): Promise<void>;
+  abort?(): Promise<void>;
 }
 
 export interface OpfsFileHandle {
@@ -220,6 +221,30 @@ export interface OpfsWriteOptions {
   readonly getRoot?: OpfsRootGetter;
 }
 
+function toWriteBlob(data: Blob | Uint8Array | ArrayBuffer, type: string): Blob {
+  // A File from another window has a different Blob constructor.
+  if (!('byteLength' in data)) return data;
+  // Blob requires a fixed, unshared buffer. Snapshot only the selected bytes.
+  const bytes = ArrayBuffer.isView(data) ? data : new Uint8Array(data);
+  return new Blob([new Uint8Array(bytes)], { type });
+}
+
+async function writeOpfsBlob(handle: OpfsFileHandle, blob: Blob): Promise<void> {
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(blob);
+    // close() publishes the staged bytes and must never follow a failed write.
+    await writable.close();
+  } catch (error) {
+    try {
+      await writable.abort?.();
+    } catch {
+      // A failed stream can reject cleanup too. Keep the original storage error.
+    }
+    throw error;
+  }
+}
+
 export async function opfsWriteFile(
   path: string,
   data: Blob | Uint8Array | ArrayBuffer,
@@ -244,42 +269,13 @@ export async function opfsWriteFile(
     throw new Error(`no such file or directory: ${normalized}`);
   }
 
+  const type = resolvedOpts.mimeType ?? 'application/octet-stream';
+  const chunk = toWriteBlob(data, type);
+  const contents = resolvedOpts.append && existing
+    ? new Blob([await existing.handle.getFile(), chunk], { type })
+    : chunk;
   const handle = existing?.handle ?? await parent.getFileHandle(name, { create: true });
-  const mimeType = resolvedOpts.mimeType ?? 'application/octet-stream';
-
-  if (resolvedOpts.append === true && existing !== null) {
-    const prevBytes = await readBlobBytes(await existing.handle.getFile());
-    const nextBytes = data instanceof Uint8Array
-      ? data
-      : data instanceof ArrayBuffer
-        ? new Uint8Array(data)
-        : await readBlobBytes(data);
-    const merged = new Uint8Array(prevBytes.byteLength + nextBytes.byteLength);
-    merged.set(prevBytes, 0);
-    merged.set(nextBytes, prevBytes.byteLength);
-    const writable = await handle.createWritable();
-    try {
-      await writable.write(new Blob([merged], { type: mimeType }));
-    } finally {
-      await writable.close();
-    }
-    return;
-  }
-
-  const writable = await handle.createWritable();
-  try {
-    // Keep Blob streaming intact without calling file.arrayBuffer().
-    if (data instanceof Blob) {
-      await writable.write(data);
-    } else {
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      await writable.write(new Blob([copy], { type: mimeType }));
-    }
-  } finally {
-    await writable.close();
-  }
+  await writeOpfsBlob(handle, contents);
 }
 
 export async function opfsExists(
@@ -441,12 +437,7 @@ async function copyDirectoryRecursive(
     if (handle.kind === 'file') {
       const file = await handle.getFile();
       const target = await destDir.getFileHandle(childName, { create: true });
-      const writable = await target.createWritable();
-      try {
-        await writable.write(file);
-      } finally {
-        await writable.close();
-      }
+      await writeOpfsBlob(target, file);
     } else {
       await copyDirectoryRecursive(handle, destDir, childName);
     }
@@ -488,12 +479,7 @@ export async function opfsRename(
   if (src.entry.kind === 'file') {
     const file = await src.entry.handle.getFile();
     const destHandle = await destParent.getFileHandle(destName, { create: true });
-    const writable = await destHandle.createWritable();
-    try {
-      await writable.write(file);
-    } finally {
-      await writable.close();
-    }
+    await writeOpfsBlob(destHandle, file);
     await src.parent.removeEntry(src.name);
     return;
   }

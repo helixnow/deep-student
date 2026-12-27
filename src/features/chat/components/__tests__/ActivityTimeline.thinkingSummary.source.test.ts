@@ -146,7 +146,9 @@ describe('activity timeline thinking summary source', () => {
   it('uses a body-aligned summary row as the thinking trigger', () => {
     expect(activityTimelineSource).toContain('thinking-summary-trigger activity-timeline-thinking-trigger activity-timeline-summary w-full !h-7 !min-h-0 !justify-start !gap-1.5 !px-0 !py-0 !leading-7');
     expect(activityTimelineSource).toContain('text-muted-foreground hover:text-foreground');
-    expect(activityTimelineCssSource).toContain('.thinking-summary-trigger:hover,');
+    expect(activityTimelineCssSource).toContain('@media (hover: hover)');
+    expect(activityTimelineCssSource).toContain('.thinking-summary-trigger:hover {');
+    expect(activityTimelineCssSource).toContain('.thinking-summary-trigger:focus-visible {');
     expect(activityTimelineCssSource).toContain('background: transparent;');
     expect(activityTimelineSource).not.toContain('group-hover:translate-x-0.5');
   });

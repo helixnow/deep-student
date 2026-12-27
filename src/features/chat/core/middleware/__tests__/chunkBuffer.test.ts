@@ -134,4 +134,47 @@ describe('chunkBuffer', () => {
     expect(store.updateBlockContent).toHaveBeenNthCalledWith(1, 'b1', 'a');
     expect(store.updateBlockContent).toHaveBeenNthCalledWith(2, 'b2', 'b');
   });
+
+  it('keeps the first deadline and uses the latest writer for a pending session', () => {
+    const buffer = createChunkBuffer();
+    const first = makeStore('s');
+    const next = makeStore('s');
+    buffer.setStore(first as any);
+    buffer.push('b', 'a', 's');
+    vi.advanceTimersByTime(CHUNK_BUFFER_WINDOW_MS - 1);
+    buffer.setStore(next as any);
+    buffer.push('b', 'b', 's');
+    vi.advanceTimersByTime(1);
+    expect(first.batchUpdateBlockContent).not.toHaveBeenCalled();
+    expect(next.batchUpdateBlockContent).toHaveBeenCalledWith([{ blockId: 'b', content: 'ab' }]);
+  });
+
+  it('flushes an explicit empty block but skips empty batch entries', () => {
+    const buffer = createChunkBuffer();
+    const store = makeStore('s');
+    buffer.setStore(store as any);
+    buffer.push('direct', '', 's');
+    buffer.flushBlock('s', 'direct');
+    buffer.push('batched', '', 's');
+    buffer.forceFlush();
+    expect(store.updateBlockContent).toHaveBeenCalledWith('direct', '');
+    expect(store.batchUpdateBlockContent).not.toHaveBeenCalled();
+    expect(buffer.hasPendingSession('s')).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps chunks enqueued during forceFlush for the next window', () => {
+    const buffer = createChunkBuffer();
+    const store = makeStore('s');
+    buffer.setStore(store as any);
+    store.batchUpdateBlockContent.mockImplementationOnce(() => buffer.push('b', 'next', 's'));
+    buffer.push('b', 'first', 's');
+    buffer.forceFlush();
+    expect(buffer.hasPendingSession('s')).toBe(true);
+    vi.advanceTimersByTime(CHUNK_BUFFER_WINDOW_MS);
+    expect(store.batchUpdateBlockContent.mock.calls).toEqual([
+      [[{ blockId: 'b', content: 'first' }]],
+      [[{ blockId: 'b', content: 'next' }]],
+    ]);
+  });
 });

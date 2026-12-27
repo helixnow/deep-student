@@ -20,12 +20,10 @@
  * 学习桌面玻璃面统一走整面壁纸复刻：`<WallpaperReplica hostRef={el} />`
  * 铺满宿主，与边界同一套折射，不挖环。
  */
-import { createElement, useRef, type ReactElement, type RefObject } from 'react';
+import { createElement, useLayoutEffect, useRef, type ReactElement, type RefObject } from 'react';
 import { getMaterialTier } from './materialTier';
-import {
-  useLiquidGlassSurfaceFilter,
-  type LiquidGlassSurfaceVariant,
-} from './liquidGlassSurface';
+import { isReducedTransparencyPreferred, useLiquidGlassClarity } from './liquidGlassAppearanceStore';
+import { attachLiquidGlassSurface, type LiquidGlassSurfaceVariant } from './liquidGlassSurface';
 
 const HTML_LENS_ATTR = 'data-wb-lens';
 const SVG_HOST_ID = 'wb-liquid-glass-defs';
@@ -110,15 +108,13 @@ function isChromiumLike(): boolean {
   );
 }
 
-export function canUseLiquidGlassLens(): boolean {
+function canUseLiquidGlassSurface(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
-  if (!isChromiumLike()) return false;
-  try {
-    if (window.matchMedia?.(REDUCED_TRANSPARENCY_QUERY)?.matches) return false;
-  } catch {
-    /* ignore */
-  }
-  if (getMaterialTier() !== 'full') return false;
+  return isChromiumLike() && getMaterialTier() === 'full' && !isReducedTransparencyPreferred();
+}
+
+export function canUseLiquidGlassLens(): boolean {
+  if (!canUseLiquidGlassSurface()) return false;
   return (
     typeof CSS !== 'undefined' &&
     typeof CSS.supports === 'function' &&
@@ -342,12 +338,7 @@ export function acquireLensDisplacementFilter(
   radiusCss: number,
 ): { filterId: string; release: () => void } | null {
   if (typeof window === 'undefined' || typeof document === 'undefined') return null;
-  if (getMaterialTier() !== 'full') return null;
-  try {
-    if (window.matchMedia?.(REDUCED_TRANSPARENCY_QUERY)?.matches) return null;
-  } catch {
-    /* ignore */
-  }
+  if (getMaterialTier() !== 'full' || isReducedTransparencyPreferred()) return null;
   const bucket = bucketRadius(radiusCss);
   const filterId = filterIdForBucket(bucket);
   ensureSharedFilter(filterId, bucket, DISPLACE_SCALE);
@@ -612,6 +603,20 @@ export function detachLiquidGlassLens(el: HTMLElement): void {
   bindings.delete(el);
 }
 
+/** 挂载与后续重绘使用同一能力判定，材质和透明度偏好可能在两帧之间改变。 */
+export function useLiquidGlassSurfaceFilter(
+  ref: RefObject<HTMLElement | null>,
+  enabled: boolean,
+  variant: LiquidGlassSurfaceVariant,
+): void {
+  const { clarity } = useLiquidGlassClarity();
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el) return attachLiquidGlassSurface(el, variant, clarity, enabled, canUseLiquidGlassSurface);
+  }, [ref, enabled, variant, clarity]);
+}
+
 /**
  * 统一实景液态玻璃折射适配（原壁纸复刻已退役）：
  * 不再克隆不透明 `.wb-wallpaper-root` 覆盖宿主 backdrop-filter，
@@ -623,7 +628,7 @@ export function useWallpaperReplicaLens(
   enabled = true,
   variant: LiquidGlassSurfaceVariant = 'surface',
 ): void {
-  useLiquidGlassSurfaceFilter(hostRef, enabled, { variant });
+  useLiquidGlassSurfaceFilter(hostRef, enabled, variant);
 }
 
 /** 兼容占位节点（display: none，不遮挡真实 backdrop-filter），同时为宿主挂载实景液态折射。 */
@@ -652,7 +657,7 @@ export function useLiquidGlassLens(
   options?: LensOptions,
 ): void {
   const staticOnly = options?.staticOnly === true;
-  useLiquidGlassSurfaceFilter(ref, enabled && !staticOnly, { variant: 'surface' });
+  useLiquidGlassSurfaceFilter(ref, enabled && !staticOnly, 'surface');
 }
 
 /** 单测：重置（真正 disconnect observer/media 监听，防重复挂载叠加） */

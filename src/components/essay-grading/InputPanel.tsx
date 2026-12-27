@@ -106,6 +106,15 @@ interface InputPanelProps {
   onCollapse?: () => void;
 }
 
+/** 输入框可能仅露出一角。只滚动本面板，避免带动外层工作台或改动文字选区。 */
+function revealFocusedEditor({ currentTarget: pane, target }: React.FocusEvent<HTMLDivElement>) {
+  if (!(target instanceof HTMLTextAreaElement) || !pane.contains(target) || pane.scrollHeight <= pane.clientHeight) return;
+  const field = target.getBoundingClientRect();
+  const bounds = pane.getBoundingClientRect();
+  if (field.top >= bounds.top && field.bottom <= bounds.bottom) return;
+  pane.scrollTop += field.top - bounds.top + (field.height - bounds.height) / 2;
+}
+
 /** OCR 状态角标（语义色 + i18n），叠加在缩略图上 */
 const OcrStatusBadge: React.FC<{ img: UploadedImage }> = ({ img }) => {
   const { t } = useTranslation(['essay_grading']);
@@ -373,10 +382,10 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
       : 'text-muted-foreground/50';
 
   return (
-    <div className="essay-input-pane flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 transition-all duration-200 border-b lg:border-b-0 lg:border-r border-border/35 bg-background relative group/source">
+    <div onFocus={revealFocusedEditor} className="essay-input-pane flex flex-col h-full overflow-y-auto snap-y min-h-0 flex-1 basis-1/2 min-w-0 transition-all duration-200 border-b lg:border-b-0 lg:border-r border-border/35 bg-background relative group/source">
       {/* Toolbar - 简洁风格简洁布局 */}
       {/* min-h 而非固定高：DsButton 移动端默认 44px，固定 41px 会被撑破溢出 */}
-      <div className="essay-input-toolbar flex min-h-[41px] items-center gap-1 border-b border-border/35 px-2 py-0.5 sm:gap-1.5 sm:px-4">
+      <div className="essay-input-toolbar flex shrink-0 flex-wrap min-h-[41px] items-center gap-1 border-b border-border/35 px-2 py-0.5 sm:gap-1.5 sm:px-4">
         {/* 左侧：模式选择 - 轻量胶囊选择器 + 自定义标准直达入口 */}
         {modes.length > 0 && (
           <div className="essay-mode-select-wrap flex min-w-0 max-w-[65%] items-center gap-1 sm:max-w-none sm:shrink-0">
@@ -585,7 +594,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
 
       {/* ★ 图片缩略图预览条 */}
       {uploadedImages && uploadedImages.length > 0 && (
-        <div className="scrollbar-none flex items-center gap-2 overflow-x-auto border-b border-border/30 px-4 py-2">
+        <div className="scrollbar-none flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border/30 px-4 py-2">
           <span className="text-xs text-muted-foreground/60 shrink-0">
             {t('essay_grading:images.essay_images', { count: uploadedImages.length })}
           </span>
@@ -706,7 +715,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
           {/* grid-template-rows 展开动画（motion-reduce 降级为直接切换） */}
           <div
             className={cn(
-              'grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none',
+              'grid focus-within:snap-center transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none',
               showTopicSection ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
             )}
             aria-hidden={!showTopicSection}
@@ -793,15 +802,15 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
         </div>
       )}
 
-      {/* Content - 与翻译面板一致：flex-1 撑满剩余高度，避免空态在 0 高度容器内重叠压缩 */}
-      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+      {/* 保留正文的固有行高，软键盘压缩空间时让整个面板滚动。 */}
+      <div className="flex-1 flex flex-col relative">
         <UnifiedDragDropZone
           zoneId="essay-grading-upload"
           onFilesDropped={onFilesDropped}
           acceptedFileTypes={[FILE_TYPES.IMAGE]}
           maxFiles={ocrMaxFiles}
           maxFileSize={50 * 1024 * 1024}
-          className="flex-1 min-h-0 flex flex-col relative"
+          className="flex-1 flex flex-col relative"
         >
           <Textarea
             ref={ref}
@@ -812,7 +821,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             aria-label={t('essay_grading:input_section.title')}
             placeholder={t('essay_grading:input_section.placeholder')}
             className={cn(
-              "flex-1 !min-h-0 w-full !resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-1 focus-visible:!ring-inset focus-visible:!ring-primary/50 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
+              "essay-input-text flex-1 !min-h-0 w-full focus:snap-center !resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-1 focus-visible:!ring-inset focus-visible:!ring-primary/50 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
               isGrading && "opacity-80 cursor-default"
             )}
           />

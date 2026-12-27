@@ -54,12 +54,7 @@ export function sm2ToFsrsMemory(
 ): [number, number] {
   const ease = factor > 0 ? Math.fround(factor / 1000) : Math.fround(ANKI_DEFAULT_EASE);
   const interval = Math.fround(Math.max(intervalDays, 1));
-  const effectiveDecay = decayOverride != null
-    && Number.isFinite(decayOverride)
-    && decayOverride > 0
-    && decayOverride <= 1
-    ? decayOverride
-    : FSRS_DECAY;
+  const effectiveDecay = validDecay(decayOverride) ?? FSRS_DECAY;
   const decay = -effectiveDecay;
   const factorTerm = Math.pow(0.9, 1 / decay) - 1;
   const stability = (interval * factorTerm) / (Math.pow(SM2_HISTORICAL_RETENTION, 1 / decay) - 1);
@@ -92,13 +87,13 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
-function validDesiredRetention(value: number | null | undefined): number | null {
+export function validDesiredRetention(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1
     ? value
     : null;
 }
 
-function validDecay(value: number | null | undefined): number | null {
+export function validDecay(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
     ? value
     : null;
@@ -238,9 +233,4 @@ export function convertAnkiRevlog(
   };
 }
 
-/** APKG 导入入队 Seed；与 L15 `FsrsImportedCard` 结构一致。 */
-export interface EnqueueSeed {
-  cardId: string;
-  seed: FsrsImportedSchedule | null;
-  reviewLogs?: readonly FsrsImportedReviewLog[];
-}
+export type { FsrsImportedCard as EnqueueSeed } from './fsrs-owner.ts';

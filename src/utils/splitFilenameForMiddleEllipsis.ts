@@ -14,7 +14,8 @@ function lastCharacters(text: string, count: number): string {
 }
 
 const MIDDLE_ELLIPSIS_EXT_RE = /^(.*?)(\.[a-zA-Z0-9]{1,8})$/;
-const MIDDLE_ELLIPSIS_TAIL_NUM_RE = /([_-]?v?\d{1,4})$/i;
+// Preserve the version as well as a short release label, e.g. -v2-final.pdf.
+const REVISION_RE = /(?:[_-]?v\d{1,4}(?:[_-][\p{L}\p{M}]{1,5})?|[_-]\d{1,4})$/iu;
 
 /**
  * 将长文件名拆分为可中间省略的「前缀 + 保留尾段（尾号/版本 + 扩展名）」，
@@ -24,29 +25,23 @@ export function splitFilenameForMiddleEllipsis(
   name: string,
 ): { head: string; tail: string } | null {
   const trimmed = name.trim();
+  const extMatch = MIDDLE_ELLIPSIS_EXT_RE.exec(trimmed);
+  const stem = extMatch?.[1] ?? trimmed;
+  // Even short CJK names can overflow a tab beside its touch controls.
+  const revision = REVISION_RE.exec(stem);
+  if (revision && revision.index >= 2) {
+    return { head: trimmed.slice(0, revision.index), tail: trimmed.slice(revision.index) };
+  }
   if (trimmed.length < 14) return null;
 
-  const extMatch = MIDDLE_ELLIPSIS_EXT_RE.exec(trimmed);
   if (extMatch) {
-    const stem = extMatch[1];
-    const ext = extMatch[2];
     if (stem.length < 6) return null;
-    const suffixMatch = MIDDLE_ELLIPSIS_TAIL_NUM_RE.exec(stem);
-    const tailStem =
-      suffixMatch && suffixMatch[1].length <= 6 && stem.length - suffixMatch[1].length >= 4
-        ? suffixMatch[1]
-        : lastCharacters(stem, Math.min(4, Math.max(2, Math.floor(stem.length / 3))));
-    const tail = `${tailStem}${ext}`;
-    const head = trimmed.slice(0, trimmed.length - tail.length);
-    if (head.length < 4 || tail.length < 2) return null;
-    return { head, tail };
-  }
-
-  const noExtSuffix = /([_-]v?\d{1,4}| v\d{1,4})$/i.exec(trimmed);
-  if (noExtSuffix && trimmed.length - noExtSuffix[1].length >= 6) {
-    const tail = noExtSuffix[1];
-    const head = trimmed.slice(0, trimmed.length - tail.length);
-    return { head, tail };
+    const digits = /\d{1,4}$/.exec(stem);
+    const tailStem = digits && digits.index >= 4
+      ? digits[0]
+      : lastCharacters(stem, Math.min(4, Math.max(2, Math.floor(stem.length / 3))));
+    const head = stem.slice(0, -tailStem.length);
+    return head.length >= 4 ? { head, tail: tailStem + extMatch[2] } : null;
   }
 
   // Keep short, delimited version names intact (e.g. -终稿, _final).

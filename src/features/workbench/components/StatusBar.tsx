@@ -43,6 +43,7 @@ import {
 import { DeepStudentMark } from '@/components/ui/DeepStudentLogo';
 import { DsButton } from '@/components/ui/DsButton';
 import { WindowControls } from '@/components/WindowControls';
+import { dispatchTypedEvent } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useTheme } from '@/hooks/useTheme';
 import { getSetting, saveSetting } from '@/utils/settingsApi';
@@ -131,9 +132,7 @@ async function persistWorkbenchSetting(
     // 落盘失败仍派发热更新，本次会话内即时生效
   }
   try {
-    window.dispatchEvent(
-      new CustomEvent('workbench:settings-changed', { detail: { key, value: parsed } }),
-    );
+    dispatchTypedEvent('workbench:settings-changed', { key, value: parsed });
   } catch {
     // noop
   }

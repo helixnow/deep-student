@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -127,6 +127,87 @@ describe('CanvasContextMenu upgrades', () => {
 
     return { store, rootId, n1, n2, onClose, ...view };
   }
+
+  it('uses the visible area for a panned canvas and reveals the focused command after a resize', () => {
+    const viewport = Object.assign(new EventTarget(), {
+      offsetLeft: 0, offsetTop: 0, width: 720, height: 435,
+    });
+    vi.stubGlobal('visualViewport', viewport);
+    try {
+      const { onClose } = setupMenu();
+      const menu = screen.getByTestId('mm-context-menu');
+      Object.defineProperties(menu, {
+        offsetWidth: { value: 248 },
+        offsetHeight: { value: 632 },
+      });
+      const item = menu.querySelector<HTMLElement>('[data-mm-menuitem]')!;
+      item.scrollIntoView = vi.fn();
+      item.focus();
+
+      Object.assign(viewport, { offsetLeft: 720, offsetTop: 240 });
+      act(() => { viewport.dispatchEvent(new Event('scroll')); });
+      expect(menu.style.left).toBe('728px');
+      expect(menu.style.top).toBe('248px');
+      expect(menu.style.getPropertyValue('--app-menu-available-height')).toBe('419px');
+
+      Object.assign(viewport, { width: 195, height: 250 });
+      act(() => { viewport.dispatchEvent(new Event('resize')); });
+      expect(menu.style.minWidth).toBe('179px');
+      expect(menu.style.maxWidth).toBe('179px');
+      expect(menu.style.getPropertyValue('--app-menu-available-height')).toBe('234px');
+      expect(item).toHaveFocus();
+      expect(item.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+      Object.assign(viewport, { width: 1440, height: 870, offsetLeft: 0, offsetTop: 0 });
+      act(() => { viewport.dispatchEvent(new Event('resize')); });
+      expect(menu.style.maxHeight).toContain('854px');
+      expect(menu.style.minWidth).toBe('200px');
+      expect(menu.style.maxWidth).toBe('248px');
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not open a group under a stationary context pointer but accepts the first real move', () => {
+    vi.useFakeTimers();
+    try {
+      setupMenu();
+      const group = screen.getByRole('menuitem', { name: 'contextMenu.insertGroup' });
+      const point = { clientX: 100, clientY: 100 };
+      fireEvent.mouseEnter(group, point);
+      fireEvent.mouseMove(group, point);
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(group).toHaveAttribute('aria-expanded', 'false');
+
+      fireEvent.mouseMove(group, { ...point, clientX: 101 });
+      act(() => { vi.advanceTimersByTime(150); });
+      fireEvent.mouseMove(group, { ...point, clientX: 102 });
+      act(() => { vi.advanceTimersByTime(70); });
+      expect(group).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.mouseLeave(group, { ...point, clientX: 300 });
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(group).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.mouseEnter(group, point);
+      act(() => { vi.advanceTimersByTime(220); });
+      expect(group).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('allows keyboard and click to bypass the stationary pointer guard', () => {
+    setupMenu();
+    const point = { clientX: 100, clientY: 100 };
+    const keyboard = screen.getByRole('menuitem', { name: 'contextMenu.insertGroup' });
+    fireEvent.mouseEnter(keyboard, point);
+    fireEvent.keyDown(keyboard, { key: 'ArrowRight' });
+    expect(keyboard).toHaveAttribute('aria-expanded', 'true');
+    const pointer = screen.getByRole('menuitem', { name: 'contextMenu.textStyleGroup' });
+    fireEvent.mouseEnter(pointer, point);
+    fireEvent.click(pointer, point);
+    expect(pointer).toHaveAttribute('aria-expanded', 'true');
+    expect(keyboard).toHaveAttribute('aria-expanded', 'false');
+  });
 
   it('uses dark-mode adaptive palettes from getQuickTextColors/getQuickBgColors', () => {
     isDarkMock.mockReturnValue(false);

@@ -47,13 +47,19 @@ vi.mock('../wikilinkRenameSync', () => ({ syncWikiLinksAfterNoteRename: vi.fn() 
 import { NotesWorkspaceApp } from '../NotesWorkspaceApp';
 import { resetWorkspaceRegistryForTests } from '../workspaceRegistry';
 
+async function openWorkspace(windowId: string) {
+  render(<NotesWorkspaceApp windowId={windowId} instanceKey={null} launchPayload={null} isActive isVisible
+    onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+  await screen.findByText('微积分');
+}
+
 describe('NotesWorkspaceApp learning views', () => {
   beforeEach(() => {
     localStorage.clear(); resetWorkspaceRegistryForTests(); data.watchers.clear();
     data.nodes = [
-      { id: 'n1', path: '/n1', name: '微积分', type: 'note', createdAt: 1, updatedAt: 1,
+      { id: 'n1', sourceId: 'n1', path: '/n1', name: '微积分', type: 'note', createdAt: 1, updatedAt: 1,
         metadata: { props: { study_mastery: 'learning', study_review_date: '2020-01-01' } } },
-      { id: 'n2', path: '/n2', name: '英语', type: 'note', createdAt: 1, updatedAt: 1,
+      { id: 'n2', sourceId: 'n2', path: '/n2', name: '英语', type: 'note', createdAt: 1, updatedAt: 1,
         metadata: { props: { study_mastery: 'mastered' } } },
     ];
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -62,8 +68,7 @@ describe('NotesWorkspaceApp learning views', () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
   it('keeps the notes explorer focused on the file tree without a multi-view switcher', async () => {
-    render(<NotesWorkspaceApp windowId="study-test" instanceKey={null} isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
-    await screen.findByText('微积分');
+    await openWorkspace('study-test');
 
     expect(screen.queryByRole('radiogroup', { name: '笔记学习视图' })).toBeNull();
     expect(screen.getByRole('tree')).toBeInTheDocument();
@@ -80,9 +85,22 @@ describe('NotesWorkspaceApp learning views', () => {
     act(() => data.watchers.forEach((callback) => callback({ type: 'updated', node: changed, path: changed.path })));
     expect(await screen.findByText('微积分（修订）')).toBeInTheDocument();
   });
+
+  it('applies the same code-point limit when creating a folder as when renaming a tree item', async () => {
+    await openWorkspace('new-folder');
+    fireEvent.click(screen.getByRole('button', { name: '新建' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /新建文件夹|New folder/ }));
+    const input = screen.getByRole('textbox', { name: /新建文件夹|New folder/ });
+    const limit = '📚'.repeat(500);
+    fireEvent.change(input, { target: { value: '\u0001' + limit + '末尾' } });
+    expect(input).toHaveValue(limit);
+    expect(screen.getByText(/500 *\/ *500/)).toHaveAttribute('data-at-limit', 'true');
+    fireEvent.change(input, { target: { value: '📚'.repeat(450) } });
+    expect(document.querySelector('.notes-inline-counter')).toBeNull();
+  });
+
   it('creates a course note through the visible workspace entry and opens the initialized note', async () => {
-    render(<NotesWorkspaceApp windowId="study-create" instanceKey={null} isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
-    await screen.findByText('微积分');
+    await openWorkspace('study-create');
     fireEvent.click(screen.getByRole('button', { name: '新建' }));
     fireEvent.click(screen.getByRole('menuitem', { name: '新建学习笔记' }));
     fireEvent.change(screen.getByLabelText('笔记标题'), { target: { value: '积分练习' } });

@@ -1,8 +1,9 @@
 import React, { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { useTranslation } from 'react-i18next';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
+import { addAppEventListener, addTypedEventListener, APP_EVENTS } from '@/events';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   resetWelcomeOnboardingRuntimeState,
@@ -20,6 +21,19 @@ function Shell({ agreed = true }: { agreed?: boolean }) {
 
 const configured = { id: 'c1', enabled: true, model: 'study-chat', name: 'Study chat' };
 const doneKey = 'onboarding_completed_flows';
+const focusKey = 'onboarding_starter_focus';
+const cueKey = 'onboarding_starter_cue_dismissed';
+
+function observeStarter() {
+  const events: unknown[] = [];
+  onTestFinished(addTypedEventListener('deepstudent:onboarding-starter-updated', (detail) => {
+    events.push({ detail, focus: localStorage.getItem(focusKey), cue: localStorage.getItem(cueKey) });
+  }));
+  onTestFinished(addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, (detail) => {
+    events.push(detail);
+  }));
+  return events;
+}
 
 describe('welcome check with the shell props', () => {
   beforeEach(() => {
@@ -35,6 +49,54 @@ describe('welcome check with the shell props', () => {
     vi.restoreAllMocks();
     resetWelcomeOnboardingRuntimeState();
     workbenchBus.setEnabled(false);
+  });
+
+  it.each([
+    ['hub', 'learning-hub'],
+    ['chat', 'chat-v2'],
+    ['anki', 'flashcards'],
+  ])('publishes the %s choice before classic navigation and again on dismissal', async (focus, view) => {
+    const events = observeStarter();
+    const update = { detail: null, focus, cue: null };
+    localStorage.setItem(cueKey, 'true');
+    render(<Shell />);
+    fireEvent.click(await screen.findByTestId(`welcome-feature-card-${focus}`));
+    expect(events).toEqual([update]);
+    localStorage.setItem(cueKey, 'true');
+    fireEvent.click(screen.getByRole('button', { name: '开始使用' }));
+    expect(events).toEqual([update, update, { view }, update]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it.each([null, 'anki'])('keeps the dismissed cue and only fills a missing starter on Escape (saved %s)', async (saved) => {
+    if (saved) localStorage.setItem(focusKey, saved);
+    localStorage.setItem(cueKey, 'true');
+    const events = observeStarter();
+    const shell = render(<Shell />);
+    expect(await screen.findByTestId(`welcome-feature-card-${saved ?? 'hub'}`)).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '先随便看看' })).toHaveAccessibleDescription(
+      screen.getByTestId('welcome-steps-heading').textContent,
+    );
+    shell.rerender(<Shell agreed={false} />);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    invoke.mockResolvedValueOnce([configured]);
+    shell.rerender(<Shell />);
+    const focus = saved ?? 'chat';
+    expect(await screen.findByTestId(`welcome-feature-card-${focus}`)).toHaveAttribute('aria-pressed', 'true');
+    expect(events).toEqual([]);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(events).toEqual([{ detail: null, focus, cue: 'true' }]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('still opens the library without publishing an unsaved starter when storage is blocked', async () => {
+    const events = observeStarter();
+    render(<Shell />);
+    const start = await screen.findByRole('button', { name: '先随便看看' });
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
+    fireEvent.click(start);
+    expect(events).toEqual([{ view: 'learning-hub' }]);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('survives a StrictMode effect cleanup and does not require a key to open the library', async () => {

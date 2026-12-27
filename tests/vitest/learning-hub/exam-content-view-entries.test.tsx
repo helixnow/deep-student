@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockGetExamSheetSessionDetail, mockResumeQuestionImport, mockInvoke } = vi.hoisted(() => ({
@@ -253,6 +253,7 @@ vi.mock('@/components/QuestionBankExportDialog', () => ({
   default: ({ open }: { open: boolean }) => (open ? <div data-testid="question-bank-export-dialog" /> : null),
 }));
 
+import { useQbankAgentDiffStore } from '@/stores/qbankAgentDiffStore';
 import ExamContentView from '@/features/learning-hub/apps/views/ExamContentView';
 
 const findButton = (patterns: RegExp[]) => {
@@ -615,13 +616,63 @@ describe('ExamContentView secondary entry points', () => {
     });
   });
 
+  const examView = (id: string) => (
+    <ExamContentView node={{ id, sourceId: id, name: 'Exam 1', type: 'exam', path: '/' + id, createdAt: 0, updatedAt: 0 }} />
+  );
+  const flushRefresh = () => act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+  it('retains the agent run and merged targets through a mixed refresh burst and draft deferral', async () => {
+    render(examView('exam_1'));
+    fireEvent.click(await screen.findByRole('button', { name: 'learningHub:exam.tab.practice' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'start sequential drill' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'mark answer draft' }));
+    hookState.loadQuestions.mockClear();
+    const stage = vi.spyOn(useQbankAgentDiffStore.getState(), 'stageBeforeRefresh').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      fireEvent(window, new CustomEvent('qbank:refresh', {
+        detail: { source: 'agent', action: 'update', entity_ids: ['q_1'], runId: 'agent-run' },
+      }));
+      fireEvent(window, new CustomEvent('qbank:refresh', {
+        detail: { source: 'user', entityIds: ['q_2', 'q_1'], runId: 'other' },
+      }));
+      fireEvent(window, new CustomEvent('qbank:refresh'));
+      await flushRefresh();
+      expect(stage).toHaveBeenCalledExactlyOnceWith('exam_1', hookState.questions, ['q_1'], 'agent-run');
+      expect(hookState.loadQuestions).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'clear answer draft' })); });
+      expect(hookState.loadQuestions).toHaveBeenCalledTimes(1);
+      expect(stage).toHaveBeenLastCalledWith('exam_1', hookState.questions, ['q_1', 'q_2'], 'agent-run');
+    } finally {
+      stage.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels pending refreshes on session change and unmount, including events without a payload', async () => {
+    const { rerender, unmount } = render(examView('exam_1'));
+    await screen.findByTestId('question-bank-list-view');
+    hookState.loadQuestions.mockClear();
+    vi.useFakeTimers();
+    try {
+      fireEvent(window, new CustomEvent('qbank:refresh'));
+      rerender(examView('exam_2'));
+      await flushRefresh();
+      expect(hookState.loadQuestions).not.toHaveBeenCalled();
+      fireEvent(window, new CustomEvent('qbank:refresh'));
+      await flushRefresh();
+      expect(hookState.loadQuestions).toHaveBeenCalledTimes(1);
+      fireEvent(window, new CustomEvent('qbank:refresh'));
+      unmount();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(hookState.loadQuestions).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const enterActivePractice = async () => {
-    render(
-      <ExamContentView node={{
-        id: 'exam_1', sourceId: 'exam_1', name: 'Exam 1', type: 'exam',
-        path: '/exam_1', createdAt: 0, updatedAt: 0,
-      }} />,
-    );
+    render(examView('exam_1'));
     await waitFor(() => expect(mockGetExamSheetSessionDetail).toHaveBeenCalled());
     fireEvent.click(screen.getByRole('button', { name: 'learningHub:exam.tab.practice' }));
     fireEvent.click(await screen.findByRole('button', { name: 'start sequential drill' }));

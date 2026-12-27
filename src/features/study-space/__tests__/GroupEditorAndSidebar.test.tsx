@@ -730,6 +730,9 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === STUDY_SPACE_IPC_COMMANDS.listProfiles) return [];
       if (cmd === STUDY_SPACE_IPC_COMMANDS.listMounts) return [];
+      if (cmd === 'vfs_get_file' && args?.fileId === 'file_calc_book') {
+        return { id: 'file_calc_book', status: 'active' };
+      }
       if (cmd === STUDY_SPACE_IPC_COMMANDS.addMount) {
         const input = args?.input as {
           spaceId: string;
@@ -823,5 +826,6 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
         }),
       );
     });
+    expect(invokeMock).toHaveBeenCalledWith('vfs_get_file', { fileId: 'file_calc_book' });
   });
 });

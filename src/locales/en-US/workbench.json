@@ -228,7 +228,7 @@
     "appName": "Study Desktop",
     "desktopRename": "Rename Desktop…",
     "desktopNameInputLabel": "Desktop name",
-    "flashcardsDue": "Due flashcards: {{count}} ready to review (click to start)",
+    "flashcardsDue": "Flashcards available to study: {{count}} (click to start)",
     "tasksRunning": "Card generation: {{count}} tasks running (click to view progress)",
     "syncConflicts": "Sync conflicts: {{count}} unresolved (click to resolve)",
     "syncConflictsTag": "Conflicts",
@@ -251,7 +251,7 @@
     "pomodoroTagFocus": "Focus",
     "pomodoroTagBreak": "Break",
     "pomodoroTagPaused": "Paused",
-    "flashcardsTag": "Due",
+    "flashcardsTag": "Ready",
     "tasksTag": "Cards",
     "automationsTagRunning": "Running",
     "automationsTagFailed": "Alert",
@@ -274,9 +274,9 @@
     "moduleFocus": "Focus",
     "moduleDesktop": "Desktop",
     "desktopHint": "All apps and window overview",
-    "flashcardsDueShort": "{{count}} due",
+    "flashcardsDueShort": "{{count}} available",
     "tasksRunningShort": "{{count}} running",
-    "rhythmFlashcards": "Flashcards due today",
+    "rhythmFlashcards": "Flashcards today",
     "rhythmPomodoro": "Pomodoro status",
     "rhythmAutomation": "Automation health",
     "rhythmAutomationDetail": "{{running}} running · {{failed}} failed · {{enabled}} enabled",
@@ -584,7 +584,7 @@
       },
       "statusBar": {
         "title": "Status bar rhythm",
-        "body": "The top status bar surfaces due flashcards, pomodoro, and automation health — open it for today's rhythm."
+        "body": "Open the status bar to see cards you can study, your focus timer and automation status."
       },
       "agent": {
         "title": "Agent control",
@@ -870,7 +870,7 @@
       },
       "briefing": {
         "title": "AI learning briefing",
-        "desc": "Open cards, questions, notes and tasks due today."
+        "desc": "Open today's study queue and tasks."
       }
     },
     "shortcuts": {
@@ -1567,7 +1567,7 @@
     },
     "settingsTitle": "Pomodoro Settings",
     "statsTitle": "Focus trends",
-    "breakReview": "Review {{count}} due cards",
+    "breakReview": "Review {{count}} cards",
     "progressTitle": "{{done}}/{{total}} pomodoros completed",
     "today": {
       "label": "Today",

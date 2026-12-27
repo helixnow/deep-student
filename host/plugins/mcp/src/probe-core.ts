@@ -52,7 +52,7 @@ interface TransportWaiter {
 
 export interface Transport {
   readonly label: string;
-  send(message: string): Promise<void>;
+  send(message: string, signal?: AbortSignal): Promise<void>;
   receive(): Promise<string>;
   close(): Promise<void>;
   /** False once the transport is closed or its receive loop stopped. */
@@ -177,31 +177,28 @@ export class JsonRpcProbe {
   private async request(method: string, params?: JsonValue): Promise<JsonRpcResponse> {
     const id = this.nextId;
     this.nextId += 1;
-    const response = this.requestManager.registerRequest(String(id));
-    // HTTP send() may keep reading an SSE body after delivering the response. Observe the
-    // waiter immediately, and do not let a slow send bypass the request deadline or close().
-    void response.catch(() => undefined);
     const payload: JsonRpcRequest = { jsonrpc: '2.0', method, id };
     if (params !== undefined) payload.params = params;
-    // client.rs:1708-1732: the waiter settles after 30s even when the receive loop has
-    // already stopped (child exited / garbage then EOF); the pending entry is cancelled.
+    const message = serializeJsonRpcRequest(payload);
+    const response = this.requestManager.registerRequest(String(id));
+    const controller = new AbortController();
+    // The response may arrive while an HTTP send is still reading a live SSE body.
+    const send = async () => {
+      await this.transport.send(message, controller.signal);
+      return response;
+    };
+    // Keep the foreground deadline distinct from the manager's configurable cleanup.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        // Settle first: Rust returns TimeoutError("Request timeout") after dropping rx, so the
-        // cancel_request rejection below must not win the race.
         reject(new Error('Timeout error: Request timeout'));
-        this.requestManager.cancelRequest(String(id));
         this.options.log?.('error', `MCP send_request timeout: method=${method}, id=${id}, transport=${this.transport.label}`);
       }, SEND_REQUEST_TIMEOUT_MS);
     });
     try {
-      return await Promise.race([
-        response,
-        this.transport.send(serializeJsonRpcRequest(payload)).then(() => response),
-        expired,
-      ]);
+      return await Promise.race([response, send(), expired]);
     } catch (error) {
+      controller.abort(error);
       this.requestManager.cancelRequest(String(id));
       throw error;
     } finally {
@@ -494,24 +491,62 @@ export interface McpRemoteNetwork {
   sameOriginSse?: boolean;
 }
 
+// A transport can outlive many individual sends. Only closing its inbox ends all waiters.
+function transportInbox() {
+  const lifetime = new AbortController();
+  const messages: string[] = [];
+  const waiters: TransportWaiter[] = [];
+  const signal = lifetime.signal;
+  return {
+    signal,
+    sendSignal(request?: AbortSignal): AbortSignal {
+      return request ? AbortSignal.any([signal, request]) : signal;
+    },
+    push(message: string): void {
+      if (signal.aborted) return;
+      const waiter = waiters.shift();
+      if (waiter !== undefined) waiter.resolve(message);
+      else messages.push(message);
+    },
+    receive(): Promise<string> {
+      const next = messages.shift();
+      if (next !== undefined) return Promise.resolve(next);
+      if (signal.aborted) return Promise.reject(signal.reason);
+      return new Promise<string>((resolve, reject) => { waiters.push({ resolve, reject }); });
+    },
+    close(error: Error): void {
+      lifetime.abort(error);
+      for (const waiter of waiters.splice(0)) waiter.reject(error);
+    },
+  };
+}
+
+function waitUntilReady(target: EventTarget, event: string, signal: AbortSignal, timeoutMs: number, message: string): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      target.removeEventListener(event, ready);
+      signal.removeEventListener('abort', abort);
+    };
+    const ready = () => { cleanup(); resolve(); };
+    const abort = () => { cleanup(); reject(signal.reason); };
+    const timer = setTimeout(() => { cleanup(); reject(new Error(message)); }, timeoutMs);
+    target.addEventListener(event, ready);
+    signal.addEventListener('abort', abort);
+  });
+}
+
 function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork = {}): Transport {
   const headers = headerRecord(options.apiKey, options.headers);
-  const pending: string[] = [];
-  const waiters: TransportWaiter[] = [];
+  const inbox = transportInbox();
   let sessionId: string | null = null;
   let protocolVersion: string | null = null;
   let lastInitializeParams: JsonValue | undefined;
   let hasInitialized = false;
-  let closed = false;
-  const controller = new AbortController();
 
-  const push = (message: string): void => {
-    const waiter = waiters.shift();
-    if (waiter !== undefined) waiter.resolve(message);
-    else pending.push(message);
-  };
-
-  const doPost = async (body: string, includeSession: boolean): Promise<Response> => {
+  const doPost = async (body: string, includeSession: boolean, signal: AbortSignal): Promise<Response> => {
+    signal.throwIfAborted();
     const requestHeaders: Record<string, string> = { ...headers };
     if (includeSession && sessionId !== null) requestHeaders['mcp-session-id'] = sessionId;
     if (protocolVersion !== null) requestHeaders['mcp-protocol-version'] = protocolVersion;
@@ -519,12 +554,13 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
       method: 'POST',
       headers: requestHeaders,
       body,
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)]),
     });
   };
 
-  const renegotiateSession = async (): Promise<boolean> => {
-    if (!hasInitialized || closed) return false;
+  const renegotiateSession = async (signal: AbortSignal): Promise<boolean> => {
+    signal.throwIfAborted();
+    if (!hasInitialized) return false;
     sessionId = null;
     const reinitPayload: JsonRpcRequest = {
       jsonrpc: '2.0',
@@ -532,7 +568,7 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
       id: `reinit-${Date.now()}`,
       ...(lastInitializeParams !== undefined ? { params: lastInitializeParams } : {}),
     };
-    const reinitRes = await doPost(serializeJsonRpcRequest(reinitPayload), false);
+    const reinitRes = await doPost(serializeJsonRpcRequest(reinitPayload), false, signal);
     if (!reinitRes.ok) return false;
     const nextSession = reinitRes.headers.get('mcp-session-id');
     if (nextSession !== null) sessionId = nextSession;
@@ -554,7 +590,7 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
       protocolVersion = maybeParsed.result.protocolVersion;
     }
     const notifBody = serializeJsonRpcNotification({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    const notifRes = await doPost(notifBody, true);
+    const notifRes = await doPost(notifBody, true, signal);
     if (!notifRes.ok) return false;
     await notifRes.text().catch(() => '');
     return true;
@@ -562,8 +598,9 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
 
   return {
     label: options.label,
-    async send(message: string): Promise<void> {
-      if (closed) throw new Error('HTTP 连接已关闭');
+    async send(message: string, request?: AbortSignal): Promise<void> {
+      const signal = inbox.sendSignal(request);
+      signal.throwIfAborted();
       const parsedMessage: unknown = JSON.parse(message);
       const payload = isObject(parsedMessage) ? parsedMessage : null;
       if (payload !== null && payload.method === 'initialize') {
@@ -571,14 +608,14 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
         lastInitializeParams = payload.params;
       }
       const hadSession = sessionId !== null;
-      let response = await doPost(message, true);
+      let response = await doPost(message, true, signal);
       // MCP Streamable HTTP: 404 with a stale Mcp-Session-Id indicates session expiration;
       // clear session state, renegotiate initialize + notifications/initialized, and retry once.
       if (response.status === 404 && hadSession && payload?.method !== 'initialize') {
         await response.text().catch(() => '');
-        const renegotiated = await renegotiateSession();
+        const renegotiated = await renegotiateSession(signal);
         if (renegotiated) {
-          response = await doPost(message, true);
+          response = await doPost(message, true, signal);
         } else {
           throw new Error('HTTP 404: MCP session expired and renegotiation failed');
         }
@@ -594,7 +631,7 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
           && typeof parsed.result.protocolVersion === 'string') {
           protocolVersion = parsed.result.protocolVersion;
         }
-        push(msg);
+        inbox.push(msg);
       };
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType.includes('text/event-stream') && response.body !== null) {
@@ -629,19 +666,12 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
         if (body.trim() !== '' && accepted === 0) acceptMessage(body);
       }
     },
-    receive(): Promise<string> {
-      const next = pending.shift();
-      if (next !== undefined) return Promise.resolve(next);
-      if (closed) return Promise.reject(new Error('HTTP 连接已关闭'));
-      return new Promise<string>((resolve, reject) => { waiters.push({ resolve, reject }); });
-    },
+    receive: inbox.receive,
     async close(): Promise<void> {
       const activeSessionId = sessionId;
       const activeProtocolVersion = protocolVersion;
-      closed = true;
       sessionId = null;
-      controller.abort();
-      for (const waiter of waiters.splice(0)) waiter.reject(new Error('HTTP 连接已关闭'));
+      inbox.close(new Error('HTTP 连接已关闭'));
       // MCP Streamable HTTP: best-effort HTTP DELETE with Mcp-Session-Id to clean up server session.
       if (activeSessionId !== null) {
         const deleteHeaders: Record<string, string> = {
@@ -664,7 +694,7 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
         }
       }
     },
-    isConnected(): boolean { return !closed; },
+    isConnected(): boolean { return !inbox.signal.aborted; },
   };
 }
 
@@ -683,53 +713,23 @@ export function sseProbeConfig(
   return { endpoint, apiKey, timeoutMs };
 }
 
-interface SseTransportState {
-  postUrl: string | null;
-  messages: string[];
-  waiters: TransportWaiter[];
-  controller: AbortController;
-  closed: boolean;
-  connected: boolean;
-  receiving: boolean;
-}
-
 function sseTransport(
   endpoint: string, apiKey: string | null, extraHeaders: Record<string, string> | null = null,
   network: McpRemoteNetwork = {},
 ): Transport & { ready(): Promise<void> } {
-  let settlePostUrl!: { resolve(url: string): void; reject(error: Error): void };
-  const postUrlReady = new Promise<string>((resolve, reject) => {
-    settlePostUrl = { resolve, reject };
-  });
-  // A failed connection may settle before any request waits on the endpoint event.
-  void postUrlReady.catch(() => undefined);
-  const state: SseTransportState = {
-    postUrl: null, messages: [], waiters: [], controller: new AbortController(),
-    closed: false, connected: false, receiving: true,
-  };
-  const fail = (error: Error): void => {
-    settlePostUrl.reject(error);
-    for (const waiter of state.waiters.splice(0)) waiter.reject(error);
-  };
-  const push = (message: string): void => {
-    const waiter = state.waiters.shift();
-    if (waiter !== undefined) waiter.resolve(message);
-    else state.messages.push(message);
-  };
+  const inbox = transportInbox();
+  const events = new EventTarget();
+  let endpointUrl: string | null = null;
+  let connected = false;
   const headers: Record<string, string> = wireHeaders(extraHeaders);
   if (apiKey !== null) headers.authorization = utf8ToByteString(`Bearer ${apiKey}`);
   void (async () => {
     try {
       const response = await (network.fetch ?? fetch)(endpoint, {
-        headers: { ...headers, accept: 'text/event-stream' }, signal: state.controller.signal,
+        headers: { ...headers, accept: 'text/event-stream' }, signal: inbox.signal,
       });
-      if (!response.ok || response.body === null) {
-        const message = `SSE ${response.status}`;
-        push(JSON.stringify({ error: { message } }));
-        fail(new Error(message));
-        return;
-      }
-      state.connected = true;
+      if (!response.ok || response.body === null) throw new Error(`SSE ${response.status}`);
+      connected = true;
       const reader = response.body.getReader();
       const buffer = new SseEventBuffer();
       const accept = (block: string): void => {
@@ -737,14 +737,14 @@ function sseTransport(
         const data = sseBlockPayload(block);
         if (data === null) return;
         if (eventLine?.slice(6).trim() === 'endpoint') {
-          const postUrl = new URL(data, response.url || endpoint);
-          if (network.sameOriginSse && postUrl.origin !== new URL(endpoint).origin) {
+          const url = new URL(data, response.url || endpoint);
+          if (network.sameOriginSse && url.origin !== new URL(endpoint).origin) {
             throw new Error('The SSE message endpoint must be on the configured server origin');
           }
-          state.postUrl = postUrl.href;
-          settlePostUrl.resolve(postUrl.href);
+          endpointUrl = url.href;
+          events.dispatchEvent(new Event('endpoint'));
         } else {
-          push(data);
+          inbox.push(data);
         }
       };
       for (;;) {
@@ -753,62 +753,38 @@ function sseTransport(
         for (const block of buffer.processBytes(value)) accept(block);
       }
       for (const block of buffer.flush()) accept(block);
-      if (!state.closed && state.postUrl === null) fail(new Error('SSE endpoint event not received'));
+      inbox.close(new Error(endpointUrl === null ? 'SSE endpoint event not received' : 'SSE 连接已关闭'));
     } catch (error) {
-      if (!state.closed) {
-        const message = errorText(error);
-        push(JSON.stringify({ error: { message } }));
-        fail(new Error(message));
-      }
-    } finally {
-      state.receiving = false;
-      if (!state.closed && state.postUrl !== null) fail(new Error('SSE 连接已关闭'));
+      if (inbox.signal.aborted) return;
+      const message = errorText(error);
+      inbox.push(JSON.stringify({ error: { message } }));
+      inbox.close(new Error(message));
     }
   })();
-  const waitPostUrl = async (): Promise<string> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        postUrlReady,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(
-            () => { reject(new Error('SSE endpoint event not received')); },
-            CLIENT_TIMEOUT_MS,
-          );
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  const waitPostUrl = async (signal: AbortSignal): Promise<string> => {
+    if (endpointUrl === null) await waitUntilReady(events, 'endpoint', signal, CLIENT_TIMEOUT_MS, 'SSE endpoint event not received');
+    signal.throwIfAborted();
+    return endpointUrl!;
   };
   return {
     label: 'sse',
-    async send(message: string): Promise<void> {
-      if (state.closed || !state.receiving) throw new Error('SSE 连接已关闭');
-      const postUrl = await waitPostUrl();
-      if (state.closed || !state.receiving) throw new Error('SSE 连接已关闭');
+    async send(message: string, request?: AbortSignal): Promise<void> {
+      const signal = inbox.sendSignal(request);
+      const postUrl = await waitPostUrl(signal);
+      signal.throwIfAborted();
       const response = await (network.fetch ?? fetch)(postUrl, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: message,
-        signal: AbortSignal.any([AbortSignal.timeout(CLIENT_TIMEOUT_MS), state.controller.signal]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`SSE POST ${response.status}: ${await response.text()}`);
     },
-    receive(): Promise<string> {
-      const next = state.messages.shift();
-      if (next !== undefined) return Promise.resolve(next);
-      if (state.closed || !state.receiving) return Promise.reject(new Error('SSE 连接已关闭'));
-      return new Promise<string>((resolve, reject) => { state.waiters.push({ resolve, reject }); });
-    },
-    async close(): Promise<void> {
-      state.closed = true;
-      state.controller.abort();
-      fail(new Error('SSE 连接已关闭'));
-    },
-    isConnected(): boolean { return !state.closed && state.connected && state.receiving; },
+    receive: inbox.receive,
+    async close(): Promise<void> { inbox.close(new Error('SSE 连接已关闭')); },
+    isConnected(): boolean { return connected && !inbox.signal.aborted; },
     /** Mirrors `SSETransport::new` waiting for the stream before the probe starts. */
-    async ready(): Promise<void> { await waitPostUrl(); },
+    async ready(): Promise<void> { await waitPostUrl(inbox.signal); },
   };
 }
 
@@ -822,52 +798,30 @@ export function createSseProbeTransport(endpoint: string, apiKey: string | null)
 function websocketTransport(url: string, network: McpRemoteNetwork = {}): Transport {
   const socket = network.openWebSocket?.(url) ?? new WebSocket(url);
   socket.binaryType = 'arraybuffer';
-  const messages: string[] = [];
-  const waiters: TransportWaiter[] = [];
-  let closed = false;
-  let openError: string | null = null;
-  const finish = (): void => {
-    closed = true;
-    for (const waiter of waiters.splice(0)) waiter.reject(new Error('WebSocket 连接已关闭'));
-  };
-  const push = (message: string): void => {
-    const waiter = waiters.shift();
-    if (waiter !== undefined) waiter.resolve(message);
-    else messages.push(message);
-  };
+  const inbox = transportInbox();
   socket.addEventListener('message', event => {
-    if (typeof event.data === 'string') push(event.data);
-    else if (event.data instanceof ArrayBuffer) push(new TextDecoder().decode(event.data));
+    if (typeof event.data === 'string') inbox.push(event.data);
+    else if (event.data instanceof ArrayBuffer) inbox.push(new TextDecoder().decode(event.data));
   });
-  socket.addEventListener('close', finish);
-  socket.addEventListener('error', () => {
-    openError = 'WebSocket connection error';
-    finish();
-  });
+  socket.addEventListener('close', () => inbox.close(new Error('WebSocket 连接已关闭')));
+  socket.addEventListener('error', () => inbox.close(new Error('WebSocket connection error')));
   return {
     label: 'websocket',
-    async send(message: string): Promise<void> {
-      const deadline = performance.now() + CONNECT_TIMEOUT_MS;
-      while (socket.readyState !== WebSocket.OPEN) {
-        if (openError !== null) throw new Error(openError);
-        if (closed) throw new Error('WebSocket 连接已关闭');
-        if (performance.now() > deadline) throw new Error('WebSocket connection timeout');
-        await new Promise(resolve => { setTimeout(resolve, 10); });
+    async send(message: string, request?: AbortSignal): Promise<void> {
+      const signal = inbox.sendSignal(request);
+      if (socket.readyState !== WebSocket.OPEN) {
+        await waitUntilReady(socket, 'open', signal, CONNECT_TIMEOUT_MS, 'WebSocket connection timeout');
       }
+      signal.throwIfAborted();
       socket.send(message);
     },
-    receive(): Promise<string> {
-      const next = messages.shift();
-      if (next !== undefined) return Promise.resolve(next);
-      if (closed) return Promise.reject(new Error('WebSocket 连接已关闭'));
-      return new Promise<string>((resolve, reject) => { waiters.push({ resolve, reject }); });
-    },
+    receive: inbox.receive,
     async close(): Promise<void> {
-      finish();
+      inbox.close(new Error('WebSocket 连接已关闭'));
       // boundary-allow empty-catch: WebSocket 已关闭时再次 close 抛错无副作用
       try { socket.close(); } catch { /* already closed */ }
     },
-    isConnected(): boolean { return !closed && socket.readyState === WebSocket.OPEN; },
+    isConnected(): boolean { return !inbox.signal.aborted && socket.readyState === WebSocket.OPEN; },
   };
 }
 

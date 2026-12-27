@@ -1,7 +1,7 @@
 /**
  * AI 学习仪表盘应用窗口（Generative UI Round 13）
  *
- * 桌面 `DesktopAiBriefingWidget` 的全屏版：同一数据源（闪卡到期 / 待办 / 制卡任务），
+ * 桌面 `DesktopAiBriefingWidget` 的全屏版：同一数据源（可练闪卡 / 待办 / 制卡任务），
  * 另加错题复习与笔记复习（todayLearningStore，与首页「今日学习」同口径），
  * 经 `buildAiDashboardIntent` 渲染结构化简报，ActionBar 走 workbenchLearningHandlers。
  *
@@ -155,6 +155,7 @@ const AiDashboardAppWindow: React.FC<AppWindowProps> = ({ onTitleChange, isVisib
       {
         dueFlashcardsTitle: t('generativeUi:workbench.briefing.due_flashcards_title'),
         unavailable,
+        flashcardsEmpty: t('generativeUi:workbench.briefing.flashcards_empty'),
         dueTrendDue: t('generativeUi:workbench.briefing.due_trend_due'),
         dueTrendNone: t('generativeUi:workbench.briefing.due_trend_none'),
         progressTitle: t('generativeUi:workbench.briefing.progress_title'),

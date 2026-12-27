@@ -78,10 +78,10 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const dragPointerRef = useRef<number | null>(null);
 
-  const applyPreviewSeek = useCallback((targetTime: number) => {
-    pendingSeekTimeRef.current = targetTime;
+  const syncPreviewFrame = useCallback(() => {
     const video = previewVideoRef.current;
     if (!video) return;
+    const targetTime = pendingSeekTimeRef.current;
     try {
       if (Math.abs(video.currentTime - targetTime) >= 0.05) {
         video.currentTime = targetTime;
@@ -91,11 +91,18 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
     }
   }, []);
 
+  // 时间标签随指针移动，预览视频只同步控制器节流后请求的帧。
+  const attachPreviewVideo = useCallback((video: HTMLVideoElement | null) => {
+    previewVideoRef.current = video;
+    syncPreviewFrame();
+  }, [syncPreviewFrame]);
+
   const hoverControllerRef = useRef<HoverThumbnailPreviewController | null>(null);
   if (hoverControllerRef.current === null) {
     hoverControllerRef.current = new HoverThumbnailPreviewController({
       onDecodeRequest: (targetTime) => {
-        applyPreviewSeek(targetTime);
+        pendingSeekTimeRef.current = targetTime;
+        syncPreviewFrame();
       },
       onStateChange: (snapshot) => {
         setHoverSnapshot(snapshot);
@@ -118,13 +125,6 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   useEffect(() => {
     hoverControllerRef.current?.leaveHover();
   }, [previewSrc]);
-
-  // 预览解码激活且 DOM 挂载后，立即同步一次目标时间
-  useEffect(() => {
-    if (hoverSnapshot.isDecodeActive && previewSrc) {
-      applyPreviewSeek(hoverSnapshot.targetTime);
-    }
-  }, [hoverSnapshot.isDecodeActive, hoverSnapshot.targetTime, previewSrc, applyPreviewSeek]);
 
   const seekable = !disabled && isFinite(duration) && duration > 0;
 
@@ -309,7 +309,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
               }}
             >
               <video
-                ref={previewVideoRef}
+                ref={attachPreviewVideo}
                 data-testid="scrubber-preview-video"
                 data-media-preview="true"
                 aria-hidden="true"
@@ -331,7 +331,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
                       video.videoHeight,
                     );
                   }
-                  applyPreviewSeek(pendingSeekTimeRef.current);
+                  syncPreviewFrame();
                 }}
                 onLoadedData={() => {
                   hoverControllerRef.current?.markFirstFrameReady(true);

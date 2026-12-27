@@ -30,7 +30,7 @@ import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBack
 import './WelcomeOnboardingDialog.css';
 import { getTabbableElements } from '@/hooks/useFocusTrap';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { APP_EVENTS, dispatchAppEvent, dispatchTypedEvent } from '@/events';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   readLegalConsentRecord,
@@ -95,6 +95,33 @@ function hasCompletedWelcome(): boolean {
   }
 }
 
+const STARTER_FOCUS_KEY = 'onboarding_starter_focus';
+const STARTER_TARGETS = {
+  hub: { typeId: 'files', action: 'openWorkspace', view: 'learning-hub' },
+  chat: { typeId: 'chat', action: 'focusInput', view: 'chat-v2' },
+  anki: { typeId: 'flashcards', action: 'open', view: 'flashcards' },
+} as const;
+export type OnboardingStarterFocus = keyof typeof STARTER_TARGETS;
+
+function defaultStarter(aiReady: boolean): OnboardingStarterFocus {
+  return aiReady ? 'chat' : 'hub';
+}
+
+function updateStarter(focus: OnboardingStarterFocus, mode: 'select' | 'dismiss'): void {
+  try {
+    // 关闭时只补缺省起点，保留已有选择和提示的关闭状态。
+    if (mode === 'select') {
+      localStorage.setItem(STARTER_FOCUS_KEY, focus);
+      localStorage.removeItem('onboarding_starter_cue_dismissed');
+    } else if (!localStorage.getItem(STARTER_FOCUS_KEY)) {
+      localStorage.setItem(STARTER_FOCUS_KEY, focus);
+    }
+    dispatchTypedEvent('deepstudent:onboarding-starter-updated');
+  } catch {
+    // 存储或通知不可用时仍允许启动应用或关闭引导。
+  }
+}
+
 /** @param agreementReady 用户协议已同意（needsAgreement === false） */
 export function useWelcomeOnboarding(agreementReady: boolean) {
   const [check, setCheck] = useState<WelcomeCheck | null>(null);
@@ -105,14 +132,7 @@ export function useWelcomeOnboarding(agreementReady: boolean) {
     const ready = welcomeChecks.get(dismiss)?.status === 'ready';
     welcomeChecks.delete(dismiss);
     markWelcomeFlowDone();
-    try {
-      if (!localStorage.getItem(STARTER_FOCUS_KEY)) {
-        localStorage.setItem(STARTER_FOCUS_KEY, ready ? 'chat' : 'hub');
-      }
-      window.dispatchEvent(new CustomEvent('deepstudent:onboarding-starter-updated'));
-    } catch {
-      // Ignore storage/event failures.
-    }
+    updateStarter(defaultStarter(ready), 'dismiss');
     setCheck(null);
   }, []);
 
@@ -188,61 +208,19 @@ interface WelcomeOnboardingDialogProps {
   preconfiguredAi?: boolean | { modelLabel?: string | null };
 }
 
-export type OnboardingStarterFocus = 'hub' | 'chat' | 'anki';
-const STARTER_FOCUS_KEY = 'onboarding_starter_focus';
-
-/**
- * 完成欢迎引导后真正打开/聚焦用户选中的工作台应用，避免落回空白桌面壁纸。
- * - chat: 打开/激活 Chat 窗口（focusInput）并展示底部起步提问胶囊
- * - hub: 打开/激活 Notes 资料与笔记工作区（经典壳回退 learning-hub）
- * - anki: 打开/激活 Flashcards 闪卡复习工作区（经典壳回退 flashcards）
- */
+/** 在工作台激活所选应用，经典壳直接导航到对应视图。 */
 export function launchOnboardingStarterApp(focus: OnboardingStarterFocus): void {
-  try {
-    localStorage.setItem(STARTER_FOCUS_KEY, focus);
-    localStorage.removeItem('onboarding_starter_cue_dismissed');
-    window.dispatchEvent(new CustomEvent('deepstudent:onboarding-starter-updated'));
-  } catch {
-    // Ignore storage errors.
-  }
-
-  if (focus === 'chat') {
-    if (workbenchBus.isEnabled()) {
-      void workbenchBus.activate({
-        typeId: 'chat',
-        instanceKey: '',
-        action: 'focusInput',
-        fallbackLaunch: { typeId: 'chat', reason: 'api' },
-      });
-    } else {
-      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
-    }
-    return;
-  }
-
-  if (focus === 'hub') {
-    if (workbenchBus.isEnabled()) {
-      void workbenchBus.activate({
-        typeId: 'files',
-        instanceKey: '',
-        action: 'openWorkspace',
-        fallbackLaunch: { typeId: 'files', reason: 'api' },
-      });
-    } else {
-      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'learning-hub' });
-    }
-    return;
-  }
-
+  updateStarter(focus, 'select');
+  const { typeId, action, view } = STARTER_TARGETS[focus];
   if (workbenchBus.isEnabled()) {
     void workbenchBus.activate({
-      typeId: 'flashcards',
+      typeId,
       instanceKey: '',
-      action: 'open',
-      fallbackLaunch: { typeId: 'flashcards', reason: 'api' },
+      action,
+      fallbackLaunch: { typeId, reason: 'api' },
     });
   } else {
-    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'flashcards' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view });
   }
 }
 
@@ -275,16 +253,19 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
   const [legalConsent, setLegalConsent] = useState<LegalConsentRecord | null>(() =>
     readLegalConsentRecord(),
   );
-  const [starter, setStarter] = useState<OnboardingStarterFocus | null>(() => {
+  const [starter, setStarter] = useState<{ focus: OnboardingStarterFocus; picked: boolean } | null>(() => {
     try {
       const saved = localStorage.getItem(STARTER_FOCUS_KEY);
-      if (saved === 'hub' || saved === 'chat' || saved === 'anki') return saved;
+      if (saved && Object.hasOwn(STARTER_TARGETS, saved)) {
+        return { focus: saved as OnboardingStarterFocus, picked: false };
+      }
     } catch {
       // Ignore storage failures.
     }
     return null;
   });
-  const selectedFeature = starter ?? (effectiveAiReady ? 'chat' : 'hub');
+  const selectedFeature = starter?.focus ?? defaultStarter(effectiveAiReady);
+  const showStart = effectiveAiReady || starter?.picked;
   const activeLegalDocRef = useRef<OnboardingLegalTab | null>(null);
   activeLegalDocRef.current = activeLegalDoc;
 
@@ -480,18 +461,9 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     },
   ];
 
-  const [userPickedStarter, setUserPickedStarter] = useState(false);
-
-  const handleSelectFeature = useCallback((id: OnboardingStarterFocus) => {
-    setStarter(id);
-    setUserPickedStarter(true);
-    try {
-      localStorage.setItem(STARTER_FOCUS_KEY, id);
-      localStorage.removeItem('onboarding_starter_cue_dismissed');
-      window.dispatchEvent(new CustomEvent('deepstudent:onboarding-starter-updated'));
-    } catch {
-      // Ignore storage errors.
-    }
+  const handleSelectFeature = useCallback((focus: OnboardingStarterFocus) => {
+    setStarter({ focus, picked: true });
+    updateStarter(focus, 'select');
   }, []);
 
   const handleCompleteOnboarding = useCallback(() => {
@@ -753,13 +725,13 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               size="md"
               className={cn(
                 'text-ui max-sm:min-w-0 max-sm:!h-auto max-sm:!whitespace-normal max-sm:!px-1 max-sm:py-2 max-sm:!leading-snug lg:h-9',
-                (effectiveAiReady || userPickedStarter)
+                showStart
                   && 'border-[color:var(--button-primary-border)] bg-[color:var(--button-primary-surface)] font-medium text-[color:var(--button-primary-foreground)] hover:bg-[color:var(--button-primary-hover)]',
               )}
-              aria-describedby={effectiveAiReady || userPickedStarter ? undefined : 'welcome-steps-heading'}
+              aria-describedby={showStart ? undefined : 'welcome-steps-heading'}
               onClick={handleCompleteOnboarding}
             >
-              {effectiveAiReady || userPickedStarter
+              {showStart
                 ? t('settings:vendor_panel.welcome_ai_ready_cta_start', {
                     defaultValue: isZh ? '开始使用' : 'Get started',
                   })

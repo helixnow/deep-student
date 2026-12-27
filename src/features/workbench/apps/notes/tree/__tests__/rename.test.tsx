@@ -78,6 +78,21 @@ describe('NotesWorkspaceTree rename', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onRename).toHaveBeenCalledExactlyOnceWith('note_1', '中文标题');
   });
+  it('counts Unicode code points and commits the sanitized name at the limit', () => {
+    const onRename = vi.fn();
+    render(<RenameHarness onRename={onRename} />);
+    fireEvent.doubleClick(screen.getByRole('treeitem', { name: '笔记：Alpha' }));
+    const input = screen.getByRole('textbox', { name: '重命名' });
+    fireEvent.change(input, { target: { value: '📚'.repeat(450) } });
+    expect(input).not.toHaveAttribute('aria-describedby');
+    const limit = '📚'.repeat(500);
+    fireEvent.change(input, { target: { value: '\u0001' + limit + '末尾' } });
+    expect(input).toHaveValue(limit);
+    expect(input).toHaveAttribute('aria-describedby');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onRename).toHaveBeenCalledExactlyOnceWith('note_1', limit);
+  });
+
   it('enters rename on double-click, commits with Enter', () => {
     const onRename = vi.fn();
     render(<RenameHarness onRename={onRename} />);

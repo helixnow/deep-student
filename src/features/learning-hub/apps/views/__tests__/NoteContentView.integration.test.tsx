@@ -173,6 +173,59 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     expect(/\p{Extended_Pictographic}/u.test(raw)).toBe(false);
   });
 
+  it('routes owned and legacy links only while the standalone note is active', async () => {
+    const node = makeNode();
+    const view = render(<NoteContentView node={node} isActive />);
+    const open = (source?: string) => fireEvent(window, new CustomEvent('DSTU_OPEN_NOTE', {
+      detail: { noteId: 'note_other', source },
+    }));
+    open('note_tool_preview');
+    open('pdf-selection');
+    await waitFor(() => expect(mocks.requestIntent).toHaveBeenCalledTimes(1));
+    expect(mocks.requestIntent).toHaveBeenCalledWith('learningHubOpenNote', {
+      noteId: 'note_other', source: 'pdf-selection',
+    });
+    open();
+    expect(mocks.requestIntent).toHaveBeenLastCalledWith('learningHubOpenNote', {
+      noteId: 'note_other', source: 'wikilink',
+    });
+    view.rerender(<NoteContentView node={node} isActive={false} />);
+    open('mention');
+    view.rerender(<NoteContentView node={node} isActive hostWindowId="workbench" />);
+    open('mention');
+    expect(mocks.requestIntent).toHaveBeenCalledTimes(2);
+  });
+
+  it('scopes insert commands to the editable note and keeps independent focus owners', async () => {
+    const view = render(<NoteContentView node={makeNode()} isActive hostWindowId="one" />);
+    await screen.findByTestId('mock-crepe-editor');
+    const api = { executeCommand: vi.fn(async (_id: string) => true), insertImageFromDevice: vi.fn(), isReadonly: vi.fn(() => false) };
+    act(() => mocks.editorProps.onEditorReady(api));
+    const insert = () => {
+      fireEvent(window, new Event('NOTES_INSERT_MATH'));
+      fireEvent(window, new Event('NOTES_INSERT_IMAGE'));
+    };
+    insert();
+    expect(api.executeCommand.mock.calls[0][0]).toBe('math');
+    api.isReadonly.mockReturnValue(true);
+    insert();
+    expect(api.executeCommand).toHaveBeenCalledTimes(1);
+    expect(api.insertImageFromDevice).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('note-content-context-trigger'));
+    const panel = () => view.container.querySelector('aside.notes-properties-panel');
+    const focus = (ownerId: string, enabled: boolean, scopeId = 'one') =>
+      fireEvent(window, new CustomEvent('notes:focus-mode-changed', { detail: { ownerId, enabled, scopeId } }));
+    focus('A', true, 'two');
+    expect(panel()).toBeInTheDocument();
+    focus(' A ', true);
+    focus(' ', true);
+    focus('A', false);
+    expect(panel()).toBeNull();
+    focus('', false);
+    expect(panel()).toBeInTheDocument();
+  });
+
   it('keeps the editor and its draft across display path, title and breadcrumb changes', async () => {
     const panel = (dstuPath: string, title: string, folder?: string) => (
       <UnifiedAppPanel type="note" resourceId="note_cur" dstuPath={dstuPath} title={title} isActive

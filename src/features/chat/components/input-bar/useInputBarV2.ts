@@ -559,7 +559,7 @@ export function useInputBarV2(
 
     if (selectedPagesSnapshot?.text && !isSingleExternalFastPath && !isSwarmBroadcastFastPath) {
       try {
-        const { createSelectionRef } = await import('@/features/chat/context/selectionRef');
+        const { createSelectionRef } = await import('@/features/chat/context/selectionSnapshot');
         const pageRef = await createSelectionRef({
           text: selectedPagesSnapshot.text,
           source: {

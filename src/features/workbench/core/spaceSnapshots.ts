@@ -27,6 +27,7 @@ import {
   sanitizeSnapshot,
   saveSnapshot,
   setSnapshotPersistencePaused,
+  trackSpaceSnapshotWrite,
   unregisterSnapshotMirrorHook,
   writeWorkbenchSetting,
 } from './snapshot';
@@ -232,19 +233,11 @@ export function sanitizeSpaceSnapshotsEnvelope(
 let spacePersistChain: Promise<void> | null = null;
 let cachedEnvelope: WorkbenchSpaceSnapshotsEnvelopeV1 | null | undefined;
 
-function enqueueSpaceOperation<T>(task: () => Promise<T>): Promise<T> {
-  const prev = spacePersistChain ?? Promise.resolve();
-  const next = prev.then(task, task);
-  const voidDone = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  spacePersistChain = voidDone;
-  void voidDone.finally(() => {
-    if (spacePersistChain === voidDone) {
-      spacePersistChain = null;
-    }
-  });
+function enqueueSpaceOperation<T>(kind: 'read' | 'write', task: () => Promise<T>): Promise<T> {
+  const next = (spacePersistChain ?? Promise.resolve()).then(task);
+  // Propagate failures to the caller, but keep the queue and quit wait usable after a failure.
+  spacePersistChain = next.then(() => undefined, () => undefined);
+  if (kind === 'write') trackSpaceSnapshotWrite(spacePersistChain);
   return next;
 }
 
@@ -273,7 +266,7 @@ async function writeEnvelopeUnlocked(envelope: WorkbenchSpaceSnapshotsEnvelopeV1
 }
 
 export async function loadSpaceSnapshotsEnvelope(): Promise<WorkbenchSpaceSnapshotsEnvelopeV1 | null> {
-  return enqueueSpaceOperation(() => readEnvelopeUnlocked());
+  return enqueueSpaceOperation('read', readEnvelopeUnlocked);
 }
 
 export async function loadSpaceWorkbenchEntry(
@@ -305,7 +298,7 @@ export async function saveSpaceWorkbenchEntry(params: {
     updatedAt: nextMonotonicTimestamp(),
   };
 
-  await enqueueSpaceOperation(async () => {
+  await enqueueSpaceOperation('write', async () => {
     const existing = await readEnvelopeUnlocked();
     const mergedEntries = evictOverflowSpaceEntries(
       {
@@ -610,6 +603,7 @@ export function handleStudySpaceChanged(
     workbenchLayoutPreset: detail.workbenchLayoutPreset,
   });
   const generation = ++spaceSwitchGeneration;
+  const isSpaceCurrent = () => generation === spaceSwitchGeneration && !options?.isDisposed?.();
   spaceSwitchPending = true;
   setSnapshotPersistencePaused(true);
 
@@ -617,10 +611,10 @@ export function handleStudySpaceChanged(
     try {
       await Promise.resolve();
       await outgoingSavePromise;
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+      if (!isSpaceCurrent()) return;
 
       const targetEntry = await loadSpaceWorkbenchEntry(nextSpaceKey);
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+      if (!isSpaceCurrent()) return;
 
       cancelPendingSnapshotSave();
       invalidateSnapshotDedupeCache();
@@ -629,7 +623,7 @@ export function handleStudySpaceChanged(
         const prunedWindows = options?.pruneWindows
           ? await options.pruneWindows(targetEntry.snapshot.windows)
           : targetEntry.snapshot.windows;
-        if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
+        if (!isSpaceCurrent()) return;
 
         const liveWindows = useWindowStore.getState().windows;
         const { windows: hydratedWindows, tilingRatios: hydratedTilingRatios } =
@@ -647,30 +641,28 @@ export function handleStudySpaceChanged(
           .hydrate([...hydratedWindows, ...dirtySurvivors], hydratedTilingRatios);
         setStagePresetState(targetEntry.activeStagePreset, targetEntry.sidecarMode ?? null);
         options?.setDockPinned?.(targetEntry.snapshot.dockPinned);
-        spaceSwitchPending = false;
-        setSnapshotPersistencePaused(false);
-        saveSnapshot('layout');
-        options?.onApplied?.({ restoredFromSnapshot: true, spaceKey: nextSpaceKey });
-        return;
+      } else {
+        // A new space starts clean, except for unsaved windows which stay mounted.
+        const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows);
+        setPendingRestoreDesktopSize(null);
+        useWindowStore.getState().hydrate(dirtySurvivors, {});
+
+        const mappedStage = mapStudySpacePresetToStagePreset(detail.workbenchLayoutPreset);
+        await applyStudyFlowStagePreset(mappedStage, {
+          spaceId: detail.spaceId,
+          rootFolderId: detail.rootFolderId,
+          defaultDeckId: detail.defaultDeckId,
+          closeUnmatched: true,
+          // The preset must check before opening windows or queuing chat navigation.
+          isSpaceCurrent,
+        });
+        if (!isSpaceCurrent()) return;
       }
 
-      // A new space starts clean, except for unsaved windows which stay mounted.
-      const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows);
-      setPendingRestoreDesktopSize(null);
-      useWindowStore.getState().hydrate(dirtySurvivors, {});
-
-      const mappedStage = mapStudySpacePresetToStagePreset(detail.workbenchLayoutPreset);
-      await applyStudyFlowStagePreset(mappedStage, {
-        spaceId: detail.spaceId,
-        rootFolderId: detail.rootFolderId,
-        defaultDeckId: detail.defaultDeckId,
-        closeUnmatched: true,
-      });
-      if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
       spaceSwitchPending = false;
       setSnapshotPersistencePaused(false);
       saveSnapshot('layout');
-      options?.onApplied?.({ restoredFromSnapshot: false, spaceKey: nextSpaceKey });
+      options?.onApplied?.({ restoredFromSnapshot: !!targetEntry, spaceKey: nextSpaceKey });
     } finally {
       if (generation === spaceSwitchGeneration) {
         spaceSwitchPending = false;

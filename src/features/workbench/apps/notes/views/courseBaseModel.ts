@@ -11,6 +11,7 @@ import {
   learningPropsFromMetadata,
   localCalendarDate,
   readNoteLearningProps,
+  sameNoteLearningMetadata,
   updateNoteLearningProps,
   type CourseBaseReviewInterval,
   type LearningField,
@@ -234,6 +235,16 @@ export function classifyReviewBucket(
   return 'later';
 }
 
+// Keep snapshot invalidation alongside the fields used for projection and navigation.
+export function sameCourseBaseSource(left: DstuNode, right: DstuNode): boolean {
+  return left.id === right.id
+    && left.type === right.type
+    && left.name === right.name
+    && left.path === right.path
+    && left.updatedAt === right.updatedAt
+    && sameNoteLearningMetadata(left.metadata, right.metadata);
+}
+
 export function projectCourseBaseRows(
   nodes: readonly DstuNode[],
   now = new Date(),
@@ -243,10 +254,7 @@ export function projectCourseBaseRows(
     if (node.type !== 'note') continue;
     const rawProps = learningPropsFromMetadata(node.metadata);
     const learning = readNoteLearningProps(rawProps);
-    const rawTags = Array.isArray(node.metadata?.tags)
-      ? (node.metadata.tags as unknown[]).filter((item): item is string => typeof item === 'string')
-      : [];
-    const { userTags } = splitNoteTags(rawTags);
+    const { userTags } = splitNoteTags(Array.isArray(node.metadata?.tags) ? node.metadata.tags : []);
     const customProps = extractUserCustomProps(rawProps);
 
     rows.push({

@@ -27,7 +27,9 @@ import {
   validationError,
   type ApkgImportRuntime,
   type ImportLimits,
+  type ParsedPackage,
 } from './apkg-import-types.ts';
+import { TemporaryApkgCollection } from './apkg-import-collection.ts';
 import {
   colpkgUnsupportedError,
   isColpkgSourceName,
@@ -170,6 +172,13 @@ export class ApkgImporterService {
     if (sourceName !== null && isColpkgSourceName(sourceName)) throw colpkgUnsupportedError();
   }
 
+  private persist(
+    collection: TemporaryApkgCollection, parsed: ParsedPackage, sourceName: string, sessionId: string | null,
+  ): ApkgImportResult {
+    const history = this.enqueueForReview ? collection.reviewHistory() : null;
+    return persistPackage(this.runtime, parsed, sourceName, sessionId, history, this.deduplicateExisting);
+  }
+
   /** `import_reader`：解析归档并在应用库落库。 */
   importReader(
     bytes: Uint8Array,
@@ -178,15 +187,13 @@ export class ApkgImporterService {
     limits: Partial<ImportLimits> = {},
   ): ApkgImportResult {
     const effectiveLimits: ImportLimits = { ...defaultImportLimits(), ...limits };
-    const parsed = parseArchive(bytes, effectiveLimits, this.runtime, this.mediaDir);
-    return persistPackage(
-      this.runtime,
-      parsed,
-      sourceName,
-      sessionId,
-      this.enqueueForReview,
-      this.deduplicateExisting,
-    );
+    const collection = new TemporaryApkgCollection(this.runtime);
+    try {
+      const parsed = parseArchive(bytes, effectiveLimits, collection, this.mediaDir);
+      return this.persist(collection, parsed, sourceName, sessionId);
+    } finally {
+      collection.close();
+    }
   }
 
   /** `import_reader` 的异步路径：先由 F7 服务预解压，再复用同步入库。 */
@@ -197,20 +204,15 @@ export class ApkgImporterService {
     limits: Partial<ImportLimits> = {},
   ): Promise<ApkgImportResult> {
     const effectiveLimits: ImportLimits = { ...defaultImportLimits(), ...limits };
-    const parsed = await parseArchiveWithNativeCompression(
-      bytes,
-      effectiveLimits,
-      this.runtime,
-      this.mediaDir,
-    );
-    return persistPackage(
-      this.runtime,
-      parsed,
-      sourceName,
-      sessionId,
-      this.enqueueForReview,
-      this.deduplicateExisting,
-    );
+    const collection = new TemporaryApkgCollection(this.runtime);
+    try {
+      const parsed = await parseArchiveWithNativeCompression(
+        bytes, effectiveLimits, collection, this.mediaDir,
+      );
+      return this.persist(collection, parsed, sourceName, sessionId);
+    } finally {
+      collection.close();
+    }
   }
 }
 

@@ -607,7 +607,7 @@ async function withRenderTimeout<T>(promise: Promise<T>, timeoutMs: number): Pro
   }
 }
 
-/** `spawn_blocking` 闭包（:396-584）：读取 → PDF 校验 → blob → 渲染/解析。 */
+/** `spawn_blocking` 闭包（:396-584）：读取 → 校验或提取文本 → 保存原件 → PDF 预览。 */
 async function runHeavy(
   deps: TextbooksAddDeps,
   database: VfsDatabase,
@@ -623,6 +623,9 @@ async function runHeavy(
   catch (error) { return fail(AppError.file_system(`读取文件失败: ${errorText(error)}`)); }
   const size = fileBytes.length;
 
+  let extractedText: string | null = null;
+  let pagesJson: string | null = null;
+  let pageCount: number | null = null;
   if (isPdf) {
     const header = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"
     if (fileBytes.length < 5 || !header.every((byte, i) => fileBytes[i] === byte)) {
@@ -635,6 +638,25 @@ async function runHeavy(
         deps.docs.checkPdfEncryptionBytes(fileBytes, fileName);
       }
     } catch (error) { fail(AppError.validation(errorText(error))); }
+  } else {
+    let pages: string[] | null = null;
+    try { pages = await deps.docs.extractPagedTextFromBytes(fileName, fileBytes); }
+    // boundary-allow empty-catch: Rust `Ok(_) | Err(_)` 分页失败静默回退整篇提取
+    catch {}
+    if (pages !== null && pages.length > 0) {
+      const joined = rustTrim(pages.join('\n\n'));
+      log.info(`[Textbooks] Paged document text extracted: ${pages.length} pages, ${utf8Len(joined)} chars from ${fileName}`);
+      pagesJson = JSON.stringify(pages);
+      extractedText = joined;
+      pageCount = pages.length;
+    } else {
+      let text: string;
+      try { text = await deps.docs.extractTextFromBytes(fileName, fileBytes); }
+      catch (error) { return fail(AppError.file_system(`文档解析失败: ${errorText(error)}`)); }
+      log.info(`[Textbooks] Document text extracted: ${utf8Len(text)} chars from ${fileName}`);
+      extractedText = text;
+      pageCount = 1;
+    }
   }
 
   let conn: SqlExecutor;
@@ -642,16 +664,13 @@ async function runHeavy(
   catch (error) { return fail(AppError.database(`获取 VFS 连接失败: ${errorText(error)}`)); }
   const blobsDir = database.blobsDir();
 
+  // storeBlob acquires a reference, including when another resource owns the same bytes.
   let blobHash: string;
   try { blobHash = repos.blobs.storeBlob(conn, blobsDir, fileBytes, null, extension).hash; }
   catch (error) { return fail(AppError.database(`复制文件进 VFS 失败: ${errorText(error)}`)); }
 
-  let pagesJson: string | null = null;
   let renderError: string | null = null;
   let previewJsonStr: string | null = null;
-  let extractedText: string | null = null;
-  let pageCount: number | null = null;
-
   if (isPdf) {
     const progressCallback = (currentPage: number, totalPages: number): void => {
       const payload: TextbookImportProgress = {
@@ -690,25 +709,6 @@ async function runHeavy(
     } catch (error) {
       log.warn(`[Textbooks] PDF preview failed, storing without preview: ${errorText(error)}`);
       renderError = `PDF 渲染失败，预览与文本提取不可用：${errorText(error)}。可尝试删除后重新导入，或检查 PDF 是否损坏/加密`;
-    }
-  } else {
-    let pages: string[] | null = null;
-    try { pages = await deps.docs.extractPagedTextFromBytes(fileName, fileBytes); }
-    // boundary-allow empty-catch: Rust `Ok(_) | Err(_)` 分页失败静默回退整篇提取
-    catch {}
-    if (pages !== null && pages.length > 0) {
-      const joined = rustTrim(pages.join('\n\n'));
-      log.info(`[Textbooks] Paged document text extracted: ${pages.length} pages, ${utf8Len(joined)} chars from ${fileName}`);
-      pagesJson = JSON.stringify(pages);
-      extractedText = joined;
-      pageCount = pages.length;
-    } else {
-      let text: string;
-      try { text = await deps.docs.extractTextFromBytes(fileName, fileBytes); }
-      catch (error) { return fail(AppError.file_system(`文档解析失败: ${errorText(error)}`)); }
-      log.info(`[Textbooks] Document text extracted: ${utf8Len(text)} chars from ${fileName}`);
-      extractedText = text;
-      pageCount = 1;
     }
   }
 

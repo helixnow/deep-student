@@ -288,17 +288,40 @@ describe('parallel selection and content changes', () => {
     expect(writes()).toEqual(['second reply', 'SECOND REPLY']);
   });
 
-  it('keeps the selected action separate from a failed preview and a failed selection save', async () => {
-    const store = restore([alpha, { ...beta, status: 'error', error: 'offline' },
+  function restoreWithFailedPreview() {
+    return restore([alpha, { ...beta, status: 'error', error: 'offline' },
       { ...beta, id: 'c', modelId: 'Gamma', blockIds: ['three'] }], [content('three', 'third reply')], 'a');
-    store.getState().setSwitchVariantCallback(async () => { throw new Error('offline'); });
+  }
+
+  it('keeps a failed preview chosen before the initial alignment frame', async () => {
+    const store = restoreWithFailedPreview();
+    render(row(store));
+    const next = button('下一个变体');
+    fireEvent.click(next);
+    await act(async () => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    });
+    expect(store.getState().getActiveVariant(messageId)?.id).toBe('a');
+    expect(screen.getByRole('button', { name: /Beta/, current: true })).toBeVisible();
+    fireEvent.click(next);
+    expect(store.getState().getActiveVariant(messageId)?.id).toBe('c');
+  });
+
+  it('keeps the selected action separate from a failed preview and a failed selection save', async () => {
+    const store = restoreWithFailedPreview();
+    let rejectSave!: (error: Error) => void;
+    const save = vi.fn(() => new Promise<void>((_, reject) => { rejectSave = reject; }));
+    store.getState().setSwitchVariantCallback(save);
     const user = userEvent.setup();
     render(row(store));
     await user.click(button('下一个变体'));
     await user.click(cardCopy('Beta'));
     await user.click(messageCopy());
     await user.click(button('下一个变体'));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(messageId, 'c'));
+    expect(button('切换到 Gamma')).toHaveAttribute('aria-pressed', 'true');
     await user.click(messageCopy());
+    await act(async () => { rejectSave(new Error('offline')); });
     await waitFor(() => expect(button('切换到 Alpha')).toHaveAttribute('aria-pressed', 'true'));
     await user.click(messageCopy());
     expect(writes()).toEqual(['second reply', 'first reply', 'third reply', 'first reply']);

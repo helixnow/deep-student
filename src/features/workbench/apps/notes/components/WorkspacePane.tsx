@@ -8,17 +8,17 @@ import {
   TreeStructure,
 } from '@phosphor-icons/react';
 import type { DstuNode } from '@/dstu';
-import type { NoteBreadcrumbItem } from '@/features/notes/components/NotesEditorHeader';
 import { NotesChromeSlotVisibleContext } from '@/features/notes/notesChromeSlot';
 import { DsButton } from '@/components/ui/DsButton';
 import { isMacOS } from '@/utils/platform';
 import {
   getTabSaveState,
+  type NoteBreadcrumbItem,
   type SaveState,
   type WorkspacePaneId,
   type WorkspaceTab,
 } from '../workspaceTreeModel';
-import { ResourceGlyph } from './WorkspaceTabStrip';
+import { ResourceGlyph } from '../tree/TreeRow';
 
 // 笔记编辑器宿主懒加载：UnifiedAppPanel 级联拉入 Milkdown/Crepe/CodeMirror/KaTeX，
 // 空工作区或仅展示导图标签时按需加载，避免拖入首屏启动 chunk。
@@ -49,7 +49,7 @@ export interface WorkspacePaneProps {
   workspaceActive: boolean;
   onActivate: (key: string) => void;
   onTitleChange: (key: string, title: string) => void;
-  mindmapHandles?: Map<string, import('@/features/mindmap/MindMapContentView').MindMapContentViewHandle>;
+  mindmapHandles?: Map<string, React.ComponentRef<typeof MindMapContentView>>;
   onSaveStateChange: (key: string, state: SaveState) => void;
   onCreateNote?: () => void;
   onCreateMindmap?: () => void;
@@ -94,21 +94,14 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     if (!activeKey) return;
     setMountedKeys((prev) => {
       const next = [activeKey, ...prev.filter((key) => key !== activeKey)];
-      const living = new Set(tabs.map((tab) => tab.key));
-      const livingNext = next.filter((key) => living.has(key));
-      // C3：脏/保存中的标签豁免淘汰——切到第三篇时不能以卸载换取内存下降，
-      // 未持久化草稿必须先有主人（与 Learning Hub 的 dirty 额外保活同策略）。
-      const keep = livingNext.slice(0, 2);
-      const keepSet = new Set(keep);
       const tabByKey = new Map(tabs.map((tab) => [tab.key, tab]));
-      for (const key of livingNext) {
-        if (keepSet.has(key)) continue;
+      // C3：脏/保存中的标签豁免淘汰，未持久化的草稿必须保留编辑器。
+      const keep: string[] = [];
+      for (const key of next) {
         const tab = tabByKey.get(key);
-        if (tab && getTabSaveState(tab, windowId) !== 'saved') {
-          keepSet.add(key);
-        }
+        if (tab && (keep.length < 2 || getTabSaveState(tab, windowId) !== 'saved')) keep.push(key);
       }
-      return livingNext.filter((key) => keepSet.has(key));
+      return keep;
     });
   }, [activeKey, tabs, windowId]);
 
@@ -189,46 +182,42 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         .filter((tab) => tab.key === activeKey || mountedKeys.includes(tab.key))
         .map((tab) => {
           const visible = tab.key === activeKey;
+          const editorProps = {
+            resourceId: tab.id,
+            isActive: workspaceActive && visible,
+            focusOnActive: workspaceActive && visible,
+            onTitleChange: (title: string) => onTitleChange(tab.key, title),
+            onSaveStateChange: (state: SaveState) => onSaveStateChange(tab.key, state),
+            className: 'h-full',
+          };
           return (
             <div className="notes-document-host" hidden={!visible} key={tab.key}>
-              {tab.type === 'note' ? (
-                <NotesChromeSlotVisibleContext.Provider value={visible}>
-                  <React.Suspense fallback={<MindMapPaneFallback />}>
+              <React.Suspense fallback={<MindMapPaneFallback />}>
+                {tab.type === 'note' ? (
+                  <NotesChromeSlotVisibleContext.Provider value={visible}>
                     <UnifiedAppPanel
+                      {...editorProps}
                       type="note"
-                      resourceId={tab.id}
                       dstuPath={`/${tab.id}`}
                       strictType
-                      isActive={workspaceActive && visible}
-                      focusOnActive={workspaceActive && visible}
                       hostWindowId={windowId}
                       propertiesPanelDisabled
                       noteBreadcrumbs={getNoteBreadcrumbs?.(tab.id, tab.title)}
                       onNoteBreadcrumbClick={onNoteBreadcrumbClick}
                       suppressFloatingToc={suppressFloatingToc}
-                      onTitleChange={(title) => onTitleChange(tab.key, title)}
-                      onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
-                      className="h-full"
                     />
-                  </React.Suspense>
-                </NotesChromeSlotVisibleContext.Provider>
-              ) : (
-                <React.Suspense fallback={<MindMapPaneFallback />}>
+                  </NotesChromeSlotVisibleContext.Provider>
+                ) : (
                   <MindMapContentView
+                    {...editorProps}
+                    storeInstanceId={`${windowId}:${tab.key}`}
                     ref={(handle) => {
                       if (handle) mindmapHandles?.set(tab.key, handle);
                       else mindmapHandles?.delete(tab.key);
                     }}
-                    resourceId={tab.id}
-                    storeInstanceId={`${windowId}:${tab.key}`}
-                    isActive={workspaceActive && visible}
-                    focusOnActive={workspaceActive && visible}
-                    onTitleChange={(title) => onTitleChange(tab.key, title)}
-                    onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
-                    className="h-full"
                   />
-                </React.Suspense>
-              )}
+                )}
+              </React.Suspense>
             </div>
           );
         })}

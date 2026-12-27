@@ -257,7 +257,7 @@ export class HostRuntime {
   readonly safeMode: boolean;
   /** warn 模式下未带 caller 而放行的调用次数（服务名 → 次数）；首次出现时记 warn。 */
   private readonly callsWithoutCaller = new Map<string, number>();
-  private disposed = false;
+  private disposal?: Promise<void>;
   private exiting = false;
 
   constructor(options: HostRuntimeOptions) {
@@ -764,18 +764,26 @@ export class HostRuntime {
   }
 
   /**
-   * 关停：广播 `host/exiting` → 并行中止全部插件的在途命令（≤ `commandCloseTimeoutMs`）→ 按安装逆序 dispose，
+   * 关停：广播 `host/exiting` → 并行中止内核与插件的在途命令（≤ `commandCloseTimeoutMs`）→ 按安装逆序 dispose，
    * 每个插件最多等 {@link PLUGIN_DISPOSE_TIMEOUT_MS}、整段最多 {@link DISPOSE_PHASE_BUDGET_MS}（最后
    * {@link CORE_DISPOSE_RESERVE_MS} 只给核心服务提供方）；超时的插件记 warn 后继续下一个（它的清理在后台跑完），
    * 保证排在最后的 storage / log 也被 dispose 并有时间收尾。最后拒绝未决的 shell 请求。可重复调用。
    */
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
+    // Publish the shared promise before synchronous exit or abort listeners can reenter.
+    let join!: (cleanup: Promise<void>) => void;
+    this.disposal = new Promise<void>((resolve) => { join = resolve; });
+    join(this.disposeOnce());
+    return this.disposal;
+  }
+
+  private async disposeOnce(): Promise<void> {
     this.markExiting('dispose');
-    this.disposed = true;
     const logger = this.ctx.logger('host');
     const order = [...this.installed].reverse();
-    await Promise.all(order.map((entry) => this.commands._closeOwnedBy(entry.fiber)));
+    // Remote service calls belong to the kernel root, alongside the plugin subtrees.
+    await this.commands._closeOwnedBy(this.ctx.fiber);
     const failures: unknown[] = [];
     let returned = false;
     const isCore = (entry: InstalledPlugin) => (entry.plugin.meta.provides ?? []).some(name => (CORE_SERVICES as readonly string[]).includes(name));
@@ -836,7 +844,7 @@ export class HostRuntime {
   // -------------------------------------------------------------- 内部
 
   private async start(entry: PluginInstall): Promise<InstalledPlugin> {
-    if (this.disposed) throw new PluginLifecycleError('Host runtime is disposed');
+    if (this.disposal) throw new PluginLifecycleError('Host runtime is disposed');
     assertHostPlugin(entry.plugin, entry.source ?? 'install');
     // Manifest-declared settings become the Config of a community plugin that has none (plugin-config.ts).
     const plugin = this.isCommunity(entry) ? withDeclaredSettings(entry.plugin, entry.manifest) : entry.plugin;

@@ -15,7 +15,6 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { dstu, folderApi, type DstuNode } from '@/dstu';
-import { sessionManager } from '@/features/chat/core/session';
 import { dispatchTypedEvent } from '@/events';
 import type { ActiveSpaceSelection, WorkbenchLayoutPreset } from '@/shared/study-space/types';
 import type { DisplayMode, WorkbenchWindow } from './types';
@@ -32,6 +31,7 @@ import {
   type WorkbenchHydrateRecentResourceDetail,
 } from '../apps/content/resourceWorkspaceRegistry';
 import { openChatSession } from '../apps/chat/newSession';
+import { getCurrentChatSessionId } from '../apps/chat/register';
 import { QBANK_CONTROL_EVENT, type QbankControlEventDetail } from '../agent/drivers/qbankDriver';
 
 export type StudyFlowStagePresetId =
@@ -357,30 +357,24 @@ async function resolveRecentExamTarget(rootFolderId?: string | null): Promise<{
     : null;
 }
 
-async function resolveRecentChatSessionId(): Promise<string | null> {
-  try {
-    const currentId = sessionManager?.getCurrentSessionId?.();
-    if (currentId) return currentId;
-  } catch {
-    // ignore
-  }
+function resolveRecentChatSessionId(): Promise<string | null> {
+  // 读取当前会话与查询历史共用一次超时，避免阻塞整个布局切换。
+  return withHydrateTimeout(findRecentChatSessionId(), null);
+}
+
+async function findRecentChatSessionId(): Promise<string | null> {
+  const currentId = await getCurrentChatSessionId().catch(() => null);
+  if (currentId) return currentId;
   type SessionRow = { id?: string; mode?: string; updatedAt?: string };
-  const settledResults = await withHydrateTimeout<Array<PromiseSettledResult<SessionRow[]>>>(
-    Promise.allSettled([
+  const settledResults = await Promise.allSettled(
+    ['', '*'].map((groupId) =>
       invoke<SessionRow[]>('chat_v2_list_sessions', {
         status: 'active',
-        groupId: '',
+        groupId,
         limit: 5,
         offset: 0,
       }),
-      invoke<SessionRow[]>('chat_v2_list_sessions', {
-        status: 'active',
-        groupId: '*',
-        limit: 5,
-        offset: 0,
-      }),
-    ]),
-    [],
+    ),
   );
   const rows: Array<{ id: string; updatedAt: string }> = [];
   for (const res of settledResults) {
@@ -395,83 +389,62 @@ async function resolveRecentChatSessionId(): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
-function dispatchHydrateNotesStage(
-  preferredType: 'mindmap' | 'note',
-  rootFolderId?: string | null,
-  preferCorrectionNotes = false,
-): void {
-  if (typeof window === 'undefined') return;
+function dispatchStageEvent(type: string, detail: unknown): void {
   try {
-    window.dispatchEvent(
-      new CustomEvent('workbench:hydrate-notes-stage', {
-        detail: {
-          preferredType,
-          rootFolderId: rootFolderId ?? null,
-          preferCorrectionNotes,
-        },
-      }),
-    );
+    dispatchTypedEvent(type, detail);
   } catch {
-    // non-DOM fallback
+    // 辅助通知失败不应中断布局或阻止后续通知。
   }
 }
 
-function dispatchHydrateRecentResource(detail: WorkbenchHydrateRecentResourceDetail): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.dispatchEvent(new CustomEvent(WORKBENCH_HYDRATE_RECENT_RESOURCE_EVENT, { detail }));
-  } catch {
-    // non-DOM fallback
-  }
-}
-
-function dispatchPreferReviewFirstMode(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const detail: QbankControlEventDetail = {
-      action: 'setPracticeMode',
-      payload: { mode: 'review_first' },
-    };
-    window.dispatchEvent(new CustomEvent(QBANK_CONTROL_EVENT, { detail }));
-  } catch {
-    // non-DOM fallback
-  }
+function requestExamReview(resourceId?: string): void {
+  if (resourceId) requestResourceWorkspace('exam', resourceId);
+  dispatchStageEvent(WORKBENCH_HYDRATE_RECENT_RESOURCE_EVENT, {
+    type: 'exam',
+    ...(resourceId ? { resourceId } : {}),
+    practiceMode: 'review_first',
+  } satisfies WorkbenchHydrateRecentResourceDetail);
+  dispatchStageEvent(QBANK_CONTROL_EVENT, {
+    action: 'setPracticeMode',
+    payload: { mode: 'review_first' },
+  } satisfies QbankControlEventDetail);
 }
 
 function ensureHydratedNotesWindow(
   existingNotesHost: WorkbenchWindow | null,
   recentNotes: { node: DstuNode; resourceType: 'mindmap' | 'note' } | null,
   preferredType: 'mindmap' | 'note',
-  rootFolderId?: string | null,
+  rootFolderId: string | null = null,
   preferCorrectionNotes = false,
 ): string {
-  if (existingNotesHost) {
-    if (existingNotesHost.minimized) {
-      useWindowStore.getState().minimizeWindow(existingNotesHost.id, false);
-    }
-    // 仅在宿主窗口当前无任何打开标签时由 NotesWorkspaceApp 温和补入最近文档，绝不抢占活跃标签
-    dispatchHydrateNotesStage(preferredType, rootFolderId, preferCorrectionNotes);
-    return existingNotesHost.id;
+  if (existingNotesHost?.minimized) {
+    useWindowStore.getState().minimizeWindow(existingNotesHost.id, false);
   }
-  const payload = recentNotes
-    ? {
-        resourceType: recentNotes.resourceType,
-        resourceId: recentNotes.node.id,
-        title: recentNotes.node.name,
-      }
-    : undefined;
-  const winId = ensureAppWindow(
+  const winId = existingNotesHost?.id ?? ensureAppWindow(
     'notes',
-    payload,
+    recentNotes
+      ? {
+          resourceType: recentNotes.resourceType,
+          resourceId: recentNotes.node.id,
+          title: recentNotes.node.name,
+        }
+      : undefined,
     recentNotes ? `${recentNotes.resourceType}:${recentNotes.node.id}` : null,
   );
-  if (recentNotes) {
+  if (!existingNotesHost && recentNotes) {
     requestWorkspaceResource(
       { type: recentNotes.resourceType, id: recentNotes.node.id },
       recentNotes.node.name,
     );
   }
-  dispatchHydrateNotesStage(preferredType, rootFolderId, preferCorrectionNotes);
+  // 两种通知都进入同一个空标签补载逻辑。仅新建导图宿主时发送初始偏好。
+  if (!existingNotesHost && preferredType === 'mindmap') {
+    dispatchStageEvent('workbench:prefer-mindmap-tab', { rootFolderId });
+  } else {
+    dispatchStageEvent('workbench:hydrate-notes-stage', {
+      preferredType, rootFolderId, preferCorrectionNotes,
+    });
+  }
   return winId;
 }
 
@@ -639,15 +612,6 @@ function pickSecondaryReferenceWindow(
     return ensureAppWindow('files', folderId ? { folderId } : undefined);
   }
   return ensureAppWindow('exam');
-}
-
-function dispatchPreferMindMapTab(rootFolderId?: string | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    dispatchTypedEvent('workbench:prefer-mindmap-tab', { rootFolderId: rootFolderId ?? null });
-  } catch {
-    // non-DOM fallback
-  }
 }
 
 let latestPresetRequest = 0;
@@ -819,10 +783,6 @@ export async function applyStudyFlowStagePreset(
       false,
     );
 
-    // Existing notes hosts own their active document/tab; layout changes must
-    // not steal it. Only a freshly opened host needs an initial preference.
-    if (!existingNotesHost) dispatchPreferMindMapTab(ctx?.rootFolderId);
-
     if (requestedSidecar === 'dual_reader') {
       const readerBWinId = pickSecondaryReferenceWindow(
         useWindowStore.getState().windows,
@@ -972,8 +932,7 @@ export async function applyStudyFlowStagePreset(
       useWindowStore.getState().minimizeWindow(openExam.id, false);
     }
     leftWinId = openExam.id;
-    dispatchHydrateRecentResource({ type: 'exam', practiceMode: 'review_first' });
-    dispatchPreferReviewFirstMode();
+    requestExamReview();
   } else if (openFlashcards) {
     if (openFlashcards.minimized) {
       useWindowStore.getState().minimizeWindow(openFlashcards.id, false);
@@ -991,13 +950,7 @@ export async function applyStudyFlowStagePreset(
         },
         examNode.id,
       );
-      requestResourceWorkspace('exam', examNode.id);
-      dispatchHydrateRecentResource({
-        type: 'exam',
-        resourceId: examNode.id,
-        practiceMode: 'review_first',
-      });
-      dispatchPreferReviewFirstMode();
+      requestExamReview(examNode.id);
     } else {
       leftWinId = ensureAppWindow(
         'flashcards',

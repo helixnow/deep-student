@@ -4,19 +4,20 @@ import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import {
-  VfsRepositoryError,
-  type FileRepository,
-  type JsonValue,
-  type ReplaceFileContentOutcome,
-  type ReplaceFileContentParams,
-  type VfsFile,
-  type VfsImageAssetLookup,
+import { VfsRepositoryError } from '../types/common.ts';
+import type {
+  FileRepository,
+  JsonValue,
+  ReplaceFileContentOutcome,
+  ReplaceFileContentParams,
+  VfsFile,
+  VfsImageAssetLookup,
 } from '../api.ts';
 import { BlobRepo } from './blobs.ts';
 import { normalizeAttachmentBase64 } from './attachment-utils.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
-import { databaseResult } from './errors.ts';
+import { databaseMessage, databaseResult, internalError, notFound } from './errors.ts';
+import { readInteger, readOptionalInteger, readOptionalText, readText } from './sql-columns.ts';
 import { FolderRepo, newFolderItem } from './folders.ts';
 import { purgeIndexArtifactsByResource } from './index-artifacts.ts';
 import { parseOcrPagesJson, serializeOcrPages } from './ocr-utils.ts';
@@ -56,20 +57,8 @@ function nextFileTimestamp(conn: SqlExecutor, fileId: string): string {
   return utcTimestampFromMillis(nextFileMillis(previous));
 }
 
-function notFound(fileId: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `File not found: ${fileId}`, { resourceType: 'File', id: fileId });
-}
-function folderNotFound(folderId: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_NOT_FOUND', `Folder not found: ${folderId}`, { resourceType: 'Folder', id: folderId });
-}
-function databaseMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_STORAGE', `Database error: ${message}`);
-}
 function ioMessage(message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_IO', `IO error: ${message}`);
-}
-function otherMessage(message: string): VfsRepositoryError {
-  return new VfsRepositoryError('VFS_INTERNAL', message);
 }
 function isVirtualUri(path: string): boolean {
   const lower = path.trimStart().toLowerCase();
@@ -77,38 +66,6 @@ function isVirtualUri(path: string): boolean {
     || ANDROID_SAF_PREFIXES.some(prefix => lower.startsWith(prefix));
 }
 
-function valueKind(value: SqlValue | undefined): string {
-  if (value === null || value === undefined) return 'Null';
-  if (typeof value === 'string') return 'Text';
-  if (typeof value === 'number') return Number.isInteger(value) ? 'Integer' : 'Real';
-  if (typeof value === 'bigint') return 'Integer';
-  return 'Blob';
-}
-function columnError(index: number, name: string, value: SqlValue | undefined): VfsRepositoryError {
-  return databaseMessage(`Invalid column type ${valueKind(value)} at index: ${index}, name: ${name}`);
-}
-function readText(row: Row, name: string, index: number): string {
-  const value = row[name];
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readOptionalText(row: Row, name: string, index: number): string | null {
-  const value = row[name];
-  if (value === null || value === undefined) return null;
-  if (typeof value !== 'string') throw columnError(index, name, value);
-  return value;
-}
-function readInteger(row: Row, name: string, index: number): number {
-  const value = row[name];
-  const number = typeof value === 'bigint' ? Number(value) : value;
-  if (typeof number !== 'number' || !Number.isInteger(number)) throw columnError(index, name, value);
-  return number;
-}
-function readOptionalInteger(row: Row, name: string, index: number): number | null {
-  const value = row[name];
-  if (value === null || value === undefined) return null;
-  return readInteger(row, name, index);
-}
 function readBoolean(row: Row, name: string, index: number): boolean {
   return readInteger(row, name, index) !== 0;
 }
@@ -276,7 +233,7 @@ export class FileRepo implements FileRepository {
     return databaseResult(() => {
       conn.exec('BEGIN IMMEDIATE');
       try {
-        if (folderId !== null && !this.folders.folderExists(conn, folderId)) throw folderNotFound(folderId);
+        if (folderId !== null && !this.folders.folderExists(conn, folderId)) throw notFound('Folder', folderId);
         const file = this.createFile(conn, sha256, fileName, size, fileType, mimeType, blobHash, originalPath);
         this.folders.addItemToFolder(conn, newFolderItem(folderId, 'file', file.id));
         conn.exec('COMMIT');
@@ -292,7 +249,7 @@ export class FileRepo implements FileRepository {
   copyFile(conn: SqlExecutor, srcFileId: string, newFileName: string): VfsFile {
     return databaseResult(() => {
       const src = this.getFile(conn, srcFileId);
-      if (src === null) throw notFound(srcFileId);
+      if (src === null) throw notFound('File', srcFileId);
 
       const processing = conn.get<{ processing_status: string | null; processing_progress: string | null }>(
         'SELECT processing_status, processing_progress FROM files WHERE id = ?1', [srcFileId]);
@@ -369,7 +326,7 @@ export class FileRepo implements FileRepository {
       // SAVEPOINT cannot become a stale read snapshot while other uploads commit.
       conn.run('UPDATE files SET id = id WHERE 0');
 
-      if (folderId !== null && !this.folders.folderExists(conn, folderId)) throw folderNotFound(folderId);
+      if (folderId !== null && !this.folders.folderExists(conn, folderId)) throw notFound('Folder', folderId);
 
       const existing = this.getBySha256(conn, sha256);
       if (existing !== null) {
@@ -486,9 +443,9 @@ export class FileRepo implements FileRepository {
       const now = utcTimestamp();
       const updated = conn.run('UPDATE files SET file_name = ?1, updated_at = ?2 WHERE id = ?3',
         [newName, now, fileId]).changes;
-      if (updated === 0) throw notFound(fileId);
+      if (updated === 0) throw notFound('File', fileId);
       const file = this.getFile(conn, fileId);
-      if (file === null) throw notFound(fileId);
+      if (file === null) throw notFound('File', fileId);
       return file;
     });
   }
@@ -511,7 +468,7 @@ export class FileRepo implements FileRepository {
       if (updated === 0) {
         const alreadyDeleted = Number(conn.pluck<number>(
           "SELECT EXISTS(SELECT 1 FROM files WHERE id = ?1 AND status = 'deleted')", [fileId]) ?? 0) !== 0;
-        if (!alreadyDeleted) throw notFound(fileId);
+        if (!alreadyDeleted) throw notFound('File', fileId);
       }
 
       const nowStr = utcTimestamp();
@@ -528,7 +485,7 @@ export class FileRepo implements FileRepository {
       const updated = conn.run(
         "UPDATE files SET status = 'active', deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'deleted'",
         [now, fileId]).changes;
-      if (updated === 0) throw notFound(fileId);
+      if (updated === 0) throw notFound('File', fileId);
 
       const nowMs = Date.now();
       conn.run(
@@ -552,7 +509,7 @@ export class FileRepo implements FileRepository {
         logWarn(`[VFS::FileRepo] File not found in files table: ${fileId}, trying folder_items cleanup`);
         const fiDeleted = conn.run('DELETE FROM folder_items WHERE item_id = ?1', [fileId]).changes;
         if (fiDeleted > 0) return;
-        throw notFound(fileId);
+        throw notFound('File', fileId);
       }
 
       const resourceIdToDelete = file.resourceId;
@@ -600,7 +557,7 @@ export class FileRepo implements FileRepository {
         logError(`[VFS::FileRepo] CRITICAL: File record disappeared during deletion: ${fileId}`);
         try { conn.exec('ROLLBACK TO SAVEPOINT vfs_file_purge_tx; RELEASE SAVEPOINT vfs_file_purge_tx;'); }
         catch (rollbackError) { logWarn('[VFS::FileRepo] Purge rollback failed:', rollbackError); }
-        throw otherMessage(`File record disappeared during deletion: ${fileId}. This may indicate a race condition.`);
+        throw internalError(`File record disappeared during deletion: ${fileId}. This may indicate a race condition.`);
       }
 
       if (resourceIdToDelete !== undefined) {
@@ -949,7 +906,7 @@ export class FileRepo implements FileRepository {
     return databaseResult(() => withSavepoint(conn, 'replace_file_content', () => {
       const current = this.getFile(conn, fileId);
       if (current === null || current.deletedAt !== undefined || current.status !== 'active') {
-        throw notFound(fileId);
+        throw notFound('File', fileId);
       }
       const previousBlobHash = current.blobHash ?? null;
       if (previousBlobHash !== null) {

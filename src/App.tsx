@@ -94,7 +94,7 @@ import { useChatHeaderSession } from './app/shell/useChatHeaderSession';
 import { useSlot } from './ui-kernel/react';
 import type { ShellView } from './ui-kernel/contracts/shell';
 import type { SettingsSection } from './ui-kernel/contracts/settings';
-import { resolveSettingsBreadcrumbLabel } from './ui-plugins/official/settings/navigation';
+import { resolveSettingsBreadcrumbLabel } from './ui-kernel/settingsBreadcrumb';
 import { useSettingsShellStore } from './stores/settingsShellStore';
 import { RegisteredViewLayer } from './ui-plugins/official/shell/RegisteredViewLayer';
 import { resolveShellView } from './ui-plugins/official/shell/navigation';

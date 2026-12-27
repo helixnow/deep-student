@@ -1,7 +1,7 @@
 /** Profile persistence, built-in snapshots and user-hidden model reconciliation. */
 import type { ModelProfile, VendorConfig } from '../api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
-import { loadAllBuiltins } from './config_builtins.ts';
+import { loadAllBuiltins, loadBuiltinModels } from './config_builtins.ts';
 import { mergeBuiltinProfileUserAware } from './config_resolution.ts';
 import { decodeStringVector, normalizeProfileRecord } from './config_values.ts';
 import { normalizeModelProfileProtocolConfig } from './protocol.ts';
@@ -125,6 +125,21 @@ export function sanitizeAndDedupeModelProfiles(
   return result;
 }
 
+interface ProfileSnapshot {
+  readonly text: string;
+  readonly byId: ReadonlyMap<string, Readonly<ModelProfile>>;
+}
+
+function decodeSnapshot(text: string, known?: ProfileSnapshot): ProfileSnapshot {
+  if (text === known?.text) return known;
+  const parsed: unknown = JSON.parse(text);
+  const profiles = Array.isArray(parsed) ? parsed.map(normalizeProfileRecord) : [];
+  return { text, byId: new Map(profiles.map(profile => [profile.id, profile])) };
+}
+
+// Only share a snapshot byte-identical to the bundled catalog, including its serialized f32 values.
+let builtinSnapshot: ProfileSnapshot | undefined;
+
 export class ModelProfileStore {
   private readonly settings: SettingsStore;
   private readonly readVendors: () => VendorConfig[];
@@ -136,20 +151,13 @@ export class ModelProfileStore {
     this.saveTogether = saveTogether;
   }
 
-  private save(key: string, value: unknown, serializeFailure: string, saveFailure: string): void {
+  private save(key: string, label: string, serialize: () => string, previous?: string): void {
     let json: string;
-    try { json = JSON.stringify(value); }
-    catch (error) { throw configurationError(`${serializeFailure}: ${messageOf(error)}`); }
+    try { json = serialize(); }
+    catch (error) { throw configurationError(`序列化${label}失败: ${messageOf(error)}`); }
+    if (json === previous) return;
     try { this.settings.save(key, json); }
-    catch (error) { throw databaseError(`${saveFailure}: ${messageOf(error)}`); }
-  }
-
-  private saveProfiles(key: string, profiles: readonly ModelProfile[], serializeFailure: string, saveFailure: string): void {
-    let json: string;
-    try { json = stringifyProfileArray(profiles); }
-    catch (error) { throw configurationError(`${serializeFailure}: ${messageOf(error)}`); }
-    try { this.settings.save(key, json); }
-    catch (error) { throw databaseError(`${saveFailure}: ${messageOf(error)}`); }
+    catch (error) { throw databaseError(`保存${label}失败: ${messageOf(error)}`); }
   }
 
   async read(): Promise<ModelProfile[]> {
@@ -178,25 +186,24 @@ export class ModelProfileStore {
     }
   }
   private saveHidden(ids: ReadonlySet<string>): void {
-    this.save(HIDDEN, [...ids].filter(id => rustTrim(id) !== '').sort(), '序列化隐藏内置模型列表失败', '保存隐藏内置模型列表失败');
+    this.save(HIDDEN, '隐藏内置模型列表', () => JSON.stringify([...ids].filter(id => rustTrim(id) !== '').sort()));
   }
-  private snapshot(): Map<string, ModelProfile> {
+  private snapshot(): ProfileSnapshot | undefined {
     try {
-      const raw = this.settings.get(SNAPSHOT);
-      if (raw === null) return new Map();
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return new Map();
-      return new Map(parsed.map(profile => { const value = normalizeProfileRecord(profile); return [value.id, value]; }));
-    } catch { return new Map(); }
+      const text = this.settings.get(SNAPSHOT);
+      if (text === null) return undefined;
+      return decodeSnapshot(text, builtinSnapshot);
+    } catch { return undefined; }
   }
 
   async get(): Promise<ModelProfile[]> {
     let profiles = await this.read();
     const hidden = this.hidden();
+    const builtinProfiles = loadBuiltinModels([]);
+    const builtinMap = new Map(builtinProfiles.map(profile => [profile.id, profile]));
     let migrated: boolean;
     try { migrated = this.settings.get(CAPS) !== null; } catch { migrated = false; }
     if (!migrated) {
-      const builtinMap = new Map(loadAllBuiltins([], []).profiles.map(profile => [profile.id, profile]));
       let patched = false;
       for (const profile of profiles) {
         const builtin = builtinMap.get(profile.id);
@@ -227,23 +234,25 @@ export class ModelProfileStore {
       }
       logInfo('[VendorModel] 能力字段迁移完成');
     }
-    const snapshot = this.snapshot(), builtinProfiles = loadAllBuiltins([], []).profiles;
+    const snapshot = this.snapshot();
     try {
-      const builtinMap = new Map(builtinProfiles.map(profile => [profile.id, profile]));
       const knownModels = new Map(profiles.filter(profile => builtinMap.has(profile.id)).map(profile => [profile.id, profile.model]));
-      const original = new Set(hidden);
+      const originalSize = hidden.size;
       for (const id of hidden) {
         const current = builtinMap.get(id);
-        if (current === undefined || (snapshot.get(id)?.model !== current.model && knownModels.get(id) !== current.model)) hidden.delete(id);
+        if (current === undefined || (snapshot?.byId.get(id)?.model !== current.model && knownModels.get(id) !== current.model)) hidden.delete(id);
       }
-      if (hidden.size !== original.size || [...hidden].some(id => !original.has(id))) this.saveHidden(hidden);
+      if (hidden.size !== originalSize) this.saveHidden(hidden);
     } catch (error) { logWarn(`[VendorModel] 修正隐藏内置模型列表失败，继续使用现有值: ${messageOf(error)}`); }
     if (hidden.size > 0) profiles = profiles.filter(profile => !hidden.has(profile.id));
-    for (const builtin of builtinProfiles) if (!hidden.has(builtin.id)) mergeBuiltinProfileUserAware(profiles, builtin, snapshot.get(builtin.id));
-    const builtinIdSet = new Set(builtinProfiles.map(profile => profile.id));
-    profiles = sanitizeAndDedupeModelProfiles(profiles, builtinIdSet);
-    try { this.saveProfiles(SNAPSHOT, builtinProfiles, '序列化内置模型快照失败', '保存内置模型快照失败'); }
-    catch (error) { logWarn(`[VendorModel] 保存内置模型快照失败（不影响读取）: ${messageOf(error)}`); }
+    for (const builtin of builtinProfiles) if (!hidden.has(builtin.id)) mergeBuiltinProfileUserAware(profiles, builtin, snapshot?.byId.get(builtin.id));
+    profiles = sanitizeAndDedupeModelProfiles(profiles, new Set(builtinMap.keys()));
+    try {
+      this.save(SNAPSHOT, '内置模型快照', () => {
+        builtinSnapshot ??= decodeSnapshot(stringifyProfileArray(builtinProfiles), snapshot);
+        return builtinSnapshot.text;
+      }, snapshot?.text);
+    } catch (error) { logWarn(`[VendorModel] 保存内置模型快照失败（不影响读取）: ${messageOf(error)}`); }
     return profiles;
   }
 
@@ -257,7 +266,7 @@ export class ModelProfileStore {
     const snapshot = this.snapshot();
     const known = new Set([...ids].filter(id => {
       const model = models.get(id);
-      return model !== undefined && (snapshot.get(id)?.model === model || existing.some(profile => profile.id === id && profile.model === model));
+      return model !== undefined && (snapshot?.byId.get(id)?.model === model || existing.some(profile => profile.id === id && profile.model === model));
     }));
     const hidden = known.size > 0 || incoming.size > 0 ? new Set([...known].filter(id => !incoming.has(id))) : null;
     const vendors = new Map(this.readVendors().map(vendor => [vendor.id, vendor]));
@@ -275,7 +284,7 @@ export class ModelProfileStore {
         throw databaseError(`保存模型条目失败: ${messageOf(error)}`);
       }
     } else {
-      this.saveProfiles(PROFILES, sanitized, '序列化模型条目失败', '保存模型条目失败');
+      this.save(PROFILES, '模型条目', () => stringifyProfileArray(sanitized));
       if (hidden) this.saveHidden(hidden);
       if (assignments) this.settings.save(...assignments);
     }

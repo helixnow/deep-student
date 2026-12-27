@@ -1,14 +1,12 @@
 /** Canonical question-bank interchange export (question_export_service/authoring.rs). */
 import { toBase64, utf8Encode } from '../../../platform/crypto/encoding.ts';
-import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { concatBytes } from '../../../platform/zip/core/format.ts';
-import * as path from '../../../platform/util/path.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { qbankLocalRuntime } from '../src/local-runtime.ts';
 import type { Question, QuestionImage, SourceRef } from '../api.ts';
-import { listQuestions } from './questions.ts';
+import { iterateExportQuestionRows, rowToQuestion } from './questions.ts';
 import { valueFromStr } from '../src/raw-json-number.ts';
-import { ExportNotFound, ExportValidation, PORTABLE_LIMIT_BYTES, collectHashes } from './portable-shared.ts';
+import { collectPortableAssets } from './portable-assets.ts';
 
 export interface ExportMaterial {
   local_id: string; content: string; images: QuestionImage[]; source_refs: SourceRef[];
@@ -18,7 +16,8 @@ export interface ExportGroup {
 }
 export interface ExportDocument {
   schema_version: number; mode: string; materials: ExportMaterial[]; groups: ExportGroup[];
-  questions: Record<string, unknown>[]; coverage: unknown[]; issues: unknown[]; unmatched_answers: unknown[];
+  questions: (Record<string, unknown> & Pick<Question, 'images'>)[];
+  coverage: unknown[]; issues: unknown[]; unmatched_answers: unknown[];
   sources: Record<string, unknown>[]; source_pages: Record<string, unknown>[];
 }
 export interface PortableExport { base64: string; name: string }
@@ -32,21 +31,7 @@ function parse<T>(raw: string): T {
   }
 }
 
-
-function loadAllQuestions(db: SqlExecutor, examId: string): Question[] {
-  const questions: Question[] = [];
-  let page = 1;
-  for (;;) {
-    const result = listQuestions(db, examId, {}, page, 100);
-    questions.push(...result.questions);
-    if (!result.has_more) break;
-    page += 1;
-  }
-  return questions;
-}
-
 export function exportDocument(db: SqlExecutor, examId: string): ExportDocument {
-  const questions = loadAllQuestions(db, examId);
   const materials = db.all<{ id: string; content: string; images_json: string; source_refs_json: string }>(
     `SELECT id, content, images_json, source_refs_json FROM qbank_materials
      WHERE exam_id = ?1 AND deleted_at IS NULL ORDER BY created_at, id`, [examId])
@@ -85,11 +70,11 @@ export function exportDocument(db: SqlExecutor, examId: string): ExportDocument 
     }
     sources.push(descriptor);
   }
-  const items = questions.map(question => {
-    const provenance = db.pluck<string>('SELECT provenance_json FROM questions WHERE id = ?1', [question.id]);
+  const items = Array.from(iterateExportQuestionRows(db, examId), row => {
+    const question = rowToQuestion(row);
     let data: Record<string, unknown> | null = null;
-    if (provenance !== undefined && provenance !== null) {
-      try { data = valueFromStr(provenance) as Record<string, unknown> | null; } catch { data = null; }
+    if (typeof row.provenance_json === 'string') {
+      try { data = valueFromStr(row.provenance_json) as Record<string, unknown> | null; } catch { data = null; }
     }
     const array = (key: string): unknown[] => Array.isArray(data?.[key]) ? data[key] as unknown[] : [];
     return {
@@ -117,13 +102,6 @@ export function exportDocument(db: SqlExecutor, examId: string): ExportDocument 
     schema_version: 2, mode: 'extract', materials, groups, questions: items,
     coverage: [], issues: [], unmatched_answers: [], sources, source_pages: pages,
   };
-}
-
-
-function blobPath(db: SqlExecutor, blobsDir: string, hash: string): string {
-  const relative = db.pluck<string>('SELECT relative_path FROM blobs WHERE hash = ?1', [hash]);
-  if (relative === undefined) throw new ExportNotFound(`导出缺少源资产: ${hash}`);
-  return path.join(blobsDir, relative);
 }
 
 const CRC_TABLE = (() => {
@@ -210,32 +188,9 @@ export function buildZip(entries: ZipEntry[]): Uint8Array {
   return concatBytes([...chunks, centralBytes, end]);
 }
 
-
-function sha256(data: Uint8Array): string {
-  return sha256HexSync(data);
-}
-
 export function exportPortable(db: SqlExecutor, blobsDir: string, examId: string): PortableExport {
   const document = exportDocument(db, examId);
-  const all = new Set<string>();
-  collectHashes(document, all);
-  const assets = new Map<string, Uint8Array>();
-  let total = 0;
-  for (const hash of [...all].sort()) {
-    const file = blobPath(db, blobsDir, hash);
-    let bytes: Uint8Array;
-    try {
-      bytes = qbankLocalRuntime().readFile(file);
-    } catch (error) {
-      throw new Error(error instanceof Error ? error.message : String(error));
-    }
-    total += bytes.length;
-    if (total > PORTABLE_LIMIT_BYTES) {
-      throw new ExportValidation('便携题库超过200MB安全限制，请减少来源资产后导出');
-    }
-    if (sha256(bytes) !== hash) throw new ExportValidation('源资产哈希校验失败，已停止导出');
-    assets.set(hash, bytes);
-  }
+  const assets = collectPortableAssets(db, blobsDir, document);
   const manifest = {
     schema_version: 2,
     assets: [...assets.keys()].map(hash => ({ hash, path: `assets/${hash}` })),

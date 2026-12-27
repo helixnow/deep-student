@@ -82,7 +82,7 @@ export interface AppUi {
 }
 
 export async function bootAppUi(): Promise<AppUi> {
-  const { createAppUiKernel } = await import('@/ui-kernel/bootstrap');
+  const { createAppUiKernel } = await import('@/app/createAppUiKernel');
   const kernel = await createAppUiKernel();
   return {
     kernel,

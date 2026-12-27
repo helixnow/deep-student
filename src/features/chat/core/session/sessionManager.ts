@@ -43,6 +43,8 @@ interface SessionEvictionAttempt {
   adapterGeneration: number;
 }
 
+type EvictionSaveResult = 'saved' | 'failed';
+
 export class SessionManagerImpl implements ISessionManager {
   /** 会话 Store 缓存 */
   private sessions = new Map<string, StoreApi<ChatStore>>();
@@ -504,9 +506,8 @@ export class SessionManagerImpl implements ISessionManager {
    * [FIX-LRU-EVICTION] This method stays synchronous (callers like getOrCreate
    * are used inside React useMemo). Instead of deleting the session immediately,
    * we mark it as "pending eviction" and wait for the autoSave promise to settle
-   * before removing from cache. This prevents data loss when the save is slow or
-   * fails — the session remains accessible in cache until we know the save
-   * succeeded (or failed with an error log).
+   * before removing from cache. Failed saves retain edited drafts until a
+   * later trim can retry. Unedited sessions remain reclaimable.
    *
    * @returns true if an eviction was initiated, false if no candidate found
    */
@@ -514,20 +515,13 @@ export class SessionManagerImpl implements ISessionManager {
     // 找到最久未使用且非 streaming、非 pending eviction 的会话
     for (const sessionId of this.lruOrder) {
       const store = this.sessions.get(sessionId);
-      const state = store?.getState();
-      const isCurrentSession = this.currentSessionId === sessionId;
       const adapterEntry = adapterManager.get(sessionId);
-      const isMatureAdapterCache = adapterEntry !== undefined;
-      const hasActiveAdapterLease = (adapterEntry?.refCount ?? 0) > 0;
-      const isRuntimeBusy = !!state && this.isRuntimeBusyForEviction(state);
       if (
         store &&
-        !isCurrentSession &&
-        isMatureAdapterCache &&
-        !hasActiveAdapterLease &&
-        !isRuntimeBusy &&
+        adapterEntry &&
         !this.destroyingSessions.has(sessionId) &&
-        !this.pendingEvictions.has(sessionId)
+        !this.pendingEvictions.has(sessionId) &&
+        !this.isEvictionBlocked(sessionId, store.getState(), adapterEntry.refCount)
       ) {
         console.log(`[SessionManager] Evicting LRU session: ${sessionId}`);
 
@@ -540,20 +534,13 @@ export class SessionManagerImpl implements ISessionManager {
         // Flush chunk buffer synchronously so all buffered data is available for save
         chunkBuffer.flushAndCleanupSession(sessionId);
 
-        // Save data, then finalize eviction (cleanup + cache removal)
-        autoSave
-          .forceImmediateSave(store.getState())
-          .then(() => {
-            this.finalizeEviction(sessionId, evictionToken);
-          })
-          .catch((error) => {
-            console.error(
-              `[SessionManager] Save failed during eviction for session ${sessionId}, finalizing anyway to prevent cache growth:`,
-              error
-            );
-            // 即使保存失败也完成淘汰，防止 sessions Map 无上限增长
-            this.finalizeEviction(sessionId, evictionToken);
-          });
+        void autoSave.forceImmediateSave(store.getState()).then(
+          () => this.finalizeEviction(sessionId, evictionToken, 'saved'),
+          (error) => {
+            console.error(`[SessionManager] Save failed during eviction for session ${sessionId}:`, error);
+            this.finalizeEviction(sessionId, evictionToken, 'failed');
+          }
+        );
 
         return true;
       }
@@ -575,7 +562,8 @@ export class SessionManagerImpl implements ISessionManager {
    */
   private finalizeEviction(
     sessionId: string,
-    evictionToken: SessionEvictionAttempt
+    evictionToken: SessionEvictionAttempt,
+    result: EvictionSaveResult
   ): void {
     // Eviction was cancelled (session re-accessed via getOrCreate) — keep it
     if (this.pendingEvictions.get(sessionId) !== evictionToken) {
@@ -585,25 +573,18 @@ export class SessionManagerImpl implements ISessionManager {
       return;
     }
 
-    // 状态可能在 save 期间变化；最终摘除前必须再次验证保护条件。
+    // Only this attempt may release its slot. A protected draft remains
+    // eligible for a new save on the next trim, without an immediate retry.
+    this.pendingEvictions.delete(sessionId);
     const currentAdapterEntry = adapterManager.get(sessionId);
     const currentStore = this.sessions.get(sessionId);
     if (
       !currentStore ||
-      this.currentSessionId === sessionId ||
-      this.isRuntimeBusyForEviction(currentStore.getState()) ||
-      (currentAdapterEntry?.refCount ?? 0) > 0 ||
-      (currentAdapterEntry !== undefined &&
-        currentAdapterEntry.generation !== evictionToken.adapterGeneration)
+      (currentAdapterEntry && currentAdapterEntry.generation !== evictionToken.adapterGeneration) ||
+      this.isEvictionBlocked(sessionId, currentStore.getState(), currentAdapterEntry?.refCount ?? 0, result)
     ) {
-      this.pendingEvictions.delete(sessionId);
-      console.log(
-        `[SessionManager] Eviction cancelled for active session: ${sessionId}`
-      );
       return;
     }
-
-    this.pendingEvictions.delete(sessionId);
 
     // 🔧 P0 定时器竞态修复：淘汰摘除前统一取消运行时定时器（同 performDestroy）
     try {
@@ -706,8 +687,17 @@ export class SessionManagerImpl implements ISessionManager {
     this.emit({ type: 'session-evicted', sessionId });
   }
 
-  private isRuntimeBusyForEviction(state: ChatStore): boolean {
+  /** Recheck ownership and live draft state when the final save settles. */
+  private isEvictionBlocked(
+    sessionId: string,
+    state: ChatStore,
+    activeLeases: number,
+    result?: EvictionSaveResult
+  ): boolean {
     return (
+      this.currentSessionId === sessionId ||
+      activeLeases > 0 ||
+      (result === 'failed' && (state.inputValueDirty || state.pendingContextRefsDirty)) ||
       state.sessionStatus !== 'idle' ||
       // Preparing the request or steering an external turn can leave the
       // session idle with no adapter lease. Eviction would cancel that send.

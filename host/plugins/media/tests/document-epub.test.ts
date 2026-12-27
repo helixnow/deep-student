@@ -68,6 +68,32 @@ describe('extractEpubPagesFromBytes path normalization, case-insensitive lookup 
     expect(pages[1]).toBe('Case-insensitive lookup succeeded.');
   });
 
+  it.each([
+    ['utf8', 'utf8', 'utf8'],
+    ['utf16le', 'utf8', 'utf8'],
+    ['utf8', 'utf16be', 'utf8'],
+    ['utf8', 'utf8', 'utf16le'],
+    ['utf16be', 'utf16le', 'utf16be'],
+  ])('uses each entry BOM (container %s, OPF %s, chapter %s)', (container, opf, chapter) => {
+    const encode = (xml: string, encoding: string) => {
+      const bytes = Buffer.from(`\uFEFF${xml}`, encoding === 'utf8' ? 'utf8' : 'utf16le');
+      return encoding === 'utf16be' ? bytes.swap16() : bytes;
+    };
+    const epub = zipPackage([
+      ['mimetype', 'application/epub+zip'],
+      ['META-INF/container.xml', encode(
+        '<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>', container)],
+      ['OPS/book.opf', encode(`<package>
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>线性代数</dc:title></metadata>
+        <manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/></manifest>
+        <spine><itemref idref="a"/><itemref idref="b"/></spine>
+      </package>`, opf)],
+      ['OPS/a.xhtml', encode('<html><head><title>课本</title></head><body><p>向量 𝑣 &amp; 𝑤</p></body></html>', chapter)],
+      ['OPS/b.xhtml', '<html><body><p>第二章</p></body></html>'],
+    ]);
+    expect(extractEpubPagesFromBytes(epub, () => undefined)).toEqual(['# 线性代数', '向量 𝑣 & 𝑤', '第二章']);
+  });
+
   it('tolerates stray non-UTF-8 bytes in chapter XHTML instead of discarding the chapter', () => {
     const chapterWithInvalidUtf8 = Buffer.concat([
       Buffer.from('<html><body><p>Before invalid byte ', 'utf8'),
@@ -101,5 +127,6 @@ describe('extractEpubPagesFromBytes path normalization, case-insensitive lookup 
     expect(pages).toHaveLength(2);
     expect(pages[1]).toContain('Before invalid byte');
     expect(pages[1]).toContain('after invalid byte.');
+    expect(pages[1]).toBe('Before invalid byte \uFFFD\uFFFD after invalid byte.');
   });
 });

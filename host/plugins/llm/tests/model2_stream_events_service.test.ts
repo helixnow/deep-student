@@ -2,8 +2,74 @@ import { describe, expect, it } from 'vitest';
 import { createTestHost } from './host.ts';
 import plugin from '../index.ts';
 import type { LlmStreamHooks } from '../api.ts';
+import { OpenAIResponsesAdapter } from '../../llm-providers/api.ts';
+import { driveParser, parserForAdapterId } from './streaming-harness-support.ts';
 
 describe('model2 stream event production service', () => {
+  it('applies the final Responses snapshot once without starting the call again', async () => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const service = host.ctx.llmStreamEvents;
+      const starts: string[] = [];
+      const calls: unknown[] = [];
+      service.registerStreamHooks('response', {
+        onToolCallStart: id => starts.push(id),
+        onToolCall: message => calls.push(message.tool_call),
+      });
+      const collector = service.create({ streamEvent: 'response', requestId: 'r', sink: { emit() {} },
+        requireTerminalSuccess: true, isCodex: false });
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'search', arguments: '' };
+      const stream = [
+        { type: 'response.output_item.added', output_index: 0, item },
+        { type: 'response.function_call_arguments.delta', output_index: 0, item_id: item.id, delta: '{"q":' },
+        { type: 'response.output_item.done', output_index: 0, item: { ...item, arguments: '{"q":"full"}' } },
+        { type: 'response.completed', response: { status: 'completed', output: [] } },
+      ].map(event => `data: ${JSON.stringify(event)}`).join('\n\n');
+      collector.dispatch(driveParser(new OpenAIResponsesAdapter(), stream));
+      collector.complete(false, false);
+      expect(calls).toEqual([{ id: 'call_1', tool_name: 'search', args_json: { q: 'full' } }]);
+      expect(starts).toEqual(['call_1']);
+    } finally { await host.dispose(); }
+  });
+
+  it.each([true, false])('reassembles parallel chat argument deltas with repeated ids (indexed = %s)', async indexed => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const service = host.ctx.llmStreamEvents;
+      const starts: string[] = [];
+      const deltas: [string, string][] = [];
+      const calls: unknown[] = [];
+      service.registerStreamHooks('parallel', {
+        onToolCallStart: id => starts.push(id),
+        onToolCallArgsDelta: (id, delta) => deltas.push([id, delta]),
+        onToolCall: message => calls.push(message.tool_call),
+      });
+      const collector = service.create({ streamEvent: 'parallel', requestId: 'r', sink: { emit() {} },
+        requireTerminalSuccess: true, isCodex: false });
+      const data = (parts: { index: number; id?: string; function: { name?: string; arguments: string } }[]) => {
+        const tool_calls = indexed ? parts : parts.map(({ index: _index, ...part }) => part);
+        return `data: ${JSON.stringify({ choices: [{ delta: { tool_calls } }] })}`;
+      };
+      const stream = [
+        data([{ index: 0, id: 'a', function: { name: 'search', arguments: '{"q":"' } },
+          { index: 1, id: 'b', function: { name: 'lookup', arguments: '{"id":' } }]),
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":"invalid","id":"a","function":{"arguments":"ignored"}}]}}]}',
+        data([{ index: 1, id: 'b', function: { arguments: '42}' } }]),
+        data([{ index: 0, id: 'a', function: { arguments: 'alpha' } }]),
+        data([{ index: 0, function: { arguments: '"}' } }]),
+        'data: [DONE]',
+      ].join('\n\n');
+      collector.dispatch(driveParser(parserForAdapterId('general'), stream));
+      collector.complete(false, false);
+      expect(calls).toEqual([
+        { id: 'a', tool_name: 'search', args_json: { q: 'alpha' } },
+        { id: 'b', tool_name: 'lookup', args_json: { id: 42 } },
+      ]);
+      expect(starts).toEqual(['a', 'b']);
+      expect(deltas).toEqual([['b', '42}'], ['a', 'alpha'], ['a', '"}']]);
+    } finally { await host.dispose(); }
+  });
+
   it('uses replacement hooks for actual deltas and preserves tool starts, argument deltas and completion parsing', async () => {
     const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
     try {

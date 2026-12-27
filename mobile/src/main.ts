@@ -182,22 +182,6 @@ async function shellHttpFetch(request: ShellHttpRequest): Promise<ShellHttpRespo
   };
 }
 
-async function opfsWriteFile(path: string, bytes: Uint8Array, mimeType = 'application/zip'): Promise<void> {
-  const root = await navigator.storage.getDirectory();
-  const parts = path.split('/').filter(part => part !== '' && part !== '.');
-  const name = parts.pop();
-  if (!name) throw new Error(`invalid OPFS path: ${path}`);
-  let directory = root;
-  for (const part of parts) directory = await directory.getDirectoryHandle(part, { create: true });
-  const handle = await directory.getFileHandle(decodeURIComponent(name), { create: true });
-  const writable = await handle.createWritable();
-  try {
-    await writable.write(new Blob([bytes], { type: mimeType }));
-  } finally {
-    await writable.close();
-  }
-}
-
 /** 把 OPFS 文件交给系统。Android 走原生文件选择器，其余平台使用 Web API。 */
 async function saveDocumentToSystem(path: string, fileName: string, mimeType: string): Promise<{ method: string } | null> {
   if (isNativeAndroid()) return saveAndroidDocument(await readSandboxFile(path), fileName, mimeType);
@@ -266,7 +250,7 @@ async function onShellRequest(request: ShellRequest): Promise<unknown> {
     case 'mobile:pick-backup': {
       const args = (request.args ?? {}) as { targetPath?: unknown };
       if (typeof args.targetPath !== 'string') throw new Error('mobile:pick-backup requires a targetPath');
-      return isNativeAndroid() ? pickAndroidBackup(args.targetPath) : pickBackupFile(args.targetPath, opfsWriteFile);
+      return isNativeAndroid() ? pickAndroidBackup(args.targetPath) : pickBackupFile(args.targetPath);
     }
     default:
       throw new Error(`shell operation "${request.op}" is not available on mobile`);
@@ -291,7 +275,7 @@ async function sweepResidualStartupTempDirs(): Promise<void> {
 }
 
 async function bootMobileShell(): Promise<MobileApp> {
-  void sweepResidualStartupTempDirs();
+  const startupCleanup = sweepResidualStartupTempDirs();
   if (isNativeAndroid()) {
     Object.defineProperty(globalThis, '__DS_ANDROID_IMAGE_WRITER__', { value: openAndroidImageWriter });
     const nativeHttp = createMobileHttp({
@@ -339,6 +323,7 @@ async function bootMobileShell(): Promise<MobileApp> {
     onDialogCommand: createMobileDialogHandler(
       (targetPath, data) => writeSandboxFile(targetPath, data),
       async (dirPath) => { await opfsEnsureDir(dirPath); },
+      { ready: startupCleanup, removeDir: dirPath => opfsRemove(dirPath, { recursive: true }) },
     ),
     onNativeInvoke: isNativeAndroid()
       ? createAndroidInvokeHandler(target => shell.emitNativeEvent('deepstudent://notification-action', { target }))

@@ -104,6 +104,86 @@ describe('SpaceMountPickerDialog selection and re-entry', () => {
     expect(biology()).toHaveAttribute('aria-pressed', 'false');
   });
 
+  it('shows the human folder trail and mounts the chosen revision by ID from the keyboard', async () => {
+    await store().hydrateFromGroups(groups);
+    const folder = { id: 'fld_class', type: 'folder', name: '高等数学乙班' };
+    const chapter = { id: 'fld_chapter', type: 'folder', name: '积分复习' };
+    const files = ['01', '02'].map((version) => ({
+      id: 'file_' + version, type: 'textbook', name: `大学数学期末总复习不定积分专题讲义_v${version}.pdf`,
+    }));
+    const rootCopy = { ...files[1], id: 'file_root_copy' };
+    list.mockImplementation(async (_path, options) => ({
+      ok: true,
+      value: options?.folderId === folder.id ? [chapter]
+        : options?.folderId === chapter.id ? files : [folder, rootCopy],
+    }));
+    const user = userEvent.setup();
+    const close = vi.fn();
+    render(<SpaceMountPickerDialog open targetSpace={store().getStudySpace('Biology')} onOpenChange={close} />);
+    await user.click(await screen.findByRole('button', { name: folder.name }));
+    await user.click(await screen.findByRole('button', { name: chapter.name }));
+    const second = await screen.findByRole('button', { name: files[1].name });
+    expect(screen.getByRole('status')).toHaveTextContent('高等数学乙班 / 积分复习');
+    expect(screen.getByRole('button', { name: 'common:back' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: files[0].name })).toHaveTextContent('_v01.pdf');
+    expect(list).toHaveBeenLastCalledWith('/fld_chapter', { folderId: chapter.id });
+    expect(invoke.mock.calls.some(([cmd]) => cmd === ipc.addMount)).toBe(false);
+    invoke.mockResolvedValueOnce({ id: 'file_02', status: 'active' });
+    second.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(close).toHaveBeenCalledWith(false));
+    expect(invoke).toHaveBeenCalledWith('vfs_get_file', { fileId: 'file_02' });
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === ipc.addMount)).toEqual([
+      [ipc.addMount, { input: { spaceId: 'Biology', targetFolderId: 'fld_Biology', itemType: 'file', itemId: 'file_02' } }],
+    ]);
+  });
+
+  it.each([
+    [null, 'learningHub:error.resourceNotFound'],
+    [{ status: 'deleted' }, 'learningHub:error.resourceNotFound'],
+    [new Error('offline'), 'learningHub:error.loadFailedRetry'],
+  ] as const)('keeps the selection for a retry when checking a file returns %o', async (source, message) => {
+    await store().hydrateFromGroups(groups);
+    const close = vi.fn();
+    const pdf = { itemId: 'file_lab', itemType: 'textbook', title: '实验讲义.pdf' };
+    render(<SpaceMountPickerDialog open item={pdf} onOpenChange={close} />);
+    fireEvent.click(biology());
+    invoke.mockImplementationOnce(async () => {
+      if (source instanceof Error) throw source;
+      return source;
+    });
+    fireEvent.click(confirm());
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('error', message));
+    expect(invoke).toHaveBeenCalledWith('vfs_get_file', { fileId: pdf.itemId });
+    expect(invoke.mock.calls.some(([cmd]) => cmd === ipc.addMount)).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(biology()).toHaveAttribute('aria-pressed', 'true');
+
+    invoke.mockResolvedValueOnce({ id: pdf.itemId, status: 'active' });
+    fireEvent.click(confirm());
+    await waitFor(() => expect(close).toHaveBeenCalledWith(false));
+    expect(invoke).toHaveBeenCalledWith(ipc.addMount, {
+      input: { spaceId: 'Biology', targetFolderId: 'fld_Biology', itemType: 'file', itemId: pdf.itemId },
+    });
+  });
+
+  it('does not write to the previous space root after a delayed file check', async () => {
+    await store().hydrateFromGroups(groups);
+    const pdf = { itemId: 'file_lab', itemType: 'textbook', title: '实验讲义.pdf' };
+    const close = vi.fn();
+    render(<SpaceMountPickerDialog open item={pdf} onOpenChange={close} />);
+    fireEvent.click(biology());
+    let finish!: (value: unknown) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    fireEvent.click(confirm());
+    expect(invoke).toHaveBeenLastCalledWith('vfs_get_file', { fileId: pdf.itemId });
+    act(() => store().upsertGroupInState({ ...groups[1], rootFolderId: 'fld_new' }));
+    await act(async () => finish({ id: pdf.itemId, status: 'active' }));
+    expect(invoke.mock.calls.some(([cmd]) => cmd === ipc.addMount)).toBe(false);
+    expect(notify).toHaveBeenCalledWith('error', 'learningHub:spaceMount.chooseAnotherSpace');
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it('retries the current directory but resets to root when switching target spaces', async () => {
     await store().hydrateFromGroups(groups);
     const folder = { id: 'fld_1', type: 'folder', name: 'Folder' };
@@ -117,9 +197,10 @@ describe('SpaceMountPickerDialog selection and re-entry', () => {
     fireEvent.click(await screen.findByText('Folder'));
     fireEvent.click(await screen.findByText('common:retry'));
     await screen.findByText('Child');
-    expect(list).toHaveBeenLastCalledWith('/fld_1');
+    expect(list).toHaveBeenLastCalledWith('/fld_1', { folderId: 'fld_1' });
     view.rerender(<SpaceMountPickerDialog {...props} targetSpace={store().getStudySpace('Biology')} />);
     await screen.findByText('Folder');
+    expect(list).toHaveBeenCalledTimes(4);
     expect(list).toHaveBeenLastCalledWith('/');
     expect(screen.queryByText('common:back')).toBeNull();
   });

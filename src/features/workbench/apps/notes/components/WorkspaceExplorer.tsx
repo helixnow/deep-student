@@ -27,12 +27,6 @@ import {
 } from '@/components/ui/app-menu/AppMenu';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
-import {
-  NOTE_TITLE_MAX_CHARS,
-  NOTE_TITLE_COUNT_WARN_THRESHOLD,
-  countNoteInputChars,
-  sanitizeNoteTitleInput,
-} from '@/features/notes/noteInputLimits';
 import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
 import type { NotesTreeMenuActions } from '@/ui-kernel/contracts/content';
 import {
@@ -55,6 +49,7 @@ import {
   type NotesWorkspaceTreeMenuItem,
 } from '../tree';
 import { indexParentFolderIds } from '../tree/flatten';
+import { treeNameField } from '../tree/TreeRow';
 import {
   applyTreeCustomReorder,
   getExplorerTargetName,
@@ -190,6 +185,13 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchImeGuard = useImeCompositionGuard();
   const createFolderImeGuard = useImeCompositionGuard();
+  const createFolderField = resourceDialog?.mode === 'create-folder'
+    ? treeNameField(resourceDialog.value, (value) => {
+      if (dialogBusy) return;
+      onDialogErrorChange(null);
+      onResourceDialogChange({ ...resourceDialog, value });
+    })
+    : null;
   const createFolderComposingRef = createFolderImeGuard.isComposingRef;
   const [tagFilterOpen, setTagFilterOpen] = useState(false);
   const [insightCreateNonce, setInsightCreateNonce] = useState(0);
@@ -636,27 +638,16 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
         />
       )}
       <InsightsSection createRequestNonce={insightCreateNonce} />
-      {resourceDialog?.mode === 'create-folder' && (
+      {createFolderField && (
         <div className="notes-inline-create ui-rise-in" data-notes-inline-create>
           <div className="notes-inline-create-row">
             <FolderPlus size={14} aria-hidden />
             <input
               autoFocus
               disabled={dialogBusy}
-              value={resourceDialog.value}
+              {...createFolderField.input}
               placeholder={t('notesWorkspace.dialog.createFolderTitle', 'New folder')}
               aria-label={t('notesWorkspace.dialog.createFolderTitle', 'New folder')}
-              onChange={(event) => {
-                if (dialogBusy) return;
-                onDialogErrorChange(null);
-                onResourceDialogChange({
-                  mode: 'create-folder',
-                  // 输入侧就地清洗：粘贴内容折叠换行、去控制字符、按 500 字符截断
-                  //（与后端 note_repo validate_title 限额一致）
-                  value: sanitizeNoteTitleInput(event.target.value),
-                  parentId: resourceDialog.parentId,
-                });
-              }}
               onKeyDown={(event) => {
                 if (dialogBusy || createFolderImeGuard.shouldIgnoreKeyEvent(event)) return;
                 if (event.key === 'Escape') {
@@ -682,23 +673,19 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                   event.relatedTarget instanceof Node
                   && event.currentTarget.closest('[data-notes-inline-create]')?.contains(event.relatedTarget)
                 ) return;
-                if (resourceDialog.value.trim()) return;
+                if (createFolderField.input.value.trim()) return;
                 onDialogErrorChange(null);
                 onResourceDialogChange(null);
               }}
             />
           </div>
-          {countNoteInputChars(resourceDialog.value) > NOTE_TITLE_COUNT_WARN_THRESHOLD && (
+          {createFolderField.counter && (
             <p
               className="notes-inline-counter"
-              data-at-limit={countNoteInputChars(resourceDialog.value) >= NOTE_TITLE_MAX_CHARS ? 'true' : undefined}
+              data-at-limit={createFolderField.counter.count >= createFolderField.counter.max ? 'true' : undefined}
               aria-live="polite"
             >
-              {t('notesWorkspace.validation.charCount', {
-                defaultValue: '{{count}} / {{max}}',
-                count: countNoteInputChars(resourceDialog.value),
-                max: NOTE_TITLE_MAX_CHARS,
-              })}
+              {t('notesWorkspace.validation.charCount', createFolderField.counter)}
             </p>
           )}
           {dialogError && <p className="notes-inline-error" role="alert">{dialogError}</p>}

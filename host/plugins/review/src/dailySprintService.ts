@@ -15,9 +15,12 @@ import {
   computeDaysUntilExam,
   countSprintKinds,
   computeEffectiveTargetRetention,
+  hasExamTag,
   interleaveSprintQueue,
   logicalLocalDateKey,
+  mindmapReviewStats,
   parseExamDateYmd,
+  round4,
   buildSprintQueueItem,
   selectExamHorizonCandidates,
   sanitizeBaseTargetRetention,
@@ -46,17 +49,22 @@ import {
 } from './examHorizonScheduler.ts';
 import { buildFsrsChangedPayloadAfterWrite } from './fsrs-events.ts';
 import { logicalDayBoundsMs } from './fsrs-scheduler.ts';
-import { DEFAULT_DECK_ID, MS_PER_DAY } from './fsrs-types.ts';
+import { DEFAULT_DECK_ID, MS_PER_DAY, type FsrsRateResult } from './fsrs-types.ts';
 import { localDateKey } from './local-date.ts';
 import { mediaCitationSecondsFor } from './media-source.ts';
 import {
   MistakeVariantGenerator,
+  cachedVariantResult,
+  hasMaterialImages,
+  hasQuestionImages,
   resolveVariantEligibility,
+  toWireOptions,
   type MistakeQuestionRecord,
 } from './mistakeVariantGenerator.ts';
 import { FsrsReviewService } from './review.ts';
 import { ReviewPlanService, defaultReviewPlanConfig, questionStatusAfterReview } from './review-plan.ts';
 import type { ReviewPlan } from './review-plan-types.ts';
+import { isPlainRecord, nonNegativeInteger, nullableFiniteNumber, nullableTrimmed } from './sprint-input.ts';
 import { studyTimeAdd } from './study-time.ts';
 
 export interface RemoteCallMeta {
@@ -90,14 +98,12 @@ function sanitizeSprintMistakeImages(rawImages: unknown): SprintMistakeQuestionI
   const out: SprintMistakeQuestionImagePayload[] = [];
   for (const entry of rawImages) {
     if (!isPlainRecord(entry)) continue;
-    const id = nullableTrimmed(typeof entry.id === 'string' ? entry.id : null);
+    const id = nullableTrimmed(entry.id);
     if (id === null) continue;
     const name = typeof entry.name === 'string' ? entry.name : '';
-    const mime = typeof entry.mime === 'string' && entry.mime.trim().length > 0
-      ? entry.mime.trim()
-      : 'image/png';
+    const mime = nullableTrimmed(entry.mime) ?? 'image/png';
     const hash = typeof entry.hash === 'string' ? entry.hash : '';
-    const rawRole = typeof entry.role === 'string' ? entry.role.trim().toLowerCase() : null;
+    const rawRole = nullableTrimmed(entry.role)?.toLowerCase();
     const role = rawRole && VALID_MISTAKE_IMAGE_ROLES.has(rawRole)
       ? (rawRole as SprintMistakeQuestionImagePayload['role'])
       : undefined;
@@ -111,14 +117,11 @@ function sanitizeSprintMistakeMaterials(rawMaterials: unknown): SprintMistakeMat
   const out: SprintMistakeMaterialPayload[] = [];
   for (const entry of rawMaterials) {
     if (!isPlainRecord(entry)) continue;
-    const id = nullableTrimmed(typeof entry.id === 'string' ? entry.id : null);
+    const id = nullableTrimmed(entry.id);
     if (id === null) continue;
     const content = typeof entry.content === 'string' ? entry.content : '';
     const images = sanitizeSprintMistakeImages(entry.images);
-    const version =
-      typeof entry.version === 'number' && Number.isFinite(entry.version)
-        ? Math.max(0, Math.trunc(entry.version))
-        : 1;
+    const version = nonNegativeInteger(entry.version, 1);
     out.push({ id, content, images, version });
   }
   return out;
@@ -148,10 +151,7 @@ function loadFallbackGroupMaterials(
         id: row.id,
         content: row.content,
         images: sanitizeSprintMistakeImages(parsedImages),
-        version:
-          typeof row.local_version === 'number' && Number.isFinite(row.local_version)
-            ? Math.max(0, Math.trunc(row.local_version))
-            : 1,
+        version: nonNegativeInteger(row.local_version, 1),
       });
     }
     return out;
@@ -168,17 +168,6 @@ const MAX_SIBLING_HINTS = 4;
 const MAX_SIBLING_HINT_CHARS = 36;
 const MAX_CONCEPT_KEY_CHARS = 64;
 const CLOZE_RE = /\{\{c\d+::/i;
-const EXAM_TAG_RE = /(?:^|#|\s)(?:exam|重点|必考|核心|high[-_]?yield)(?:$|\s)/i;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function nullableTrimmed(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
 
 function truncateText(value: string, maxChars: number): string {
   const trimmed = value.trim();
@@ -188,11 +177,6 @@ function truncateText(value: string, maxChars: number): string {
 
 function round1(value: number): number {
   const rounded = Math.round(value * 10) / 10;
-  return Object.is(rounded, -0) ? 0 : rounded;
-}
-
-function round4(value: number): number {
-  const rounded = Math.round(value * 10000) / 10000;
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
@@ -507,11 +491,9 @@ function detectCardFormat(
   templateId: string | null,
 ): 'qa' | 'cloze' | 'image_occlusion' {
   const hasOcclusionField =
-    (typeof fields.ImageOcclusion === 'string' && fields.ImageOcclusion.trim().length > 0) ||
-    (typeof fields.OcclusionMasks === 'string' && fields.OcclusionMasks.trim().length > 0) ||
-    (typeof fields.Masks === 'string' &&
-      typeof fields.Image === 'string' &&
-      fields.Masks.trim().length > 0);
+    nullableTrimmed(fields.ImageOcclusion) !== null ||
+    nullableTrimmed(fields.OcclusionMasks) !== null ||
+    (nullableTrimmed(fields.Masks) !== null && typeof fields.Image === 'string');
   if (
     hasOcclusionField ||
     front.includes('data-occlusion') ||
@@ -566,11 +548,10 @@ function resolveFsrsCardSourceAnchor(
 function resolveTaskSource(
   ref: Record<string, unknown>, card: examSprintRepo.HydratedAnkiSprintCard, sources: SprintSources,
 ): SprintSourceAnchor | null {
-  const str = (value: unknown) => typeof value === 'string' ? nullableTrimmed(value) : null;
-  const rawKind = (str(ref.kind) ?? str(ref.type) ?? '').toLowerCase();
+  const rawKind = (nullableTrimmed(ref.kind) ?? nullableTrimmed(ref.type) ?? '').toLowerCase();
   const declared = normalizeAnchorKind(rawKind);
-  const label = str(ref.title) ?? card.originalDocumentName;
-  const quote = str(ref.quote);
+  const label = nullableTrimmed(ref.title) ?? card.originalDocumentName;
+  const quote = nullableTrimmed(ref.quote);
   const uri = ref.anchorUri ?? ref.anchor_uri;
   const anchor = typeof uri === 'string' ? sources.parseDsAnchorUri(uri, label) : null;
   if (uri != null && !anchor) return null;
@@ -600,9 +581,9 @@ function resolveTaskSource(
       ? ref.page : null,
     startMs: kind === 'media' && typeof startMs === 'number' && Number.isSafeInteger(startMs) && startMs >= 0
       ? startMs : null,
-    blockId: kind === 'note' ? str(ref.blockId) : null,
-    nodeId: kind === 'mindmap' ? str(ref.nodeId) : null,
-    questionId: kind === 'qbank' ? str(ref.questionId) : null,
+    blockId: kind === 'note' ? nullableTrimmed(ref.blockId) : null,
+    nodeId: kind === 'mindmap' ? nullableTrimmed(ref.nodeId) : null,
+    questionId: kind === 'qbank' ? nullableTrimmed(ref.questionId) : null,
   };
 }
 
@@ -713,32 +694,27 @@ interface RawMindmapNodeShape {
 function decodeMindmapNode(raw: unknown, budget: { remaining: number }): RawMindmapNodeShape | null {
   if (budget.remaining <= 0) return null;
   if (!isPlainRecord(raw)) return null;
-  const id = nullableTrimmed(typeof raw.id === 'string' ? raw.id : null);
+  const id = nullableTrimmed(raw.id);
   if (id === null) return null;
   budget.remaining -= 1;
   // Blank ranges use offsets into the original text, including its whitespace.
   const text = typeof raw.text === 'string' ? raw.text : '';
-  const note = nullableTrimmed(typeof raw.note === 'string' ? raw.note : null);
-  const href = nullableTrimmed(typeof raw.href === 'string' ? raw.href : null);
-  const priority =
-    typeof raw.priority === 'number' && Number.isFinite(raw.priority)
-      ? Math.trunc(raw.priority)
-      : null;
+  const note = nullableTrimmed(raw.note);
+  const href = nullableTrimmed(raw.href);
+  const priority = nullableFiniteNumber(raw.priority);
   const blankedRanges = sanitizeAndMergeBlankRanges(raw.blankedRanges, text.length);
 
   const refs: Array<{ sourceId: string; type: string; name: string | null }> = [];
   if (Array.isArray(raw.refs)) {
     for (const refEntry of raw.refs) {
       if (!isPlainRecord(refEntry)) continue;
-      const sourceId = nullableTrimmed(
-        typeof refEntry.sourceId === 'string' ? refEntry.sourceId : null,
-      );
-      const refType = nullableTrimmed(typeof refEntry.type === 'string' ? refEntry.type : null);
+      const sourceId = nullableTrimmed(refEntry.sourceId);
+      const refType = nullableTrimmed(refEntry.type);
       if (sourceId !== null && refType !== null) {
         refs.push({
           sourceId,
           type: refType,
-          name: nullableTrimmed(typeof refEntry.name === 'string' ? refEntry.name : null),
+          name: nullableTrimmed(refEntry.name),
         });
       }
     }
@@ -758,7 +734,7 @@ function decodeMindmapNode(raw: unknown, budget: { remaining: number }): RawMind
     text,
     note,
     href,
-    priority,
+    priority: priority === null ? null : Math.trunc(priority),
     blankedRanges,
     refs,
     children,
@@ -786,6 +762,46 @@ function normalizeConceptTag(raw: string): string | null {
   return trimmed.length <= MAX_CONCEPT_KEY_CHARS
     ? trimmed
     : trimmed.slice(0, MAX_CONCEPT_KEY_CHARS);
+}
+
+function normalizeConceptTags(tags: readonly string[]): string[] {
+  return tags.map(normalizeConceptTag).filter((tag): tag is string => tag !== null);
+}
+
+function indexMindmapSignals<T>(
+  signals: readonly ClientMindmapReciteSignal[] | null | undefined,
+  project: (signal: ClientMindmapReciteSignal) => T,
+): Map<string, T> {
+  const indexed = new Map<string, T>();
+  if (!Array.isArray(signals)) return indexed;
+  for (const signal of signals) {
+    if (typeof signal !== 'object' || signal === null) continue;
+    const mindmapId = nullableTrimmed(signal.mindmapId);
+    const nodeId = nullableTrimmed(signal.nodeId);
+    if (mindmapId !== null && nodeId !== null) indexed.set(`${mindmapId}:${nodeId}`, project(signal));
+  }
+  return indexed;
+}
+
+interface SprintAttempts {
+  final: SprintCompletedItemRecord;
+  again: SprintCompletedItemRecord[];
+  selected?: SprintCompletedItemRecord;
+}
+
+/** One settlement per item, ordered by first appearance. A retry can omit its choice. */
+function groupSprintAttempts(records: readonly SprintCompletedItemRecord[]) {
+  const items = new Map<string, SprintAttempts>();
+  for (const record of records) {
+    const attempts: SprintAttempts = items.get(record.sprintItemId) ?? { final: record, again: [] };
+    attempts.final = record;
+    if (record.rating === 1) attempts.again.push(record);
+    if (record.kind === 'mistake_question' && nullableTrimmed(record.choiceAnswer)) {
+      attempts.selected = record;
+    }
+    items.set(record.sprintItemId, attempts);
+  }
+  return items;
 }
 
 export function sm2QualityFromSprintRating(rating: 1 | 2 | 3 | 4, passed: boolean): number {
@@ -1018,40 +1034,16 @@ export class DailySprintService {
     );
   }
 
-  private resolveEffectiveConfig(
-    request: {
-      spaceId: string | null;
-      rootFolderId?: string | null;
-      examDateOverride?: string | null;
-      sprintBudgetMinutesOverride?: number | null;
-      defaultDeckIdOverride?: string | null;
-    },
-  ): ExamHorizonConfig {
+  private resolveEffectiveConfig(request: GetExamReadinessRequest): ExamHorizonConfig {
     const base = this.getExamHorizonConfig(request.spaceId ?? null);
-    const rootFolderId =
-      request.rootFolderId !== undefined && request.rootFolderId !== null
-        ? nullableTrimmed(request.rootFolderId)
-        : base.rootFolderId;
-    const examDate =
-      request.examDateOverride !== undefined && request.examDateOverride !== null
-        ? (parseExamDateYmd(request.examDateOverride)?.normalized ?? base.examDate)
-        : base.examDate;
-    const sprintBudgetMinutes =
-      request.sprintBudgetMinutesOverride !== undefined &&
-      request.sprintBudgetMinutesOverride !== null
-        ? sanitizeSprintBudgetMinutes(request.sprintBudgetMinutesOverride)
-        : base.sprintBudgetMinutes;
-    const defaultDeckId =
-      request.defaultDeckIdOverride !== undefined && request.defaultDeckIdOverride !== null
-        ? nullableTrimmed(request.defaultDeckIdOverride)
-        : base.defaultDeckId;
-
+    const { rootFolderId, examDateOverride, sprintBudgetMinutesOverride, defaultDeckIdOverride } = request;
     return {
       ...base,
-      rootFolderId,
-      examDate,
-      sprintBudgetMinutes,
-      defaultDeckId,
+      rootFolderId: rootFolderId == null ? base.rootFolderId : nullableTrimmed(rootFolderId),
+      examDate: parseExamDateYmd(examDateOverride)?.normalized ?? base.examDate,
+      sprintBudgetMinutes: sprintBudgetMinutesOverride == null
+        ? base.sprintBudgetMinutes : sanitizeSprintBudgetMinutes(sprintBudgetMinutesOverride),
+      defaultDeckId: defaultDeckIdOverride == null ? base.defaultDeckId : nullableTrimmed(defaultDeckIdOverride),
     };
   }
 
@@ -1148,17 +1140,12 @@ export class DailySprintService {
           : Math.max(0, state.elapsedDays);
       const daysOverdue = isDue ? Math.max(0, (params.nowMs - state.dueMs) / MS_PER_DAY) : 0;
 
-      const rawTags = card.tags
-        .map(normalizeConceptTag)
-        .filter((tag): tag is string => tag !== null);
-      const fallbackDocTag =
-        rawTags.length === 0 &&
-        card.originalDocumentName !== null &&
-        card.originalDocumentName.toLowerCase() !== 'default'
-          ? normalizeConceptTag(card.originalDocumentName)
-          : null;
-      const conceptTags =
-        rawTags.length > 0 ? rawTags : fallbackDocTag !== null ? [fallbackDocTag] : [];
+      const conceptTags = normalizeConceptTags(card.tags);
+      const name = card.originalDocumentName;
+      if (!conceptTags.length && name !== null && name.toLowerCase() !== 'default') {
+        const fallback = normalizeConceptTag(name);
+        if (fallback !== null) conceptTags.push(fallback);
+      }
 
       const cardFormat = detectCardFormat(card.front, card.text, card.extraFields, card.templateId);
       const hist = durations.get(state.id);
@@ -1183,7 +1170,7 @@ export class DailySprintService {
         historicalReviewCount: hist?.reviewCount ?? 0,
         conceptMasteryScore,
         inActiveSpaceScope: deckMatches || inFolderScope,
-        hasExamPriorityTag: card.tags.some((t) => EXAM_TAG_RE.test(t)),
+        hasExamPriorityTag: hasExamTag(card.tags),
         conceptTags,
       });
     }
@@ -1230,7 +1217,6 @@ export class DailySprintService {
   }
 
   private harvestMistakeCandidates(params: {
-    config: ExamHorizonConfig;
     nowMs: number;
     logicalTodayKey: string;
     folderScope: examSprintRepo.FolderScopeResourceIds | null;
@@ -1242,10 +1228,11 @@ export class DailySprintService {
   } {
     const vfsDb = this.tryVfsDb();
     const repos = this.tryVfsRepos();
-    const plansById = new Map<string, ReviewPlan>();
-    const questionsById = new Map<string, Question>();
+    const emptyHarvest = () => ({
+      candidates: [], plansById: new Map<string, ReviewPlan>(), questionsById: new Map<string, Question>(),
+    });
     if (vfsDb === null || repos === null || typeof repos.reviewPlans?.listDueReviews !== 'function') {
-      return { candidates: [], plansById, questionsById };
+      return emptyHarvest();
     }
 
     const log = this.logger();
@@ -1263,7 +1250,7 @@ export class DailySprintService {
       }
     } catch (error) {
       log.warn(`[exam-sprint] listDueReviews failed: ${errorText(error)}`);
-      return { candidates: [], plansById, questionsById };
+      return emptyHarvest();
     }
 
     const scopedPlans =
@@ -1272,17 +1259,15 @@ export class DailySprintService {
         : activePlans;
 
     if (scopedPlans.length === 0) {
-      return { candidates: [], plansById, questionsById };
+      return emptyHarvest();
     }
 
-    const loadedQuestions = this.loadQuestionByIdMap(
+    const plansById = new Map<string, ReviewPlan>();
+    const questionsById = this.loadQuestionByIdMap(
       vfsDb,
       repos,
       scopedPlans.map((p) => p.question_id),
     );
-    for (const [qid, q] of loadedQuestions.entries()) {
-      questionsById.set(qid, q);
-    }
 
     const examNameCache = new Map<string, string | null>();
     const resolveExamName = (examId: string): string | null => {
@@ -1328,16 +1313,12 @@ export class DailySprintService {
       const daysSinceLastReview =
         lastDayNum !== null ? Math.max(0, todayDayNum - lastDayNum) : null;
 
-      const rawTags = Array.isArray(question.tags)
-        ? question.tags
-            .map(normalizeConceptTag)
-            .filter((tag): tag is string => tag !== null)
-        : [];
+      const conceptTags = Array.isArray(question.tags) ? normalizeConceptTags(question.tags) : [];
       const examName = resolveExamName(plan.exam_id);
-      const fallbackTag =
-        rawTags.length === 0 && examName !== null ? normalizeConceptTag(examName) : null;
-      const conceptTags =
-        rawTags.length > 0 ? rawTags : fallbackTag !== null ? [fallbackTag] : [];
+      if (!conceptTags.length && examName !== null) {
+        const fallback = normalizeConceptTag(examName);
+        if (fallback !== null) conceptTags.push(fallback);
+      }
 
       const hist = durations.get(plan.id);
       const conceptMasteryScore = this.lookupConceptMasteryScore(conceptTags, params.masteryCache);
@@ -1345,13 +1326,7 @@ export class DailySprintService {
         plan.consecutive_failures,
         Math.max(0, plan.total_reviews - plan.total_correct),
       );
-      const options =
-        Array.isArray(question.options) && question.options.length > 0
-          ? question.options.map((opt) => ({
-              key: String(opt.key),
-              content: String(opt.content),
-            }))
-          : null;
+      const options = toWireOptions(question.options);
       const sourceAnchor = resolveQuestionSourceAnchor(
         vfsDb,
         question,
@@ -1392,8 +1367,7 @@ export class DailySprintService {
         conceptMasteryScore,
         inActiveSpaceScope:
           params.folderScope !== null && params.folderScope.itemIds.has(plan.exam_id),
-        hasExamPriorityTag:
-          Array.isArray(question.tags) && question.tags.some((t) => EXAM_TAG_RE.test(t)),
+        hasExamPriorityTag: Array.isArray(question.tags) && hasExamTag(question.tags),
         conceptTags,
         sourceAnchor,
       });
@@ -1460,32 +1434,11 @@ export class DailySprintService {
           )
         : mindmaps;
 
-    const signalMap = new Map<string, ClientMindmapReciteSignal>();
-    if (Array.isArray(params.clientSignals)) {
-      for (const sig of params.clientSignals) {
-        if (typeof sig !== 'object' || sig === null) continue;
-        const mmId = nullableTrimmed(sig.mindmapId);
-        const nId = nullableTrimmed(sig.nodeId);
-        if (mmId === null || nId === null) continue;
-        const attemptsVal = typeof sig.attempts === 'number' && Number.isFinite(sig.attempts)
-          ? Math.max(0, Math.trunc(sig.attempts))
-          : 0;
-        const missesVal = typeof sig.misses === 'number' && Number.isFinite(sig.misses)
-          ? Math.max(0, Math.trunc(sig.misses))
-          : 0;
-        const lastMsVal =
-          typeof sig.lastReviewedAtMs === 'number' && Number.isFinite(sig.lastReviewedAtMs)
-            ? sig.lastReviewedAtMs
-            : null;
-        signalMap.set(`${mmId}:${nId}`, {
-          mindmapId: mmId,
-          nodeId: nId,
-          attempts: attemptsVal,
-          misses: missesVal,
-          lastReviewedAtMs: lastMsVal,
-        });
-      }
-    }
+    const signalMap = indexMindmapSignals(params.clientSignals, (signal) => ({
+      ...mindmapReviewStats(signal.attempts, signal.misses),
+      lastReviewedAtMs: nullableFiniteNumber(signal.lastReviewedAtMs),
+    }));
+    const noHistory = { ...mindmapReviewStats(0, 0), lastReviewedAtMs: null };
 
     const out: MindmapTriageCandidate[] = [];
     let visitedNodes = 0;
@@ -1517,14 +1470,12 @@ export class DailySprintService {
         visitedNodes += 1;
 
         const fullText = node.text;
-        const signal = signalMap.get(`${mm.id}:${node.id}`);
+        const signal = signalMap.get(`${mm.id}:${node.id}`) ?? noHistory;
         const hasExplicitBlanks = node.blankedRanges.length > 0;
-        const hasSignalHistory =
-          signal !== undefined && (signal.misses > 0 || signal.attempts > 0);
         const isHighPriorityTarget =
           (node.priority === 1 || node.priority === 2) && fullText.length >= 6;
 
-        if (fullText.length > 0 && (hasExplicitBlanks || hasSignalHistory || isHighPriorityTarget)) {
+        if (fullText.length > 0 && (hasExplicitBlanks || signal.hasHistory || isHighPriorityTarget)) {
           const effectiveRanges = hasExplicitBlanks
             ? node.blankedRanges
             : computeAutoMaskRange(fullText);
@@ -1538,24 +1489,19 @@ export class DailySprintService {
                 : truncateText(sib.text, MAX_SIBLING_HINT_CHARS),
             );
 
-          const attempts = signal?.attempts ?? 0;
-          const misses = Math.min(attempts, signal?.misses ?? 0);
-          const daysSinceLastReview =
-            signal?.lastReviewedAtMs !== null && signal?.lastReviewedAtMs !== undefined
-              ? Math.max(0, (params.nowMs - signal.lastReviewedAtMs) / MS_PER_DAY)
-              : 0;
+          const { attempts, misses, lastReviewedAtMs } = signal;
+          const daysSinceLastReview = lastReviewedAtMs === null
+            ? 0 : Math.max(0, (params.nowMs - lastReviewedAtMs) / MS_PER_DAY);
 
           const parentConcept = ancestors.length > 0 ? ancestors[ancestors.length - 1]! : mindmapTitle;
-          const normalizedConcept = normalizeConceptTag(parentConcept);
-          const conceptTags = normalizedConcept !== null ? [normalizedConcept] : [];
+          const conceptTags = normalizeConceptTags([parentConcept]);
           const conceptMasteryScore = this.lookupConceptMasteryScore(
             conceptTags,
             params.masteryCache,
           );
 
-          const smoothedError = (misses + 1) / (attempts + 2);
           const isWeakCandidate =
-            smoothedError >= 0.45 ||
+            signal.errorRate >= 0.45 ||
             (attempts === 0 && (hasExplicitBlanks || isHighPriorityTarget));
 
           const sourceAnchor = this.resolveMindmapNodeAnchor(vfsDb, mm.id, mindmapTitle, node, sources);
@@ -1641,7 +1587,6 @@ export class DailySprintService {
       masteryCache,
     });
     const mistakeHarvest = this.harvestMistakeCandidates({
-      config: params.config,
       nowMs,
       logicalTodayKey,
       folderScope,
@@ -1681,15 +1626,8 @@ export class DailySprintService {
     spaceIdOrRequest: string | null | GetExamReadinessRequest = null,
     _call?: RemoteCallMeta,
   ): ExamReadinessSnapshot {
-    let requestObj: GetExamReadinessRequest;
-    if (spaceIdOrRequest === null) {
-      requestObj = { spaceId: null };
-    } else if (typeof spaceIdOrRequest === 'string') {
-      requestObj = { spaceId: spaceIdOrRequest };
-    } else {
-      requestObj = spaceIdOrRequest;
-    }
-
+    const requestObj = typeof spaceIdOrRequest === 'string' || spaceIdOrRequest === null
+      ? { spaceId: spaceIdOrRequest } : spaceIdOrRequest;
     const config = this.resolveEffectiveConfig(requestObj);
     return this.evaluateTriageState({
       config,
@@ -1762,68 +1700,40 @@ export class DailySprintService {
         if (!eligibility.eligible) continue;
 
         const cachedVariant = this.variantGenerator.getCachedVariant(originalQuestion);
+        let resolved: GenerateMistakeVariantResult;
         if (cachedVariant !== null) {
-          const updatedItem: SprintMistakeItem = {
-            ...currentItem,
-            questionId: cachedVariant.id,
-            variantUpdatedAt: cachedVariant.updated_at,
-            originalQuestionId: originalQuestion.id,
-            isVariant: true,
-            variantBadgeReason: eligibility.badgeReason,
-            questionType: cachedVariant.question_type,
-            content: cachedVariant.content,
-            options:
-              Array.isArray(cachedVariant.options) && cachedVariant.options.length > 0
-                ? cachedVariant.options.map((opt) => ({
-                    key: String(opt.key),
-                    content: String(opt.content),
-                  }))
-                : null,
-            answer: cachedVariant.answer ?? null,
-            explanation: cachedVariant.explanation ?? null,
-            structuredData: sources.projectQuestionData(cachedVariant.structured_data),
-            originalPromptPreview: truncateText(originalQuestion.content, 180),
-            originalAnswerPreview: originalQuestion.answer ?? null,
-          };
-          items[i] = updatedItem;
-          generatedVariantsCount += 1;
-          continue;
+          resolved = cachedVariantResult(cachedVariant, originalQuestion.id);
+        } else {
+          if (liveGenerated >= maxLiveVariants || call?.signal?.aborted) continue;
+          resolved = await this.variantGenerator.resolveOrGenerateVariant({
+            originalQuestion,
+            plan,
+            forceRegenerate: false,
+            allowLiveGeneration: true,
+            signal: call?.signal,
+          });
+          // The limit bounds attempts, not just successful generations (timeouts cost time too).
+          liveGenerated += 1;
+          if (!resolved.isVariant) continue;
         }
 
-        if (liveGenerated >= maxLiveVariants || call?.signal?.aborted) {
-          continue;
-        }
-
-        const resolved = await this.variantGenerator.resolveOrGenerateVariant({
-          originalQuestion,
-          plan,
-          forceRegenerate: false,
-          allowLiveGeneration: true,
-          signal: call?.signal,
-        });
-        // The limit bounds attempts, not just successful generations (timeouts cost time too).
-        liveGenerated += 1;
-
-        if (resolved.isVariant) {
-          generatedVariantsCount += 1;
-          const updatedItem: SprintMistakeItem = {
-            ...currentItem,
-            questionId: resolved.variantQuestionId,
-            variantUpdatedAt: resolved.variantUpdatedAt,
-            originalQuestionId: originalQuestion.id,
-            isVariant: true,
-            variantBadgeReason: eligibility.badgeReason,
-            questionType: resolved.questionType,
-            content: resolved.content,
-            options: resolved.options,
-            answer: resolved.answer,
-            explanation: resolved.explanation,
-            structuredData: sources.projectQuestionData(resolved.structuredData),
-            originalPromptPreview: truncateText(originalQuestion.content, 180),
-            originalAnswerPreview: originalQuestion.answer ?? null,
-          };
-          items[i] = updatedItem;
-        }
+        generatedVariantsCount += 1;
+        items[i] = {
+          ...currentItem,
+          questionId: resolved.variantQuestionId,
+          variantUpdatedAt: resolved.variantUpdatedAt,
+          originalQuestionId: originalQuestion.id,
+          isVariant: true,
+          variantBadgeReason: eligibility.badgeReason,
+          questionType: resolved.questionType,
+          content: resolved.content,
+          options: resolved.options,
+          answer: resolved.answer,
+          explanation: resolved.explanation,
+          structuredData: sources.projectQuestionData(resolved.structuredData),
+          originalPromptPreview: truncateText(originalQuestion.content, 180),
+          originalAnswerPreview: originalQuestion.answer ?? null,
+        };
       }
 
       if (generatedVariantsCount > 0) {
@@ -1913,10 +1823,10 @@ export class DailySprintService {
     request: GenerateMistakeVariantRequest,
     call?: RemoteCallMeta,
   ): Promise<GenerateMistakeVariantResult> {
-    if (!isPlainRecord(request) || typeof request.questionId !== 'string' || request.questionId.trim().length === 0) {
+    const questionId = isPlainRecord(request) ? nullableTrimmed(request.questionId) : null;
+    if (questionId === null) {
       throw appError('Validation', 'questionId must be a non-empty string');
     }
-    const questionId = request.questionId.trim();
     const qbank = (this.ctx.get('qbank') as QbankService | undefined) ?? null;
     const vfsDb = this.tryVfsDb();
     const repos = this.tryVfsRepos();
@@ -1950,26 +1860,14 @@ export class DailySprintService {
       }
     }
 
-    const hasImages =
-      (Array.isArray(originalQuestion.images) && originalQuestion.images.length > 0) ||
-      (Array.isArray(originalQuestion.materials) &&
-        originalQuestion.materials.some(
-          (mat) => Array.isArray(mat.images) && mat.images.length > 0,
-        ));
-    if (hasImages) {
+    if (hasQuestionImages(originalQuestion) || hasMaterialImages(originalQuestion)) {
       return {
         variantQuestionId: originalQuestion.id,
         originalQuestionId: originalQuestion.id,
         isVariant: false,
         fromCache: false,
         content: originalQuestion.content,
-        options:
-          Array.isArray(originalQuestion.options) && originalQuestion.options.length > 0
-            ? originalQuestion.options.map((opt) => ({
-                key: String(opt.key),
-                content: String(opt.content),
-              }))
-            : null,
+        options: toWireOptions(originalQuestion.options),
         answer: originalQuestion.answer ?? null,
         explanation: originalQuestion.explanation ?? null,
         structuredData: sources.projectQuestionData(originalQuestion.structured_data),
@@ -2051,13 +1949,7 @@ export class DailySprintService {
     const log = this.logger();
     const replay = examSprintRepo.readSprintSettlement(this.mistakesDb(), request.planSessionId);
     if (replay !== null) return replay;
-    const config = this.resolveEffectiveConfig({
-      spaceId: request.spaceId ?? null,
-      rootFolderId: request.rootFolderId ?? null,
-      examDateOverride: request.examDateOverride ?? null,
-      sprintBudgetMinutesOverride: request.sprintBudgetMinutesOverride ?? null,
-      defaultDeckIdOverride: request.defaultDeckIdOverride ?? null,
-    });
+    const config = this.resolveEffectiveConfig(request);
 
     const now = utcNow();
     const daysUntilExam = computeDaysUntilExam(now.ms, config.examDate);
@@ -2111,25 +2003,13 @@ export class DailySprintService {
       return concept;
     };
 
-    const changedFsrsCards: Array<readonly [string, string]> = [];
-    const changedFsrsLogIds: Array<string | null> = [];
+    const finalRatings: FsrsRateResult[] = [];
     const changedExamIds = new Set<string>();
 
     const rawCompletedItems = Array.isArray(request.completedItems) ? request.completedItems : [];
-    const againByItem = new Map<string, number>();
-    const lastChoice = new Map<string, SprintCompletedItemRecord>();
-    const dedupedMap = new Map<string, (typeof rawCompletedItems)[number]>();
-    for (const rawItem of rawCompletedItems) {
-      if (rawItem.rating === 1) {
-        againByItem.set(rawItem.sprintItemId, (againByItem.get(rawItem.sprintItemId) ?? 0) + 1);
-      }
-      if (rawItem.kind === 'mistake_question' && nullableTrimmed(rawItem.choiceAnswer)) {
-        lastChoice.set(rawItem.sprintItemId, rawItem);
-      }
-      dedupedMap.set(rawItem.sprintItemId, rawItem);
-    }
+    const attempts = groupSprintAttempts(rawCompletedItems);
     const confirmedItems: SprintCompletedItemRecord[] = [];
-    for (const item of dedupedMap.values()) {
+    for (const { final: item, again, selected } of attempts.values()) {
       const operationId = `sprint:${request.planSessionId}:${item.sprintItemId}`;
       const rating = item.rating;
       if (!item.alreadyCommittedInline && ![1, 2, 3, 4].includes(rating)) continue;
@@ -2139,7 +2019,6 @@ export class DailySprintService {
       const rawConceptTags = Array.isArray(item.conceptTags) ? item.conceptTags : [];
       // A retry without a selection still has a final rating. Only a later
       // selection of the same question and version may replace a real choice.
-      const selected = lastChoice.get(item.sprintItemId);
       if (selected && (selected.questionId !== item.questionId || selected.variantUpdatedAt !== item.variantUpdatedAt
           || selected.originalUpdatedAt !== item.originalUpdatedAt)) continue;
       const choiceAnswer = nullableTrimmed(selected?.choiceAnswer);
@@ -2153,86 +2032,53 @@ export class DailySprintService {
       } else if (item.alreadyCommittedInline) {
         confirmedPass = this.inlineSprintVerdict(item, operationId, vfsDb, repos);
       } else if (item.kind === 'fsrs_card') {
-        if (item.cardStateId) {
+        const cardStateId = item.cardStateId;
+        if (cardStateId) {
           try {
-            const stateBefore = fsrsSvc.getCardState(item.cardStateId);
-            const ankiCardId = item.ankiCardId ?? stateBefore?.ankiCardId ?? null;
-            const dbTags = ankiCardId !== null ? fsrsSvc.getCardConceptTags(ankiCardId) : [];
-            const mergedTags = [...new Set([...rawConceptTags, ...dbTags])]
-              .map(normalizeConceptTag)
-              .filter((t): t is string => t !== null);
+            const ankiCardId = fsrsSvc.getCardState(cardStateId)?.ankiCardId;
+            if (!ankiCardId) throw appError('NotFound', `fsrs card state not found: ${cardStateId}`);
+            if ([item, ...again].some(attempt => attempt.cardStateId !== cardStateId
+                || (attempt.ankiCardId != null && attempt.ankiCardId !== ankiCardId))) {
+              throw appError('Conflict', 'sprint attempts belong to different cards');
+            }
+            const lapse = rating > 1 ? again[0] : undefined;
+            const progress = examSprintRepo.readSprintCardProgress(
+              this.mistakesDb(), operationId, cardStateId, ankiCardId, rating, lapse !== undefined,
+            );
+            const dbTags = fsrsSvc.getCardConceptTags(ankiCardId);
+            const mergedTags = normalizeConceptTags([...new Set([...rawConceptTags, ...dbTags])]);
             for (const tag of mergedTags) {
               trackConceptBefore(tag, rating >= 3);
             }
-            const preConcept = mergedTags[0] ?? null;
-            const preScore =
-              preConcept !== null && mastery !== null
-                ? (mastery.getState(preConcept)?.score ?? null)
+            const preScore = mergedTags[0] ? mastery?.getState(mergedTags[0])?.score ?? null : null;
+            const rate = (attempt: SprintCompletedItemRecord, id: string) => {
+              const durationMs = Number.isFinite(attempt.elapsedMs)
+                ? Math.max(100, Math.round(attempt.elapsedMs))
                 : null;
-
-            const durationMs = Number.isFinite(item.elapsedMs)
-              ? Math.max(100, Math.round(item.elapsedMs))
-              : null;
-            const compressInterval = (
-              scheduledDays: number,
-              stabilityAfter: number,
-              fsrsParams: readonly number[],
-            ) =>
-              compressIntervalForExamHorizon({
-                scheduledDays,
-                stabilityAfter,
-                daysUntilExam,
-                effectiveTargetRetention,
-                fsrsParams,
-              });
-            if (againByItem.has(item.sprintItemId) && rating >= 2) {
-              const lapseRated = fsrsSvc.rateWithMasteryBias(
-                item.cardStateId,
-                1,
-                durationMs,
-                preScore,
-                null,
-                {
-                  operationId: `${operationId}:lapse`,
-                  desiredRetention: effectiveTargetRetention,
-                  compressInterval,
-                },
-              );
-              changedFsrsLogIds.push(lapseRated.logId);
-            }
-            const rated = fsrsSvc.rateWithMasteryBias(
-              item.cardStateId,
-              rating,
-              durationMs,
-              preScore,
-              null,
-              {
-                operationId,
+              return fsrsSvc.rateWithMasteryBias(cardStateId, attempt.rating, durationMs, preScore, null, {
+                operationId: id,
                 desiredRetention: effectiveTargetRetention,
-                compressInterval,
-              },
-            );
+                compressInterval: (scheduledDays, stabilityAfter, fsrsParams) => compressIntervalForExamHorizon({
+                  scheduledDays, stabilityAfter, daysUntilExam, effectiveTargetRetention, fsrsParams,
+                }),
+              });
+            };
+            // Revalidate the last committed step through FSRS. A completed pair
+            // has already superseded its lapse, which is no longer replayable.
+            if (lapse && !progress.final) rate(lapse, progress.lapseId);
+            const rated = rate(item, operationId);
 
             confirmedPass = rating > 1;
-            changedFsrsCards.push([item.cardStateId, rated.cardState.ankiCardId]);
-            changedFsrsLogIds.push(rated.logId);
+            finalRatings.push(rated);
 
             if (mastery !== null) {
-              const tagsForMastery =
-                mergedTags.length > 0
-                  ? mergedTags
-                  : [`card:${rated.cardState.ankiCardId}`];
+              const tagsForMastery = mergedTags.length ? mergedTags : [`card:${ankiCardId}`];
               trackConceptBefore(tagsForMastery[0]!, rating >= 3);
-              const mState = mastery.recordFsrsRatingForLog(
-                rated.logId,
-                rated.cardState.ankiCardId,
-                tagsForMastery,
-                rating,
-              );
-              fsrsSvc.markMasteryReviewSynced(rated.logId);
-              if (mState !== null) {
-                masteryEventsWritten += 1;
+              if (progress.final?.masterySyncedAt == null) {
+                mastery.recordFsrsRatingForLog(rated.logId, ankiCardId, tagsForMastery, rating);
+                fsrsSvc.markMasteryReviewSynced(rated.logId);
               }
+              masteryEventsWritten += 1;
             }
           } catch (error) {
             log.warn(
@@ -2307,15 +2153,9 @@ export class DailySprintService {
           if (targetQid !== null &&
               (vfsDb && repos ? repos.questions.getQuestion(vfsDb, targetQid) : qbank?.getQuestion(targetQid)) != null) {
             try {
-              const tags = rawConceptTags
-                .map(normalizeConceptTag)
-                .filter((t): t is string => t !== null);
-              if (tags[0] !== undefined) {
-                trackConceptBefore(tags[0], passed);
-              } else {
-                trackConceptBefore(`item:${targetQid}`, passed);
-              }
-              mastery.recordEvent('qbank', tags[0] ?? `item:${targetQid}`, targetQid,
+              const concept = normalizeConceptTags(rawConceptTags)[0] ?? `item:${targetQid}`;
+              trackConceptBefore(concept, passed);
+              mastery.recordEvent('qbank', concept, targetQid,
                 passed ? 'correct' : 'wrong', `${operationId}:question`);
               confirmedPass = vfsDb ? examSprintRepo.readSprintQuestionVerdict(vfsDb, operationId, targetQid) : null;
               masteryEventsWritten += 1;
@@ -2329,13 +2169,7 @@ export class DailySprintService {
         }
       } else if (item.kind === 'mindmap_cloze') {
         if (item.mindmapId && item.nodeId && item.sprintItemId === `mindmap:${item.mindmapId}:${item.nodeId}` && mastery !== null) {
-          const normalizedTags = [
-            ...new Set(
-              rawConceptTags
-                .map(normalizeConceptTag)
-                .filter((t): t is string => t !== null),
-            ),
-          ];
+          const normalizedTags = [...new Set(normalizeConceptTags(rawConceptTags))];
           const conceptsToRecord = normalizedTags.length ? normalizedTags : [item.mindmapId];
 
           for (const conceptKey of conceptsToRecord) {
@@ -2368,13 +2202,13 @@ export class DailySprintService {
       if (confirmedPass) {
         passedCount += 1;
         // Only Again triggers a retry. Its eventual pass is not a first-rating pass.
-        if (!againByItem.has(item.sprintItemId)) {
+        if (again.length === 0) {
           firstRatingPassedCount += 1;
           if (aiHelpItems && !aiHelpItems.has(item.sprintItemId)) firstRatingWithoutAiCount += 1;
         }
       }
       if (aiHelpItems?.has(item.sprintItemId)) aiHelpOpenedCount += 1;
-      againCount += againByItem.get(item.sprintItemId) ?? 0;
+      againCount += again.length;
       if (item.kind === 'fsrs_card') byKind.fsrsCards += 1;
       if (item.kind === 'mindmap_cloze') byKind.mindmapNodes += 1;
       if (item.kind === 'mistake_question') {
@@ -2404,35 +2238,7 @@ export class DailySprintService {
       }
     }
 
-    if (changedFsrsCards.length > 0) {
-      const payload = buildFsrsChangedPayloadAfterWrite(
-        true,
-        'user',
-        'rate',
-        changedFsrsCards,
-        [],
-        changedFsrsLogIds,
-      );
-      if (payload !== null) {
-        try {
-          this.ctx.backendEvents.emit('fsrs://changed', payload);
-        } catch (error) {
-          log.debug(`[exam-sprint] fsrs://changed emit skipped: ${errorText(error)}`);
-        }
-      }
-    }
-
-    const mergedMindmapSignals = new Map<string, ClientMindmapReciteSignal>();
-    if (Array.isArray(request.clientMindmapSignalsAfter)) {
-      for (const sig of request.clientMindmapSignalsAfter) {
-        if (typeof sig !== 'object' || sig === null) continue;
-        const mmId = nullableTrimmed(sig.mindmapId);
-        const nId = nullableTrimmed(sig.nodeId);
-        if (mmId !== null && nId !== null) {
-          mergedMindmapSignals.set(`${mmId}:${nId}`, sig);
-        }
-      }
-    }
+    const mergedMindmapSignals = indexMindmapSignals(request.clientMindmapSignalsAfter, (signal) => signal);
     const settledAtMs = utcNow().ms;
     for (const item of confirmedItems) {
       if (item.kind !== 'mindmap_cloze') continue;
@@ -2505,7 +2311,7 @@ export class DailySprintService {
       readinessAfter,
       readinessDeltaPctPoints,
       totalCompleted: confirmedItems.length,
-      unconfirmedCount: dedupedMap.size - confirmedItems.length,
+      unconfirmedCount: attempts.size - confirmedItems.length,
       passedCount,
       firstRatingPassedCount,
       ...(aiHelpItems ? { aiHelpOpenedCount, firstRatingWithoutAiCount } : {}),
@@ -2519,6 +2325,21 @@ export class DailySprintService {
     this.mistakesDb().transaction((tx) => examSprintRepo.writeSprintSettlement(tx, settlement, utcNow().rfc), { behavior: 'immediate' });
     // Notify open review queues and question banks only after the session commits.
     // A recovered session may contain only receipts, with no new writes here.
+    const payload = buildFsrsChangedPayloadAfterWrite(
+      finalRatings.length > 0,
+      'user',
+      'rate',
+      finalRatings.map(({ cardState }) => [cardState.id, cardState.ankiCardId] as const),
+      [],
+      finalRatings.map(({ logId }) => logId),
+    );
+    if (payload !== null) {
+      try {
+        this.ctx.backendEvents.emit('fsrs://changed', payload);
+      } catch (error) {
+        log.debug(`[exam-sprint] fsrs://changed emit skipped: ${errorText(error)}`);
+      }
+    }
     if (byKind.mistakes > 0) {
       try {
         this.ctx.backendEvents.emit('review://changed', { action: 'submit', reason: 'sprint_settled' });

@@ -400,7 +400,6 @@
     "action": "去复习",
     "hubTitle": "今日学习汇总",
     "hubTotal": "共 {{count}} 项待完成",
-    "cardsLabel": "到期闪卡",
     "mistakesLabel": "题库复习",
     "notesLabel": "待复习笔记",
     "todosLabel": "今日待办",

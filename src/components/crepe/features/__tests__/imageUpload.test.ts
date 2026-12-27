@@ -23,6 +23,7 @@ import {
   createImageBlockConfig,
   createImageUploader,
   createTransientBlobUrlRegistry,
+  injectTauriImagePicker,
   pickImageWithTauriDialog,
 } from '../imageUpload';
 
@@ -188,20 +189,52 @@ describe('pickImageWithTauriDialog browser / WebUI fallback', () => {
     document.querySelectorAll('input[type="file"]').forEach((el) => el.remove());
   });
 
-  it('falls back to browser <input type="file" accept="image/*"> in WebUI / non-Tauri browser instead of returning null', async () => {
-    (window as any).__TAURI_INTERNALS__ = {};
-    (globalThis as any).__DS_WEBUI__ = true;
-    const picked = new File(['png'], 'diagram.png', { type: 'image/png' });
-    const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: HTMLInputElement) {
+  function selectFile(picked: File) {
+    return vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: HTMLInputElement) {
       expect(this.accept).toBe('image/*');
       Object.defineProperty(this, 'files', { value: [picked], configurable: true });
       this.dispatchEvent(new Event('change'));
     });
+  }
+
+  it('falls back to browser <input type="file" accept="image/*"> in WebUI / non-Tauri browser instead of returning null', async () => {
+    (window as any).__TAURI_INTERNALS__ = {};
+    (globalThis as any).__DS_WEBUI__ = true;
+    const picked = new File(['png'], 'diagram.png', { type: 'image/png' });
+    const clickSpy = selectFile(picked);
 
     try {
       const file = await pickImageWithTauriDialog();
       expect(file).toBe(picked);
     } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it('bubbles the uploaded URL and original file from the image placeholder', async () => {
+    const root = document.createElement('div');
+    root.className = 'milkdown-image-block';
+    root.innerHTML = '<div class="image-placeholder"><span></span></div>';
+    const file = new File(['png'], 'diagram.png', { type: 'image/png' });
+    const clickSpy = selectFile(file);
+    const uploaded = vi.fn();
+    root.addEventListener('crepe:image-uploaded', uploaded);
+    const trigger = root.querySelector('span')!;
+    trigger.addEventListener('click', event => event.stopPropagation());
+    const dispose = injectTauriImagePicker(root, async () => 'asset.png');
+    try {
+      trigger.click();
+      await vi.waitFor(() => expect(uploaded).toHaveBeenCalledTimes(1));
+      const event = uploaded.mock.calls[0][0];
+      expect(event.target).toBe(root.firstElementChild);
+      expect(event).toMatchObject({ bubbles: true, cancelable: false });
+      expect(event.detail).toStrictEqual({ url: 'asset.png', file });
+      expect(event.detail.file).toBe(file);
+      dispose();
+      trigger.click();
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
       clickSpy.mockRestore();
     }
   });

@@ -11,10 +11,14 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionGroup } from '@/features/chat/types/group';
+import type { SuperSessionChangedPayload } from '@/stores/superAgentEnabledStore';
 
 const { invokeMock, listenMock, getSettingMock, syncNotifMock, getUnifiedStatusMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
-  listenMock: vi.fn(async () => () => {}),
+  listenMock: vi.fn<(
+    name: string,
+    handler: (event: { payload: SuperSessionChangedPayload }) => void,
+  ) => Promise<() => void>>(),
   getSettingMock: vi.fn(),
   syncNotifMock: vi.fn(async () => undefined),
   getUnifiedStatusMock: vi.fn(),
@@ -212,6 +216,51 @@ describe('Frontend startup hydration scale regressions', () => {
 
     h1.unmount();
     h2.unmount();
+  });
+
+  it('keeps the replacement session from a backend event when startup returns the deleted id', async () => {
+    const startup = createDeferred<SuperSessionChangedPayload>();
+    invokeMock.mockReturnValueOnce(startup.promise);
+    const { unmount } = renderHook(() => useSyncSuperAgentEnabled());
+    const pending = useSuperAgentEnabledStore.getState().refresh();
+    await vi.waitFor(() => expect(listenMock).toHaveBeenCalledTimes(1));
+    const [name, onChange] = listenMock.mock.calls[0];
+    expect(name).toBe('super_session_changed');
+
+    const replacement = { enabled: true, sessionId: 'replacement' };
+    onChange({ payload: replacement });
+    startup.resolve({ enabled: true, sessionId: 'deleted' });
+    await expect(pending).resolves.toEqual(replacement);
+    expect(useSuperAgentEnabledStore.getState()).toMatchObject({ ...replacement, synced: true });
+    expect(localStorage.getItem('ds.superAgent.sessionId')).toBe('replacement');
+    unmount();
+  });
+
+  it('shares only reads started after a successful toggle, even when startup finishes first', async () => {
+    const startup = createDeferred<SuperSessionChangedPayload>();
+    const fresh = createDeferred<SuperSessionChangedPayload>();
+    const disabled = { enabled: false, sessionId: null };
+    invokeMock
+      .mockReturnValueOnce(startup.promise)
+      .mockResolvedValueOnce(disabled)
+      .mockReturnValueOnce(fresh.promise);
+    const store = useSuperAgentEnabledStore.getState();
+    const initial = store.syncFromBackend();
+    await store.setEnabled(false);
+    const refresh = store.refresh();
+    startup.resolve({ enabled: true, sessionId: 'previous' });
+    await initial;
+    expect(useSuperAgentEnabledStore.getState()).toMatchObject({ ...disabled, synced: true });
+    const concurrent = store.refresh();
+    fresh.resolve(disabled);
+
+    await expect(Promise.all([refresh, concurrent])).resolves.toEqual([disabled, disabled]);
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+      'super_session_get_state', 'super_session_set_enabled', 'super_session_get_state',
+    ]);
+    expect(useSuperAgentEnabledStore.getState()).toMatchObject({ ...disabled, synced: true });
+    expect(localStorage.getItem('ds.superAgent.enabled')).toBe('0');
+    expect(localStorage.getItem('ds.superAgent.sessionId')).toBeNull();
   });
 
   it('reviewPlanStore, unifiedIndexStore, and questionBankStore coalesce concurrent startup stats/refresh IPCs', async () => {

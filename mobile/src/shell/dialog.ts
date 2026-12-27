@@ -68,7 +68,38 @@ function resolveSaveFileName(rawDefaultPath: unknown): string {
   return sanitizeDialogFileName(base);
 }
 
-function openFilePicker(options: Record<string, unknown>, writeFile: OpfsBlobWriter): Promise<string | string[] | null> {
+interface PickCleanup {
+  /** A late startup sweep must never remove this session's picks. */
+  readonly ready: Promise<void>;
+  removeDir(path: string): Promise<void>;
+}
+
+async function stageSelection(
+  files: File[], multiple: boolean, writeFile: OpfsBlobWriter, cleanup?: PickCleanup,
+): Promise<string | string[]> {
+  await cleanup?.ready;
+  const targets: { directory: string; path: string }[] = [];
+  try {
+    for (const file of files) {
+      const directory = `${DIALOG_PICKS_DIR}/${crypto.randomUUID()}`;
+      const path = `${directory}/${sanitizeDialogFileName(file.name)}`;
+      // A failed write can leave its own directory and a partial file.
+      targets.push({ directory, path });
+      await writeFile(path, file);
+    }
+  } catch (error) {
+    if (cleanup) {
+      // Attempt every cleanup, preserving the original write error for the caller.
+      await Promise.allSettled(targets.map(async ({ directory }) => cleanup.removeDir(directory)));
+    }
+    throw error;
+  }
+  return multiple ? targets.map(({ path }) => path) : targets[0]!.path;
+}
+
+function openFilePicker(
+  options: Record<string, unknown>, writeFile: OpfsBlobWriter, cleanup?: PickCleanup,
+): Promise<string | string[] | null> {
   if (options.directory === true) {
     return Promise.reject(new Error('当前移动端暂不支持选择本地文件夹'));
   }
@@ -96,32 +127,22 @@ function openFilePicker(options: Record<string, unknown>, writeFile: OpfsBlobWri
 
     input.addEventListener('change', () => {
       const selected = Array.from(input.files ?? []);
-      if (selected.length === 0) {
-        finish(() => resolve(null));
-        return;
-      }
-      const files = multiple ? selected : [selected[0]!];
-      void Promise.resolve()
-        .then(async () => {
-          const paths: string[] = [];
-          for (const file of files) {
-            const targetPath = `${DIALOG_PICKS_DIR}/${crypto.randomUUID()}/${sanitizeDialogFileName(file.name)}`;
-            await writeFile(targetPath, file);
-            paths.push(targetPath);
-          }
-          return multiple ? paths : (paths[0] ?? null);
-        })
-        .then(
-          result => finish(() => resolve(result)),
-          (error: unknown) => finish(() => reject(error)),
-        );
+      finish(() => {
+        if (!selected.length) return resolve(null);
+        const files = multiple ? selected : [selected[0]!];
+        resolve(stageSelection(files, multiple, writeFile, cleanup));
+      });
     }, { once: true });
 
     input.addEventListener('cancel', () => {
       finish(() => resolve(null));
     }, { once: true });
 
-    input.click();
+    try {
+      input.click();
+    } catch (error) {
+      finish(() => reject(error));
+    }
   });
 }
 
@@ -129,6 +150,7 @@ function openFilePicker(options: Record<string, unknown>, writeFile: OpfsBlobWri
 export function createMobileDialogHandler(
   writeFile: OpfsBlobWriter,
   ensureDir?: OpfsDirCreator,
+  cleanup?: PickCleanup,
 ): (command: string, args: Record<string, unknown>) => Promise<unknown> {
   return async (command, args) => {
     switch (command) {
@@ -137,7 +159,7 @@ export function createMobileDialogHandler(
         const options = rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
           ? (rawOptions as Record<string, unknown>)
           : {};
-        return openFilePicker(options, writeFile);
+        return openFilePicker(options, writeFile, cleanup);
       }
       case 'save': {
         const rawOptions = args.options;

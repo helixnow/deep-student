@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { setupMigratedStorage, type TestStorage } from './support/migrated-storage.ts';
 import { testFiles } from './support/files.ts';
 import { createSettingsService } from '../../../platform/settings/index.ts';
 import type { LanceConnection, LanceEngineService, LanceSearchRequest, LanceTable, LanceTableSchema } from '../api.ts';
@@ -52,36 +50,7 @@ class FakeEngine implements LanceEngineService {
   }
 }
 
-type TestStorage = ReturnType<typeof createStorageService>;
-
-const storageDirs: string[] = [];
-const storages: TestStorage[] = [];
-let templateDir: string;
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-commands-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('migration failed');
-  storage.dispose();
-}, 180_000);
-
-function migratedStorage(): TestStorage {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-commands-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  storageDirs.push(base);
-  storages.push(storage);
-  return storage;
-}
-
-afterEach(() => {
-  while (storages.length > 0) storages.pop()!.dispose();
-  while (storageDirs.length > 0) fs.rmSync(storageDirs.pop()!, { recursive: true, force: true });
-});
+const migratedStorage = setupMigratedStorage('vfs-commands-');
 
 const tableOf = (engine: FakeEngine): FakeChatTable =>
   engine.connection.tables.get('chat_embeddings_v2_d4')!;

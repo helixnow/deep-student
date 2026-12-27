@@ -2,7 +2,6 @@
  * Anki 卡片行 → `ParsedCard` 映射与单卡限额校验。
  */
 import {
-  APKG_ERROR_LIMIT_EXCEEDED,
   MAX_FIELDS_PER_MODEL,
   MAX_FIELD_VALUE_BYTES,
   MAX_RAW_TAG_BYTES,
@@ -17,7 +16,6 @@ import {
   eqIgnoreAsciiCase,
   limitError,
 } from './apkg-import-types.ts';
-import type { LegacyCollectionCardRow } from '../repository/apkg-import.ts';
 import type { AnkiLogger } from './logger.ts';
 import { collectCardMediaPaths } from './apkg-import-media.ts';
 import { isAnkiAnswerField, isAnkiPlaceholder, namedAnkiAnswer } from './card-field-text.ts';
@@ -44,8 +42,8 @@ export function mapCard(
   model: ModelDefinition,
   rawTags: string,
   rawFields: string,
-  noteId: number,
-  cardId: number,
+  noteId: number | string,
+  cardId: number | string,
   cardOrd: number,
   deckId: number,
   modelId: number,

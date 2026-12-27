@@ -10,7 +10,8 @@ import { defineUiPlugin, UiKernel } from '@/ui-kernel/kernel';
 import type { SettingsSection } from '@/ui-kernel/contracts/settings';
 import settingsPlugin from './index';
 import { settingsIcon } from './isolation';
-import { resolveSettingsBreadcrumbLabel, settingsNavigation } from './navigation';
+import { resolveSettingsBreadcrumbLabel } from '@/ui-kernel/settingsBreadcrumb';
+import { settingsNavigation } from './navigation';
 import golden from './__golden__/settings.json';
 
 const state = vi.hoisted(() => ({ mobile: false, reveal: vi.fn() }));

@@ -94,9 +94,7 @@ class Collector implements Model2EventCollector {
     const args = typeof rawArgs === 'string' ? rawArgs : rawArgs == null ? null : JSON.stringify(rawArgs);
 
     let index: number;
-    let indexWasOmitted = false;
     if (rawIndex === undefined || rawIndex === null) {
-      indexWasOmitted = true;
       if (id !== '') {
         const mapped = this.toolSlotById.get(id);
         index = mapped !== undefined ? mapped : this.allocateToolSlot();
@@ -113,35 +111,24 @@ class Collector implements Model2EventCollector {
     }
 
     this.lastToolSlot = index;
-    if (id !== '') {
-      this.toolSlotById.set(id, index);
-      const existing = this.pending.get(index);
-      if (indexWasOmitted && existing !== undefined && existing.id === id && name === '') {
-        if (args === null) return;
-        existing.args += args;
-        this.hook()?.onToolCallArgsDelta?.(existing.id, args);
-        if (utf8ByteLength(existing.args) % 200 < utf8ByteLength(args)) logInfo('/');
-        return;
-      }
-      if (rawArgs != null && typeof rawArgs !== 'string') logWarn(`[llm_manager] 工具调用 arguments 不是字符串而是 JSON 值 (tool=${name || 'unknown'}), 自动序列化`);
-      this.pending.set(index, { id, name: name || 'unknown', args: args ?? '' });
-      this.hook()?.onToolCallStart?.(id, name || 'unknown');
-      logInfo('[tool_call]');
-    } else {
-      const previous = this.pending.get(index);
-      if (previous !== undefined) {
-        if (args === null) return;
-        if (previous.name === 'unknown' && name !== '') previous.name = name;
-        previous.args += args;
-        this.hook()?.onToolCallArgsDelta?.(previous.id, args);
-        if (utf8ByteLength(previous.args) % 200 < utf8ByteLength(args)) logInfo('/');
-      } else if (name !== '') {
-        const syntheticId = `stream_call_${index}`;
-        this.toolSlotById.set(syntheticId, index);
-        this.pending.set(index, { id: syntheticId, name, args: args ?? '' });
-        this.hook()?.onToolCallStart?.(syntheticId, name);
-      }
+    const previous = this.pending.get(index);
+    // Argument deltas can repeat the id. Named snapshots replace the accumulated arguments.
+    if (previous && (id === '' || (previous.id === id && name === ''))) {
+      if (args === null) return;
+      if (previous.name === 'unknown' && name !== '') previous.name = name;
+      previous.args += args;
+      this.hook()?.onToolCallArgsDelta?.(previous.id, args);
+      if (utf8ByteLength(previous.args) % 200 < utf8ByteLength(args)) logInfo('/');
+      return;
     }
+    if (id === '' && name === '') return;
+    const callId = id || `stream_call_${index}`;
+    const toolName = name || 'unknown';
+    if (rawArgs != null && typeof rawArgs !== 'string') logWarn(`[llm_manager] 工具调用 arguments 不是字符串而是 JSON 值 (tool=${toolName}), 自动序列化`);
+    this.toolSlotById.set(callId, index);
+    this.pending.set(index, { id: callId, name: toolName, args: args ?? '' });
+    if (previous?.id !== callId) this.hook()?.onToolCallStart?.(callId, toolName);
+    logInfo('[tool_call]');
   }
   finishPending(): void {
     if (!this.pending.size) return;
@@ -149,9 +136,9 @@ class Collector implements Model2EventCollector {
     this.finalize(true);
   }
   complete(wasCancelled: boolean, enableChainOfThought: boolean): void {
+    if (wasCancelled) return;
     if (this.state.toolCalls.length) logInfo(`[llm_manager] Notifying hooks of ${this.state.toolCalls.length} tool calls`);
     for (const call of this.state.toolCalls) this.hook()?.onToolCall?.({ role: 'assistant', content: '', tool_call: call });
-    if (wasCancelled) return;
     const hook = this.hook();
     if (hook !== null) {
       hook.onComplete?.(this.state.content, this.state.reasoning || null);

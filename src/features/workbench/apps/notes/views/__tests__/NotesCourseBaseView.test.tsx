@@ -160,6 +160,14 @@ describe('NotesCourseBaseView interactions', () => {
     cleanup();
   });
 
+  it('uses the local update date and keeps non-system tags in course rows', () => {
+    const note = createTestNote('recent', '第一课', {}, { updatedAt: new Date(2026, 11, 7, 0, 5).getTime() });
+    note.metadata = { tags: ['daily_log', '_system', 3, null, '', ' 代数 '] };
+    expect(projectCourseBaseRows([note])[0].tags).toEqual(['daily_log', ' 代数 ']);
+    const { container } = render(<NotesCourseBaseView notes={[note]} onOpenNote={vi.fn()} />);
+    expect(container.querySelector('.ncb-updated-cell')).toHaveTextContent('2026-12-07');
+  });
+
   it('filters, sorts, groups by course, edits cells in-place with IME guard, and renders zero emoji', async () => {
     const onOpenNote = vi.fn();
     const onUpdateNoteProps = vi.fn<[DstuNode, CourseBasePropPatch], Promise<boolean>>().mockResolvedValue(true);

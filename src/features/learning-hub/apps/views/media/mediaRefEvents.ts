@@ -30,7 +30,7 @@ export interface MediaFocusEventDetail {
   /** seek 后是否开始播放（默认 true） */
   play?: boolean;
   acknowledge?: (handled: boolean) => void;
-  /** 派发方已判定失败（超时 / 卸载）时返回 true；视图兑现前必须检查 */
+  /** 请求已被其他实例处理或已失效（超时 / 卸载）时返回 true，视图兑现前必须检查 */
   isStale?: () => boolean;
 }
 
@@ -158,13 +158,11 @@ export function requestMediaSeekWithAck(target: MediaFocusTarget): Promise<boole
   if (typeof document === 'undefined' || !isValidTarget(target.resourceId, target.seconds)) {
     return Promise.resolve(false);
   }
-  let stale = false;
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      if (!ok) stale = true;
       window.clearTimeout(timeout);
       resolve(ok);
     };
@@ -174,7 +172,8 @@ export function requestMediaSeekWithAck(target: MediaFocusTarget): Promise<boole
         detail: {
           ...target,
           acknowledge: finish,
-          isStale: () => stale,
+          // 文件预览和学习页可能同时监听同一资源，首个回执即结束本次跳转。
+          isStale: () => settled,
         },
       }),
     );

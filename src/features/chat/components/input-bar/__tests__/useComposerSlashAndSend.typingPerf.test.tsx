@@ -244,6 +244,49 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
     }
   });
 
+  it.each([true, false])('follows the moving edge of a multiline selection (native scroll: %s)', (native) => {
+    const ctx = setupHook(native);
+    try {
+      act(() => { flushRaf(); });
+      const { textarea, ghost, viewport } = ctx;
+      const target = native ? textarea : viewport;
+      textarea.value = 'a\nb\nc\nd\ne\nf\ng\nh';
+      ghost.style.lineHeight = '26px';
+      ghost.style.padding = '4px 0';
+      Object.defineProperty(ghost, 'scrollHeight', {
+        configurable: true,
+        get: () => Math.max(40, (ghost.textContent ?? '').split('\n').length * 26 + 8),
+      });
+      ctx.setViewportMetrics(216, 78);
+      target.scrollTop = 138;
+      const reveal = () => act(() => {
+        ctx.result.current.scrollCaretIntoView();
+        flushRaf();
+      });
+
+      textarea.setSelectionRange(4, 13, 'backward');
+      reveal();
+      expect(target.scrollTop).toBe(52);
+      expect(textarea.selectionDirection).toBe('backward');
+      expect(textarea.selectionStart).toBe(4);
+      expect(textarea.selectionEnd).toBe(13);
+
+      // Resizing the field must not clip the first line at the ghost's minimum height.
+      textarea.setSelectionRange(1, 13, 'backward');
+      ctx.setViewportMetrics(216, 52);
+      reveal();
+      expect(target.scrollTop).toBe(0);
+
+      textarea.setSelectionRange(1, 13, 'forward');
+      reveal();
+      expect(target.scrollTop).toBe(138);
+      expect((native ? viewport : textarea).scrollTop).toBe(0);
+    } finally {
+      ctx.unmount();
+      ctx.cleanupDom();
+    }
+  });
+
   it('isolates the hidden ghost measurement element with CSS contain: layout style', () => {
     const ghostRef = React.createRef<HTMLDivElement>();
     const { unmount } = render(

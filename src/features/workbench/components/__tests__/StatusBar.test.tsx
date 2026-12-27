@@ -3,9 +3,10 @@
  * 聚焦应用 / 窗口菜单、时钟与今日日程 flyout、菜单栏 autohide
  */
 import React from 'react';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 
+import { addTypedEventListener } from '@/events';
 import { workbenchBus } from '../../core/workbenchBus';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
 import { useWindowStore, resetWindowStoreForTests } from '../../core/windowStore';
@@ -946,6 +947,23 @@ describe('StatusBar 菜单栏点击切换与键盘 ←/→ 循环', () => {
 });
 
 describe('StatusBar macOS 27 控制中心 2×2 玻璃网格与通透度滑块', () => {
+  it('保存失败时仍向桌面派发一次布尔值自动隐藏设置', async () => {
+    const changes: unknown[] = [];
+    onTestFinished(addTypedEventListener('workbench:settings-changed', (detail) => {
+      changes.push(detail);
+    }));
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'save_setting') throw new Error('offline');
+      return null;
+    });
+    render(<StatusBar />);
+    fireEvent.click(screen.getByTestId('wb-menubar-center'));
+    fireEvent.click(screen.getByTestId('wb-cc-tile-dock-autohide'));
+    const key = 'desktop.workbenchDockAutohide';
+    await waitFor(() => expect(changes).toEqual([{ key, value: true }]));
+    expect(invokeMock).toHaveBeenCalledWith('save_setting', { key, value: 'true' });
+  });
+
   it('渲染 2×2 快捷玻璃磁贴：支持自动隐藏程序坞/菜单栏、深浅色外观与壁纸快速切换', async () => {
     render(<StatusBar />);
     fireEvent.click(screen.getByTestId('wb-menubar-center'));

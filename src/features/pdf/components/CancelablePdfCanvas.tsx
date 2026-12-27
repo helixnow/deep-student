@@ -111,6 +111,27 @@ function makePageCallback(page: PDFPageProxy, scale: number) {
   return wrapped;
 }
 
+// A page and its sidebar thumbnail share one proxy. Keep its decoded images
+// and operators until both leave the virtualized lists, even across zooms.
+const pageViewCounts = new WeakMap<PDFPageProxy, number>();
+
+export function PdfPageCleanup({ page }: { page: PDFPageProxy }) {
+  useEffect(() => {
+    pageViewCounts.set(page, (pageViewCounts.get(page) ?? 0) + 1);
+    return () => {
+      const remaining = pageViewCounts.get(page)! - 1;
+      if (remaining > 0) {
+        pageViewCounts.set(page, remaining);
+        return;
+      }
+      pageViewCounts.delete(page);
+      // PDF.js defers cleanup if another render (e.g. export) is in progress.
+      page.cleanup();
+    };
+  }, [page]);
+  return null;
+}
+
 /**
  * Cancel-safe PDF page canvas renderer for heavy vector/CAD sheets:
  * 1. Immediately cancels stale `renderTask` on page/zoom/rotation/DPR change and awaits
@@ -440,6 +461,7 @@ export const CancelablePdfCanvas: React.FC<CancelablePdfCanvasProps> = ({
       data-has-frame={hasPaintedFrame ? 'true' : 'false'}
       style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
     >
+      <PdfPageCleanup page={page} />
       <canvas
         ref={canvasRef}
         className={`${_className}__canvas`}

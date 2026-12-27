@@ -1,13 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  FileText,
   LinkSimple,
   List,
   PushPin,
   PushPinSlash,
   SidebarSimple,
-  TreeStructure,
   X,
 } from '@phosphor-icons/react';
 import {
@@ -20,10 +18,9 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { NoteGlyph } from '@/features/notes/components/NoteGlyph';
 import { disambiguateTabTitles } from '@/shared/notes/tabTitleDisambiguation';
+import { ResourceGlyph } from '../tree/TreeRow';
 import type {
-  ResourceType,
   SaveState,
   TabContextMenu,
   TabDropPosition,
@@ -49,17 +46,6 @@ export const IconButton = React.forwardRef<
   </DsButton>
 ));
 IconButton.displayName = 'IconButton';
-
-export const ResourceGlyph: React.FC<{ type: ResourceType; size?: number; id?: string }> = ({
-  type,
-  size = 15,
-  id,
-}) =>
-  type === 'note' ? (
-    <NoteGlyph noteId={id} size={size} fallback={<FileText size={size} aria-hidden />} />
-  ) : (
-    <TreeStructure size={size} aria-hidden />
-  );
 
 export interface WorkspaceTabsProps {
   tabs: WorkspaceTab[];

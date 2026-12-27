@@ -35,6 +35,7 @@ import { useDraggable, useDroppable } from '@dnd-kit/core';
 import type { DstuNode, DstuNodeType } from '@/dstu/types';
 import type { ViewMode } from '../../stores/finderStore';
 import { useFinderItemMenu } from './useFinderItemMenu';
+import { ResourceName } from '../ResourceName';
 import { InlineEditText } from '../InlineEditText';
 import { localizeEssayTitle } from '@/essay-grading/modeI18n';
 import { renderProceduralTextCoverDataUrl } from '../../utils/proceduralTextCover';
@@ -234,7 +235,7 @@ function GridFilename({ parts, title, className }: {
 
   const dot = tail.lastIndexOf('.');
   return (
-    <span className="relative block text-xs leading-[1.25]">
+    <span className="relative block text-xs leading-snug">
       <span
         ref={ref}
         aria-hidden="true"
@@ -393,9 +394,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   const typeLabel = LABELED_TYPES.has(item.type)
     ? t(`learningHub:indexStatus.resourceType.${item.type}`)
     : undefined;
-  const childCountLabel = item.type === 'folder' && item.childCount !== undefined
-    ? t('learningHub:finder.childCount', { count: item.childCount })
-    : undefined;
+  const sizeOrCount = item.type === 'folder'
+    ? (item.childCount !== undefined ? t('learningHub:finder.childCount', { count: item.childCount }) : undefined)
+    : (item.size !== undefined ? formatSize(item.size) : undefined);
   // 仅展示用名称（重命名编辑框仍用库内原名 item.name）：调用方传入的显示名（如记忆系统文件夹本地化）优先；
   // 旧作文标题里落库的中文预置模式名按界面语言显示
   const shownName = displayName || (item.type === 'essay' ? localizeEssayTitle(item.name, t) : item.name);
@@ -484,22 +485,19 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         {/* 名称 + 收藏（窄屏/触屏下第二行紧凑展示类型与修改时间，避免右侧元数据挤压主标题） */}
         <div className="flex-1 min-w-0 flex flex-col justify-center gap-0.5" title={isEditing ? undefined : rowTitle}>
           <div className="min-w-0 flex items-center gap-1.5">
-            {!isEditing && middleEllipsisParts ? (
-              <span
-                data-middle-ellipsis="true"
+            {!isEditing ? (
+              <ResourceName
+                name={shownName}
+                parts={middleEllipsisParts}
                 className={cn(
-                  'min-w-0 flex-1 inline-flex items-baseline text-ui font-normal',
+                  'flex-1 text-ui font-normal',
                   'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
                   isSelected ? 'text-primary-foreground' : 'text-foreground/90'
                 )}
-              >
-                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
-                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
-              </span>
+              />
             ) : (
               <InlineEditText
                 value={item.name}
-                displayValue={shownName}
                 isEditing={isEditing}
                 onConfirm={handleEditConfirm}
                 onCancel={handleEditCancel}
@@ -510,11 +508,6 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                     : t('learningHub:contextMenu.rename')
                 }
                 placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
-                textClassName={cn(
-                  'min-w-0 flex-1 truncate block text-ui font-normal',
-                  'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
-                  isSelected ? 'text-primary-foreground' : 'text-foreground/90'
-                )}
                 // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
                 inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-base [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-base"
               />
@@ -560,9 +553,19 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               'min-w-0 truncate text-caption leading-4 @[440px]/finder-row:hidden',
               isSelected ? 'text-primary-foreground' : 'text-muted-foreground',
             )}>
-              {[typeLabel, fileVersion ?? childCountLabel ?? (item.type !== 'folder' && item.size !== undefined ? formatSize(item.size) : undefined), fileVersion ? undefined : relativeTime]
-                .filter(Boolean)
-                .join(' · ')}
+              {/* Keep the version or size first. The icon already identifies the type. */}
+              {typeLabel && (
+                <span className={sizeOrCount || fileVersion ? 'hidden @[260px]/finder-row:inline' : undefined}>
+                  {typeLabel} ·{' '}
+                </span>
+              )}
+              {fileVersion ?? (
+                <>
+                  {sizeOrCount && <span>{sizeOrCount} · </span>}
+                  <span className="@[320px]/finder-row:hidden" title={relativeTime}>{compactTime}</span>
+                  <span className="hidden @[320px]/finder-row:inline">{relativeTime}</span>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -586,9 +589,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             {!compact && (
               <div className="hidden @[440px]/finder-row:flex items-center gap-2.5 shrink-0">
                 {/* 子项数量（文件夹）或文件大小（文件类） */}
-                {(childCountLabel || (item.type !== 'folder' && item.size !== undefined)) && (
+                {sizeOrCount && (
                   <span className={cn('text-caption tabular-nums min-w-12 whitespace-nowrap text-right', isSelected ? 'text-primary-foreground' : 'text-muted-foreground')}>
-                    {childCountLabel ?? formatSize(item.size)}
+                    {sizeOrCount}
                   </span>
                 )}
                 {/* 类型标签 */}
@@ -721,7 +724,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   // Grid View - Finder-style icon layout
   const gridNameClass = cn(
     'mx-auto block w-fit max-w-full overflow-hidden rounded px-1 text-xs font-normal break-words [overflow-wrap:anywhere]',
-    isTrashView ? 'leading-[1.35]' : 'leading-[1.25]',
+    isTrashView ? 'leading-[1.35]' : 'leading-snug',
     isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground/85',
   );
   const activeGridDropTarget = isDropTarget && item.type === 'folder';
@@ -777,7 +780,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       {/* 自定义 SVG 图标或程序化封面：52x52px 图标盒，收藏与关联微标贴附底角防撞 */}
       <div className={cn(
         'relative flex shrink-0 items-center justify-center rounded-lg',
-        isTrashView ? 'mb-1 h-[36px] w-[36px]' : 'mb-1.5 h-[52px] w-[52px]',
+        isTrashView ? 'mb-1 h-[36px] w-[36px]' : 'mb-1 h-[52px] w-[52px]',
         isActive && !isSelected && 'bg-[var(--interactive-selected)]'
       )}>
         <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg">
@@ -850,17 +853,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           />
         ) : middleEllipsisParts && !isTrashView ? (
           <GridFilename parts={middleEllipsisParts} title={rowTitle} className={gridNameClass} />
+        ) : middleEllipsisParts ? (
+          <ResourceName name={shownName} parts={middleEllipsisParts} title={rowTitle} className={cn(gridNameClass, '!flex')} />
         ) : (
-          <span
-            title={rowTitle}
-            className={cn(gridNameClass, middleEllipsisParts ? '!flex items-end' : isTrashView ? 'line-clamp-1' : 'line-clamp-2')}
-          >
-            {middleEllipsisParts ? (
-              <>
-                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
-                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
-              </>
-            ) : shownName}
+          <span title={rowTitle} className={cn(gridNameClass, isTrashView ? 'line-clamp-1' : 'line-clamp-2')}>
+            {shownName}
           </span>
         )}
       </div>

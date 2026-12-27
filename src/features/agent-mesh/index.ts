@@ -2,6 +2,12 @@ import React from 'react';
 
 export { ApprovalTargetDetails } from './components/ApprovalTargetDetails';
 
+export { prefillExternalCliHandoff, runHandoffCommand, runSwarmCommand } from './composerActions';
+
+export const LazyMeshSettingsSection = React.lazy(() =>
+  import('./components/MeshSettingsSection').then((m) => ({ default: m.MeshSettingsSection })),
+);
+
 export const LazySwarmCapsuleBar = React.lazy(() =>
   import('./components/SwarmCapsuleBar').then((m) => ({ default: m.SwarmCapsuleBar })),
 );

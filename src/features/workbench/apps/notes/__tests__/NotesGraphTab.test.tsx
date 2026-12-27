@@ -1,6 +1,6 @@
 import { emitDstuFolderChange } from '@/dstu/folderEvents';
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
 import type { NotesLocalGraphViewProps } from '../graph/NotesLocalGraphView';
@@ -440,6 +440,98 @@ describe('graph invalidation and disconnected fallback', () => {
     ]));
     expect(viewProps.current?.data.nodes).toHaveLength(3);
     expect(document.querySelector('[data-notes-graph-legend]')).toBeInTheDocument();
+  });
+
+  it('keeps a pending global edge refresh when the active workspace tab changes', async () => {
+    const props = { open: true, notes, onOpenResource: vi.fn(), requestedScope: { mode: 'global' as const, requestId: 1 } };
+    const { rerender } = render(<NotesGraphTab {...props} activeResource={null} />);
+    const summary = await screen.findByTestId('notes-global-graph-summary');
+    expect(summary).toHaveTextContent('0 条关联');
+    fetchOutgoing.mockClear().mockResolvedValue([outgoingRow(center.id, center.name)]);
+    vi.useFakeTimers();
+    try {
+      changed({ type: 'updated', path: math.path, node: { ...math, updatedAt: 11 } });
+      rerender(<NotesGraphTab {...props} activeResource={physics} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+      expect(fetchOutgoing.mock.calls).toEqual([[math.id]]);
+      expect(summary).toHaveTextContent('1 条关联');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rebuilds all global links after reopening across a gap in workspace events', async () => {
+    const props = { notes, activeResource: null, onOpenResource: vi.fn(), requestedScope: { mode: 'global' as const, requestId: 1 } };
+    const { rerender } = render(<NotesGraphTab {...props} open />);
+    await screen.findByTestId('notes-global-graph-summary');
+    changed({ type: 'updated', path: math.path, node: { ...math, updatedAt: 11 } });
+    rerender(<NotesGraphTab {...props} open={false} />);
+    // The edit to physics happened while the graph had no subscription.
+    fetchOutgoing.mockClear().mockImplementation(async (id: string) =>
+      id === physics.id ? [outgoingRow(center.id, center.name)] : []);
+    await act(async () => { rerender(<NotesGraphTab {...props} open />); });
+    expect(fetchOutgoing).toHaveBeenCalledWith(physics.id);
+    expect(screen.getByTestId('notes-global-graph-summary')).toHaveTextContent('1 条关联');
+  });
+
+  const many = Array.from({ length: 24 }, (_, i) => node({ id: String(i), path: '/' + i }));
+
+  function startBlockedGlobalRead() {
+    let fail!: () => void;
+    const pending = new Promise<never>((_, reject) => { fail = () => reject(new Error('offline')); });
+    fetchOutgoing.mockReturnValue(pending);
+    const { unmount } = render(<NotesGraphTab open notes={many} activeResource={null} onOpenResource={vi.fn()}
+      requestedScope={{ mode: 'global', requestId: 1 }} />);
+    const started = fetchOutgoing.mock.calls.length;
+    expect(started).toBeGreaterThan(0);
+    expect(started).toBeLessThan(many.length);
+    return { started, fail, unmount };
+  }
+
+  it('stops queued reads and fallback scans when a global graph closes mid-load', async () => {
+    const { started, fail, unmount } = startBlockedGlobalRead();
+    unmount();
+    await act(async () => { fail(); });
+    expect(fetchOutgoing).toHaveBeenCalledTimes(started);
+    expect(getContent).not.toHaveBeenCalled();
+  });
+
+  it('stops the backend queue when an offline graph has switched to the client scan', async () => {
+    getContent.mockResolvedValue({ ok: true, value: '' });
+    const { started, fail } = startBlockedGlobalRead();
+    await act(async () => { fail(); });
+    expect(getContent).toHaveBeenCalledTimes(many.length);
+    expect(fetchOutgoing).toHaveBeenCalledTimes(started);
+    expect(screen.getByRole('alert')).toHaveTextContent('offline');
+  });
+
+  it.each(['local', 'global'] as const)('stops the %s fallback scan when the graph closes', async (mode) => {
+    fetchOutgoing.mockRejectedValue(new Error('offline'));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    getContent.mockImplementation(async () => {
+      await pending;
+      return { ok: true, value: '' };
+    });
+    const { unmount } = render(<NotesGraphTab open notes={many} activeResource={mode === 'local' ? center : null}
+      onOpenResource={vi.fn()} requestedScope={{ mode, requestId: 1 }} />);
+    await waitFor(() => expect(getContent).toHaveBeenCalled());
+    const started = getContent.mock.calls.length;
+    expect(started).toBeLessThan(many.length);
+    unmount();
+    await act(async () => { release(); });
+    expect(getContent).toHaveBeenCalledTimes(started);
+  });
+
+  it('does not expand a stale local neighborhood after switching notes', async () => {
+    window.localStorage.setItem('notes-local-graph:depth', '2');
+    let resolveCenter!: (rows: ReturnType<typeof outgoingRow>[]) => void;
+    fetchOutgoing.mockImplementationOnce(() => new Promise((resolve) => { resolveCenter = resolve; }));
+    const { rerender } = render(<NotesGraphTab open notes={notes} activeResource={center} onOpenResource={vi.fn()} />);
+    rerender(<NotesGraphTab open notes={notes} activeResource={math} onOpenResource={vi.fn()} />);
+    await act(async () => { resolveCenter([outgoingRow(physics.id, physics.name)]); });
+    expect(fetchOutgoing.mock.calls).toEqual([[center.id], [math.id]]);
+    expect(fetchBacklinks).not.toHaveBeenCalledWith(physics.id);
   });
 
   it('keeps both dirty sources when a slower incremental request is superseded', async () => {

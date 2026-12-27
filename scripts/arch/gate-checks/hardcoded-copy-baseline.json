@@ -7,46 +7,6 @@
       "count": 2
     },
     {
-      "rule": "jsx-attribute",
-      "file": "src/button-audit/ButtonAuditPage.tsx",
-      "count": 4
-    },
-    {
-      "rule": "jsx-expression",
-      "file": "src/button-audit/ButtonAuditPage.tsx",
-      "count": 6
-    },
-    {
-      "rule": "jsx-text",
-      "file": "src/button-audit/ButtonAuditPage.tsx",
-      "count": 19
-    },
-    {
-      "rule": "jsx-attribute",
-      "file": "src/button-audit/ControlSamples.tsx",
-      "count": 13
-    },
-    {
-      "rule": "jsx-text",
-      "file": "src/button-audit/ControlSamples.tsx",
-      "count": 59
-    },
-    {
-      "rule": "jsx-attribute",
-      "file": "src/button-audit/Samples.tsx",
-      "count": 11
-    },
-    {
-      "rule": "jsx-expression",
-      "file": "src/button-audit/Samples.tsx",
-      "count": 1
-    },
-    {
-      "rule": "jsx-text",
-      "file": "src/button-audit/Samples.tsx",
-      "count": 36
-    },
-    {
       "rule": "jsx-text",
       "file": "src/command-palette/CommandPalette.tsx",
       "count": 1
@@ -149,7 +109,7 @@
     {
       "rule": "jsx-text",
       "file": "src/debug-panel/plugins/AttachmentInjectionDebugPlugin.tsx",
-      "count": 13
+      "count": 12
     },
     {
       "rule": "jsx-text",
@@ -409,7 +369,7 @@
     {
       "rule": "jsx-text",
       "file": "src/debug-panel/plugins/ImageAttachmentInspectorPlugin.tsx",
-      "count": 22
+      "count": 20
     },
     {
       "rule": "jsx-expression",
@@ -434,7 +394,7 @@
     {
       "rule": "jsx-text",
       "file": "src/debug-panel/plugins/LayoutDebugPlugin.tsx",
-      "count": 23
+      "count": 21
     },
     {
       "rule": "jsx-text",
@@ -619,12 +579,12 @@
     {
       "rule": "jsx-text",
       "file": "src/debug-panel/plugins/SubagentMessageFlowDebugPlugin.tsx",
-      "count": 14
+      "count": 13
     },
     {
       "rule": "jsx-attribute",
       "file": "src/debug-panel/plugins/SubagentTestPlugin.tsx",
-      "count": 5
+      "count": 4
     },
     {
       "rule": "jsx-expression",
@@ -835,11 +795,6 @@
       "rule": "jsx-text",
       "file": "src/features/chat/dev/StoreInspector.tsx",
       "count": 2
-    },
-    {
-      "rule": "jsx-text",
-      "file": "src/features/chat/pages/SessionItemRenderer.tsx",
-      "count": 1
     },
     {
       "rule": "jsx-text",

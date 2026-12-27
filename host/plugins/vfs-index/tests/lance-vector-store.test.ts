@@ -1,8 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createStorageService } from '../../../platform/storage/service.ts';
+import { describe, expect, it } from 'vitest';
+import { setupMigratedStorage } from './support/migrated-storage.ts';
 import type { LanceConnection, LanceEngineService, LanceSearchRequest, LanceTable, LanceTableSchema, LanceVectorColumn } from '../api.ts';
 import { LegacyKbStore } from '../src/legacy-kb-store.ts';
 import { ChatLanceStore } from '../src/chat-embeddings.ts';
@@ -73,34 +70,7 @@ class MemoryKbEngine implements LanceEngineService {
   async connect(): Promise<LanceConnection> { return this.connection; }
 }
 
-const storages: Array<ReturnType<typeof createStorageService>> = [];
-const dirs: string[] = [];
-let templateDir: string;
-
-beforeAll(async () => {
-  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-kb-template-'));
-  const storage = createStorageService({
-    baseDir: templateDir,
-    dataLocalDir: path.join(templateDir, 'local'),
-  });
-  const report = await storage.migrations.runAll();
-  if (!report.success) throw new Error('migration failed');
-  storage.dispose();
-}, 180_000);
-
-function migratedStorage(): ReturnType<typeof createStorageService> {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vfs-kb-'));
-  fs.cpSync(templateDir, base, { recursive: true });
-  const storage = createStorageService({ baseDir: base, dataLocalDir: path.join(base, 'local') });
-  dirs.push(base);
-  storages.push(storage);
-  return storage;
-}
-
-afterEach(() => {
-  while (storages.length > 0) storages.pop()!.dispose();
-  while (dirs.length > 0) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
-});
+const migratedStorage = setupMigratedStorage('vfs-kb-');
 
 describe('Rust lance_vector_store.rs tests', () => {
   it('parse_dim_from_table_name_accepts_any_dim_and_rejects_others', () => {

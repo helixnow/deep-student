@@ -237,8 +237,8 @@ export const MinDurationShineBadge: React.FC<MinDurationShineBadgeProps> = ({
       data-shining={isShining ? 'true' : 'false'}
       data-min-duration-ms={resolvedMinDurationMs}
       className={cn(
-        'inline-flex items-center transition-opacity duration-200',
-        isShining && 'animate-pulse opacity-75',
+        'inline-flex items-center motion-safe:transition-opacity motion-safe:duration-200',
+        isShining && 'motion-safe:animate-pulse motion-safe:opacity-75',
         className,
       )}
     >

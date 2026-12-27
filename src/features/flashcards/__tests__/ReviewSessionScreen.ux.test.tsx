@@ -13,7 +13,9 @@ const { invokeMock, dispatchMock, notifyMock, speakMock, stopTtsMock, replayAudi
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({
-  AnkiTemplateCardFace: () => <div data-testid="card-face" />,
+  AnkiTemplateCardFace: ({ fallbackText }: { fallbackText?: string }) => (
+    <div data-testid="card-face">{fallbackText}</div>
+  ),
 }));
 vi.mock('@/components/anki/utils/cardMedia', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/anki/utils/cardMedia')>()),
@@ -68,6 +70,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ReviewSessionScreen } from '../screens/ReviewSessionScreen';
+import { FlashcardsMobileChromeContext, type FlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 import { SessionSummary } from '../review/SessionSummary';
 import { UndoNudge } from '../review/UndoNudge';
 import {
@@ -133,6 +136,42 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     fireEvent.click(screen.getByRole('button', { name: 'review.returnWhenDue' }));
     expect(exit).toHaveBeenCalledOnce();
     expect(invokeMock).not.toHaveBeenCalledWith('fsrs_rate', expect.anything());
+  });
+
+  it.each([
+    { front: '', back: 'Answer', text: 'Question' },
+    { front: 'Question', back: '', text: 'Answer' },
+  ])('reads only the visible face across a flip when text supplies the $text', async (card) => {
+    seedSession([{ id: 'text-fallback', ...card }]);
+    render(<ReviewSessionScreen />);
+
+    expect(screen.getByTestId('card-face')).toHaveTextContent(/^Question$/);
+    const speak = screen.getByTestId('fc-review-tts');
+    expect(speak).toBeEnabled();
+    fireEvent.click(speak);
+    await waitFor(() => expect(speakMock.mock.calls).toEqual([['Question']]));
+
+    fireEvent.click(screen.getByTestId('card-face'));
+    expect(screen.getByTestId('card-face')).toHaveTextContent(/^Answer$/);
+    expect(speak).toBeEnabled();
+    fireEvent.click(speak);
+    await waitFor(() => expect(speakMock.mock.calls).toEqual([['Question'], ['Answer']]));
+  });
+
+  it('can read a text-only card from the mobile review menu', async () => {
+    const publish = vi.fn<(chrome: FlashcardsMobileChrome | null) => void>();
+    seedSession([{ id: 'text-only', front: '', back: '', text: 'Bonjour' }]);
+    render(
+      <FlashcardsMobileChromeContext.Provider value={publish}>
+        <ReviewSessionScreen />
+      </FlashcardsMobileChromeContext.Provider>,
+    );
+    render(<>{publish.mock.lastCall?.[0]?.rightActions}</>);
+    fireEvent.click(screen.getByRole('button', { name: 'common:more' }));
+    const speak = await screen.findByRole('menuitem', { name: 'Read card aloud' });
+    expect(speak).toBeEnabled();
+    fireEvent.click(speak);
+    await waitFor(() => expect(speakMock).toHaveBeenCalledWith('Bonjour'));
   });
 
   it('speaks the active card face via TTS and exposes clickable Replay Audio when card has APKG sound', async () => {

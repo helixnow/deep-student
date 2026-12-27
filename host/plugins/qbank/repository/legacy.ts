@@ -4,7 +4,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { DraftQuestion, QuestionImage, QuestionOption } from '../api.ts';
 import type { JsonValue, QuestionImage as VfsQuestionImage, QuestionRepository } from '../../vfs-repos/api.ts';
 import type { QbankPorts } from '../src/ports.ts';
-import { jsonField, jsonGet, readDraft } from './authoring.ts';
+import { draftEvidenceDiff, jsonField, jsonGet, readDraft } from './authoring.ts';
 import { reparseResolveReceipt } from './authoring-decode.ts';
 import { toDifficulty, toQuestionType } from '../src/question-enums.ts';
 import { cloneJsonValue, valueFromStr } from '../src/raw-json-number.ts';
@@ -584,19 +584,9 @@ export function diffQuestion(question: DraftQuestion, row: CanonicalRow): Repars
   return changes;
 }
 
-export function draftSourceSlot(db: SqlExecutor, examId: string, metadata: JsonValue,
-  question: DraftQuestion): { slot: string | null; reason: string | null } {
-  if (question.answer_origin === 'generated') {
-    return { slot: null, reason: '草稿题目答案由模型生成，没有可复核来源槽' };
-  }
-  const sourcesValue = jsonField(metadata, 'sources');
-  const sources: unknown[] = Array.isArray(sourcesValue) ? sourcesValue : [];
-  if (sources.length === 0 || question.source_refs.length === 0) {
-    return { slot: null, reason: null };
-  }
-  if (question.original_label === null || question.original_label.trim() === '') {
-    return { slot: null, reason: '草稿题目缺少原题号，无法建立稳定来源槽' };
-  }
+function draftSourceMap(db: SqlExecutor, examId: string, metadata: JsonValue): Map<string, string> | null {
+  const sources = jsonField(metadata, 'sources');
+  if (!Array.isArray(sources) || sources.length === 0) return null;
   const mapping = new Map<string, string>();
   for (const raw of sources) {
     const source = object(raw);
@@ -609,6 +599,20 @@ export function draftSourceSlot(db: SqlExecutor, examId: string, metadata: JsonV
       `SELECT id FROM qbank_sources WHERE exam_id = ?1 AND source_key = ?2 AND deleted_at IS NULL`,
       [examId, stable]);
     if (id !== undefined) mapping.set(local, id);
+  }
+  return mapping;
+}
+
+function draftSourceSlot(question: DraftQuestion,
+  mapping: ReadonlyMap<string, string> | null): { slot: string | null; reason: string | null } {
+  if (question.answer_origin === 'generated') {
+    return { slot: null, reason: '草稿题目答案由模型生成，没有可复核来源槽' };
+  }
+  if (mapping === null || question.source_refs.length === 0) {
+    return { slot: null, reason: null };
+  }
+  if (question.original_label === null || question.original_label.trim() === '') {
+    return { slot: null, reason: '草稿题目缺少原题号，无法建立稳定来源槽' };
   }
   const sourceIds: [string, number | null][] = [];
   for (const reference of question.source_refs) {
@@ -631,7 +635,8 @@ export function supportsStandaloneImport(question: DraftQuestion): boolean {
 function restrictReparseActions(item: ReparseItem, question: DraftQuestion, resolved: boolean): void {
   if (resolved) {
     item.allowed_actions = [];
-    item.reason = '该草稿已完成复核；原决策重试只返回已保存结果，不会再次导入';
+    const message = '该草稿已完成复核；原决策重试只返回已保存结果，不会再次导入';
+    item.reason = item.status === 'changed' && item.reason ? `${item.reason}。${message}` : message;
   } else if (!supportsStandaloneImport(question)) {
     item.allowed_actions = item.allowed_actions.filter(action => action !== 'import_as_new');
   }
@@ -678,7 +683,8 @@ export function imageExists(db: SqlExecutor, imageId: string, hash: string): boo
       WHERE f.id = ?1 AND f.blob_hash = ?2 AND f.deleted_at IS NULL)`, [imageId, hash]));
 }
 
-export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: string | null): ReparseReport {
+export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: string | null,
+  questions: QuestionRepository): ReparseReport {
   const exam = db.get<{ metadata_json: string }>(
     'SELECT metadata_json FROM exam_sheets WHERE id = ?1 AND deleted_at IS NULL', [examId]);
   if (exam === undefined) throw new LegacyNotFound('目标题目集不存在');
@@ -717,8 +723,23 @@ export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: s
   let newCount = 0;
   let deletedCount = 0;
   let ambiguousCount = 0;
-  for (const question of draft.document.questions) {
-    const slotResult = draftSourceSlot(db, examId, draft.metadata, question);
+  const sources = draftSourceMap(db, examId, draft.metadata);
+  const ids = new Set<string>();
+  const entries = draft.document.questions.map(question => {
+    const slotResult = draftSourceSlot(question, sources);
+    const candidates = slotResult.slot === null ? [] : bySource.get(slotResult.slot) ?? [];
+    const live = candidates.filter(row => !row.deleted);
+    const match = live.length === 1 ? live[0] : undefined;
+    // Even a text-only draft can remove the last recorded answer page.
+    if (match) ids.add(match.id);
+    return { question, slotResult, candidates, live };
+  });
+  // Use the same batched, ordered material hydration as commitDraftRows.
+  const hydrated = ids.size ? questions.getQuestionsByIds(db, [...ids]) : [];
+  const stored = new Map(hydrated.map(row => [row.id, row]));
+  const firstInGroup = new Map<string, string>();
+  const diffEvidence = draftEvidenceDiff(draft.document, sources ?? new Map());
+  for (const { question, slotResult, candidates, live } of entries) {
     const item: ReparseItem = {
       local_id: question.local_id, source_key: slotResult.slot, status: '',
       canonical_question_id: null, canonical_revision: null, candidate_question_ids: [],
@@ -740,8 +761,6 @@ export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: s
       items.push(item);
       continue;
     }
-    const candidates = bySource.get(slotResult.slot) ?? [];
-    const live = candidates.filter(row => !row.deleted);
     const deleted = candidates.filter(row => row.deleted);
     item.candidate_question_ids = candidates.map(row => row.id);
     if (canonicalMarker && liveCount === 0 && live.length === 0) {
@@ -760,14 +779,44 @@ export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: s
       item.canonical_question_id = row.id;
       item.canonical_revision = canonicalRevision(row);
       const changes = diffQuestion(question, row);
-      if (changes.length === 0) {
-        item.status = 'unchanged';
+      const current = stored.get(row.id);
+      if (!current && ids.has(row.id)) throw new LegacyConflict('无法读取正式题目，请重新载入后再复核');
+      const evidence = current ? diffEvidence(question, current) : [];
+      item.changes = [...changes, ...evidence];
+      item.status = item.changes.length ? 'changed' : 'unchanged';
+      if (item.status === 'changed') changedCount += 1;
+
+      // Preserve the original actions for ordinary edits. A single-question
+      // replacement cannot update shared materials.
+      const group = question.group_id ?? row.group_id;
+      if (evidence.some(change => change.field === 'materials')) {
         item.allowed_actions = ['keep_existing'];
+        const key = JSON.stringify([row.group_id, question.group_id]);
+        const first = firstInGroup.get(key);
+        item.reason = `题组 ${group} 的共享材料已变化，单题复核无法替换共享材料`;
+        if (first === undefined) {
+          firstInGroup.set(key, item.local_id);
+        } else {
+          // Member questions share the same ordered pair of material lists.
+          item.changes = item.changes.filter(change => change.field !== 'materials');
+          item.reason += `，差异详见 ${first}`;
+        }
+      } else if (evidence.some(change => change.field === 'answer_source_refs')) {
+        // Replacement retains the original source links. A detached copy drops them.
+        item.allowed_actions = ['keep_existing'];
+        item.reason = '答案来源页已变化，单题复核无法更新来源页';
       } else {
-        item.status = 'changed';
-        item.changes = changes;
-        item.allowed_actions = ['keep_existing', 'import_as_new', 'replace_existing'];
-        changedCount += 1;
+        // replaceQuestionForReparse preserves the old images for an empty list.
+        const clearsImages = evidence.length > 0 && question.images.length === 0;
+        item.allowed_actions = ['keep_existing'];
+        if (changes.length > 0) {
+          item.allowed_actions.push('import_as_new');
+          if (!clearsImages) item.allowed_actions.push('replace_existing');
+        }
+        if (evidence.length) {
+          const reason = clearsImages ? '草稿已删除全部题图，替换无法清空原题配图' : '题图已变化';
+          item.reason = group ? `题组 ${group}，${reason}` : reason;
+        }
       }
     } else if (deleted.length > 0) {
       item.status = 'deleted';
@@ -803,6 +852,8 @@ export function reparseReport(db: SqlExecutor, examId: string, requestedJobId: s
       local_id: item.local_id, source_key: item.source_key, status: item.status,
       canonical_question_id: item.canonical_question_id,
       canonical_revision: item.canonical_revision, candidates: item.candidate_question_ids,
+      // Material edits do not advance question revisions. Omit absent changes for old reports.
+      materials: item.changes.find(change => change.field === 'materials'),
     })),
     canonical_only: canonicalOnly.map(item => ({
       question_id: item.question_id, source_key: item.source_key,

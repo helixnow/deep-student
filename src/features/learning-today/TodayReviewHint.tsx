@@ -55,7 +55,7 @@ const skipSubscription = () => () => {};
 export interface TodayReviewHintAvailability {
   /** 是否存在可展示的今日待复习 / 薄弱点 / 周报 / 新手三步内容 */
   hasContent: boolean;
-  /** 是否存在今天到期的卡片、错题、笔记或待办 */
+  /** 是否存在可练闪卡、待复习题目、笔记或今日待办 */
   hasDueItems: boolean;
 }
 
@@ -110,7 +110,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
 
   const items = [
-    { key: 'cards', count: today.cards, icon: <Cards size={14} aria-hidden="true" />, label: t('today_center.cards_due', { defaultValue: '到期卡片' }), onClick: () => openTodayReviewTarget('cards') },
+    { key: 'cards', count: today.cards, icon: <Cards size={14} aria-hidden="true" />, label: t('today_center.cards_available'), onClick: () => openTodayReviewTarget('cards') },
     { key: 'mistakes', count: today.mistakes, icon: <WarningDiamond size={14} aria-hidden="true" />, label: t('today_center.mistakes_due', { defaultValue: '题库复习' }), onClick: () => openTodayReviewTarget('mistakes') },
     { key: 'notes', count: today.notes, icon: <Notebook size={14} aria-hidden="true" />, label: t('today_center.notes_due', { defaultValue: '待复习笔记' }), onClick: () => openTodayReviewTarget('notes') },
     { key: 'todos', count: todoDueCount, icon: <ListChecks size={14} aria-hidden="true" />, label: t('today_center.todo_due', { defaultValue: '今日待办' }), onClick: () => openTodayReviewTarget('todos') },

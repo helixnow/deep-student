@@ -31,7 +31,7 @@ import type { Operations } from './operations.ts';
 import { formatBackupProgressMessage, resolveBackupLocale } from './progress-messages.ts';
 import { requestsAllAssetTypes } from './asset-catalog.ts';
 import { DATABASE_IDS, type CoordinatedId } from './migrations.ts';
-import { removeTempFile, walkActualFiles } from './zip/shared.ts';
+import { quarantineInterruptedWrites, removeTempFile } from './zip/shared.ts';
 
 // A failed import can be retried days later, after a download has reused the file name.
 function zipRevision(path: string): string {
@@ -498,15 +498,10 @@ export class ZipCommands {
       if (!lstatSync(importRoot).isDirectory()) throw new Error('ZIP 暂存根必须是普通目录');
       const stage = join(importRoot, validateBackupId(job.job_id));
       const existing = lstatSync(stage, { throwIfNoEntry: false });
-      let isResuming = resumable && checkpoint?.partial_output === stage && existing?.isDirectory() === true;
+      const isResuming = resumable && checkpoint?.partial_output === stage && existing?.isDirectory() === true;
       if (existing && !isResuming) throw new Error('ZIP 暂存目标已存在，拒绝覆盖');
-      if (isResuming && (await walkActualFiles(stage)).some(path => /^\..+\.[\da-f-]{36}\.tmp$/i.test(basename(path)))) {
-        // An interrupted atomic entry write is neither a verified file nor part
-        // of the archive. Preserve the old private directory and extract afresh.
-        await rename(stage, join(importRoot, `.${job.job_id}.${randomUUID()}.interrupted`));
-        isResuming = false;
-      }
-      if (!isResuming) mkdirSync(stage, { mode: 0o700 });
+      if (isResuming) await quarantineInterruptedWrites(stage);
+      else mkdirSync(stage, { mode: 0o700 });
       stagingDir = stage;
 
       const sourceParams: BackupJobParams = {
