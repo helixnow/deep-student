@@ -135,6 +135,21 @@ ctx.ui.contribute('theme.variants', { id: 'sepia', value: {
 | 语义锚点 | `ctx.ui.anchors` → `{ registerAnchorRevealHandler(kind, handler), reveal(target, options?), upsertAnchorEdges(edges), pruneAnchorEdgesBySource(params), queryAnchorEdgesByTarget(params), subscribeAnchorEdgesChanged(fn) }` | 揭示处理器与反向链接订阅自动撤销 |
 | 摘录拖拽 | `ctx.ui.dnd` → `{ startExcerptDrag(event, input), hasExcerptMime(event), readExcerptDrag(event), registerExcerptDropTarget(el, onDrop, options?), emitAutoExcerpt(input), subscribeAutoExcerpt(fn) }` | 落点监听与自动摘录订阅自动撤销，DOM `data-ds-excerpt-drop` 重置为 `'idle'` |
 
+### 窗口内共享资源（v2 新增）
+
+用 `ctx.ui.resources.provide('acme.study-stats', (id, signal) => loadSummary(id, signal))` 登记读取函数。
+每个协议只能有一个提供者，社区插件的协议名须等于插件 id。资源对窗口内所有插件可见，只返回可公开分享的只读数据，
+仍由提供者校验 id 和访问权限。URI 只用于分发，不会触发网络或文件访问。
+
+以 `ds-resource://acme.study-stats/today` 为例，最后一段用 `encodeURIComponent(id)` 编码，
+id 不允许包含斜杠、反斜杠、控制字符或使用 `.`、`..`。同一 URI 的组件共用一次读取。
+数据变化时调用 `ctx.ui.resources.refresh(uri)`，新的读取会取消上一次。刷新中或失败时保留上次成功值。
+提供者撤销或卸载时清空旧值，重新登记后自动读取。
+
+组件卸载时退订。若标签页切换后仍需缓存，打开时调用 `ctx.ui.resources.pin(uri, tab.signal)`，
+关闭时中止该标签页的 `AbortController`。也可调用返回的撤销函数提前释放。最后一个订阅或固定引用释放时取消读取并丢弃缓存，
+插件卸载时释放其固定引用，窗口关闭时释放全部资源。
+
 ### 跨插件互操作协议 v1（`ds-anchor://v1/...` 与 `DS_EXCERPT_MIME`）
 
 SDK 直接导出纯函数与常量供插件与视图桥接使用：
@@ -162,6 +177,7 @@ Host 插件回来后自动装回；降级 ⇄ 可用切换时按原参数重装�
 | `useT()` | 绑定所属插件命名空间的 `t`，语言变化时重渲染 |
 | `usePluginStorage(key, initial)` | `[value, setValue]`，与 `ctx.ui.storage` 同步 |
 | `usePluginStore(store, selector?)` | 订阅插件 store |
+| `useResource<P>(uri)` | `UiResourceSnapshot<P>`，`status` 为 `unavailable`、`loading`、`ready` 或 `error`，`value` 为最近一次成功值，失败时另有 `error` |
 | `usePlatform()` | 当前平台信息 |
 | `useNavigate()` | 以所属插件为来源的导航函数 |
 | `usePluginScope()` | `{ id, origin }` 或 null |
