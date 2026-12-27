@@ -12,10 +12,11 @@
  * R1-14：todo://changed 经 registerDomainListener；详情面板编辑中延迟 reload。
  */
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CheckCircle, DotsThree, ListChecks, MagnifyingGlass, Plus } from '@phosphor-icons/react';
-import { APP_EVENTS, addAppEventListener } from '@/events';
+import { useViewStore } from '@/stores/viewStore';
+import { cancelPendingTodoToday, takePendingTodoToday, usePendingTodoToday } from '@/events/todoNavigation';
 import { onLearningSync } from '@/events/learningSync';
 import { cn } from '@/utils/cn';
 import { ShellViewSwitch } from '@/components/ui/ShellViewSwitch';
@@ -58,9 +59,6 @@ interface TodoContentViewProps {
 const DETAIL_PANEL_SELECTOR = '[data-todo-detail-panel]';
 const RELOAD_RETRY_MS = 400;
 const RELOAD_MAX_ATTEMPTS = 25;
-/** 与 learning-today/openTodayReview 共用的智能视图信标键（避免新增跨 feature import） */
-const TODO_PENDING_SMART_VIEW_KEY = 'todo.pendingSmartView';
-
 function isDetailPanelFocused(): boolean {
   if (typeof document === 'undefined') return false;
   const el = document.activeElement;
@@ -97,6 +95,7 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
   const {
     initialize,
     setActiveList,
+    openTodayQueue,
     setViewFilter,
     activeListId,
     filter,
@@ -151,47 +150,21 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
   }, []);
   const useMobileLayout = isSmallScreen && !inWorkbenchWindow;
 
-  const consumePendingSmartView = useCallback((): boolean => {
-    try {
-      const pending = localStorage.getItem(TODO_PENDING_SMART_VIEW_KEY);
-      if (pending === 'today') {
-        localStorage.removeItem(TODO_PENDING_SMART_VIEW_KEY);
-        closeDesktopTrash();
-        setTrashOpen(false);
-        setWorkspaceView('todos');
-        setViewFilter('today');
-        return true;
-      }
-    } catch {
-      // localStorage 不可用时静默降级
-    }
-    return false;
-  }, [closeDesktopTrash, setViewFilter, setWorkspaceView]);
+  const pendingTodayEntry = usePendingTodoToday();
+  const activeTodoPage = useViewStore(s => s.currentView === 'todo');
 
   useEffect(() => {
-    const hasPendingToday = (() => {
-      try {
-        return localStorage.getItem(TODO_PENDING_SMART_VIEW_KEY) === 'today';
-      } catch {
-        return false;
-      }
-    })();
-    void Promise.resolve(
-      initialize({
-        skipAutoToday: Boolean(todoListId || initialView === 'automations' || hasPendingToday),
-      }),
-    ).finally(() => {
-      consumePendingSmartView();
-    });
-  }, [initialize, consumePendingSmartView]); // eslint-disable-line react-hooks/exhaustive-deps
+    void initialize({ skipAutoToday: Boolean(todoListId || initialView === 'automations') });
+  }, [initialize]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    return addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, (detail) => {
-      if (detail?.view === 'todo') {
-        consumePendingSmartView();
-      }
-    });
-  }, [consumePendingSmartView]);
+    if (!activeTodoPage || !pendingTodayEntry || rootRef.current?.closest('[data-wb-sys-app]')) return;
+    if (!takePendingTodoToday(pendingTodayEntry)) return;
+    if (todoListId || initialView === 'automations') return;
+    closeDesktopTrash();
+    setTrashOpen(false);
+    void openTodayQueue();
+  }, [activeTodoPage, pendingTodayEntry, closeDesktopTrash, openTodayQueue, todoListId, initialView]);
 
   useEffect(() => {
     if (initialView) setWorkspaceView(initialView);
@@ -421,6 +394,7 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
               <TodoSidebar
                 onItemSelect={() => setSidebarOpen(false)}
                 onOpenTrash={() => {
+                  cancelPendingTodoToday();
                   setSidebarOpen(false);
                   setTrashOpen(true);
                 }}

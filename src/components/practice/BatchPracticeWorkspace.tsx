@@ -38,6 +38,7 @@ import {
   parseImageAnswerEnvelope,
 } from '@/api/questionBankApi';
 import { isMobileHost, offerSavedPractice } from './practiceViewportHandoff';
+import { notifyPracticeGraded } from './practiceRecordUpdates';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
 import { onLearningSync } from '@/events/learningSync';
 import { matchesPracticeSource } from '@/services/practice/practiceSource';
@@ -1449,6 +1450,8 @@ export default function BatchPracticeWorkspace({
       const updated = action === 'retry'
         ? await practiceApi.retry(attempt.id, question.id)
         : await practiceApi.grade(attempt.id, question.id, action.correct, action.score);
+      // The owning history can outlive the workspace that saved this grade.
+      if (action !== 'retry') notifyPracticeGraded(updated);
       if (!isCurrent()) return;
       attemptMutationVersionRef.current += 1;
       setAttempt(updated);

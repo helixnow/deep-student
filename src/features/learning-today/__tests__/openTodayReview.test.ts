@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_EVENTS, addAppEventListener, dispatchAppEvent } from '@/events';
+import { takePendingTodoToday, usePendingTodoToday } from '@/events/todoNavigation';
 
 const { launch, isEnabled, activateDetailed, openDueNotesReview, flashcards } = vi.hoisted(() => ({
   launch: vi.fn(),
@@ -13,23 +15,23 @@ vi.mock('@/features/flashcards/store/fsrsReviewStore', () => ({
   useFsrsReviewStore: { getState: () => flashcards },
 }));
 
-import { TODO_PENDING_SMART_VIEW_KEY, openResourceLibrary, openTodayReviewTarget } from '../openTodayReview';
+import { openResourceLibrary, openTodayReviewTarget } from '../openTodayReview';
 import { closeDueMistakesReview, isDueMistakesReviewOpen } from '../dueMistakesReview';
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('openTodayReviewTarget', () => {
   const navigations: Array<{ view?: string }> = [];
-  const onNavigate = (event: Event) => navigations.push((event as CustomEvent<{ view?: string }>).detail);
+  let stopListening: () => void;
 
   beforeEach(() => {
     vi.clearAllMocks();
     navigations.length = 0;
     flashcards.screen = 'library';
     closeDueMistakesReview();
-    window.addEventListener('NAVIGATE_TO_VIEW', onNavigate);
+    stopListening = addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, detail => navigations.push(detail));
   });
-  afterEach(() => window.removeEventListener('NAVIGATE_TO_VIEW', onNavigate));
+  afterEach(() => stopListening());
 
   it('opens the flashcards Today screen on the study desktop, where classic view events go nowhere', async () => {
     isEnabled.mockReturnValue(true);
@@ -106,26 +108,63 @@ describe('openTodayReviewTarget', () => {
     expect(navigations).toEqual([]);
   });
 
-  it('sets the pending Today smart-view beacon and navigates to todo in the classic shell', async () => {
+  it('navigates synchronously without leaving a persistent view override in the classic shell', () => {
     isEnabled.mockReturnValue(false);
-    localStorage.removeItem(TODO_PENDING_SMART_VIEW_KEY);
+    localStorage.removeItem('todo.pendingSmartView');
     openTodayReviewTarget('todos');
-    await flush();
-    expect(localStorage.getItem(TODO_PENDING_SMART_VIEW_KEY)).toBe('today');
+    expect(localStorage.getItem('todo.pendingSmartView')).toBeNull();
     expect(navigations).toEqual([{ view: 'todo' }]);
+  });
+
+  it('lets a late page take only the current request once and removes its listeners', () => {
+    isEnabled.mockReturnValue(false);
+    const stop = addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, ({ view }) => {
+      if (view === 'todo') dispatchAppEvent(APP_EVENTS.VIEW_SWITCHED, { from: 'chat-v2', to: view });
+    });
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    try {
+      openTodayReviewTarget('todos');
+      dispatchAppEvent(APP_EVENTS.WORKBENCH_MODE_CHANGED, { enabled: true });
+      expect(usePendingTodoToday.getState()).toBeNull();
+      openTodayReviewTarget('todos');
+      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
+      expect(usePendingTodoToday.getState()).toBeNull();
+      openTodayReviewTarget('todos');
+      const previous = usePendingTodoToday.getState();
+      openTodayReviewTarget('todos');
+      const latest = usePendingTodoToday.getState();
+      expect(previous).not.toBeNull();
+      expect(latest).not.toBe(previous);
+      expect(takePendingTodoToday(previous)).toBe(false);
+      expect(takePendingTodoToday(latest)).toBe(true);
+      expect(takePendingTodoToday(latest)).toBe(false);
+      expect(usePendingTodoToday.getState()).toBeNull();
+      expect(added.mock.calls.length).toBeGreaterThan(0);
+      for (const [type, listener] of added.mock.calls) {
+        expect(removed.mock.calls.some(([name, fn]) => name === type && fn === listener)).toBe(true);
+      }
+    } finally {
+      added.mockRestore();
+      removed.mockRestore();
+      stop();
+      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
+    }
   });
 });
 
 describe('openResourceLibrary', () => {
   const navigations: unknown[] = [];
-  const onNavigate = (event: Event) => navigations.push([event.constructor.name, (event as CustomEvent).detail]);
+  let stopListening: () => void;
 
   beforeEach(() => {
     vi.clearAllMocks();
     navigations.length = 0;
-    window.addEventListener('NAVIGATE_TO_VIEW', onNavigate);
+    stopListening = addAppEventListener(APP_EVENTS.NAVIGATE_TO_VIEW, (detail, event) => {
+      navigations.push([event.constructor.name, detail]);
+    });
   });
-  afterEach(() => window.removeEventListener('NAVIGATE_TO_VIEW', onNavigate));
+  afterEach(() => stopListening());
 
   it('opens the files window on the study desktop', () => {
     isEnabled.mockReturnValue(true);

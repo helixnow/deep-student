@@ -472,6 +472,8 @@ describe('fsrsReviewStore session transitions', () => {
   });
 
   afterEach(() => {
+    stopFsrsDayRolloverTimer();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     set(getInitialState(), true);
   });
@@ -505,6 +507,8 @@ describe('fsrsReviewStore session transitions', () => {
   });
 
   it('clears pending ratings on batch entry and starts the clock only after preparation', async () => {
+    const readyAt = new Date(2026, 0, 2, 3, 59);
+    vi.useFakeTimers({ now: readyAt });
     const row = { ...card, ankiCardId: 'saved' };
     invokeMock.mockResolvedValueOnce({ states: [row] }).mockResolvedValueOnce({ learnAheadMinutes: 15 });
     const start = get().startBatchSession(['saved']);
@@ -517,6 +521,8 @@ describe('fsrsReviewStore session transitions', () => {
     await expect(start).resolves.toBe(true);
     expect(get()).toStrictEqual({
       ...started, ...deferred, sessionMode: 'batch', queue: [expect.objectContaining(row)],
+      sessionStartedAtMs: readyAt.getTime(), dueDateKey: '2026-01-02',
+      dueLogicalDayKey: '2026-01-01', dueTimezoneOffset: readyAt.getTimezoneOffset(),
     });
   });
 });

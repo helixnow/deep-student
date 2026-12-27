@@ -213,7 +213,7 @@ export function InlineMediaPreview({ preview, kind, label, owner }: InlineMediaP
         <Icon size={18} aria-hidden className="shrink-0 text-muted-foreground" />
         <ComposerResourceName name={label} className="min-w-0 text-sm font-medium" />
       </div>
-      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2">
+      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 [--m-press-scale:1]">
         {!source && (
           <DsButton ref={setControl} variant="ghost" size="sm" onClick={play} aria-disabled={loading}
             aria-busy={loading}

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
+import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
@@ -617,6 +618,127 @@ describe('qbank_practice.rs', () => {
       expect(submitted.results[0]).toMatchObject({ status: 'incorrect', is_correct: false });
       expect(submitted.answers).toEqual({ [question.id]: 'B' });
     } finally { await f.dispose(); }
+  });
+
+  it('keeps one paper on the submission day even when writing its answers crosses local midnight', async () => {
+    const f = await fixture(true);
+    const questions = f.host.ctx.vfsRepo.questions;
+    const insert = questions.insertSubmission.bind(questions);
+    const writes = vi.spyOn(questions, 'insertSubmission');
+    const midnight = new Date(2026, 0, 2).getTime();
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: midnight - 30_100 });
+      const first = await f.host.invoke<Question>('qbank_create_question', { params: params('first') });
+      const second = await f.host.invoke<Question>('qbank_create_question', { params: params('second') });
+      const draft = await createPractice(f.host, [first.id, second.id], { mode: 'mock_exam' });
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [first.id]: 'A', [second.id]: 'B' },
+          marked_ids: [], current_index: 1, elapsed_seconds: 30 },
+      });
+      vi.setSystemTime(midnight - 100);
+      writes.mockImplementationOnce((...args) => {
+        const id = insert(...args);
+        vi.setSystemTime(midnight + 100);
+        return id;
+      });
+      const submit = () => f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id: draft.id, revision: saved.revision });
+      const attempt = await submit();
+      expect(Date.now()).toBeGreaterThan(midnight);
+      expect(Date.parse(attempt.submitted_at)).toBeLessThan(midnight);
+      expect(await submit()).toEqual(attempt);
+      expect(f.db.all('SELECT submitted_at, is_correct FROM answer_submissions ORDER BY rowid')).toEqual([
+        { submitted_at: attempt.submitted_at, is_correct: 1 },
+        { submitted_at: attempt.submitted_at, is_correct: 0 },
+      ]);
+      for (const questionId of [first.id, second.id]) {
+        const live = await f.host.invoke<Question>('qbank_get_question', { questionId });
+        expect(live.last_attempt_at).toBe(attempt.submitted_at);
+        expect(Date.parse(live.updated_at)).toBeGreaterThanOrEqual(midnight);
+      }
+      expect(await f.host.invoke('qbank_list_mistakes', { request: {} })).toMatchObject({
+        items: [{ id: second.id, last_attempt_at: attempt.submitted_at }],
+      });
+      expect(await f.host.invoke('qbank_get_learning_trend', {
+        request: { exam_id: 'exam_1', start_date: '2026-01-01', end_date: '2026-01-02' },
+      })).toMatchObject([{ attempt_count: 2, correct_count: 1 }, { attempt_count: 0 }]);
+    } finally {
+      writes.mockRestore();
+      vi.useRealTimers();
+      await f.dispose();
+    }
+  });
+
+  it('orders a paper after a single answer in the same millisecond without retiming later answers', async () => {
+    const f = await fixture();
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 0, 2, 12, 0, 0, 500) });
+      const question = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const single = () => f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: question.id, user_answer: 'B' },
+      });
+      const earlier = await single();
+      const draft = await createPractice(f.host, [question.id]);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+      });
+      const attempt = await f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id: draft.id, revision: saved.revision });
+      vi.setSystemTime(new Date(2026, 0, 3, 12));
+      const later = await single();
+      expect(Date.parse(later.updated_question.last_attempt_at!)).toBeGreaterThan(Date.parse(attempt.submitted_at));
+      expect(await f.host.invoke('qbank_submit_practice', { id: draft.id, revision: saved.revision })).toEqual(attempt);
+      expect(await f.host.invoke('qbank_get_question', { questionId: question.id }))
+        .toMatchObject({ last_attempt_at: later.updated_question.last_attempt_at, user_answer: 'B' });
+      const rows = questionRepo.getSubmissions(f.db, question.id, 3);
+      expect(rows.map(row => row.id)).toEqual([later.submission_id, attempt.results[0]!.submission_id, earlier.submission_id]);
+      expect(Date.parse(rows[0]!.submitted_at)).toBeGreaterThan(Date.parse(attempt.submitted_at));
+    } finally {
+      vi.useRealTimers();
+      await f.dispose();
+    }
+  });
+
+  it('orders a frozen paper, manual correction and deletion within one millisecond', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const draft = await createPractice(f.host, [question.id]);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+      });
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { answer: 'B' }, record_history: false },
+      });
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 0, 2, 15) });
+      vi.spyOn(performance, 'now').mockReturnValue(Date.now() - performance.timeOrigin + 0.25);
+      const submit = () => f.host.invoke<PracticeAttempt>('qbank_submit_practice', {
+        id: draft.id, revision: saved.revision,
+      });
+      const version = () => f.db.get<{ updated_at: string; deleted_at: string | null }>(
+        'SELECT updated_at, deleted_at FROM qbank_practice_attempts WHERE id = ?1', [draft.id])!;
+      const paper = await submit();
+      expect(paper.results[0]).toMatchObject({ score: 100, submission_id: null, source_available: false });
+      expect(version().updated_at).toBe(paper.submitted_at);
+      const corrected = await f.host.invoke<PracticeAttempt>('qbank_grade_practice_manually', {
+        id: draft.id, questionId: question.id, correct: true, score: 89,
+      });
+      const revised = version().updated_at;
+      expect(corrected.results[0]?.score).toBe(89);
+      expect(corrected.submitted_at).toBe(paper.submitted_at);
+      expect(await submit()).toEqual(corrected);
+      expect(version().updated_at).toBe(revised);
+      await f.host.invoke('qbank_delete_practice', { id: draft.id, submitted: true });
+      const removed = version();
+      expect(removed.deleted_at).toBe(removed.updated_at);
+      const nanos = (stamp: string) => parseRfc3339(stamp)!.epochNanos;
+      expect(nanos(revised)).toBeGreaterThan(nanos(paper.submitted_at));
+      expect(nanos(removed.updated_at)).toBeGreaterThan(nanos(revised));
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      await f.dispose();
+    }
   });
 
   it('deadline_submission_uses_latest_saved_revision_and_replays_manual_submit', async () => {

@@ -732,7 +732,7 @@ export class QuestionRepo implements QuestionRepository {
       WHERE id=?2 AND exam_id=?3 AND ${liveQuestion}`, [now, questionId, examId]).changes);
   }
   submitAnswer(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null,
-    needsManualGrading: boolean): Question {
+    needsManualGrading: boolean, submittedAt?: string): Question {
     return databaseResult(() => {
       const now = utcNow();
       const affected = conn.run(`UPDATE questions SET
@@ -750,7 +750,7 @@ export class QuestionRepo implements QuestionRepository {
         updated_at = ?6
         WHERE id = ?7 AND ${liveQuestion}`,
       [userAnswer, isCorrect === null ? null : isCorrect ? 1 : 0, isCorrect === true ? 1 : 0,
-        now, needsManualGrading ? 1 : 0, now, questionId]).changes;
+        submittedAt ?? now, needsManualGrading ? 1 : 0, now, questionId]).changes;
       if (affected === 0) throw notFound(questionId);
 
       this.finishEdit(conn, questionId);
@@ -961,7 +961,9 @@ export class QuestionRepo implements QuestionRepository {
       return result;
     });
   }
-  insertSubmission(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null, gradingMethod: string, requestId: string | null, questionSnapshot: string | null = null, materialSnapshot: string | null = null): string {
+  insertSubmission(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null,
+    gradingMethod: string, requestId: string | null, questionSnapshot: string | null = null,
+    materialSnapshot: string | null = null, submittedAt?: string): string {
     return databaseResult(() => {
       const normalized = requestId === null ? null : rustTrim(requestId) || null;
       if (normalized !== null) {
@@ -978,7 +980,7 @@ export class QuestionRepo implements QuestionRepository {
       const id = `as_${nanoid(10)}`;
       const inserted = conn.run(`INSERT INTO answer_submissions(id,question_id,user_answer,is_correct,grading_method,submitted_at,client_request_id,question_snapshot_json,material_snapshot_json)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 FROM questions WHERE id=?2 AND ${liveQuestion}`,
-      [id, questionId, userAnswer, isCorrect, gradingMethod, utcNow(), normalized, questionSnapshot, materialSnapshot]).changes;
+      [id, questionId, userAnswer, isCorrect, gradingMethod, submittedAt ?? utcNow(), normalized, questionSnapshot, materialSnapshot]).changes;
       if (!inserted) throw notFound(questionId);
       return id;
     });

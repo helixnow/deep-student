@@ -10,7 +10,8 @@ import {
   ArrowLeft,
   CircleNotch,
 } from '@phosphor-icons/react';
-import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
+import { practiceApi, type PracticeSummary } from '@/api/practiceApi';
+import { usePracticeRecordRevision } from './practiceRecordUpdates';
 import type { GeneratedPaper } from '@/stores/questionBankStore';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
@@ -42,8 +43,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
   const touchMenus = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const [papers, setPapers] = useState<GeneratedPaper[]>([]);
   const [records, setRecords] = useState<PracticeSummary[]>([]);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => onPracticeSubmitted(examId, () => setRevision(value => value + 1)), [examId]);
+  const [revision, refresh] = usePracticeRecordRevision(examId);
   const [selected, setSelected] = useState<GeneratedPaper | null>(null);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -178,7 +178,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
             onGenerate={(paper) => {
               setSelected(paper);
               setCreating(false);
-              setRevision((r) => r + 1);
+              refresh();
             }}
           />
         </Suspense>
@@ -327,7 +327,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                         try {
                           await practiceApi.updatePaper(paper.id, trimmedTitle, false);
                           setRenaming(null);
-                          setRevision((r) => r + 1);
+                          refresh();
                         } catch (error) {
                           setError(getErrorMessage(error));
                         } finally {
@@ -428,7 +428,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                           try {
                             await practiceApi.updatePaper(paper.id, null, true);
                             setDeleting(null);
-                            setRevision((r) => r + 1);
+                            refresh();
                           } catch (error) {
                             setError(getErrorMessage(error));
                           } finally {

@@ -150,11 +150,41 @@ export interface AnkiBlockUiState {
   editDraft: AnkiCardEditDraft | null;
   /** 用户为本块选择的牌组名（保存/导出/同步共用） */
   deckName?: string;
-  /** 共享窗口结束后只缓存用户修改，不复制窗口内容。 */
-  desktopDraft?: {
-    format: 'basic' | 'cloze';
-    edits: Record<number, { selected?: boolean; question?: string; cloze?: string; answer?: string }>;
+  /** Only indices and user changes are retained across virtualized views. */
+  desktopReview?: {
+    submitted: Record<number, {
+      format: 'basic' | 'cloze';
+      deck: string;
+      inserted?: boolean;
+      edits?: { question?: string; cloze?: string; answer?: string; editedFormat?: 'basic' | 'cloze' };
+    }>;
+    adjustment?: { skipped: number[]; sent: number; inserted?: number; waitingFor?: DesktopDraftSnapshot['owner'] };
+    warning?: 'saveOverlap' | 'saveUnverified';
   };
+  /** 共享窗口结束后只缓存用户修改，不复制窗口内容。 */
+  desktopDraft?: DesktopDraftSnapshot;
+  desktopPeers?: DesktopDraftSnapshot[];
+  desktopStoredIds?: string[];
+}
+
+// One editable snapshot per view. An unmounted view can be resumed by the next render.
+export interface DesktopDraftSnapshot {
+  owner: {
+    active: boolean;
+    storedIds: string[];
+    selectedAfterRead?: Record<string, number>;
+    verifyIds?: string[];
+  };
+  deck: string;
+  dismissed: boolean;
+  format: 'basic' | 'cloze';
+  edits: Record<number, {
+    selected?: boolean;
+    question?: string;
+    cloze?: string;
+    answer?: string;
+    editedFormat?: 'basic' | 'cloze';
+  }>;
 }
 
 const DEFAULT_STATE: AnkiBlockUiState = {

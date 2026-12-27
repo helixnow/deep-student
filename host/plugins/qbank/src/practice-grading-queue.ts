@@ -7,7 +7,6 @@
  */
 import { AppError } from '../../../platform/errors/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { rfc3339FromMillis, rfc3339Now } from '../../../platform/storage/time.ts';
 import type {
   AnswerSubmission, GradingDiagnostics, PracticeAttempt, PracticeResult, Question, Verdict,
 } from '../api.ts';
@@ -83,10 +82,6 @@ interface AppliedOutcome {
   shouldAdvanceReviewPlan: boolean;
 }
 
-function now(): string {
-  return rfc3339Now();
-}
-
 function errorText(error: unknown): string {
   if (error !== null && typeof error === 'object' && 'message' in error
     && typeof (error as { message: unknown }).message === 'string') {
@@ -110,12 +105,6 @@ function withPersistenceError(diagnostics: GradingDiagnostics | null): GradingDi
 
 const LEASE_MS = 120_000;
 
-// Keep each claim distinct even when an explicit retry happens in the same millisecond.
-function nextStamp(job: repo.GradingJob): string {
-  const previous = Date.parse(job.updated_at);
-  return rfc3339FromMillis(Math.max(Date.now(), Number.isFinite(previous) ? previous + 1 : 0));
-}
-
 interface PendingGrade {
   current: PracticeAttempt;
   target: PracticeResult;
@@ -133,7 +122,7 @@ function pendingGrade(host: PracticeGradingHost, tx: SqlExecutor, job: repo.Grad
   const target = current?.results.find(item => item.question_id === job.question_id);
   if (!current || current.origin_device_id !== host.deviceId || current.id !== job.attempt_id ||
       target?.status !== 'pending') {
-    repo.markJobDone(tx, job.id, now());
+    repo.markJobDone(tx, job.id, repo.attemptTimestamp());
     return null;
   }
   const question = current.questions.find(item => item.id === job.question_id);
@@ -147,7 +136,7 @@ function pendingGrade(host: PracticeGradingHost, tx: SqlExecutor, job: repo.Grad
         (sent && submission.submitted_at !== sent.submission?.submitted_at)))) {
     target.status = 'needs_review';
     target.error = '题目或作答已更改，请核对后重新批改。';
-    repo.markJobFailed(tx, job.id, target.error, now());
+    repo.markJobFailed(tx, job.id, target.error, repo.attemptTimestamp());
   } else if (submission && submission.is_correct !== null && (submission.grading_method === 'manual' ||
       (sent && sent.submission?.is_correct !== submission.is_correct))) {
     // A separately synced verdict already owns its learning effects.
@@ -155,12 +144,12 @@ function pendingGrade(host: PracticeGradingHost, tx: SqlExecutor, job: repo.Grad
     target.score = submission.is_correct ? 100 : 0;
     target.status = submission.is_correct ? 'correct' : 'incorrect';
     target.error = null;
-    repo.markJobDone(tx, job.id, now());
+    repo.markJobDone(tx, job.id, repo.attemptTimestamp());
   } else {
     return { current, target, question, answer, submission, snapshot };
   }
   refreshStatus(current);
-  if (repo.persistAttempt(tx, current, now()) === 0) validation('Practice attempt not found');
+  if (repo.persistAttempt(tx, current, repo.attemptTimestamp()) === 0) validation('Practice attempt not found');
   return null;
 }
 
@@ -170,7 +159,7 @@ function claimNext(host: PracticeGradingHost) {
     if (busy !== null) return { busy, job: null };
     const job = repo.nextQueuedJob(tx, host.deviceId);
     if (!job) return { busy: null, job: null };
-    const stamp = nextStamp(job);
+    const stamp = repo.attemptTimestamp(job.updated_at);
     if (!repo.claimJob(tx, job, stamp)) return { busy: null, job: null };
     job.updated_at = stamp;
     return { busy: null, job, pending: pendingGrade(host, tx, job) };
@@ -181,7 +170,7 @@ function watchClaim(host: PracticeGradingHost, job: repo.GradingJob, signal: Abo
   const lost = new AbortController();
   const heartbeat = setInterval(() => {
     try {
-      const stamp = nextStamp(job);
+      const stamp = repo.attemptTimestamp(job.updated_at);
       if (repo.renewClaim(host.db, job, stamp)) job.updated_at = stamp;
       else {
         clearInterval(heartbeat);
@@ -272,9 +261,9 @@ export async function runGradingQueue(host: PracticeGradingHost, grader: Practic
             diagnostics: diagnosticsOf(failure),
           });
           logFailure(host, job.id, target);
-          repo.markJobFailed(tx, job.id, failure.appError.message, now());
+          repo.markJobFailed(tx, job.id, failure.appError.message, repo.attemptTimestamp());
           refreshStatus(current);
-          if (repo.persistAttempt(tx, current, now()) === 0) validation('Practice attempt not found');
+          if (repo.persistAttempt(tx, current, repo.attemptTimestamp()) === 0) validation('Practice attempt not found');
           return { attemptId: current.id, outcome: null };
         }
         outcome = applied.outcome;
@@ -287,7 +276,7 @@ export async function runGradingQueue(host: PracticeGradingHost, grader: Practic
         target.feedback = response.value.feedback;
         target.grading_diagnostics = response.value.diagnostics;
         target.error = null;
-        repo.markJobDone(tx, job.id, now());
+        repo.markJobDone(tx, job.id, repo.attemptTimestamp());
       } else {
         recordGradingFailure(target, {
           error: { message: response.failure.appError.message },
@@ -295,10 +284,10 @@ export async function runGradingQueue(host: PracticeGradingHost, grader: Practic
           diagnostics: response.failure.diagnostics,
         });
         logFailure(host, job.id, target);
-        repo.markJobFailed(tx, job.id, target.error ?? response.failure.appError.message, now());
+        repo.markJobFailed(tx, job.id, target.error ?? response.failure.appError.message, repo.attemptTimestamp());
       }
       refreshStatus(current);
-      if (repo.persistAttempt(tx, current, now()) === 0) validation('Practice attempt not found');
+      if (repo.persistAttempt(tx, current, repo.attemptTimestamp()) === 0) validation('Practice attempt not found');
       return { attemptId: current.id, outcome };
     }, { behavior: 'immediate' });
 

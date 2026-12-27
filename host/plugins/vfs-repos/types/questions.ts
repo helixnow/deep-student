@@ -179,7 +179,7 @@ export interface QuestionRepository {
   /** management.ts:288-291 删除题组时软删成员并清空题组字段。 */
   softDeleteQuestionInGroup(conn: SqlExecutor, questionId: string, examId: string, now: string): number;
   submitAnswer(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null,
-    needsManualGrading: boolean): Question;
+    needsManualGrading: boolean, submittedAt?: string): Question;
   /** question_bank_service.rs:820-957：submission 改判 + 题目的 correct_count/status + 同步标记/内容哈希。 */
   applySubmissionVerdict(conn: SqlExecutor, questionId: string, submissionId: string,
     isCorrect: boolean, gradingMethod: string, now: string): VerdictApplyOutcome;
@@ -223,7 +223,9 @@ export interface QuestionRepository {
   getHistory(conn: SqlExecutor, questionId: string, limit?: number | null): QuestionHistory[];
   getStats(conn: SqlExecutor, examId: string): QuestionBankStats | null;
   refreshStats(conn: SqlExecutor, examId: string): QuestionBankStats;
-  insertSubmission(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null, gradingMethod: string, clientRequestId: string | null, questionSnapshotJson?: string | null, materialSnapshotJson?: string | null): string;
+  insertSubmission(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null,
+    gradingMethod: string, clientRequestId: string | null, questionSnapshotJson?: string | null,
+    materialSnapshotJson?: string | null, submittedAt?: string): string;
   getSubmissionSnapshot(conn: SqlExecutor, submissionId: string): SubmissionSnapshot | null;
   buildSubmissionSnapshots(conn: SqlExecutor, questionId: string): [string | null, string | null];
   getSubmissions(conn: SqlExecutor, questionId: string, limit: number): AnswerSubmission[];

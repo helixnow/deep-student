@@ -5,14 +5,12 @@
  * 所以这里按模式分流：学习桌面走 workbenchBus 开窗，经典壳沿用视图导航事件。
  */
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { navigateToTodoToday } from '@/events/todoNavigation';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { openDueMistakesReview } from './dueMistakesReview';
 import { openDueNotesReview } from './todayLearning';
 
 export type TodayReviewTarget = 'cards' | 'mistakes' | 'notes' | 'todos';
-
-/** 经典壳跳待办「今日」视图时的偏好信标（由 TodoContentView 在挂载或视图切换时消费） */
-export const TODO_PENDING_SMART_VIEW_KEY = 'todo.pendingSmartView';
 
 /** 闪卡落到「今日」页；正在复习就不打断，只把闪卡带到前面。 */
 async function openFlashcardsToday(workbench: boolean): Promise<void> {
@@ -36,7 +34,6 @@ async function openFlashcardsToday(workbench: boolean): Promise<void> {
   dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'flashcards' });
 }
 
-/** 待办落到「今日」智能视图：工作台激活 showView(today)，经典壳写信标并切 todo 视图。 */
 async function openTodosToday(workbench: boolean): Promise<void> {
   if (workbench) {
     await workbenchBus.activateDetailed({
@@ -48,8 +45,7 @@ async function openTodosToday(workbench: boolean): Promise<void> {
     });
     return;
   }
-  try { localStorage.setItem(TODO_PENDING_SMART_VIEW_KEY, 'today'); } catch { /* 偏好写入失败不影响跳转 */ }
-  dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'todo' });
+  navigateToTodoToday();
 }
 
 /** 打开资源库（新用户引导「先导入一份资料」用） */

@@ -16,6 +16,7 @@ import type {
 } from '../api.ts';
 import * as repo from '../repository/questions.ts';
 import { utcNow } from '../repository/questions.ts';
+import { attemptTimestamp } from '../repository/practice.ts';
 import { GradingContext } from './grading-context.ts';
 import { fetchContextImages, fetchImageAnswerContents, guessImageMime } from './grading-images.ts';
 import { buildPrompts, parseVerdictAndScore } from './grading-prompts.ts';
@@ -200,7 +201,7 @@ export function persistGradingResult(
   submissionId: string | null, feedback: string, verdict: Verdict | null,
   score: number | null, fillEmptyExplanation: boolean,
 ): { outcome: VerdictOutcome | null; explanationWritten: boolean } {
-  const now = utcNow();
+  const now = mode === 'grade' ? attemptTimestamp() : utcNow();
   let updated: number;
   try {
     updated = mode === 'grade'

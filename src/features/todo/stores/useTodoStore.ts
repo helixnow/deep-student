@@ -3,6 +3,7 @@
  */
 
 import { create } from 'zustand';
+import { cancelPendingTodoToday } from '@/events/todoNavigation';
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type {
@@ -29,6 +30,14 @@ import type {
 // ★ I6 修复：搜索防抖定时器（模块级，store 为单例）
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 const SEARCH_DEBOUNCE_MS = 300;
+
+function cancelPendingSearch(): void {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+}
+
 /** 回收站分页大小（与后端 todo_list_deleted_* 命令的 limit 对应） */
 const TRASH_PAGE_SIZE = 100;
 
@@ -505,6 +514,8 @@ interface TodoState {
   ensureSubtasksLoaded: (parentId: string, todoListId: string) => Promise<void>;
 
   // 过滤操作
+  /** 从今日待办总数进入完整队列。仅在本次读取成功且仍是当前视图时返回 true。 */
+  openTodayQueue: () => Promise<boolean>;
   setViewFilter: (view: TodoViewFilter) => void;
   setSearch: (search: string) => void;
   setPriorityFilter: (priority: TodoPriority | null) => void;
@@ -561,6 +572,13 @@ interface TodoState {
 export const useTodoStore = create<TodoState>((set, get) => {
   // 并发 initialize 去重（防止 React StrictMode 双挂载/多宿主同时挂载竞态打断今日视图加载）
   let activeInitializePromise: Promise<void> | null = null;
+
+  // 重选同一视图或清单也是较新的选择，不能仅凭筛选值是否变化判断。
+  const cancelPendingNavigation = () => {
+    pendingFocus = null;
+    cancelPendingTodoToday();
+  };
+
   // U03 弱网双击幂等守卫：同 payload 的在途创建/更新复用同一个 Promise，
   // 防止快速双击「添加」/「新建清单」/「保存」在弱网延迟下并发发出重复 IPC 写入。
   const inFlightCreateItems = new Map<string, Promise<TodoItem>>();
@@ -993,6 +1011,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   error: null,
 
   setWorkspaceView: (workspaceView) => {
+    cancelPendingTodoToday();
     if (workspaceView !== 'todos') pendingFocus = null;
     set({ workspaceView, selectedItemId: null });
   },
@@ -1012,7 +1031,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   },
 
   setActiveList: (listId) => {
-    pendingFocus = null;
+    cancelPendingNavigation();
     set((s) => ({
       activeListId: listId,
       hasUserSelectedView: listId !== null || s.hasUserSelectedView,
@@ -1692,11 +1711,12 @@ export const useTodoStore = create<TodoState>((set, get) => {
   },
 
   selectItem: (itemId) => {
-    pendingFocus = null;
+    cancelPendingNavigation();
     set({ selectedItemId: itemId });
   },
 
   focusItem: async (itemId) => {
+    cancelPendingTodoToday();
     if (get().pendingDeletions?.has(itemId)) return 'missing';
     const request = { itemId, at: Date.now() };
     pendingFocus = request;
@@ -1952,10 +1972,31 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 过滤操作
   // ========================================================================
 
+  openTodayQueue: async () => {
+    cancelPendingNavigation();
+    cancelPendingSearch();
+    // 总数对应整个今日队列。一起切换视图与筛选，避免清搜索时重新读取旧清单。
+    set((s) => ({
+      workspaceView: 'todos',
+      activeListId: null,
+      hasUserSelectedView: true,
+      selectedItemId: null,
+      filter: { ...s.filter, view: 'today', search: '', priorityFilter: null },
+      itemsRequestVersion: s.itemsRequestVersion + 1,
+    }));
+    const loading = get().reloadCurrentView();
+    const version = get().itemsRequestVersion;
+    await loading;
+    const current = get();
+    return current.itemsRequestVersion === version && !current.itemsLoadFailed &&
+      current.workspaceView === 'todos' && current.filter.view === 'today' &&
+      !current.filter.search && current.filter.priorityFilter === null;
+  },
+
   // ★ 修复闪白：切视图不再瞬间清空 items——保留旧列表，
   // reloadCurrentView 会置 isLoadingItems 并 bump version，加载完成后整体替换
   setViewFilter: (view) => {
-    pendingFocus = null;
+    cancelPendingNavigation();
     set((s) => ({
       filter: { ...s.filter, view },
       hasUserSelectedView: true,
@@ -1969,17 +2010,14 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 输入期间保留旧结果（bump version 使在途请求失效），300ms 静默后才发起查询；
   // 清空搜索时立即恢复当前视图
   setSearch: (search) => {
-    pendingFocus = null;
+    cancelPendingNavigation();
     set((s) => ({
       filter: { ...s.filter, search },
       selectedItemId: null,
       itemsRequestVersion: s.itemsRequestVersion + 1,
     }));
 
-    if (searchDebounceTimer) {
-      clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
+    cancelPendingSearch();
 
     if (!search.trim()) {
       void get().reloadCurrentView();
@@ -1992,11 +2030,14 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }, SEARCH_DEBOUNCE_MS);
   },
 
-  setPriorityFilter: (priority) =>
-    set((s) => ({ filter: { ...s.filter, priorityFilter: priority } })),
+  setPriorityFilter: (priority) => {
+    cancelPendingTodoToday();
+    set((s) => ({ filter: { ...s.filter, priorityFilter: priority } }));
+  },
 
   // 排序为纯客户端行为，不触发重新加载；选择持久化到 localStorage
   setSortBy: (sortBy) => {
+    cancelPendingTodoToday();
     set((s) => ({ filter: { ...s.filter, sortBy } }));
     try {
       localStorage.setItem(SORT_BY_STORAGE_KEY, sortBy);
@@ -2007,7 +2048,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
 
   // 同 setViewFilter：保留旧列表直至新数据到达，避免闪白
   setShowCompleted: (show) => {
-    pendingFocus = null;
+    cancelPendingNavigation();
     set((s) => ({
       filter: { ...s.filter, showCompleted: show },
       selectedItemId: null,
@@ -2472,6 +2513,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }
     const run = (async () => {
     try {
+      const initialItemsVersion = get().itemsRequestVersion;
       // 传入本地化标题，避免新库默认建出英文 "Inbox"
       await api.ensureInbox(i18n.t('todo:views.inbox'));
       await get().loadLists();
@@ -2510,7 +2552,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
               : defaultList.id;
           set({ activeListId: targetListId });
           await get().loadItems(targetListId, get().filter.showCompleted);
-        } else {
+        } else if (get().itemsRequestVersion === initialItemsVersion) {
+          // 挂载期间新选的智能视图已自行读取，不能让初始化重复发起查询并顶掉它的结果。
           await get().reloadCurrentView();
         }
       }

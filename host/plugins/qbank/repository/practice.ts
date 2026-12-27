@@ -1,11 +1,20 @@
 /** Durable practice drafts, papers and submitted attempts, mirroring qbank_practice.rs. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { orderedNowEpochNanos, parseRfc3339, toRfc3339 } from '../../../platform/time/index.ts';
 import type {
   AnswerSubmission, GeneratedPaper, PaperConfig, PracticeAttempt, PracticeDraft, PracticeSummary, Question,
 } from '../api.ts';
 import { practiceSource } from '../src/question-source.ts';
 import { generatedPaper, practiceAttempt, practiceDraft } from './practice-decode.ts';
 import { fromStr, type Decoder } from './serde-decode.ts';
+
+// Share the submission clock with the question repository. A claim also has to
+// advance past the stored generation, which may come from another process.
+export function attemptTimestamp(after?: string): string {
+  const now = orderedNowEpochNanos();
+  const previous = after === undefined ? undefined : parseRfc3339(after)?.epochNanos;
+  return toRfc3339(previous !== undefined && previous >= now ? previous + 1n : now);
+}
 
 /** qbank_practice.rs:131 `decode` = `serde_json::from_str::<T>`. */
 function json<T>(raw: string, decode: Decoder<T>): T {
@@ -59,7 +68,7 @@ export function refreshStatus(attempt: PracticeAttempt): void {
 /** The answer command and the practice queue can grade the same submission.
  * Reflect its verdict and retire its job in the same write transaction. */
 export function updatePracticeVerdict(db: SqlExecutor, question: Question, submission: AnswerSubmission,
-  correct: boolean, now: string, ai?: { score: number | null; feedback: string; partial: boolean }): void {
+  correct: boolean, ai?: { score: number | null; feedback: string; partial: boolean }): void {
   const clientId = db.pluck<string | null>(
     'SELECT client_request_id FROM answer_submissions WHERE id = ?1', [submission.id]);
   if (!clientId) return;
@@ -87,9 +96,9 @@ export function updatePracticeVerdict(db: SqlExecutor, question: Question, submi
     // inside its write transaction and never sends a stale copy from the UI.
     updateDraft(db, draft, draft.revision);
   } else if (attempt) {
-    finishJob(db, attempt.id, result.question_id, now);
+    finishJob(db, attempt.id, result.question_id, attemptTimestamp());
     refreshStatus(attempt);
-    persistAttempt(db, attempt, now);
+    persistAttempt(db, attempt, attemptTimestamp());
   }
 }
 
@@ -163,7 +172,8 @@ export function queueJob(db: SqlExecutor, attemptId: string, questionId: string,
 }
 
 export function finishJob(db: SqlExecutor, attemptId: string, questionId: string, updatedAt: string): void {
-  db.run('UPDATE qbank_practice_jobs SET status = ?3, updated_at = ?4 WHERE attempt_id = ?1 AND question_id = ?2',
+  // Like failure and retry, completion must never rewind the last claim.
+  db.run('UPDATE qbank_practice_jobs SET status = ?3, updated_at = MAX(updated_at, ?4) WHERE attempt_id = ?1 AND question_id = ?2',
     [attemptId, questionId, 'done', updatedAt]);
 }
 
@@ -290,7 +300,7 @@ export function releaseClaim(db: SqlExecutor, job: GradingJob): boolean {
 }
 
 export function markJobDone(db: SqlExecutor, jobId: string, now: string): void {
-  db.run('UPDATE qbank_practice_jobs SET status = ?2, updated_at = ?3 WHERE id = ?1', [jobId, 'done', now]);
+  db.run('UPDATE qbank_practice_jobs SET status = ?2, updated_at = MAX(updated_at, ?3) WHERE id = ?1', [jobId, 'done', now]);
 }
 
 export function markJobFailed(db: SqlExecutor, jobId: string, error: string, now: string): void {

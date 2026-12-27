@@ -258,6 +258,36 @@ describe('useTodoStore', () => {
     expect(useTodoStore.getState().items).toEqual([item]);
   });
 
+  it('keeps the whole Today queue when an earlier search returns late', async () => {
+    const old = deferred<TodoItem[]>();
+    const today = makeItem({ id: 'today' });
+    vi.mocked(api.searchTodoItems).mockReturnValueOnce(old.promise);
+    vi.mocked(api.listTodayItems).mockResolvedValueOnce([today]);
+    useTodoStore.setState({
+      filter: { ...useTodoStore.getState().filter, search: 'tomorrow', priorityFilter: 'medium' },
+    });
+    const searching = useTodoStore.getState().reloadCurrentView();
+    expect(await useTodoStore.getState().openTodayQueue()).toBe(true);
+    old.resolve([makeItem({ id: 'tomorrow' })]);
+    await searching;
+    expect(useTodoStore.getState().items).toEqual([today]);
+    expect(api.searchTodoItems).toHaveBeenCalledExactlyOnceWith('tomorrow');
+    expect(api.listTodayItems).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it('does not confirm a failed or superseded Today entry', async () => {
+    const pending = deferred<TodoItem[]>();
+    vi.mocked(api.listTodayItems).mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(pending.promise);
+    const store = useTodoStore.getState();
+    expect(await store.openTodayQueue()).toBe(false);
+    expect(useTodoStore.getState().itemsLoadFailed).toBe(true);
+    const opening = store.openTodayQueue();
+    store.setPriorityFilter('high');
+    pending.resolve([makeItem()]);
+    expect(await opening).toBe(false);
+    expect(useTodoStore.getState().filter.priorityFilter).toBe('high');
+  });
+
   it('reloads smart views with completed items when showCompleted is enabled', async () => {
     vi.mocked(api.listTodayItems)
       .mockResolvedValueOnce([makeItem({ id: 'pending_today', dueDate: '2026-03-10' })])

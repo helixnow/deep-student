@@ -322,6 +322,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         <ExternalToolImportPanel
           initialTextInput={externalInitialText}
           triggerSeq={panelTriggerSeq}
+          externalImportTriggerSeq={externalImportTriggerSeq}
           onCancel={() => returnToKey()}
           onImported={handleExternalImported}
           onImportingChange={setImporting}

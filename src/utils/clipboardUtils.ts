@@ -35,28 +35,38 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   throw new Error(i18next.t('common:copy_failed'));
 }
 
-export async function readTextFromClipboard(): Promise<string | null> {
-  // 1. Try Tauri plugin wrapper
-  try {
-    const text = await readText();
-    return typeof text === 'string' && text ? text : null;
-  } catch (error) {
-    warnClipboardFailure('Tauri plugin readText', error);
+type ClipboardTextResult = { ok: true; text: string | null } | { ok: false };
+
+function nativeTextResult(text: unknown): ClipboardTextResult {
+  return typeof text === 'string' ? { ok: true, text: text || null } : { ok: false };
+}
+
+// Web bridges may conflate an unavailable clipboard with a successful empty read.
+export async function readClipboardTextResult({ browserOnly = false } = {}): Promise<ClipboardTextResult> {
+  if (!browserOnly) {
+    try {
+      return nativeTextResult(await readText());
+    } catch (error) {
+      warnClipboardFailure('Tauri plugin readText', error);
+    }
+
+    try {
+      return nativeTextResult(await invoke<string>('plugin:clipboard-manager|read_text'));
+    } catch (error) {
+      warnClipboardFailure('Tauri direct invoke read', error);
+    }
   }
 
-  // 2. Try Tauri IPC directly
   try {
-    const text = await invoke<string>('plugin:clipboard-manager|read_text');
-    return typeof text === 'string' && text ? text : null;
-  } catch (error) {
-    warnClipboardFailure('Tauri direct invoke read', error);
-  }
-
-  // 3. Fallback to Web API
-  try {
-    return await readBrowserClipboardText();
+    const text = await readBrowserClipboardText();
+    return text === null ? { ok: false } : { ok: true, text };
   } catch (error) {
     warnClipboardFailure('navigator.clipboard.readText', error);
-    return null;
+    return { ok: false };
   }
+}
+
+export async function readTextFromClipboard(): Promise<string | null> {
+  const result = await readClipboardTextResult();
+  return result.ok ? result.text : null;
 }

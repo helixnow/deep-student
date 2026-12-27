@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyTextToClipboard, readTextFromClipboard } from '../clipboardUtils';
+import { copyTextToClipboard, readClipboardTextResult, readTextFromClipboard } from '../clipboardUtils';
 
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   writeText: (text: string) => plugin.writeText(text),
@@ -100,6 +100,32 @@ describe('clipboard transports', () => {
     expect(invoke).not.toHaveBeenCalled();
     web.readText.mockResolvedValueOnce(false);
     await expect(readTextFromClipboard()).resolves.toBeNull();
+  });
+
+  it('distinguishes failures from empty reads while preserving the legacy return values', async () => {
+    plugin.readText.mockResolvedValueOnce('').mockResolvedValueOnce('');
+    await expect(readClipboardTextResult()).resolves.toEqual({ ok: true, text: null });
+    await expect(readTextFromClipboard()).resolves.toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce(fixture);
+    await expect(readClipboardTextResult()).resolves.toEqual({ ok: true, text: fixture });
+    expect(web.readText).not.toHaveBeenCalled();
+    web.readText.mockResolvedValueOnce('').mockResolvedValueOnce('');
+    await expect(readClipboardTextResult()).resolves.toEqual({ ok: true, text: '' });
+    await expect(readTextFromClipboard()).resolves.toBe('');
+    await expect(readClipboardTextResult()).resolves.toEqual({ ok: false });
+    await expect(readTextFromClipboard()).resolves.toBeNull();
+  });
+
+  it('reads the browser directly when a bridge could turn an unavailable API into empty text', async () => {
+    const read = () => readClipboardTextResult({ browserOnly: true });
+    web.readText.mockResolvedValueOnce(fixture).mockResolvedValueOnce(false);
+    await expect(read()).resolves.toEqual({ ok: true, text: fixture });
+    await expect(read()).resolves.toEqual({ ok: false });
+    Reflect.deleteProperty(navigator, 'clipboard');
+    await expect(read()).resolves.toEqual({ ok: false });
+    expect(plugin.readText).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('keeps reflected clipboard content out of diagnostics', async () => {

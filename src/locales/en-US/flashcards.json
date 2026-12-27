@@ -347,6 +347,7 @@
     "retry": "Retry",
     "done": "Session complete",
     "emptyQueue": "No cards available to review",
+    "batchDoneUnconfirmed": "Round complete · Remaining count unavailable",
     "batchDoneRemaining": "Round complete · {{count}} more available",
     "summaryRated": "Ratings this round · {{count}}",
     "continueReview": "Review next batch",
