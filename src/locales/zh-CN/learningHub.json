@@ -647,6 +647,17 @@
     "sortDesc": "点击降序排序",
     "sortNone": "点击取消排序"
   },
+  "codePreview": {
+    "label": "只读代码",
+    "find": "查找代码",
+    "regexp": "正则表达式",
+    "line": "行号",
+    "go": "跳转",
+    "invalidLine": "请输入 1 至 {{max}} 的行号",
+    "invalidRegexp": "正则表达式无效",
+    "tooMany": "匹配过多，请缩小查找范围",
+    "failed": "查找未完成，请简化条件后重试"
+  },
   "epubPreview": {
     "selectParagraph": "选段",
     "tapParagraph": "点选正文",

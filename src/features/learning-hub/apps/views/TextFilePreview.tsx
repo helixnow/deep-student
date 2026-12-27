@@ -11,8 +11,7 @@
  *   React.memo 避免父组件无关重渲染导致的重复解析。
  * ★ 2026-07-08 R2：大文件渐进渲染（首屏先出首块内容，剩余部分在 transition 中补齐）。
  * ★ 2026-07-19（预览器改造）：
- * - 代码文件：Prism 按需高亮（语言组件动态 import，主题基于语义 token 亮暗两套）+
- *   行号列（sticky 左栏，user-select:none，复制不带行号）；>200k 字符自动降级不高亮。
+ * - 代码文件：按需加载只读 CodeMirror，虚拟滚动、全文查找、行定位。
  * - Markdown：对齐聊天渲染（remark-math + KaTeX、代码块 Prism 高亮 + 复制按钮、
  *   表格/引用/链接精修），链接仍走 openUrl 拦截。
  * - CSV/TSV：分隔符自动探测（逗号/分号/制表符按首行频次）、点击表头排序（数字感知，
@@ -65,6 +64,8 @@ import {
   type MarkdownSyntaxNode,
 } from '../../utils/mdLivePreviewAndAgentCoEdit';
 
+const CodeFilePreview = React.lazy(() => import('./CodeFilePreview'));
+
 /** CSV 最大渲染行数（超出截断，避免超大文件拖垮 DOM） */
 const CSV_MAX_RENDER_ROWS = 1000;
 
@@ -94,6 +95,7 @@ const CODE_LIKE_EXTENSIONS = new Set([
 interface PrismInstance {
   languages: Record<string, unknown>;
   highlight: (text: string, grammar: unknown, language: string) => string;
+  tokenize: (text: string, grammar: unknown) => (string | { type: string; length: number })[];
 }
 
 /**
@@ -252,6 +254,15 @@ async function loadPrismLanguage(language: string): Promise<PrismInstance | null
   return prism;
 }
 
+// 为没有 CodeMirror 语法的扩展名保留原有词法颜色，不把文件内容拼成 HTML。
+async function loadFallbackTokenizer(ext: string) {
+  const language = resolvePrismLanguage(ext);
+  if (!language) return;
+  const prism = await loadPrismLanguage(language);
+  const grammar = prism?.languages[language];
+  if (prism && grammar) return (text: string) => prism.tokenize(text, grammar);
+}
+
 // ============================================================================
 // 高亮主题：不引 Prism 外部 css，自写基于语义 token 的亮/暗两套配色
 // ============================================================================
@@ -259,12 +270,6 @@ async function loadPrismLanguage(language: string): Promise<PrismInstance | null
 const SYNTAX_THEME_STYLE_ID = 'tfp-syntax-theme';
 
 const SYNTAX_THEME_CSS = `
-/* 行号 gutter：数字走 ::before content（不产生文本节点），
-   selection.toString() / 复制 / 外壳 closest('pre') 行号计算天然不受污染
-   （WebKit 对 user-select:none 文本仍可能计入选区，纯 CSS content 无此问题） */
-.tfp-gutter > div::before {
-  content: attr(data-ln);
-}
 .tfp-syntax {
   --tfp-hl-comment: hsl(var(--muted-foreground));
   --tfp-hl-keyword: hsl(355 60% 44%);
@@ -1612,13 +1617,13 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     return content;
   }, [ext, isMarkdown, content, coEditMarkdown, originalMarkdown]);
 
-  const isTextTruncated = displayContent.length > TEXT_MAX_RENDER_CHARS;
+  const isTextTruncated = !isCodeLike && displayContent.length > TEXT_MAX_RENDER_CHARS;
   const cappedText = isTextTruncated ? sliceSafe(displayContent, TEXT_MAX_RENDER_CHARS) : displayContent;
 
   // 渐进渲染（Markdown 不分块：部分内容会破坏语法结构导致布局跳变）
   const isLargeForReveal = parsedCsv
     ? parsedCsv.rows.length > CSV_FIRST_CHUNK_ROWS
-    : !isMarkdown && cappedText.length > TEXT_FIRST_CHUNK_CHARS;
+    : !isCodeLike && !isMarkdown && cappedText.length > TEXT_FIRST_CHUNK_CHARS;
   const revealFull = useProgressiveReveal(content, isLargeForReveal);
 
   const renderText = revealFull ? cappedText : sliceSafe(cappedText, TEXT_FIRST_CHUNK_CHARS);
@@ -1628,17 +1633,6 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     () => ({ lines: countLines(displayContent), chars: displayContent.length }),
     [displayContent]
   );
-
-  // 代码高亮：大文本自动降级（不高亮），Markdown/CSV 不走此路径
-  const highlightEnabled = isCodeLike && cappedText.length <= HIGHLIGHT_MAX_CHARS;
-  const highlightedHtml = usePrismHighlight(renderText, isCodeLike ? ext : null, highlightEnabled);
-
-  // 行号列（gutter 与代码分列渲染；数字用 CSS content 生成，选区/复制永不带行号）
-  const gutterRows = useMemo(() => {
-    if (!isCodeLike) return null;
-    const n = countLines(renderText);
-    return Array.from({ length: n }, (_, i) => <div key={i} data-ln={i + 1} />);
-  }, [isCodeLike, renderText]);
 
   // Markdown：按需加载 KaTeX 样式
   useEffect(() => {
@@ -1704,8 +1698,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     );
   }, [isMarkdown, cappedText, mdCursorPos]);
 
-  // 代码类：gutter 行号靠 ::before content 生成，样式必须在首帧 paint 前注入
-  // （useLayoutEffect），且不依赖 Prism 加载成功——大文件降级不高亮时行号也要可见
+  // 代码预览和 Markdown 围栏共用亮暗主题的语法配色。
   useLayoutEffect(() => {
     if (isCodeLike) ensureSyntaxThemeStyles();
   }, [isCodeLike]);
@@ -1892,34 +1885,18 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     );
   }
 
-  // 代码类：行号列 + Prism 高亮（gutter sticky 左侧，长行横向滚动）
   if (isCodeLike) {
     return (
-      <div className={cn('min-h-full', className)}>
-        <div className="sticky left-0 z-10">
-          <FileMetaBar ext={ext} items={textMetaItems} copyText={content} />
-          {truncationNotice && <div className="px-4">{truncationNotice}</div>}
-        </div>
-        <div className="isolate flex w-max min-w-full items-stretch">
-          <div
-            aria-hidden="true"
-            className="tfp-gutter sticky left-0 z-sticky shrink-0 select-none border-r border-border/60 bg-background py-3 pl-4 pr-3 text-right font-mono text-sm leading-6 text-muted-foreground/50"
-          >
-            {gutterRows}
-          </div>
-          <pre
-            className={cn(
-              'm-0 flex-1 whitespace-pre py-3 pl-4 pr-8 font-mono text-sm leading-6 text-foreground',
-              highlightedHtml && 'tfp-syntax'
-            )}
-          >
-            {highlightedHtml ? (
-              <code dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
-            ) : (
-              <code>{renderText}</code>
-            )}
-          </pre>
-        </div>
+      <div className={cn('flex h-full min-h-0 min-w-0 flex-col overflow-hidden', className)}>
+        <FileMetaBar ext={ext} items={textMetaItems} copyText={content} />
+        <React.Suspense fallback={<div role="status" className="p-4 text-muted-foreground">{t('common:loading')}</div>}>
+          <CodeFilePreview
+            key={JSON.stringify([resourceId, sourceRevision, fileName])}
+            content={displayContent}
+            ext={ext}
+            loadFallbackTokenizer={loadFallbackTokenizer}
+          />
+        </React.Suspense>
       </div>
     );
   }

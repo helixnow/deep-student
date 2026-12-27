@@ -32,12 +32,12 @@ describe('pdf view state persistence', () => {
     const storage = createFakeStorage();
     savePdfViewState(
       '/高考复习/tb_1',
-      { zoomMode: 'custom', scale: 1.5, viewMode: 'dual', coverOffset: true, trimMargins: true },
+      { zoomMode: 'custom', scale: 1.237654, viewMode: 'dual', coverOffset: true, trimMargins: true },
       storage,
     );
     expect(loadPdfViewState('/高考复习/tb_1', storage)).toEqual({
       zoomMode: 'custom',
-      scale: 1.5,
+      scale: 1.237654,
       viewMode: 'dual',
       coverOffset: true,
       trimMargins: true,

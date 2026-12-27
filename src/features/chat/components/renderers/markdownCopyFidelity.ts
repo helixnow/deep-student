@@ -121,13 +121,13 @@ function detectCodeBlockLanguage(wrapper: Element): string {
   return PLAINTEXT_LANGS.has(detected) ? '' : detected;
 }
 
-function formatTableAsMarkdown(table: Element): string {
-  const rows = Array.from(table.querySelectorAll('tr'));
+function formatTableAsMarkdown(table: Element, range?: Range): string {
+  const rows = Array.from(table.querySelectorAll('tr')).filter(row => !range || range.intersectsNode(row));
   if (rows.length === 0) return '';
 
   const matrix = rows.map((row) =>
-    Array.from(row.querySelectorAll('th, td')).map((cell) =>
-      (cell.textContent ?? '')
+    Array.from(row.querySelectorAll('th, td')).filter(cell => !range || range.intersectsNode(cell)).map((cell) =>
+      (range ? serializeNodeToMarkdownText(cell, range) : cell.textContent ?? '')
         .replace(/\r\n/g, '\n')
         .replace(/\s*\n\s*/g, ' ')
         .trim()
@@ -145,7 +145,7 @@ function formatTableAsMarkdown(table: Element): string {
   };
 
   const hasHeader =
-    table.querySelector('thead tr') !== null ||
+    rows[0].closest('thead') !== null ||
     rows[0].querySelector('th') !== null;
 
   const lines: string[] = [normalizeRow(matrix[0])];
@@ -182,9 +182,53 @@ function isWrapperContainerDiv(el: Element): boolean {
   );
 }
 
-function serializeNodeToMarkdownText(node: Node): string {
+type QuoteSource =
+  | { type: 'math'; latex: string; displayMode: boolean }
+  | { type: 'code'; language: string };
+
+// Never serialize the original TeX or code metadata into attributes or clipboard HTML.
+const quoteSources = new WeakMap<Element, QuoteSource>();
+export function setQuoteSource(element: Element, source: QuoteSource): void {
+  quoteSources.set(element, source);
+}
+
+function fencedCode(rawCode: string, lang: string): string {
+  // A Markdown example may itself contain closing fences. Use a longer outer delimiter.
+  let width = 3;
+  for (const match of rawCode.matchAll(/^[ \t]*(`{3,})[ \t]*$/gm)) {
+    width = Math.max(width, match[1].length + 1);
+  }
+  const delimiter = '`'.repeat(width);
+  return `${delimiter}${lang}\n${rawCode}\n${delimiter}`;
+}
+
+function selectedSource(element: Element, source: QuoteSource, range: Range): string {
+  // Ignore KaTeX's hidden MathML copy. Loading and error states display the source directly.
+  const visual = source.type === 'math' ? element.querySelector('.katex-html') : null;
+  if (visual && !range.intersectsNode(visual)) return '';
+  const content = visual ?? element;
+  const clipped = range.cloneRange();
+  if (!content.contains(range.startContainer)) clipped.setStart(content, 0);
+  if (!content.contains(range.endContainer)) clipped.setEnd(content, content.childNodes.length);
+  const selected = clipped.toString();
+  if (source.type === 'code') {
+    if (!selected.trim()) return '';
+    return `\n\n${fencedCode(selected.replace(/\n$/, ''), source.language)}\n\n`;
+  }
+  // KaTeX adds a zero-width spacer after the last glyph of a fraction.
+  if (!/[^\s\u200B]/u.test(selected)) return '';
+  const math = formatLatexForCopy(source.latex, source.displayMode);
+  return source.displayMode ? `\n\n${math}\n\n` : math;
+}
+
+function serializeNodeToMarkdownText(node: Node, range?: Range): string {
+  if (range && !range.intersectsNode(node)) return '';
   if (node.nodeType === Node.TEXT_NODE) {
-    return node.textContent ?? '';
+    const text = node.textContent ?? '';
+    return range ? text.slice(
+      node === range.startContainer ? range.startOffset : 0,
+      node === range.endContainer ? range.endOffset : undefined,
+    ) : text;
   }
   if (node.nodeType !== Node.ELEMENT_NODE) {
     return '';
@@ -192,6 +236,12 @@ function serializeNodeToMarkdownText(node: Node): string {
 
   const el = node as Element;
   const tag = el.tagName;
+  if (range) {
+    if (el.matches(CHROME_SELECTOR) || el.matches('button, [hidden], [aria-hidden="true"]')) return '';
+    const source = quoteSources.get(el);
+    if (source) return selectedSource(el, source, range);
+    if (tag === 'TABLE') return `\n\n${formatTableAsMarkdown(el, range)}\n\n`;
+  }
 
   if (tag === 'BR') {
     return '\n';
@@ -199,16 +249,32 @@ function serializeNodeToMarkdownText(node: Node): string {
   if (tag === 'HR') {
     return '\n\n---\n\n';
   }
-  if (el.getAttribute('data-copy-markdown-block') === 'true') {
+  if (!range && el.getAttribute('data-copy-markdown-block') === 'true') {
     return `\n\n${el.textContent ?? ''}\n\n`;
   }
-  if (tag === 'PRE') {
+  if (!range && tag === 'PRE') {
     const text = (el.textContent ?? '').replace(/\n$/, '');
     return `\n\n${text}\n\n`;
   }
 
-  const childParts = Array.from(el.childNodes).map(serializeNodeToMarkdownText);
-  const joined = childParts.join('');
+  const joined = Array.from(el.childNodes, child => serializeNodeToMarkdownText(child, range)).join('');
+  if (range) {
+    if (!joined) return '';
+    if (tag === 'STRONG') return `**${joined}**`;
+    if (tag === 'EM') return `*${joined}*`;
+    if (tag === 'DEL') return `~~${joined}~~`;
+    if (tag === 'CODE' && el.classList.contains('inline-code')) {
+      let width = 1;
+      for (const run of joined.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+      const ticks = '`'.repeat(width);
+      const padding = /^`|`$/.test(joined) ? ' ' : '';
+      return `${ticks}${padding}${joined}${padding}${ticks}`;
+    }
+    if (tag === 'A' && el.getAttribute('href')) return `[${joined}](${el.getAttribute('href')})`;
+    if (/^H[1-6]$/.test(tag)) return `\n\n${'#'.repeat(Number(tag[1]))} ${joined}\n\n`;
+    if (tag === 'BLOCKQUOTE') return `\n\n${joined.trim().replace(/^/gm, '> ')}\n\n`;
+    if (tag === 'LI') return `${el.parentElement?.tagName === 'OL' ? '1.' : '-'} ${joined.trim()}\n`;
+  }
 
   if (tag === 'LI') {
     return `${joined.trim()}\n`;
@@ -308,13 +374,7 @@ export function serializeSelectionFragmentToMarkdown(
     if (!codeEl) continue;
     const rawCode = (codeEl.textContent ?? '').replace(/\n$/, '');
     const lang = wrapperLanguages.get(wrapper) ?? '';
-    // A Markdown example may itself contain closing fences. Use a longer outer delimiter.
-    let width = 3;
-    for (const match of rawCode.matchAll(/^[ \t]*(`{3,})[ \t]*$/gm)) {
-      width = Math.max(width, match[1].length + 1);
-    }
-    const delimiter = '`'.repeat(width);
-    const fence = `${delimiter}${lang}\n${rawCode}\n${delimiter}`;
+    const fence = fencedCode(rawCode, lang);
     const marker = ownerDoc.createElement('div');
     marker.setAttribute('data-copy-markdown-block', 'true');
     marker.textContent = fence;
@@ -333,9 +393,13 @@ export function serializeSelectionFragmentToMarkdown(
   }
 
   const rawText = Array.from(fragment.childNodes)
-    .map(serializeNodeToMarkdownText)
+    .map(node => serializeNodeToMarkdownText(node))
     .join('');
 
+  return { plainText: normalizeMarkdown(rawText), html };
+}
+
+function normalizeMarkdown(rawText: string): string {
   // Normalize the whitespace inserted by layout wrappers only outside literal code.
   const code = maskMarkdownCode(rawText);
   const normalized = code.text
@@ -344,7 +408,23 @@ export function serializeSelectionFragmentToMarkdown(
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^\n+|\n+$/g, '');
 
-  return { plainText: code.restore(normalized), html };
+  return code.restore(normalized);
+}
+
+/**
+ * Read the live nodes before the toolbar takes focus. A cloned Range fragment
+ * drops ancestor formatting and does not retain the renderer's source metadata.
+ */
+export function readMarkdownQuote(range: Range): string {
+  const common = range.commonAncestorContainer;
+  let root = common instanceof Element ? common : common.parentElement;
+  if (!root || range.collapsed) return '';
+  // A single selected glyph can be several spans below its formula or highlighted code.
+  while (root.parentElement && !BLOCK_TAGS.has(root.tagName) && !quoteSources.has(root)
+    && root.tagName !== 'TD' && root.tagName !== 'TH') {
+    root = root.parentElement;
+  }
+  return normalizeMarkdown(serializeNodeToMarkdownText(root, range)).trim();
 }
 
 /**

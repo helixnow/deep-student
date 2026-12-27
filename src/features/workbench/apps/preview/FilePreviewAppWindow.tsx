@@ -408,11 +408,17 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   // 对虚拟化 PDF 只能命中已渲染的少数页，都不能作为回退。
   const usesEmbeddedSearch = previewMode === 'epub' || previewMode === 'pdf';
 
-  // 把打开搜索的请求转发给内嵌阅读器（EPUB 侧栏 / PDF 搜索条）。
+  // 虚拟滚动的代码与 PDF 和 EPUB 一样，需要通过阅读器查找完整内容。
   // 阅读器尚未挂载（加载中）时为 no-op，返回 false。
   const forwardSearchToEmbedded = useCallback((): boolean => {
     const root = previewRootRef.current;
     if (!root) return false;
+    const codeSearch = root.querySelector<HTMLInputElement>('[data-code-preview-search]');
+    if (codeSearch) {
+      codeSearch.focus();
+      codeSearch.select();
+      return true;
+    }
     const epubTarget = root.querySelector('[data-epub-preview]');
     if (epubTarget) {
       epubTarget.dispatchEvent(new CustomEvent('epub-preview-open-search'));
@@ -487,7 +493,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
 
   useEffect(() => {
     clearCssHighlights(highlightNames);
-    if (cellResults || !searchOpen || !searchQuery.trim() || !previewRootRef.current) {
+    if (cellResults || !searchOpen || !previewRootRef.current) {
       setSearchState({ ranges: [], current: 0 });
       return;
     }
@@ -495,8 +501,19 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     const root = previewRootRef.current;
     let frame = 0;
     let initialRun = true;
+    if (!searchQuery.trim()) setSearchState({ ranges: [], current: 0 });
     const update = () => {
       if (frame) cancelAnimationFrame(frame);
+      // A lazy code reader inherits the pending query through PreviewSearchContext.
+      // Stop even an already queued DOM scan before it can replace the selection.
+      const codeSearch = root.querySelector<HTMLInputElement>('[data-code-preview-search]');
+      if (codeSearch) {
+        setSearchOpen(false);
+        codeSearch.focus();
+        codeSearch.select();
+        return;
+      }
+      if (!searchQuery.trim()) return;
       frame = requestAnimationFrame(() => {
         // The native Office canvas has no text layer. Wait for the temporary
         // original-file reader and exclude its controls and loading/error labels.
@@ -713,7 +730,9 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
       }
       return;
     }
-    const domSelectionMetadata = previewRootRef.current
+    // 代码选区可能跨越未挂载的行，优先使用阅读器从文档模型取得的文本和行号。
+    const codeSelection = /^lines?:/.test(previewSelection.locator ?? '');
+    const domSelectionMetadata = previewRootRef.current && !codeSelection
       ? getPreviewSelectionMetadata(previewRootRef.current)
       : {};
     const selectionMetadata = domSelectionMetadata.selectedText

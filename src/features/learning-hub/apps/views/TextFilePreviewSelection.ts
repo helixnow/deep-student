@@ -1,4 +1,44 @@
+import type { EditorState } from '@codemirror/state';
+import type { EditorView } from '@codemirror/view';
 import { serializeSemanticAnchor, type CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
+
+// Keep editor ownership local to its DOM subtree without loading CodeMirror
+// for other text formats. The floating toolbar reads the model only on demand.
+const codeViews = new WeakMap<Element, EditorView>();
+
+export function bindCodeSelection(view: EditorView) {
+  codeViews.set(view.contentDOM, view);
+  return () => codeViews.delete(view.contentDOM);
+}
+
+export function codeSelection(state: EditorState, limit = Infinity) {
+  const { from, to } = state.selection.main;
+  const text = state.doc.sliceString(from, Math.min(to, from + limit));
+  const start = state.doc.lineAt(from).number;
+  const end = state.doc.lineAt(Math.max(from, to - 1)).number;
+  return { text, locator: start === end ? 'line:' + start : 'lines:' + start + '-' + end };
+}
+
+export function readCodeSelection(range: Range, sourceId: string, title: string) {
+  const node = range.commonAncestorContainer;
+  const root = (node instanceof Element ? node : node.parentElement)?.closest('.cm-content');
+  const view = root && codeViews.get(root);
+  if (!view) return;
+  const { text, locator } = codeSelection(view.state);
+  let fence = '~~~';
+  for (const run of text.matchAll(/~{3,}/g)) {
+    if (run[0].length >= fence.length) fence = run[0] + '~';
+  }
+  return {
+    text,
+    source: { kind: 'document' as const, sourceId, title, locator },
+    note: {
+      title: title + ' · ' + locator,
+      content: fence + '\n' + text + '\n' + fence + '\n\n' + locator,
+      origin: { kind: 'resource' as const, resourceId: sourceId, title, locator, quote: text.slice(0, 120) },
+    },
+  };
+}
 
 /** Locations always use one-based source record numbers, including the header.
  * Quoted newlines do not create additional records. Columns are zero-based. */

@@ -1,6 +1,7 @@
 import i18n from '@/i18n';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
+import remarkMath from 'remark-math';
 
 export const DEFAULT_INITIAL_LINE_WINDOW = 600;
 export const MIN_INITIAL_LINE_WINDOW = 100;
@@ -22,11 +23,10 @@ export type ViewportMetrics = {
   clientHeight: number;
 };
 
-const FENCE_RE = /^(`{3,}|~{3,})/;
-const DISPLAY_MATH_RE = /^\$\$$/;
+type BlockSpan = { start: number; end: number };
+
 const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const LIST_MARKER_RE = /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/;
-const HTML_BLOCK_START_RE = /^<(div|section|article|table|details|ul|ol|li|pre|blockquote|math)(?:\s|>|$)/i;
 
 export function clampInitialLineWindow(value: unknown): number {
   if (value === undefined || value === null) {
@@ -148,17 +148,24 @@ function joinWindowWithSuffixLines(left: string, rightLines: string[], hasLeftLi
 
 function adjustMarkdownBoundary(lines: string[], requestedBoundary: number): number {
   let boundary = Math.min(Math.max(0, requestedBoundary), lines.length);
-  const containers = protectedContainerSpans(lines);
+  let inspected = 0;
+  let spans: BlockSpan[] = [];
 
   for (let guard = 0; guard < lines.length && boundary < lines.length; guard += 1) {
+    // Parse one chunk ahead. If a block reaches that limit, grow the prefix
+    // until we see its actual end, including any block following an ID.
+    if (boundary >= inspected) {
+      inspected = Math.min(lines.length, Math.max(inspected * 2, boundary + getLoadMoreLineChunk(boundary)));
+      while (inspected < lines.length && !lines[inspected - 1].trim()) inspected += 1;
+      spans = protectedBlockSpans(lines.slice(0, inspected));
+    }
+    const blockEnd = spans.reduce((end, span) =>
+      span.start < boundary && boundary < span.end ? Math.max(end, span.end) : end, boundary,
+    );
     const nextBoundary = Math.max(
-      boundary,
-      extendFenceBoundary(lines, boundary),
-      extendDisplayMathBoundary(lines, boundary),
-      extendHtmlBoundary(lines, boundary),
+      blockEnd,
       extendTableBoundary(lines, boundary),
       extendContinuationBoundary(lines, boundary),
-      ...containers.filter(span => span.start < boundary && boundary < span.end).map(span => span.end),
     );
 
     if (nextBoundary === boundary) {
@@ -170,14 +177,33 @@ function adjustMarkdownBoundary(lines: string[], requestedBoundary: number): num
   return boundary;
 }
 
-const boundaryParser = unified().use(remarkParse);
-/** Source positions keep lazy/nested quote bodies and whole layout envelopes
- * together. Fenced/escaped delimiter lookalikes are not root paragraphs. */
-function protectedContainerSpans(lines: string[]): Array<{ start: number; end: number }> {
-  const source = lines.join('\n');
-  if (!/^(?: {0,3}>|:::ds-columns|<!-- ds:block-id=)/m.test(source)) return [];
-  const nodes = boundaryParser.parse(source).children;
-  const spans: Array<{ start: number; end: number }> = [];
+const boundaryParser = unified().use(remarkParse).use(remarkMath);
+
+/** Delimiters inside a container belong to that block. Use one parse for
+ * containers and fences, skipping prefixes with no relevant markers. */
+function protectedBlockSpans(lines: string[]): BlockSpan[] {
+  const markdown = lines.join('\n');
+  // The parser ignores a single leading BOM when reporting offsets.
+  const source = markdown.replace(/^\uFEFF/, '');
+  if (!/^ {0,3}(?:[<>]|:::ds-columns)|```|~~~|\$\$/m.test(source)) return [];
+  const nodes = boundaryParser.parse(markdown).children;
+
+  // Markdown counts bare CR as a new line. The save cursor counts LF only.
+  // Walk the ordered root offsets once against the original LF boundaries.
+  let line = 1;
+  let newline = source.indexOf('\n');
+  const lineAt = (offset: number) => {
+    while (newline !== -1 && newline < offset) {
+      line += 1;
+      newline = source.indexOf('\n', newline + 1);
+    }
+    return line;
+  };
+  const positions = nodes.map(({ position }) => position && ({
+    start: lineAt(position.start.offset!) - 1,
+    end: lineAt(position.end.offset!),
+  }));
+  const spans: BlockSpan[] = [];
   const marker = (node: typeof nodes[number]) => node.type === 'paragraph' && node.children.length === 1
     && node.children[0].type === 'text' && node.position
     && source.slice(node.position.start.offset, node.position.end.offset) === node.children[0].value
@@ -185,92 +211,25 @@ function protectedContainerSpans(lines: string[]): Array<{ start: number; end: n
   let columnsStart: number | undefined;
   let columnsDepth = 0;
   nodes.forEach((node, index) => {
-    if (!node.position) return;
-    if (node.type === 'blockquote') spans.push({ start: node.position.start.line - 1, end: node.position.end.line });
+    const position = positions[index];
+    if (!position) return;
+    if (['blockquote', 'list', 'html', 'code', 'math'].includes(node.type)) {
+      spans.push(position);
+    }
     const delimiter = marker(node);
     if (delimiter.startsWith(':::ds-columns')) {
-      if (columnsDepth++ === 0) columnsStart = node.position.start.line - 1;
+      if (columnsDepth++ === 0) columnsStart = position.start;
     } else if (delimiter === ':::end-ds-columns' && columnsDepth > 0 && --columnsDepth === 0) {
-      spans.push({ start: columnsStart!, end: node.position.end.line });
+      spans.push({ start: columnsStart!, end: position.end });
       columnsStart = undefined;
     }
-    if (node.type === 'html' && /^<!-- ds:block-id=[A-Za-z0-9_-]+ -->\s*$/.test(node.value) && nodes[index + 1]?.position) {
-      spans.push({ start: node.position.start.line - 1, end: nodes[index + 1].position!.end.line });
+    const next = positions[index + 1];
+    if (node.type === 'html' && /^<!-- ds:block-id=[A-Za-z0-9_-]+ -->\s*$/.test(node.value) && next) {
+      spans.push({ start: position.start, end: next.end });
     }
   });
   if (columnsStart !== undefined) spans.push({ start: columnsStart, end: lines.length });
   return spans;
-}
-
-function extendFenceBoundary(lines: string[], boundary: number): number {
-  let openFence: string | null = null;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    if (i >= boundary && !openFence) return boundary;
-    const trimmed = lines[i].trim();
-    const marker = FENCE_RE.exec(trimmed)?.[0];
-    if (!marker) continue;
-    if (!openFence) {
-      if (marker[0] === '`' && trimmed.includes('`', marker.length)) continue;
-      openFence = marker;
-    } else if (trimmed === marker && marker.startsWith(openFence)) {
-      // Literal shorter fences and info strings inside an example are code.
-      openFence = null;
-      if (i >= boundary) return i + 1;
-    }
-  }
-  return lines.length;
-}
-
-function extendDisplayMathBoundary(lines: string[], boundary: number): number {
-  let inMath = false;
-  for (let i = 0; i < boundary; i += 1) {
-    if (DISPLAY_MATH_RE.test(lines[i].trim())) {
-      inMath = !inMath;
-    }
-  }
-
-  if (!inMath) {
-    return boundary;
-  }
-
-  for (let i = boundary; i < lines.length; i += 1) {
-    if (DISPLAY_MATH_RE.test(lines[i].trim())) {
-      return i + 1;
-    }
-  }
-  return lines.length;
-}
-
-function extendHtmlBoundary(lines: string[], boundary: number): number {
-  let openTag: string | null = null;
-
-  for (let i = 0; i < boundary; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!openTag) {
-      const match = trimmed.match(HTML_BLOCK_START_RE);
-      if (match && !trimmed.includes(`</${match[1].toLowerCase()}>`)) {
-        openTag = match[1].toLowerCase();
-      }
-      continue;
-    }
-
-    if (trimmed === '' || trimmed.toLowerCase().includes(`</${openTag}>`)) {
-      openTag = null;
-    }
-  }
-
-  if (!openTag) {
-    return boundary;
-  }
-
-  for (let i = boundary; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (trimmed === '' || trimmed.toLowerCase().includes(`</${openTag}>`)) {
-      return i + 1;
-    }
-  }
-  return lines.length;
 }
 
 function extendTableBoundary(lines: string[], boundary: number): number {

@@ -49,9 +49,8 @@ export interface PdfViewState {
 
 const STORAGE_PREFIX = 'pdf-viewstate:';
 
-/** 与 EnhancedPdfViewer 的 MIN_SCALE/MAX_SCALE 对齐 */
-const MIN_SCALE = 0.25;
-const MAX_SCALE = 3.0;
+/** Only the toolbar readout rounds zoom. Preserve sub-percent input across reopen. */
+export const clampPdfScale = (scale: number) => Math.min(3, Math.max(0.25, scale));
 
 const FIT_MODES: ReadonlySet<string> = new Set(['custom', 'fitWidth', 'fitPage', 'actualSize']);
 
@@ -70,7 +69,7 @@ export function normalizePdfViewState(raw: unknown): PdfViewState {
   }
   const scale = Number(value.scale);
   if (Number.isFinite(scale)) {
-    state.scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(scale * 100) / 100));
+    state.scale = clampPdfScale(scale);
   }
   if (value.viewMode === 'single' || value.viewMode === 'dual') {
     state.viewMode = value.viewMode;

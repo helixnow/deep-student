@@ -3,7 +3,7 @@ import {
   EMPTY_JUMP_HISTORY, navigateJumpBack, navigateJumpForward, recordReadingJump,
   type ReadingPosition,
 } from '../pdfPaperNavigation';
-import { alignReadingCenter, captureReadingCenter, captureVisibleEvidence } from '../pdfReadingPosition';
+import { alignReadingCenter, capturePdfPoint, captureReadingCenter, captureVisibleEvidence } from '../pdfReadingPosition';
 
 const result = (index: number, ordinal: number, y: number): ReadingPosition => ({
   mode: 'custom', scale: 1.5, center: { x: 0.52, y }, match: { query: '28.4', index, ordinal },
@@ -84,6 +84,22 @@ describe('PDF evidence continuity', () => {
       host.appendChild(sheet);
       expect(captureReadingCenter(host, page)).toEqual({ x, y: 0.7 });
     }
+  });
+
+  it('tracks the pointed sheet across mixed-height spread reflow and a moving pinch center', () => {
+    const host = document.createElement('div');
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 1000, 600);
+    host.scrollBy = vi.fn();
+    host.innerHTML = `<div class="ds-pdf__page-wrapper" data-page-number="8"></div>
+      <div class="ds-pdf__page-wrapper" data-page-number="9"></div>`;
+    const [left, right] = Array.from(host.children);
+    left.getBoundingClientRect = () => new DOMRect(0, -50, 480, 1000);
+    right.getBoundingClientRect = () => new DOMRect(520, -50, 480, 400);
+    const point = capturePdfPoint(host, 640, 250)!;
+    expect(point).toEqual({ page: 9, center: { x: 0.25, y: 0.75 } });
+    right.getBoundingClientRect = () => new DOMRect(720, 60, 720, 600);
+    alignReadingCenter(host, point.page, point.center, undefined, undefined, { x: 670, y: 272 });
+    expect(host.scrollBy).toHaveBeenCalledWith({ left: 230, top: 238, behavior: 'instant' });
   });
 
   it('remeasures a sheet after virtual remount and reflow without relying on absolute scroll offsets', () => {

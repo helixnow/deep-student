@@ -61,6 +61,118 @@ describe('markdownWindow N02 无修改 round-trip 不变量', () => {
       .toBe(source.replace('const n = 1;', 'const n = 2;'));
   });
 
+  it.each(['````', '~~~~'])('keeps literal dollars in %s code separate from display math across windows', fence => {
+    const source = makeLines({
+      0: '# Review', 2: fence + 'sh', 3: fence.slice(1), 4: '$$', 5: fence + 'example', 6: fence,
+      7: 'Price: $25. Inline: $x$. Escaped: \\$\\$.', 8: '$$x + y$$',
+      604: '$$', 605: '\\int_0^1 x \\,dx', 606: '$$',
+    }).join('\r\n');
+    const initial = createMarkdownWindow(source, WINDOW);
+    expect(initial.loadedLineCount).toBe(WINDOW);
+    const edited = initial.loadedMarkdown.replace('# Review', '# Exam');
+    const expanded = expandMarkdownWindow(source, edited, initial.loadedLineCount, 5);
+    expect(expanded.loadedLineCount).toBe(607);
+    expect(composeWindowedSave(expanded.loadedMarkdown, source, expanded.loadedLineCount, expanded.hasMore))
+      .toBe(source.replace('# Review', '# Exam'));
+  });
+
+  it('ends the window at the real closer when a block contains the other delimiter', () => {
+    const code = makeLines({ 598: '```sh', 599: '$$', 600: '```', 601: 'Price: $25' }).join('\n');
+    const math = makeLines({ 598: '$$', 599: '~~~', 600: 'x = y', 601: '$$' }).join('\n');
+    expect(createMarkdownWindow(code, WINDOW).loadedLineCount).toBe(601);
+    expect(createMarkdownWindow(math, WINDOW).loadedLineCount).toBe(602);
+  });
+
+  it.each(['    $$', '\t$$', '    ~~~sh', '    ```', '$$x+y$$', '$$ x $$ and $y$'])(
+    'does not open a fence on indented code or inline math %j',
+    line => {
+      const source = makeLines({ 597: '', 598: line, 599: '' }).join('\n');
+      expect(createMarkdownWindow(source, WINDOW).loadedLineCount).toBe(WINDOW);
+    },
+  );
+
+  it('requires a closing math fence at least as long as its opener, with no metadata', () => {
+    const source = makeLines({
+      598: '   $$$formula', 599: 'x = 1', 600: '$$', 601: '    $$$',
+      602: '$$$ example', 603: '  $$$$\t', 604: '# Next',
+    }).join('\r\n');
+    const initial = createMarkdownWindow(source, WINDOW);
+    const prefix = createMarkdownWindow(source, WINDOW - 5);
+    const expanded = expandMarkdownWindow(source, prefix.loadedMarkdown, prefix.loadedLineCount, 5);
+    expect(initial.loadedLineCount).toBe(604);
+    expect(expanded).toEqual(initial);
+    expect(composeWindowedSave(initial.loadedMarkdown, source, initial.loadedLineCount, initial.hasMore)).toBe(source);
+  });
+
+  it.each([
+    ['- $$', '  x=1', '  $$'],
+    ['1. ~~~sh', '   $$', '   ~~~'],
+    ['> ```sh', '> $$', '> ```'],
+    ['<pre>', '$$', '</pre>'],
+  ])('extends through a nested block beginning with %s', (opener, body, closer) => {
+    const source = makeLines({
+      597: '', 598: opener, 599: body, 600: closer, 601: '', 602: '# Next',
+    }).join('\n');
+    const prefix = createMarkdownWindow(source, 500);
+    const expanded = expandMarkdownWindow(source, prefix.loadedMarkdown, prefix.loadedLineCount, 100);
+    expect(expanded.loadedLineCount).toBe(601);
+    expect(createMarkdownWindow(source, WINDOW)).toEqual(expanded);
+    expect(composeWindowedSave(expanded.loadedMarkdown, source, expanded.loadedLineCount, expanded.hasMore)).toBe(source);
+  });
+
+  it.each([
+    '\uFEFF- $$\n  x=1\n  $$',
+    '\uFEFF$$\nx=1\n$$',
+    '\uFEFF<pre>\n$$\n</pre>',
+    'a\r~~~sh\n$$\n~~~',
+    '> report\n\n10%\r20%\r30%',
+    '\uFEFF- $$\n  x=1\n  $$\n\n💡\r20%\r30%',
+    '\u00a0$$\n\u2007$$\n\u200b$$\n\t$$\n\u2028$$\u2029$$',
+  ])('keeps the original LF slices for a shell block after %j', prefix => {
+    for (const eol of ['\n', '\r\n']) {
+      const lines = makeLines({ 597: '', 598: '~~~sh', 599: '$$', 600: 'echo hi', 601: '~~~', 602: '# Next' });
+      const opening = [...prefix.split('\n'), ''];
+      lines.splice(0, opening.length, ...opening);
+      const source = lines.join(eol);
+      const initial = createMarkdownWindow(source, WINDOW);
+      const partial = createMarkdownWindow(source, 500);
+      const expanded = expandMarkdownWindow(source, partial.loadedMarkdown, partial.loadedLineCount, 100);
+      expect(initial.loadedLineCount).toBe(602);
+      expect(expanded).toEqual(initial);
+      expect(composeWindowedSave(initial.loadedMarkdown, source, initial.loadedLineCount, initial.hasMore)).toBe(source);
+    }
+  });
+
+  it('resolves column markers after a leading BOM and mixed line endings', () => {
+    const source = makeLines({
+      0: '\uFEFF:::ds-columns{version=1 layout=equal}', 1: '', 2: ':::column', 3: '', 4: 'a\rb\rc',
+      597: '', 598: ':::end-column', 599: '', 600: ':::end-ds-columns', 601: '', 602: '# Next',
+    }).join('\r\n');
+    const initial = createMarkdownWindow(source, WINDOW);
+    expect(initial.loadedLineCount).toBe(601);
+    expect(initial.loadedMarkdown).toContain(':::end-ds-columns');
+    expect(composeWindowedSave(initial.loadedMarkdown, source, initial.loadedLineCount, initial.hasMore)).toBe(source);
+  });
+
+  it('follows a block past the next load chunk without swallowing the following heading', () => {
+    const source = makeLines({
+      1: '', 2: '- $$', 3: '  x=1', 4: '  $$', 5: '',
+      598: '~~~sh', 599: '$$', 1250: '~~~', 1251: '# Next',
+    }).join('\n');
+    const initial = createMarkdownWindow(source, WINDOW);
+    expect(initial.loadedLineCount).toBe(1251);
+    expect(initial.loadedMarkdown.endsWith('~~~')).toBe(true);
+    expect(composeWindowedSave(initial.loadedMarkdown, source, initial.loadedLineCount, initial.hasMore)).toBe(source);
+  });
+
+  it('keeps a block ID attached across more than one chunk of blank lines', () => {
+    const lines = makeLines({ 598: '', 599: '<!-- ds:block-id=sample -->', 972: '# Next' });
+    lines.fill('', 600, 972);
+    const initial = createMarkdownWindow(lines.join('\n'), WINDOW);
+    expect(initial.loadedLineCount).toBe(973);
+    expect(initial.loadedMarkdown.endsWith('# Next')).toBe(true);
+  });
+
   for (const [name, text] of FIXTURES) {
     it(`compose 保持原文：${name}`, () => {
       const w = createMarkdownWindow(text, WINDOW);

@@ -7,6 +7,25 @@ function measurePage(viewport: HTMLElement, page: number) {
   return { sheet, midX: pane.left + pane.width / 2, midY: pane.top + pane.height / 2 };
 }
 
+// Use the page under the pointer, even across a spread or beside a page gap.
+// Fractions of the actual sheet stay invariant as differently sized rows reflow.
+export function capturePdfPoint(viewport: HTMLElement, x: number, y: number) {
+  let nearest: { page: number; center: { x: number; y: number } } | undefined;
+  let distance = Infinity;
+  for (const sheet of viewport.querySelectorAll<HTMLElement>('.ds-pdf__page-wrapper[data-page-number]')) {
+    const rect = sheet.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    const dx = Math.min(rect.width, Math.max(0, x - rect.left));
+    const dy = Math.min(rect.height, Math.max(0, y - rect.top));
+    const gap = Math.hypot(x - rect.left - dx, y - rect.top - dy);
+    if (gap >= distance) continue;
+    nearest = { page: Number(sheet.dataset.pageNumber), center: { x: dx / rect.width, y: dy / rect.height } };
+    if (gap === 0) break;
+    distance = gap;
+  }
+  return nearest;
+}
+
 export function captureReadingCenter(viewport: HTMLElement, page: number) {
   const layout = measurePage(viewport, page);
   if (!layout) return;
@@ -44,12 +63,13 @@ export function captureVisibleEvidence(viewport: HTMLElement, page: number, tool
 export function alignReadingCenter(
   viewport: HTMLElement, page: number, center: NonNullable<ReadingPosition['center']>,
   evidence?: ReturnType<typeof captureVisibleEvidence>, toolbar?: DOMRect,
+  pointer?: { x: number; y: number },
 ) {
   const layout = measurePage(viewport, page);
   if (!layout) return 'unmounted';
   const { sheet, midX, midY } = layout;
-  let left = sheet.left + center.x * sheet.width - midX;
-  let top = sheet.top + center.y * sheet.height - midY;
+  let left = sheet.left + center.x * sheet.width - (pointer?.x ?? midX);
+  let top = sheet.top + center.y * sheet.height - (pointer?.y ?? midY);
   if (evidence) {
     // Keep the centre fixed unless it would push a visible hit over the edge or under the search bar.
     const pane = viewport.getBoundingClientRect();
@@ -64,7 +84,10 @@ export function alignReadingCenter(
     top = Math.min(y - limit - gap, Math.max(top, bottom - pane.bottom + gap));
   }
   if (Math.abs(top) < 1 && Math.abs(left) < 1) return 'stable';
+  const { scrollTop, scrollLeft } = viewport;
   viewport.scrollBy({ left, top, behavior: 'instant' });
+  // A centered page narrower than the viewport cannot follow the pointer horizontally.
+  if (pointer && scrollTop === viewport.scrollTop && scrollLeft === viewport.scrollLeft) return 'stable';
   return 'adjusted';
 }
 

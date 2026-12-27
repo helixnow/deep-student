@@ -647,6 +647,17 @@
     "sortDesc": "Click to sort descending",
     "sortNone": "Click to clear sorting"
   },
+  "codePreview": {
+    "label": "Read-only code",
+    "find": "Find in code",
+    "regexp": "Regular expression",
+    "line": "Line",
+    "go": "Go",
+    "invalidLine": "Enter a line from 1 to {{max}}",
+    "invalidRegexp": "Invalid regular expression",
+    "tooMany": "Too many matches. Narrow your search.",
+    "failed": "Search failed. Try a simpler query."
+  },
   "epubPreview": {
     "selectParagraph": "Select",
     "tapParagraph": "Tap text",

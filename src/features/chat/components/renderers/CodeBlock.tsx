@@ -49,7 +49,7 @@ import { CodeBlockMoreMenu, type CodeBlockMenuAction } from './CodeBlockMoreMenu
 import { sanitizeSvgMarkup } from './progressiveSvg';
 import { useProgressiveSvg } from './useProgressiveSvg';
 import { downloadHtmlSource, downloadSvgSource, saveSvgAsPng, type SaveResult } from './codeBlockExport';
-import { extractTextFromReactNode } from './markdownCopyFidelity';
+import { extractTextFromReactNode, setQuoteSource } from './markdownCopyFidelity';
 import { useOptionalSlot } from '@/ui-kernel/react';
 import type { ContentCodeBlockContribution } from '@/ui-kernel/contracts/content';
 import { officialMarkdownEntries } from '@/ui-plugins/official/content/entries';
@@ -644,6 +644,9 @@ const CodeBlockContent: React.FC<CodeBlockProps & { codeContent: string }> = ({
   }, [codeContent, isStreaming]);
 
   // 提取语言信息
+  const sourceRef = React.useCallback((element: HTMLPreElement | null) => {
+    if (element) setQuoteSource(element, { type: 'code', language: className?.match(/\blanguage-(\S+)/)?.[1] ?? '' });
+  }, [className]);
   const language = className?.replace('language-', '') || 'text';
   const langLower = language.toLowerCase();
   const codeBlocks = useOptionalSlot<ContentCodeBlockContribution>('markdown.codeBlocks') ?? officialMarkdownEntries;
@@ -1617,7 +1620,7 @@ const CodeBlockContent: React.FC<CodeBlockProps & { codeContent: string }> = ({
         'aria-label': `${t('common:editor.blockedit.code_block')} · ${language}`,
       }}
     >
-      <pre className="code-block code-block-inner">
+      <pre ref={sourceRef} className="code-block code-block-inner">
         <HighlightedCode className={className} isStreaming={isStreaming}>{rawChildren}</HighlightedCode>
       </pre>
     </ScrollArea>
