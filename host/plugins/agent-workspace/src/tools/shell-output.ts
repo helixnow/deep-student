@@ -115,6 +115,12 @@ export function failureErrorForLlm(output: JsonValue): string {
   } else if (!timedOut && !cancelled) {
     parts.push('Exit code <unknown>');
   }
+  const sandboxFailure = nested(value, 'sandbox', 'failure_hint');
+  if (sandboxFailure === 'runner_failure') {
+    parts.push('Possible sandbox launcher failure. Check the host environment before retrying.');
+  } else if (sandboxFailure === 'EROFS' || sandboxFailure === 'EPERM' || sandboxFailure === 'EACCES') {
+    parts.push(`Possible permission restriction (${sandboxFailure}). Check file permissions and the permitted workspace.`);
+  }
   if (value.shell_startup_failure === true) {
     parts.push('PowerShell failed during engine initialization before the command ran.');
   }
@@ -124,13 +130,13 @@ export function failureErrorForLlm(output: JsonValue): string {
   if (stdout !== '') parts.push(`stdout (tail): ${tailChars(stdout, STDOUT_TAIL_CHARS)}`);
   const shellKind = nested(value, 'sandbox', 'shell_kind');
   const isLegacyPowershell = shellKind === 'windows_powershell' || shellKind === 'windows_powershell_5_1';
-  if (isLegacyPowershell && typeof value.command === 'string') {
+  if (sandboxFailure !== 'runner_failure' && isLegacyPowershell && typeof value.command === 'string') {
     const hints = posixSyntaxHintsForPowershell(value.command as string);
     if (hints.length > 0) parts.push(`PowerShell syntax hints:\n- ${hints.join('\n- ')}`);
   }
-  parts.push(
-    'Command execution was not successful; inspect the cause above and adjust the command instead of retrying it unchanged.',
-  );
+  if (sandboxFailure !== 'runner_failure') {
+    parts.push('Command execution was not successful; inspect the cause above and adjust the command instead of retrying it unchanged.');
+  }
   return parts.join('\n');
 }
 

@@ -15,8 +15,7 @@ import { commandMentionsSkillsDirectory, hostShellExecutionModeFromAuthority,
 import { buildEnvPlanUnrestricted, buildEnvPlanWithInheritDefault, envFromPlan, envPolicyJson } from './shell-env.ts';
 import { decodeShellOutput, failureErrorForLlm, normalizePlatformShellStderr, platformExitDetails } from './shell-output.ts';
 import { enforceForCall } from './shell-policy.ts';
-import { shellBackendForExecutionMode,
-  type SandboxBackend, type SandboxEffectReport, type SandboxPolicy } from './shell-sandbox.ts';
+import { sandboxAfterExit, shellBackendForExecutionMode, type SandboxBackend, type SandboxPolicy } from './shell-sandbox.ts';
 import type { JsonValue, ToolCall, ToolResultInfo, ToolSensitivity } from './shared.ts';
 import { stripToolNamespace } from './shared.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
@@ -341,7 +340,7 @@ export class LocalShellExecuteExecutor {
         } catch (error) { changeSetError = ioMessage(error); }
       } else { changeSetError = 'workspace snapshots were unavailable'; }
     }
-    const sandboxReport: SandboxEffectReport = { ...effectReport };
+    const sandboxReport = sandboxAfterExit(effectReport, exitCode, stderr, stdoutBytes);
     if (actualShellKind !== null) sandboxReport.shell_kind = actualShellKind;
     const resourceLimits: JsonValue = unrestricted
       ? { timeout: 'none', output_bound_bytes: maxOutputBytes, output_bound_reason: 'crash_protection_high_water_mark' }

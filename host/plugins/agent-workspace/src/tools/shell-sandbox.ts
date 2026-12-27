@@ -84,6 +84,49 @@ export interface SandboxEffectReport {
   protected_write_roots: number;
 }
 
+type DenialCode = 'EROFS' | 'EACCES' | 'EPERM';
+type ExitReport = SandboxEffectReport & {
+  enforcement: 'full' | 'partial' | 'none';
+  failure_hint: 'runner_failure' | DenialCode | null;
+};
+
+const runnerFailureRules = new Map<string, { exit: number; prefix: RegExp }>([
+  ['linux_bwrap', { exit: 1, prefix: /^bwrap: (?:[Cc]reating new namespace failed|[Nn]o permissions to create new namespace|setting up (?:uid|gid) map|[Ff]ailed to (?:make|mount|create|set up)|[Cc]an't (?:bind mount|mount|make)|execvp )/ }],
+  ['macos_seatbelt', { exit: 71, prefix: /^sandbox-exec: (?:sandbox_apply|sandbox_init|failed to initialize)/ }],
+  ['windows_appcontainer_job', { exit: 126, prefix: /^Windows local shell sandbox failed:/ }],
+]);
+
+const posixDenials: ReadonlyArray<[DenialCode, RegExp]> = [
+  ['EROFS', /\bEROFS\b|(?:^|: )Read-only file system\b/im],
+  ['EACCES', /\bEACCES\b|(?:^|: )Permission denied\b/im],
+  ['EPERM', /\bEPERM\b|(?:^|: )Operation not permitted\b/im],
+];
+const denialSignatures = new Map<string, ReadonlyArray<[DenialCode, RegExp]>>([
+  ['linux_bwrap', posixDenials],
+  ['macos_seatbelt', posixDenials],
+  ['windows_appcontainer_job', [
+    ['EACCES', /\b(?:EACCES|UnauthorizedAccessException)\b|(?:^|: )Access is denied\b/im],
+    ['EPERM', /\bEPERM\b/], ['EROFS', /\bEROFS\b/],
+  ]],
+]);
+
+/** Stderr is untrusted. These hints never authorize a retry or change the execution policy. */
+export function sandboxAfterExit(
+  report: SandboxEffectReport, exitCode: number | null, stderr: string, stdoutBytes: number,
+): ExitReport {
+  const complete = report.network_enforced && report.process_group_isolated && report.file_size_limit_bytes !== null;
+  const result: ExitReport = { ...report, enforcement: !report.enforced ? 'none' : complete ? 'full' : 'partial', failure_hint: null };
+  if (!report.enforced || exitCode === null || exitCode === 0) return result;
+  const runner = runnerFailureRules.get(report.backend);
+  const diagnostic = stderr.slice(0, 4096);
+  if (runner && stdoutBytes === 0 && exitCode === runner.exit && runner.prefix.test(diagnostic)) {
+    result.failure_hint = 'runner_failure';
+  } else {
+    result.failure_hint = denialSignatures.get(report.backend)?.find(([, pattern]) => pattern.test(diagnostic))?.[0] ?? null;
+  }
+  return result;
+}
+
 export interface SandboxRuntimeContract {
   backend: string;
   shell_kind: string;
@@ -130,6 +173,17 @@ function rootCounts(policy: SandboxPolicy): Pick<
     writable_roots: policy.writable_roots.length,
     protected_read_roots: policy.protected_read_roots.length,
     protected_write_roots: policy.protected_write_roots.length,
+  };
+}
+
+function posixReport(backend: 'linux_bwrap' | 'macos_seatbelt', enforced: boolean, policy: SandboxPolicy): SandboxEffectReport {
+  return {
+    backend, shell_kind: 'posix_sh', output_encoding: 'utf-8', enforced,
+    network_enforced: true, process_group_isolated: true,
+    cpu_time_limit_seconds: SANDBOX_CPU_TIME_LIMIT_SECS,
+    file_size_limit_bytes: SANDBOX_FILE_SIZE_LIMIT_BYTES,
+    active_process_limit: SANDBOX_PROCESS_LIMIT,
+    ...rootCounts(policy),
   };
 }
 
@@ -384,18 +438,7 @@ export class MacOsSandboxBackend implements SandboxBackend {
   }
 
   effectReport(policy: SandboxPolicy): SandboxEffectReport {
-    return {
-      backend: 'macos_seatbelt',
-      shell_kind: 'posix_sh',
-      output_encoding: 'utf-8',
-      enforced: this.capability().available,
-      network_enforced: true,
-      process_group_isolated: true,
-      cpu_time_limit_seconds: SANDBOX_CPU_TIME_LIMIT_SECS,
-      file_size_limit_bytes: SANDBOX_FILE_SIZE_LIMIT_BYTES,
-      active_process_limit: SANDBOX_PROCESS_LIMIT,
-      ...rootCounts(policy),
-    };
+    return posixReport('macos_seatbelt', this.capability().available, policy);
   }
 
   effectReportForGit(policy: SandboxPolicy): SandboxEffectReport {
@@ -514,18 +557,7 @@ export class LinuxSandboxBackend implements SandboxBackend {
   }
 
   effectReport(policy: SandboxPolicy): SandboxEffectReport {
-    return {
-      backend: 'linux_bwrap',
-      shell_kind: 'posix_sh',
-      output_encoding: 'utf-8',
-      enforced: this.capability().available,
-      network_enforced: true,
-      process_group_isolated: true,
-      cpu_time_limit_seconds: SANDBOX_CPU_TIME_LIMIT_SECS,
-      file_size_limit_bytes: SANDBOX_FILE_SIZE_LIMIT_BYTES,
-      active_process_limit: SANDBOX_PROCESS_LIMIT,
-      ...rootCounts(policy),
-    };
+    return posixReport('linux_bwrap', this.capability().available, policy);
   }
 
   effectReportForGit(policy: SandboxPolicy): SandboxEffectReport {
