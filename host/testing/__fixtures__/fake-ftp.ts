@@ -24,6 +24,10 @@ export interface FakeFtpOptions {
   resetDataBeforeReply?: (command: string) => boolean;
   /** Return a callback to send a clean data FIN without a control reply, then notify the test. */
   endDataWithoutReply?: (command: string) => (() => void) | undefined;
+  /** Hand the control channel to the test without sending the normal reply. */
+  stallControl?: (command: string) => ((channel: Socket) => void) | undefined;
+  /** Provide a partial response and leave the data connection open. */
+  stallData?: (command: string) => ((channel: Socket) => void) | undefined;
   /** Reject MLSD with this code to force the LIST fallback. */
   mlsdStatus?: number;
   /** Reject RNTO with this code. */
@@ -156,6 +160,19 @@ export class FakeFtp {
       await new Promise<void>(resolve => data.end(resolve));
       this.closePassive();
       onDataEnded();
+      return;
+    }
+    const hold = this.options.stallControl?.(line);
+    if (hold) {
+      hold(socket);
+      return;
+    }
+    const stall = this.options.stallData?.(line);
+    if (stall) {
+      this.reply(socket, { code: 150, text: 'Opening data connection' });
+      const channel = await this.takeDataSocket();
+      this.closePassive();
+      stall(channel);
       return;
     }
     const override = this.options.intercept?.(line, this);

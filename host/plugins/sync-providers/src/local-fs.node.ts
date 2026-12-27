@@ -3,8 +3,7 @@
  *
  * 只由桌面入口 `host/plugins/sync-providers/index.ts` 注入；移动端入口（`mobile.ts`）不导入本文件。
  */
-import { constants } from 'node:fs';
-import { createReadStream } from 'node:fs';
+import { constants, createReadStream, renameSync } from 'node:fs';
 import {
   copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile,
 } from 'node:fs/promises';
@@ -27,6 +26,29 @@ export const nodeLocalFs: LocalFs = {
     return {
       write: (data, offset, length, position) => handle.write(data, offset ?? 0, length ?? data.length, position ?? null),
       read: (buffer, offset, length, position) => handle.read(buffer, offset ?? 0, length ?? buffer.length, position ?? null),
+      truncate: (size) => handle.truncate(size),
+      async markDownloadWrite() {
+        // Two writes can have identical kernel timestamps. While the private
+        // prefix is open, use a distinct future mtime (never earlier than
+        // birthtime, which Darwin/BSD utimensat clamps st_birthtime down to)
+        // that any ordinary write resets, even if it only touches an earlier
+        // part of the file.
+        const current = await handle.stat();
+        const birthMs = Number.isFinite(current.birthtimeMs) ? current.birthtimeMs : 0;
+        const mtimeMs = Number.isFinite(current.mtimeMs) ? current.mtimeMs : 0;
+        const markMs = Math.trunc(Math.max(Date.now(), birthMs, mtimeMs) / 1000) * 1000 + 86_400_000;
+        const mark = new Date(markMs);
+        await handle.utimes(new Date(), mark);
+        return {
+          mtimeMs: mark.getTime(),
+          async restore() {
+            if ((await handle.stat()).mtimeMs !== mark.getTime()) return undefined;
+            const now = new Date(Math.max(Date.now(), Math.ceil(birthMs)));
+            await handle.utimes(now, now);
+            return handle.stat();
+          },
+        };
+      },
       writeFile: (data) => handle.writeFile(data),
       sync: () => handle.sync(),
       stat: async () => handle.stat(),
@@ -37,7 +59,12 @@ export const nodeLocalFs: LocalFs = {
   writeFile: (path, data) => writeFile(path, data),
   copyFile: (from, to) => copyFile(from, to),
   link: (from, to) => link(from, to),
-  rename: (from, to) => rename(from, to),
+  async rename(from, to, beforeCommit) {
+    if (!beforeCommit) return rename(from, to);
+    // Keep the last version check and submission in the same turn.
+    beforeCommit();
+    renameSync(from, to);
+  },
   unlink: (path) => unlink(path),
   rm: (path, options) => rm(path, options),
   rmdir: (path) => rmdir(path),

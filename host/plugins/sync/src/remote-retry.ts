@@ -1,28 +1,36 @@
-/** mod.rs:132-163: bounded outer attempts, never retry explicit cloud rate limits. */
-import { isCloudRateLimited } from '../../sync-providers/api.ts';
+import { captureTransfer, cancellableSleep, isTerminalTransferError, isUnconfirmedPublication } from '../../sync-providers/api.ts';
 import { SyncError } from './errors.ts';
 import type { SyncLogger } from './log.ts';
 
-const delay = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); });
+/** Different bytes at a publication key belong to another revision. */
+export class PublicationConflict extends SyncError {}
 
-const isNonRetriableRemoteError = (text: string): boolean =>
-  isCloudRateLimited(text)
-  || /(?:已重试\s*\d+\s*次|HTTP\s*(?:401|403|404|503)\b)/i.test(text);
+export function shouldStopRetry(error: unknown): boolean {
+  if (error instanceof PublicationConflict) return true;
+  return isTerminalTransferError(error instanceof SyncError ? error.cause ?? error : error);
+}
 
-export async function retryRemote<T>(name: string, attempts: number, action: () => Promise<T>, logger?: SyncLogger | null): Promise<T> {
-  let last: unknown = new SyncError(`Network error: ${name}: 未知错误`);
+export async function retryRemote<T>(
+  name: string, attempts: number, action: () => Promise<T>, logger?: SyncLogger | null, assertLeaseHealthy?: () => void,
+): Promise<T> {
+  const active = captureTransfer(assertLeaseHealthy);
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try { return await action(); }
+    active();
+    let result: T;
+    try { result = await action(); }
     catch (error) {
-      last = error;
       const text = error instanceof Error ? error.message : String(error);
-      if (isNonRetriableRemoteError(text)) throw error;
-      if (attempt + 1 < attempts) {
-        const ms = 1000 * 2 ** attempt;
-        logger?.warn(`[Sync] ${name} 重试 ${attempt + 1}/${attempts}: ${text}（等待 ${ms}ms）`);
-        await delay(ms);
-      }
+      // Cancellation cannot retract a rename already sent to the server.
+      if (isUnconfirmedPublication(text)) throw error;
+      active();
+      if (attempt + 1 >= attempts || shouldStopRetry(error)) throw error;
+      const ms = 1000 * 2 ** attempt;
+      logger?.warn(`[Sync] ${name} 重试 ${attempt + 1}/${attempts}: ${text}（等待 ${ms}ms）`);
+      await cancellableSleep(ms, active());
+      continue;
     }
+    active();
+    return result;
   }
-  throw last;
+  throw new SyncError(`Network error: ${name}: 未知错误`);
 }

@@ -3,15 +3,15 @@ import { fs } from '../src/local-runtime.ts';
 import type { StorageService } from '../../../platform/storage/api.ts';
 import { nowEpochNanos, toRfc3339, parseFlexibleTimestamp } from '../../../platform/time/index.ts';
 import { errnoCode, ioMessage } from '../../../platform/paths/io-error.ts';
-import { calculateFileHash, type CloudStorage } from '../../sync-providers/api.ts';
+import { calculateFileHash, cleanupStaleParts, type CloudStorage } from '../../sync-providers/api.ts';
 import { adaptTombstoneStorage, type AssetTombstoneDelta, type SyncStateStore, type TombstoneDeltaSources, type TombstoneWatermarkAdvance } from '../../sync-support/api.ts';
 import { pendingDeletionKeys } from '../repository/deletion-queues.ts';
 import { blobHashesWithLocalRefs, referencedBlobHashes, trashOnlyBlobHashes } from '../repository/blob-file-refs.ts';
 import type { EngineChange } from './change-payload.ts';
 import { syncVfsBlobs, downloadBlobsManifest, type BlobSyncOptions } from './blob-sync.ts';
 import { checkPluginManifest, mobilePluginFileAllowed, syncAssetDirectories, type PluginManifestCheck } from './asset-sync.ts';
-import { assetLocalPath, scanAssets } from './asset-paths.ts';
-import { isSyncedAssetKey, sanitizeAssetKey } from './asset-filenames.ts';
+import { assetLocalPath, scanAssets, type AssetDownloads } from './asset-paths.ts';
+import { decodeAssetKey, isSyncedAssetKey, sanitizeAssetKey } from './asset-filenames.ts';
 import { downloadAssetsManifest, validateAssetObjectKey, ASSET_LEGACY_PREFIX, ASSET_OBJECT_PREFIX, type AssetSyncOptions } from './asset-manifest.ts';
 import { assetDeletionsByPath, type AssetEntry } from './unsynced-classification.ts';
 import { assetObjectIdentity, assetReferenceMatches, isPortableAssetEnabled, pluginPrefix } from './portable-assets.ts';
@@ -224,7 +224,10 @@ export async function applyAssetDeletions(
   }
   const live = new Set<string>();
   const reclaiming = direction !== 'Download' && Object.keys(changed).length > 0;
-  const scanned = await scanAssets(active, app, options);
+  const parts: AssetDownloads = new Map();
+  const receipts = new Set<string>();
+  const trackDownloads = Object.keys(deleted).length > 0;
+  const scanned = await scanAssets(active, app, options, trackDownloads ? parts : undefined, trackDownloads ? receipts : undefined);
   const [local, conflicts, ambiguous] = scanned;
   const cloud = await downloadAssetsManifest(storage, options, previous, deleted, reclaiming ? { live, local } : undefined);
   const missingReferences: string[] = [];
@@ -372,6 +375,25 @@ export async function applyAssetDeletions(
         // until the file has been removed from storage, including after restart.
         try { await fs.rm(path); }
         catch (error) { throw new SyncError(`IO error: ${ioMessage(error)}`); }
+      }
+      // Only reclaim regular files found by the local scan for this exact destination.
+      // Never synthesize a deletion path from an untrusted remote filename.
+      const group = parts.get(key);
+      if (group !== null && receipts.size && !remoteOnly.has(key)) {
+        // An earlier cleanup may have removed the prefix before failing to
+        // unlink its receipt. Match only names observed in this local scan.
+        const names = group ? [group.rawKey] : new Set([key, decodeAssetKey(key)]);
+        for (const rawKey of names) {
+          if (sanitizeAssetKey(rawKey) !== key) continue;
+          const dest = assetLocalPath(active, app, rawKey);
+          if (!dest || (path && path !== dest) || fs.existsSync(dest)) continue;
+          try {
+            await cleanupStaleParts(dest, null, file => (receipts.has(file) || !!group?.paths.includes(file))
+              && assetLocalPath(active, app, rawKey) === dest && !fs.existsSync(dest), receipts);
+          } catch (error) {
+            if (errnoCode(error) !== 'ENOENT') throw new SyncError(`IO error: ${ioMessage(error)}`);
+          }
+        }
       }
       local.delete(key);
     }

@@ -2,7 +2,9 @@ import { sha256Hex } from './hashing.ts';
 import { dirname } from '../../../platform/util/path.ts';
 import { concatBytes } from './bytes.ts';
 import { fs } from './local-fs.ts';
-import type { CloudStorage, FileInfo, ListOutcome, UploadProgressCallback, DownloadProgressCallback, StatusHook } from '../api.ts';
+import type { CloudStorage, FileInfo, ListOutcome, PutRetryCheck, UploadProgressCallback, DownloadProgressCallback, StatusHook } from '../api.ts';
+import { VERIFIED_PUBLISH_UNCONFIRMED_CODE } from './verified_publish.ts';
+import { isCloudRateLimited } from './mod.ts';
 import { CloudStorageError, ioError } from './errors.ts';
 
 declare module '../api.ts' {
@@ -40,8 +42,85 @@ export function isSyncCancelled(): boolean { return syncCancelSignal()?.aborted 
 export function assertSyncNotCancelled(): void {
   if (isSyncCancelled()) throw new CloudStorageError('Unknown', '云同步已取消');
 }
-export async function cancellableSleep(milliseconds: number): Promise<void> {
-  const signal = syncCancelSignal() ?? null;
+
+export type TransferCheck = () => AbortSignal | undefined;
+
+/** Keep the initiating signal and lease check across awaits, even when a later sync takes the slot. */
+export function captureTransfer(assertLeaseHealthy?: () => void): TransferCheck {
+  const signal = cancelToken;
+  const check = checkCancellation;
+  return () => {
+    assertLeaseHealthy?.();
+    check?.();
+    if (signal && (signal.aborted || signal !== cancelToken)) throw new CloudStorageError('Unknown', '云同步已取消');
+    return signal ?? undefined;
+  };
+}
+
+/** Progress callbacks can synchronously cancel the transfer or start a new sync. */
+export function reportProgress(active: TransferCheck, progress: UploadProgressCallback | null | undefined, done: number, total: number): void {
+  active();
+  progress?.(done, total);
+  active();
+}
+
+/** Only a request that bypassed the transport retry loop may ask its caller to retry. */
+export class HttpTransferError extends CloudStorageError {
+  readonly retryable: boolean;
+  constructor(message: string, options: {
+    httpStatusCode: number | null;
+    // The command layer reserves details.code for application error codes.
+    serviceCode?: string | null;
+    attempts?: number | null;
+    retryable?: boolean;
+    cause?: unknown;
+  }) {
+    const { retryable, cause, ...details } = options;
+    super('Network', message, details);
+    this.retryable = retryable ?? false;
+    this.cause = cause;
+  }
+}
+
+export class TransferRetriesExhausted extends CloudStorageError {
+  constructor(error: unknown, message = error instanceof Error ? error.message : String(error)) {
+    super('Network', message,
+      error instanceof CloudStorageError ? error.value.details : null);
+    this.cause = error;
+  }
+}
+
+export function isUnconfirmedPublication(text: string): boolean {
+  return text.includes(`[${VERIFIED_PUBLISH_UNCONFIRMED_CODE}]`)
+    || text.includes('[E_SYNC_UPLOAD_UNCONFIRMED]')
+    || text.includes('FTP RNTO 结果未确认');
+}
+
+/** Apply the same stop conditions to transport retries and changes of upload method. */
+export function isTerminalTransferError(error: unknown, operation?: 'probe-cleanup'): boolean {
+  // A failed DELETE of a private marker is never retried. An unavailable
+  // cleanup mechanism does not invalidate a separately proven conditional PUT.
+  if (operation === 'probe-cleanup' && error instanceof HttpTransferError) {
+    const info = error.value.details;
+    if (info && typeof info === 'object' && !Array.isArray(info)) {
+      const status = info.httpStatusCode;
+      if (status === 405 || status === 501) return false;
+      if (status === null && error.cause instanceof Error && !isTerminalTransferError(error.cause)
+          && (info.attempts == null || info.attempts === 1)) return false;
+    }
+  }
+  if (error instanceof HttpTransferError) return !error.retryable;
+  if (error instanceof TransferRetriesExhausted) return true;
+  if (error instanceof CloudStorageError && error.value.error_type !== 'Network') return true;
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  const text = error instanceof Error ? error.message : String(error);
+  return isCloudRateLimited(text)
+    || text.includes(MEMORY_GET_BUDGET_EXCEEDED)
+    || isUnconfirmedPublication(text)
+    || /(?:已重试\s*\d+\s*次|HTTP\s*(?:401|403|404|429|503)\b)/i.test(text);
+}
+
+export async function cancellableSleep(milliseconds: number, signal = syncCancelSignal()): Promise<void> {
   try { await sleepWithSignal(milliseconds, signal); }
   catch (error) {
     if (signal?.aborted) throw new CloudStorageError('Unknown', '云同步已取消');
@@ -50,7 +129,7 @@ export async function cancellableSleep(milliseconds: number): Promise<void> {
 }
 
 /** `timers/promises` `setTimeout(ms, undefined, { signal })`：取消时立即拒绝。 */
-function sleepWithSignal(milliseconds: number, signal: AbortSignal | null): Promise<void> {
+function sleepWithSignal(milliseconds: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const abort = () => { clearTimeout(timer); reject(new Error('aborted')); };
     const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, milliseconds);
@@ -108,7 +187,7 @@ export abstract class CloudStorageBase implements CloudStorage {
   }
   abstract providerName(): string;
   abstract checkConnection(): Promise<void>;
-  abstract put(key: string, data: Uint8Array): Promise<void>;
+  abstract put(key: string, data: Uint8Array, beforeRetry?: PutRetryCheck): Promise<void>;
   abstract get(key: string): Promise<Uint8Array | null>;
   abstract list(prefix: string): Promise<FileInfo[]>;
   abstract delete(key: string): Promise<void>;
@@ -121,19 +200,21 @@ export abstract class CloudStorageBase implements CloudStorage {
   }
   async listOutcome(prefix: string): Promise<ListOutcome> { return { files: await this.list(prefix), truncated: false }; }
   async exists(key: string): Promise<boolean> { return (await this.stat(key)) !== null; }
-  async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
+  async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null, beforeRetry?: PutRetryCheck): Promise<string> {
     const data = await fs.readFile(localPath).catch(error => { throw new CloudStorageError('FileSystem', `读取文件失败: ${ioError(error)}`); });
     progress?.(0, data.byteLength);
     const checksum = sha256Hex(data);
-    await this.put(key, data);
+    await this.put(key, data, beforeRetry);
     progress?.(data.byteLength, data.byteLength);
     return checksum;
   }
   async verifyRemoteObjectSize(key: string, expectedSize: number): Promise<void> {
+    const active = captureTransfer();
+    active();
     const info = await this.stat(key);
+    active();
     if (info !== null && info.size === expectedSize) return;
-    // traits.rs:458,465 intentionally ignores deletion failures.
-    await Promise.allSettled([this.delete(key)]);
+    // A missing or mismatched object may belong to a newer writer. Size cannot authorize DELETE.
     throw new CloudStorageError('Unknown', info === null
       ? '云端对象上传后不存在，已停止并不得报成功'
       : `云端对象上传后大小不一致：本地 ${expectedSize} 字节，远端 ${info.size} 字节，已停止并不得报成功`);

@@ -49,7 +49,9 @@ export function createMobileSyncCrypto(files: FilesService, crypto: CryptoServic
     };
     const enc = (input: ReadableStream<Uint8Array>, output: WritableStream<Uint8Array>) => encryptDsbkStream(input, output, { salt, m: params.mCost, t: params.tCost, p: params.pCost }, keyFor, deps);
     const dec = (input: ReadableStream<Uint8Array>, output: WritableStream<Uint8Array>) => decryptDsbkStream(input, output, keyFor, deps);
-    const transformFile = async (input: string, output: string, transform: typeof dec) => {
+    const transformFile = async (
+      input: string, output: string, transform: typeof dec, written?: (sha256: string) => void,
+    ) => {
       const local = cache?.();
       await local?.flushPending();
       const source = await files.openRead(input);
@@ -60,7 +62,20 @@ export function createMobileSyncCrypto(files: FilesService, crypto: CryptoServic
         catch (cancelError) { throw new AggregateError([error, cancelError], 'Could not open destination or cancel its source', { cause: error }); }
         throw error;
       }
-      await transform(source, target);
+      if (written) {
+        // Hand over the bytes accepted by the atomic writer before reloading
+        // the path, which may already refer to another file.
+        const hash = createHasherSync('SHA-256');
+        const writer = target.getWriter();
+        try {
+          await transform(source, new WritableStream<Uint8Array>({
+            write(bytes) { hash.update(bytes); return writer.write(bytes); },
+            close: () => writer.close(),
+            abort: reason => writer.abort(reason),
+          }));
+        } finally { writer.releaseLock(); }
+        written(hash.digestHex());
+      } else await transform(source, target);
       await local?.loadPersistedFile(output);
     };
     return {
@@ -74,7 +89,7 @@ export function createMobileSyncCrypto(files: FilesService, crypto: CryptoServic
       decryptBytes: data => collect(output => dec(streamOf(data), output)),
       encryptStream: enc, decryptStream: dec,
       encryptFile: (input, output) => transformFile(input, output, enc),
-      decryptFile: (input, output) => transformFile(input, output, dec),
+      decryptFile: (input, output, written?: (sha256: string) => void) => transformFile(input, output, dec, written),
       dispose() { disposed = true; secret.fill(0); for (const k of material) k.fill(0); material.clear(); derived.clear(); },
     };
   }

@@ -9,17 +9,17 @@ import sync from '../../sync/index.ts';
 import { createTestHost } from '../../sync/tests/host-fixture.ts';
 // boundary-allow cross-plugin-impl: use the desktop provider factory and cancellation hooks
 import { createStorage, providerService } from '../../sync-providers/index.ts';
-// boundary-allow cross-plugin-impl: use the provider's loopback FTP fixture
-import { spawnFakeFtp } from '../../sync-providers/tests/fake_ftp.ts';
+import { spawnFakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 // boundary-allow cross-plugin-impl: install the desktop local file port for the provider
 import '../../sync-providers/tests/local-fs-fixture.ts';
 
 afterEach(() => { vi.useRealTimers(); });
 
 it.each([
-  ['expiry', 'RNFR'], ['cancel', 'RNFR'], ['healthy', 'RNFR'],
-  ['expiry', 'RNTO'], ['cancel', 'RNTO'],
-])('FTP first format through the sync command: %s at %s', async (failure, step) => {
+  ['expiry', 'RNFR', false], ['cancel', 'RNFR', false], ['healthy', 'RNFR', false],
+  ['expiry', 'RNTO', false], ['cancel', 'RNTO', false],
+  ['expiry', 'RNFR', true], ['cancel', 'RNFR', true],
+] as const)('FTP first format through the sync command: %s at %s, replaced source %s', async (failure, step, replaced) => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const dir = mkdtempSync(join(tmpdir(), 'ftp-lease-command-'));
   const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
@@ -41,11 +41,18 @@ it.each([
   const path = '/deep-student-sync/' + key;
   const peer = JSON.stringify({ format_version: 4, min_client: 4 });
   let injected = 0;
+  let selected = '';
+  let sent = '';
   let cancelled: Promise<unknown> | undefined;
   const ftp = await spawnFakeFtp({
     intercept(command, server) {
       if (step === 'RNTO' ? command === 'RNTO format.json' : /^RNFR format\.json\.tmp-/.test(command)) {
         injected++;
+        if (step === 'RNFR') {
+          selected = '/deep-student-sync/data_governance/' + command.slice(5);
+          sent = server.files.get(selected)?.toString() ?? '';
+          if (replaced) server.addFile(selected, 'new owner');
+        }
         if (failure === 'expiry') vi.setSystemTime(Date.now() + 601_000);
         if (failure === 'cancel') cancelled = host.invoke('data_governance_cancel_sync', {});
         if (failure !== 'healthy') server.addFile(path, peer);
@@ -66,7 +73,15 @@ it.each([
     expect(injected, String(result)).toBe(1);
     expect(permit.release).toHaveBeenCalledTimes(1);
     expect(providerService.isSyncCancelled()).toBe(false);
-    expect([...ftp.server.files.keys()].filter(k => k.includes('/locks/') || k.includes('.tmp-'))).toEqual([]);
+    const pending = [...ftp.server.files.keys()].filter(k => k.includes('/locks/') || k.includes('.tmp-'));
+    if (step === 'RNFR' && failure !== 'healthy') {
+      // FTP cannot conditionally delete the selected path. It may already belong to a new writer.
+      expect(pending).toEqual([selected]);
+      expect(JSON.parse(sent)).toMatchObject({ format_version: 4, min_client: 3 });
+      expect(ftp.server.files.get(selected)?.toString()).toBe(replaced ? 'new owner' : sent);
+      expect(ftp.server.commands.filter(line => line.startsWith('STOR format.json.tmp-'))).toHaveLength(1);
+      expect(ftp.server.commands.some(line => line.startsWith('DELE format.json.tmp-'))).toBe(false);
+    } else expect(pending).toEqual([]);
     if (failure === 'healthy') {
       expect(result).toMatchObject({ success: true });
       expect(writes).toHaveLength(1);

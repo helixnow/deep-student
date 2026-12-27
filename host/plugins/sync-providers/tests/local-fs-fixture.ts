@@ -5,8 +5,16 @@
  * 直接 import 本模块即可（模块级 `beforeAll` / `afterAll` 安装与还原）。
  */
 import { afterAll, beforeAll } from 'vitest';
+import type { VerifyDownloadReservation } from '../api.ts';
+import { openDownloadFile } from '../src/fsutil.ts';
 import { setLocalFs } from '../src/local-fs.ts';
 import { nodeLocalFs } from '../src/local-fs.node.ts';
 
 beforeAll(() => { setLocalFs(nodeLocalFs); });
 afterAll(() => { setLocalFs(null); });
+
+export async function writeDownload(path: string, bytes: string | Uint8Array, verify?: VerifyDownloadReservation, start = 0) {
+  const output = await openDownloadFile(path, start, verify);
+  try { await output.write(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes); }
+  finally { await output.close(); }
+}

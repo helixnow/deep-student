@@ -35,7 +35,7 @@ async function loseManifestReceipt(writer: DeviceSpec) {
   const key = deviceManifestKey(writer.deviceId);
   const get = cloud.get.bind(cloud);
   const readbacks: Uint8Array[] = [];
-  // Both writes reach storage. Only the writer's immediate GETs see a 404.
+  // One write reaches storage. Both readback attempts see a 404.
   cloud.get = async path => {
     const bytes = await get(path);
     if (path === key && bytes && readbacks.length < 2) {
@@ -51,7 +51,7 @@ async function loseManifestReceipt(writer: DeviceSpec) {
       const [log] = pending(db, list.id);
       const failed = await host.invoke<SyncResponse>('data_governance_run_sync_with_progress', { direction: 'upload' });
       expect(failed).toMatchObject({ success: false, changes_uploaded: 0, error_message: expect.stringContaining('上传后对象不存在') });
-      expect(cloud.putLog.filter(path => path === key)).toHaveLength(2);
+      expect(cloud.putLog.filter(path => path === key)).toHaveLength(1);
       expect(readbacks).toEqual([cloud.bytes(key), cloud.bytes(key)]);
       expect(parseSyncManifest(cloud.text(key)!).published_max_seq).toBe(1);
       expect(pending(db, list.id)).toEqual([log]);

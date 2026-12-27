@@ -10,7 +10,7 @@
 import type { CloudStorage } from '../../sync-providers/api.ts';
 import type { SyncLogger } from './log.ts';
 import { SyncError } from './errors.ts';
-import { deviceIdShortHash } from '../../sync-providers/api.ts';
+import { captureTransfer, deviceIdShortHash } from '../../sync-providers/api.ts';
 export { pathIdMatchesDevice } from './change-keys.ts';
 import {
   isJsonFloat,
@@ -324,6 +324,7 @@ function compareSeq(left: number | bigint, right: number | bigint): number {
 export interface ReadDeviceManifestsOptions extends DownloadManifestContext {
   /** true 时以完整对象 key 为键（schema 门槛需要同时检查明文与短哈希清单）。 */
   preserveAliases?: boolean;
+  assertLeaseHealthy?: () => void;
 }
 
 /**
@@ -336,6 +337,8 @@ export async function readDeviceManifests(
   storage: CloudStorage,
   options: ReadDeviceManifestsOptions,
 ): Promise<Map<string, SyncManifest>> {
+  const active = captureTransfer(options.assertLeaseHealthy);
+  active();
   let list;
   try {
     list = await storage.listOutcome(MANIFESTS_PREFIX);
@@ -351,6 +354,7 @@ export async function readDeviceManifests(
   for (const file of list.files) {
     const tail = file.key.slice(file.key.lastIndexOf('/') + 1);
     if (!tail.endsWith('.json')) continue;
+    active();
     let bytes: Uint8Array | null;
     try {
       bytes = await storage.get(file.key);
@@ -383,6 +387,7 @@ export async function readDeviceManifests(
     manifests.set(file.key, manifest);
   }
 
+  active();
   let legacyBytes: Uint8Array | null;
   try {
     legacyBytes = await storage.get(LEGACY_MANIFEST_KEY);
@@ -406,6 +411,7 @@ export async function readDeviceManifests(
       manifests.set(LEGACY_MANIFEST_KEY, legacy);
     }
   }
+  active();
   return preserveAliases ? manifests : canonicalDeviceManifests(manifests);
 }
 

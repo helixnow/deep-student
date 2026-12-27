@@ -732,7 +732,7 @@ describe('cloud archive retention across devices and client versions', () => {
     let probes = 0;
     let attempts = 0;
     const storage = new class extends MemoryStorage {
-      async putIfMatch(_name: string, _bytes: Uint8Array, _etag: string) {
+      async putIfMatch(_name: string, _bytes: Uint8Array, _etag: string): Promise<boolean> {
         throw new Error('the initial publication must probe If-None-Match');
       }
       override async putIfAbsent(name: string, bytes: Uint8Array) {

@@ -7,7 +7,7 @@
  * - legacy：`data_governance/changes/{path_id}/{version}[-{nonce}].json[.zst]`
  */
 import type { CloudStorage } from '../../sync-providers/api.ts';
-import { deviceIdShortHash } from '../../sync-providers/api.ts';
+import { captureTransfer, deviceIdShortHash } from '../../sync-providers/api.ts';
 import { SyncError } from './errors.ts';
 import type { SyncManifest } from './merge.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
@@ -116,27 +116,34 @@ async function listCompleteKeys(storage: CloudStorage, prefix: string, label: st
 }
 
 /** `SyncManager::list_all_change_keys`。 */
-export async function listAllChangeKeys(storage: CloudStorage): Promise<string[]> {
+export async function listAllChangeKeys(storage: CloudStorage, active: () => void = captureTransfer()): Promise<string[]> {
+  active();
   const keys = await listCompleteKeys(storage, CHANGES_PREFIX, 'legacy/v3 变更文件');
+  active();
   keys.push(...await listCompleteKeys(storage, V4_SHARDS_PREFIX, 'v4 变更分片'));
+  active();
   keys.sort((left, right) => compareUtf8(left, right));
   return [...new Set(keys)];
 }
 
 /** mod.rs:3303: recover the uploader watermark from both old and new path forms. */
-export async function maxCloudSeqForDevice(storage: CloudStorage, deviceId: string): Promise<bigint> {
+export async function maxCloudSeqForDevice(
+  storage: CloudStorage, deviceId: string, active: () => void = captureTransfer(),
+): Promise<bigint> {
   const hashed = deviceIdShortHash(deviceId);
   const ids = hashed === deviceId ? [hashed] : [hashed, deviceId];
   let maximum = 0n;
   for (const id of ids) {
     for (const prefix of [CHANGES_PREFIX, V4_SHARDS_PREFIX]) {
       const label = prefix === V4_SHARDS_PREFIX ? '本设备 v4 变更分片' : '本设备 v3 变更文件';
+      active();
       for (const key of await listCompleteKeys(storage, `${prefix}/${id}`, label)) {
         const parsed = parseChangeKey(key);
         if (parsed !== null && parsed.kind !== 'legacy' && pathIdMatchesDevice(parsed.deviceId, deviceId) && parsed.seq > maximum) maximum = parsed.seq;
       }
     }
   }
+  active();
   return maximum;
 }
 

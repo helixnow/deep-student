@@ -4,8 +4,11 @@
  * format.json 是明文对象：缺失视为 legacy v3；未来版本或更高 min_client fail-close。
  * 第一次写入先发布 v4 能力描述，但在兼容租约到期且所有已知客户端升级前继续写 v3 root。
  */
-import type { CloudStorage } from '../../sync-providers/api.ts';
+import { captureTransfer, type CloudStorage } from '../../sync-providers/api.ts';
 import { SyncError } from './errors.ts';
+import { PublicationConflict, retryRemote, shouldStopRetry } from './remote-retry.ts';
+import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
+import { probeConditionalWrite, publicationRetry } from './publication-retry.ts';
 import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { nowEpochNanos, toRfc3339, parseFlexibleTimestampSqlite } from '../../../platform/time/index.ts';
 import { decodeUtf8Strict } from '../../../platform/util/index.ts';
@@ -219,10 +222,34 @@ function allKnownClientsSupportV4(manifests: ReadonlyMap<string, import('./merge
   return active.length > 0 && active.every(manifest => manifest.format_version >= CURRENT_FORMAT_VERSION);
 }
 
+async function replaceVersionedFormat(
+  storage: CloudStorage, original: Uint8Array, encoded: Uint8Array, active: () => void,
+): Promise<void> {
+  const conflict = () => new PublicationConflict('[E_SYNC_MANIFEST_CONFLICT] 无法确认远端同步格式的原版本，已停止写入。');
+  const limit = Math.max(original.byteLength, encoded.byteLength);
+  const current = await storage.getWithEtag?.(FORMAT_KEY, limit);
+  active();
+  if (!current?.etag || !storage.putIfMatch || !timingSafeEqual(current.bytes, original)) throw conflict();
+  if (!await probeConditionalWrite(storage, FORMAT_KEY, active, true)) throw conflict();
+  active();
+  try {
+    if (!await storage.putIfMatch(FORMAT_KEY, encoded, current.etag)) throw conflict();
+  } catch (error) {
+    active();
+    if (shouldStopRetry(error)) throw error;
+    // Check an ambiguous response against the exact bytes before accepting it.
+    const saved = await storage.getBounded(FORMAT_KEY, limit);
+    active();
+    if (!saved || !timingSafeEqual(saved, encoded)) throw error;
+  }
+}
+
 /** `SyncManager::write_format_descriptor`（含 PUT 后回读校验）。 */
 export async function writeFormatDescriptor(
   storage: CloudStorage,
   descriptor: SyncFormatDescriptor,
+  active: () => void = captureTransfer(),
+  original: Uint8Array | null = null,
 ): Promise<void> {
   let encoded: Uint8Array;
   try {
@@ -230,17 +257,52 @@ export async function writeFormatDescriptor(
   } catch (error) {
     throw new SyncError(`Database error: 序列化远端同步格式失败: ${message(error)}`);
   }
+  active();
   try {
-    await storage.put(FORMAT_KEY, encoded);
+    if (storage.providerName().toLowerCase() === 's3') {
+      if (original) await replaceVersionedFormat(storage, original, encoded, active);
+      else {
+        const conditions = await probeConditionalWrite(storage, FORMAT_KEY, active);
+        active();
+        if (!conditions || !await storage.putIfAbsent(FORMAT_KEY, encoded)) {
+          throw new PublicationConflict('[E_SYNC_MANIFEST_CONFLICT] 无法确认远端同步格式仍为空，已停止初始化。');
+        }
+      }
+    } else if (original && storage.putWithFinalCheck) {
+      const stage = storage.putWithFinalCheck.bind(storage);
+      const limit = Math.max(original.byteLength, encoded.byteLength);
+      const check = (current: Uint8Array | null) => {
+        active();
+        if (!current || !timingSafeEqual(original, current)) {
+          throw new PublicationConflict('[E_SYNC_MANIFEST_CONFLICT] 远端同步格式已更换，已停止写入。');
+        }
+      };
+      let attempted = false;
+      await retryRemote('写入远端同步格式', 3, async () => {
+        if (attempted) {
+          const current = await storage.getBounded(FORMAT_KEY, limit);
+          active();
+          if (current && timingSafeEqual(current, encoded)) return;
+          check(current);
+        }
+        attempted = true;
+        await stage(FORMAT_KEY, encoded, limit, async current => check(current));
+      }, undefined, active);
+    } else {
+      await publicationRetry(storage, FORMAT_KEY, encoded, active, { original }).put();
+    }
   } catch (error) {
-    throw new SyncError(`Network error: 写入远端同步格式失败: ${message(error)}`);
+    if (error instanceof PublicationConflict) throw error;
+    throw new SyncError(`Network error: 写入远端同步格式失败: ${message(error)}`, { cause: error });
   }
+  active();
   let verifiedBytes: Uint8Array | null;
   try {
     verifiedBytes = await storage.get(FORMAT_KEY);
   } catch (error) {
     throw new SyncError(`Network error: 回验远端同步格式失败: ${message(error)}`);
   }
+  active();
   if (verifiedBytes === null) {
     throw new SyncError('Network error: 写入后远端 format.json 不存在');
   }
@@ -258,9 +320,9 @@ export async function writeFormatDescriptor(
 async function prepareFormatForWrite(
   storage: CloudStorage,
   descriptor: SyncFormatDescriptor,
-  deviceId: string,
-  codec: PayloadCodec,
-  logger?: SyncLogger | null,
+  original: Uint8Array,
+  { deviceId, codec, logger }: ValidateRemoteFormatOptions,
+  active: () => void,
 ): Promise<SyncFormatDescriptor> {
   let changed = false;
   if (descriptor.format_version < CURRENT_FORMAT_VERSION) {
@@ -284,7 +346,7 @@ async function prepareFormatForWrite(
   if (descriptor.min_reader_version < CURRENT_FORMAT_VERSION) {
     const leaseExpired = descriptor.compatibility_lease !== null
       && compatibilityLeaseExpired(descriptor.compatibility_lease);
-    const manifests = await readDeviceManifests(storage, { deviceId, codec, logger });
+    const manifests = await readDeviceManifests(storage, { deviceId, codec, logger, assertLeaseHealthy: active });
     const legacyDevices = [...manifests.values()]
       .filter(manifest => (manifest.superseded_by === null || manifest.superseded_by === undefined)
         && manifest.format_version < CURRENT_FORMAT_VERSION)
@@ -305,6 +367,7 @@ async function prepareFormatForWrite(
   }
 
   if (changed) {
+    active();
     let freshBytes: Uint8Array | null;
     try {
       freshBytes = await storage.get(FORMAT_KEY);
@@ -324,7 +387,13 @@ async function prepareFormatForWrite(
         );
       }
     }
-    await writeFormatDescriptor(storage, descriptor);
+    // The draft was derived from the first read. A compatible replacement
+    // can already contain newer cursors or an expired compatibility lease.
+    active();
+    if (!freshBytes || !timingSafeEqual(original, freshBytes)) {
+      throw new PublicationConflict('[E_SYNC_MANIFEST_CONFLICT] 远端同步格式在协商期间已更改，请重新同步。');
+    }
+    await writeFormatDescriptor(storage, descriptor, active, original);
   }
   return descriptor;
 }
@@ -343,6 +412,8 @@ export async function validateRemoteFormat(
   willWrite: boolean,
   options: ValidateRemoteFormatOptions,
 ): Promise<SyncFormatDescriptor> {
+  const active = captureTransfer(options.assertLeaseHealthy);
+  if (willWrite) active();
   let bytes: Uint8Array | null;
   try {
     bytes = await storage.get(FORMAT_KEY);
@@ -372,7 +443,7 @@ export async function validateRemoteFormat(
       },
       compatibility_lease: newCompatibilityLease(options.deviceId),
     };
-    await writeFormatDescriptor(storage, descriptor);
+    await writeFormatDescriptor(storage, descriptor, active);
     return descriptor;
   }
 
@@ -394,5 +465,6 @@ export async function validateRemoteFormat(
     );
   }
   if (!willWrite) return descriptor;
-  return prepareFormatForWrite(storage, descriptor, options.deviceId, options.codec, options.logger);
+  active();
+  return prepareFormatForWrite(storage, descriptor, bytes, options, active);
 }

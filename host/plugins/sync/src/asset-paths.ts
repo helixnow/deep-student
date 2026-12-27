@@ -1,11 +1,11 @@
 /** Asset scan and materialization paths, mod.rs:12242-12364. */
-import { join, relative, sep, parse } from '../../../platform/util/path.ts';
+import { dirname, join, relative, sep, parse } from '../../../platform/util/path.ts';
 import { compareUtf8 as compareFileText, decodeUtf8Lossy, encodeUtf8 } from '../../../platform/util/portable.ts';
-import { calculateFileHash } from '../../sync-providers/api.ts';
+import { calculateFileHash, downloadPartOwner } from '../../sync-providers/api.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
 import { decodeUtf8Strict } from '../../../platform/util/index.ts';
-import { sanitizeAssetKeySegments, isLocalConflictCopy, isSyncTemporaryFile, localDuplicateMessage, isSyncedAssetKey, SYNCED_ASSET_DIRS } from './asset-filenames.ts';
+import { sanitizeAssetKey, sanitizeAssetKeySegments, isLocalConflictCopy, isSyncTemporaryFile, localDuplicateMessage, isSyncedAssetKey, SYNCED_ASSET_DIRS } from './asset-filenames.ts';
 import { SyncError } from './errors.ts';
 import { fs, type LocalPath } from './local-runtime.ts';
 import { isPortableAssetDirectory, isPortableAssetEnabled, legacyPluginManifest, type PortableAssetOptions } from './portable-assets.ts';
@@ -22,7 +22,10 @@ function joinRawBytes(dir: Uint8Array, separator: Uint8Array, name: Uint8Array):
 export interface LocalAsset { path: string; sha256: string; size: bigint; updated_at: string }
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const database = (text: string) => new SyncError(`Database error: ${text}`);
-async function scanTree(alias: string, top: string, base: string, dir: LocalPath, out: Map<string, LocalAsset>, conflicts: string[], ambiguous: Set<string>, options: PortableAssetOptions): Promise<void> {
+// A null group has multiple local spellings for the same portable destination.
+export type AssetDownloads = Map<string, { rawKey: string; paths: string[] } | null>;
+
+async function scanTree(alias: string, top: string, base: string, dir: LocalPath, out: Map<string, LocalAsset>, conflicts: string[], ambiguous: Set<string>, options: PortableAssetOptions, parts?: AssetDownloads, receipts?: Set<string>): Promise<void> {
   let names;
   try { names = fs.readdirSyncRaw(dir); }
   catch (error) { throw database(`读取资产目录失败: ${ioMessage(error)}`); }
@@ -45,7 +48,7 @@ async function scanTree(alias: string, top: string, base: string, dir: LocalPath
           continue;
         }
       }
-      await scanTree(alias, top, base, rawPath, out, conflicts, ambiguous, options);
+      await scanTree(alias, top, base, rawPath, out, conflicts, ambiguous, options, parts, receipts);
       continue;
     }
     if (!meta.isFile()) continue;
@@ -55,7 +58,22 @@ async function scanTree(alias: string, top: string, base: string, dir: LocalPath
     catch { throw database(`资产文件名不是有效 UTF-8，无法无损生成云 key: ${JSON.stringify(decodeUtf8Lossy(rawPath))}`); }
     const name = decodeUtf8Strict(bytes);
     // A recovery copy made by saveConflictCopy belongs on this device only.
-    if (isSyncTemporaryFile(name) || isLocalConflictCopy(name)) continue;
+    if (isSyncTemporaryFile(name)) {
+      if (receipts && /^\.download-[a-f0-9]{16}$/u.test(name)) receipts.add(path);
+      const owner = parts && downloadPartOwner(name);
+      if (parts && owner) {
+        const rawKey = [alias, top, ...relative(base, join(dirname(path), owner)).split(sep)].join('/');
+        const key = sanitizeAssetKey(rawKey);
+        if (key && isPortableAssetEnabled(rawKey, options)) {
+          const group = parts.get(key);
+          if (group === undefined) parts.set(key, { rawKey, paths: [path] });
+          else if (group?.rawKey === rawKey) group.paths.push(path);
+          else parts.set(key, null);
+        }
+      }
+      continue;
+    }
+    if (isLocalConflictCopy(name)) continue;
     const rel = relative(base, path);
     if (rel.startsWith(`..${sep}`) || parse(rel).root !== '') throw database(`资产路径越出扫描根目录，已拒绝同步: ${JSON.stringify(path)}`);
     const segments = rel.split(sep);
@@ -81,13 +99,13 @@ async function scanTree(alias: string, top: string, base: string, dir: LocalPath
     out.set(key, { path, sha256, size: stat.size, updated_at: toRfc3339(stat.mtimeNs) });
   }
 }
-export async function scanAssets(active: string, app: string, options: PortableAssetOptions = {}): Promise<[Map<string, LocalAsset>, string[], Set<string>]> {
+export async function scanAssets(active: string, app: string, options: PortableAssetOptions = {}, parts?: AssetDownloads, receipts?: Set<string>): Promise<[Map<string, LocalAsset>, string[], Set<string>]> {
   const files = new Map<string, LocalAsset>(), conflicts: string[] = [], ambiguous = new Set<string>();
   for (const [alias, base] of [['active', active], ['app_data', app]] as const) {
     for (const top of SYNCED_ASSET_DIRS.get(alias)!) {
       if (!isPortableAssetDirectory(top, [], options)) continue;
       const path = join(base, top === 'skills' ? '.skills' : top);
-      if (fs.existsSync(path) && !symlink(path)) await scanTree(alias, top, path, path, files, conflicts, ambiguous, options);
+      if (fs.existsSync(path) && !symlink(path)) await scanTree(alias, top, path, path, files, conflicts, ambiguous, options, parts, receipts);
     }
   }
   return [files, conflicts, ambiguous];

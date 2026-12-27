@@ -1,4 +1,6 @@
-import './local-fs-fixture.ts';
+import { writeDownload } from './local-fs-fixture.ts';
+import { renameSync } from 'node:fs';
+import { contentKeyedPartPath, getFileWithOptionalResume, reserveDownloadPart } from '../src/resume.ts';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,6 +99,23 @@ describe('webdav_download_resume_tests.rs', () => {
   it('webdav_advertises_resumable_download', async () => {
     const { storage } = await spawnRangeServer(payload(16), 'Honor');
     expect(storage.supportsResumableDownload()).toBe(true);
+  });
+
+  it.each(['Honor', 'Ignore'] as const)('keeps a replacement intact before the first write (%s)', async response => {
+    const { storage } = await spawnRangeServer(payload(10), response);
+    const dest = await tempDest();
+    const destName = dest + '.note';
+    const part = await reserveDownloadPart(dest, contentKeyedPartPath(dest, 'abcdef01'), 'book', 'abcdef01');
+    await writeDownload(part.path, '0123', part.verify);
+    await writeFile(destName, 'memo');
+    let replaced = false;
+    try {
+      await expect(getFileWithOptionalResume(storage, FILE_KEY, part.path, null, () => {
+        if (!replaced) { renameSync(destName, part.path); replaced = true; }
+      }, { ...part, assertActive() {} })).rejects.toThrow();
+      expect(replaced).toBe(true);
+      expect(await readFile(part.path, 'utf8')).toBe('memo');
+    } finally { await rm(part.path, { force: true }); }
   });
 
   it('range_206_resumes_exactly_from_offset', async () => {

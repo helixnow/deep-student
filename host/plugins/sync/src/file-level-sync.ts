@@ -1,7 +1,7 @@
 /** commands_sync.rs:698-1013: file phases, progress and workspace maintenance. */
 import { join } from '../../../platform/util/path.ts';
 import type { WorkspaceCoordinator } from '../../agent-workspace/api.ts';
-import { isCloudRateLimited, type CloudStorage } from '../../sync-providers/api.ts';
+import { isCloudRateLimited, isUnconfirmedPublication, type CloudStorage } from '../../sync-providers/api.ts';
 import type { AsyncAssetTombstones, AsyncBlobTombstones, AsyncTombstoneWriter, AsyncWorkspaceTombstones } from './tombstone-needs.ts';
 import { applyWorkspaceDeletions, checkWorkspaceDeletions, syncWorkspaceDatabases, type WorkspaceSyncOptions, type FileSyncDirection, type FileTransferProgress } from './workspace-sync.ts';
 import type { QueuedDeletion } from '../repository/deletion-queues.ts';
@@ -223,7 +223,12 @@ export async function runFileLevelSync(
       const detail = `附件同步部分失败：${result.upload_failures.length} 个上传失败，${result.download_failures.length} 个下载失败`;
       logger.warn(`[data_governance] VFS blob 部分失败: ${detail}`); append(detail);
     }
-  } catch (error) { if (isCancelError(error)) throw new Error('同步已取消'); const detail = `附件同步失败: ${message(error)}`; logger.error(`[data_governance] ${detail}`); append(detail); }
+  } catch (error) {
+    if (isUnconfirmedPublication(message(error))) throw error;
+    if (isCancelError(error)) throw new Error('同步已取消');
+    const detail = `附件同步失败: ${message(error)}`;
+    logger.error(`[data_governance] ${detail}`); append(detail);
+  }
   checkCancellation(options);
   if (rateLimited()) return report;
   progress?.emit(direction, 2, 3, 'sync:fileSync.assets');

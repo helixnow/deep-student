@@ -1,4 +1,6 @@
-import './local-fs-fixture.ts';
+import { writeDownload } from './local-fs-fixture.ts';
+import { renameSync } from 'node:fs';
+import { contentKeyedPartPath, getFileWithOptionalResume, reserveDownloadPart } from '../src/resume.ts';
 import { Agent } from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile as readLocalFile, rm, writeFile } from 'node:fs/promises';
@@ -8,7 +10,10 @@ import { join } from 'node:path';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { fs } from '../src/local-fs.ts';
-import { CHUNK_SIZE, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, MIN_MULTIPART_SIZE } from '../src/traits.ts';
+import {
+  clearCancelToken, setCancelToken, isTerminalTransferError, CHUNK_SIZE, MEMORY_GET_DEFAULT_BUDGET_BYTES,
+  MEMORY_GET_STALL_SECS, MIN_MULTIPART_SIZE,
+} from '../src/traits.ts';
 import {
   MAX_MULTIPART_PARTS,
   MAX_PART_SIZE,
@@ -79,7 +84,7 @@ describe('s3.rs', () => {
       expect(storage.supportsPrefixRead()).toBe(true);
       const error = await failure(storage.putFile('a.txt', local));
       expect(error.message).toContain('云端对象上传后大小不一致');
-      expect(server.log.map(entry => entry.method)).toEqual(['PUT', 'HEAD', 'DELETE']);
+      expect(server.log.map(entry => entry.method)).toEqual(['PUT', 'HEAD']);
     } finally { await server.close(); }
 
     // s3.rs `self.get_bounded(key, MEMORY_GET_DEFAULT_BUDGET_BYTES)`: legacy get() is budgeted.
@@ -126,6 +131,7 @@ describe('s3.rs', () => {
       catch (error) { return error as CloudStorageError; }
     })();
     expect(misaligned).toBeInstanceOf(CloudStorageError);
+    expect(isTerminalTransferError(misaligned)).toBe(true);
     expect(misaligned!.message).toContain('拒绝错位追加');
 
     const unparsable = (() => {
@@ -323,6 +329,8 @@ describe('s3.rs standard retry', () => {
       const storage = storageFor(server, 'root');
       const error = await failure(storage.get('a.txt'));
       expect(error.message).toContain('AccessDenied');
+      expect(error).toMatchObject({ value: { details: { serviceCode: 'AccessDenied', httpStatusCode: 403 } } });
+      expect(error).not.toHaveProperty('value.details.code');
       expect(server.log).toHaveLength(1);
     } finally { await server.close(); }
   });
@@ -431,7 +439,7 @@ describe('s3.rs endpoint paths', () => {
 });
 
 describe('s3.rs upload verification', () => {
-  it('verifies the remote size after a single PUT and deletes a mismatch', async () => {
+  it('rejects a size mismatch after PUT and leaves the unverified key intact', async () => {
     const dir = await tempDir();
     const local = join(dir, 'a.txt');
     await writeFile(local, 'hello');
@@ -446,8 +454,8 @@ describe('s3.rs upload verification', () => {
       const storage = storageFor(server, 'root');
       const error = await failure(storage.putFile('a.txt', local));
       expect(error.message).toContain('云端对象上传后大小不一致');
-      expect(server.log.map(entry => entry.method)).toEqual(['PUT', 'HEAD', 'DELETE']);
-      expect(server.log[2]!.path).toBe('/test-bucket/root/a.txt');
+      expect(server.log.map(entry => entry.method)).toEqual(['PUT', 'HEAD']);
+      expect(server.log[1]!.path).toBe('/test-bucket/root/a.txt');
     } finally { await server.close(); }
   });
 
@@ -504,6 +512,26 @@ describe('s3.rs resumable download', () => {
   });
 
   const head = { status: 200, declaredLength: 10, headers: { 'Last-Modified': 'Tue, 03 Nov 2026 00:00:00 GMT' } };
+
+  it.each(['Honor', 'Ignore'] as const)('keeps a replacement intact before the first write (%s)', async response => {
+    const dest = join(await tempDir(), 'course.pdf');
+    const server = await spawnFakeS3(request => request.method === 'HEAD' ? head
+      : response === 'Honor' ? { status: 206, headers: { 'Content-Range': 'bytes 4-9/10' }, body: '456789' }
+      : { status: 200, body: '0123456789' });
+    const storage = storageFor(server, 'root');
+    const destName = dest + '.note';
+    const part = await reserveDownloadPart(dest, contentKeyedPartPath(dest, 'abcdef01'), 'book', 'abcdef01');
+    await writeDownload(part.path, '0123', part.verify);
+    await writeFile(destName, 'memo');
+    let replaced = false;
+    try {
+      await expect(getFileWithOptionalResume(storage, 'book', part.path, null, () => {
+        if (!replaced) { renameSync(destName, part.path); replaced = true; }
+      }, { ...part, assertActive() {} })).rejects.toThrow();
+      expect(replaced).toBe(true);
+      expect(await readLocalFile(part.path, 'utf8')).toBe('memo');
+    } finally { await server.close(); }
+  });
 
   it('resumes from the requested byte offset when the server honours Range', async () => {
     const dir = await tempDir();
@@ -663,28 +691,217 @@ describe('s3.rs stale multipart cleanup', () => {
   });
 });
 
-describe('s3.rs multipart parts', () => {
-  it('retries a failed part within the same upload id', async () => {
-    const server = await spawnFakeS3((_request, index) => (index === 0
-      ? { status: 500, body: s3ErrorXml('InternalError') }
-      : { status: 200, headers: { ETag: '"etag-1"' } }));
-    try {
-      const recorder = recordingLogger();
-      const storage = storageFor(server, 'root', {
-        logger: recorder.log,
-        clientConfig: { maxAttempts: 1 },
+describe('S3 publication receipts', () => {
+  const bytes = Buffer.from('attachment');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const lost = { status: 502, body: s3ErrorXml('InternalError') };
+
+  it.each(['saved', 'peer', 'absent', 'saved after 412', 'peer after 412'])(
+    'rechecks the object before any SDK replay and after a racing conditional PUT (%s)', async outcome => {
+      const conflict = new Error('manifest changed');
+      let remote: Buffer | undefined;
+      const server = await spawnFakeS3(({ method }, index) => {
+        if (method === 'GET') return remote
+          ? { status: 200, body: remote }
+          : { status: 404, body: s3ErrorXml('NoSuchKey') };
+        if (index === 0) {
+          if (outcome === 'saved') remote = bytes;
+          if (outcome === 'peer') remote = Buffer.from('other');
+          return lost;
+        }
+        if (outcome === 'absent') return { status: 200 };
+        remote = outcome.startsWith('saved') ? bytes : Buffer.from('other');
+        return { status: 412, body: s3ErrorXml('PreconditionFailed') };
       });
-      const internals = storage as unknown as {
-        uploadPartWithRetry(fullKey: string, uploadId: string, partNumber: number, chunk: Buffer): Promise<string>;
-      };
-      const etag = await internals.uploadPartWithRetry('root/a.txt', 'upload-1', 1, Buffer.from('abc'));
-      expect(etag).toBe('"etag-1"');
-      expect(server.log).toHaveLength(2);
-      for (const request of server.log) {
-        expect(request.query.get('uploadId')).toBe('upload-1');
-        expect(request.query.get('partNumber')).toBe('1');
+      try {
+        const storage = storageFor(server);
+        const upload = storage.put('manifest', bytes, async () => {
+          const current = await storage.get('manifest');
+          if (!current) return 'create-only';
+          if (bytes.equals(current)) return 'already-written';
+          throw conflict;
+        });
+        if (outcome.startsWith('peer')) await expect(upload).rejects.toBe(conflict);
+        else await expect(upload).resolves.toBeUndefined();
+        const retry = outcome === 'absent' || outcome.endsWith('412');
+        expect(server.log.map(r => r.method)).toEqual([
+          'PUT', 'GET', ...(retry ? ['PUT'] : []), ...(outcome.endsWith('412') ? ['GET'] : []),
+        ]);
+        expect(server.log[0]!.headers['if-none-match']).toBeUndefined();
+        if (retry) {
+          const second = server.log[2]!;
+          expect(second.headers['if-none-match']).toBe('*');
+          expect(second.headers.authorization).toContain('if-none-match');
+          expect(second.body).toEqual(bytes);
+        }
+      } finally { await server.close(); }
+    },
+  );
+
+  it('rechecks each conditional attempt and accepts a receipt at the SDK limit', async () => {
+    const server = await spawnFakeS3(() => lost);
+    try {
+      const checked: number[] = [];
+      await storageFor(server).put('manifest', bytes, async () => {
+        checked.push(server.log.length);
+        return server.log.length === 3 ? 'already-written' : 'create-only';
+      });
+      expect(checked).toEqual([1, 2, 3]);
+      expect(server.log.map(r => r.headers['if-none-match'])).toEqual([undefined, '*', '*']);
+    } finally { await server.close(); }
+  });
+
+  it.each(['unproven', 'read error', 'cancel', 'lease'])('never retries past a failed check (%s)', async reason => {
+    const server = await spawnFakeS3(() => lost);
+    const controller = new AbortController();
+    let stopped = false;
+    const error = Object.assign(new Error('verification failed'), { name: 'TimeoutError' });
+    setCancelToken(controller.signal, () => { if (stopped) throw error; });
+    try {
+      const check = vi.fn(async () => {
+        if (reason === 'unproven') return;
+        if (reason === 'read error') throw error;
+        if (reason === 'cancel') controller.abort();
+        if (reason === 'lease') stopped = true;
+        return 'create-only' as const;
+      });
+      const upload = storageFor(server).put('manifest', bytes, check);
+      if (reason === 'cancel') await expect(upload).rejects.toThrow('云同步已取消');
+      else if (reason === 'unproven') await expect(upload).rejects.toThrow('E_SYNC_UPLOAD_UNCONFIRMED');
+      else await expect(upload).rejects.toBe(error);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(server.log.map(r => r.method)).toEqual(['PUT']);
+    } finally { clearCancelToken(); await server.close(); }
+  });
+
+  it.each([false, true])('accepts a matching file once and rejects a same-size replacement (progress %s)', async progress => {
+    const local = join(await tempDir(), 'file');
+    await writeFile(local, bytes);
+    let remote = bytes;
+    const server = await spawnFakeS3(({ method }) => method === 'PUT' ? lost : { status: 200, body: remote });
+    try {
+      const storage = storageFor(server);
+      const size = BigInt(bytes.length);
+      const check = () => storage.matchesFile('file', size, sha256, () => {});
+      const upload = storage.putFile('file', local, progress ? vi.fn() : null, async () => {
+        if (await check()) return 'already-written';
+        throw new Error('file changed');
+      });
+      await expect(upload).resolves.toBe(sha256);
+      await expect(storage.stat('file', { size, sha256 })).resolves.toMatchObject({ size: bytes.length });
+      remote = Buffer.from(bytes);
+      remote[0] = 0;
+      await expect(storage.stat('file', { size, sha256 })).rejects.toThrow('回读不一致');
+      expect(server.log.map(r => r.method)).toEqual(['PUT', 'GET', 'HEAD', 'HEAD', 'GET', 'HEAD', 'GET']);
+    } finally { await server.close(); }
+  });
+
+  it('requires a full response and distinguishes missing keys from unreadable objects', async () => {
+    const responses = [
+      { status: 404, body: s3ErrorXml('NoSuchKey') },
+      { status: 404, body: s3ErrorXml('NoSuchBucket') },
+      { status: 206, body: bytes },
+      { status: 200, body: bytes, headers: { 'Content-Range': 'bytes 0-9/11' } },
+      { status: 200, body: bytes, declaredLength: bytes.length + 1, stallAfterBytes: 1 },
+    ];
+    const server = await spawnFakeS3((_request, index) => responses[index]!);
+    try {
+      const storage = storageFor(server);
+      const check = () => storage.matchesFile('file', BigInt(bytes.length), sha256, () => {});
+      await expect(check()).resolves.toBeNull();
+      await expect(check()).rejects.toThrow('NoSuchBucket');
+      await expect(check()).rejects.toThrow('未返回完整对象');
+      await expect(storage.get('manifest')).rejects.toThrow('未返回完整对象');
+      await expect(check()).resolves.toBe(false);
+      expect(server.log).toHaveLength(responses.length);
+    } finally { await server.close(); }
+  });
+
+  it.each([true, false])('checks a lost multipart completion without replaying it (saved %s)', async saved => {
+    const local = join(await tempDir(), 'payload');
+    const body = Buffer.alloc(MIN_MULTIPART_SIZE, 7);
+    const checksum = createHash('sha256').update(body).digest('hex');
+    await writeFile(local, body);
+    const server = await spawnFakeS3(({ method, query }) => {
+      if (method === 'GET' && query.has('uploads')) return { status: 200, body: '<ListMultipartUploadsResult/>' };
+      if (method === 'GET') return saved ? { status: 200, body } : { status: 404, body: s3ErrorXml('NoSuchKey') };
+      if (method === 'HEAD') return { status: 200, declaredLength: body.length };
+      if (method === 'DELETE') return { status: 204 };
+      if (method === 'POST') return query.has('uploads')
+        ? { status: 200, body: '<InitiateMultipartUploadResult><UploadId>mine</UploadId></InitiateMultipartUploadResult>' }
+        : lost;
+      return { status: 200, headers: { ETag: '"part"' } };
+    });
+    try {
+      const storage = storageFor(server);
+      const upload = storage.putFile('file', local, null, async () => {
+        const result = await storage.matchesFile('file', BigInt(body.length), checksum, () => {});
+        if (result === false) throw new Error('file changed');
+        return result ? 'already-written' : 'create-only';
+      });
+      if (saved) await expect(upload).resolves.toBe(checksum);
+      else await expect(upload).rejects.toThrow('E_SYNC_UPLOAD_UNCONFIRMED');
+      expect(server.log.map(r => r.method)).toEqual(['GET', 'POST', 'PUT', 'PUT', 'POST', 'GET', saved ? 'HEAD' : 'DELETE']);
+      if (!saved) expect(server.log.at(-1)!.query.get('uploadId')).toBe('mine');
+    } finally { await server.close(); }
+  });
+});
+
+describe('S3 file transfer retries', () => {
+  it.each([
+    { status: 503, code: 'ServiceUnavailable', attempts: 3, recover: false },
+    { status: 403, code: 'ExpiredToken', attempts: 1, recover: false },
+    { status: 503, code: 'ServiceUnavailable', attempts: 2, recover: true },
+  ])('keeps one multipart upload and bounds tail requests for $code (recovery $recover)', async ({ status, code, attempts, recover }) => {
+    const local = join(await tempDir(), 'payload');
+    const bytes = Buffer.alloc(MIN_MULTIPART_SIZE + 137, 7);
+    await writeFile(local, bytes);
+    let tail = 0;
+    const server = await spawnFakeS3(({ method, query }) => {
+      if (method === 'GET') return { status: 200, body: '<ListMultipartUploadsResult/>' };
+      if (method === 'HEAD') return { status: 200, declaredLength: bytes.length };
+      if (method === 'DELETE') return { status: 204 };
+      if (method === 'POST') return { status: 200, body: query.has('uploads')
+        ? '<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>'
+        : '<CompleteMultipartUploadResult/>' };
+      const number = query.get('partNumber');
+      if (number === '3' && (++tail === 1 || !recover)) return { status, body: s3ErrorXml(code) };
+      return { status: 200, headers: { ETag: `"part-${number}"` } };
+    });
+    try {
+      const upload = storageFor(server).putFile('object', local);
+      if (recover) {
+        await expect(upload).resolves.toBe(createHash('sha256').update(bytes).digest('hex'));
+      } else {
+        const error = await failure(upload);
+        expect(error).toMatchObject({ value: { details: { serviceCode: code, httpStatusCode: status, attempts } }, cause: { name: code } });
+        expect(isTerminalTransferError(error)).toBe(true);
       }
-      expect(recorder.warns.join('\n')).toContain('将重试同一分块');
+      const parts = server.log.filter(req => req.method === 'PUT');
+      expect(parts.map(req => req.query.get('partNumber'))).toEqual(['1', '2', ...Array(attempts).fill('3')]);
+      expect(parts.every(req => req.query.get('uploadId') === 'upload-1')).toBe(true);
+      for (const part of parts.slice(2)) expect(part.body).toEqual(bytes.subarray(MIN_MULTIPART_SIZE));
+      expect(server.log.filter(req => req.method === 'POST' && req.query.has('uploads'))).toHaveLength(1);
+      const finish = server.log.filter(req => req.method !== 'PUT' && req.query.has('uploadId'));
+      expect(finish.map(req => [req.method, req.query.get('uploadId')])).toEqual([[recover ? 'POST' : 'DELETE', 'upload-1']]);
+      if (recover) expect(finish[0]!.body.toString()).toContain('part-3');
+    } finally { await server.close(); }
+  });
+
+  it.each([
+    { status: 503, code: 'ServiceUnavailable', attempts: 3 },
+    { status: 403, code: 'ExpiredToken', attempts: 1 },
+  ])('preserves a partial download when the SDK stops on $code', async ({ status, code, attempts }) => {
+    const part = join(await tempDir(), 'partial');
+    await writeFile(part, 'abc');
+    const server = await spawnFakeS3(({ method }) => method === 'HEAD'
+      ? { status: 200, declaredLength: 6 }
+      : { status, body: s3ErrorXml(code) });
+    try {
+      const error = await failure(getFileWithOptionalResume(storageFor(server), 'object', part));
+      expect(error.message).toContain(code);
+      expect(server.log.filter(req => req.method === 'GET').map(req => req.headers.range)).toEqual(Array(attempts).fill('bytes=3-'));
+      expect(await readLocalFile(part, 'utf8')).toBe('abc');
     } finally { await server.close(); }
   });
 });
@@ -777,4 +994,47 @@ describe('s3.rs list pagination', () => {
       expect(server.log[1]!.query.get('continuation-token')).toBe('tok-1');
     } finally { await server.close(); }
   });
+});
+
+it('binds conditional deletion to the strong ETag from the same S3 GET', async () => {
+  const server = await spawnFakeS3(request => {
+    if (request.method === 'GET') return { status: 200, headers: { ETag: '"first"' }, body: 'one' };
+    return { status: 412, body: s3ErrorXml('PreconditionFailed') };
+  });
+  try {
+    const storage = storageFor(server, 'root');
+    const item = await storage.getWithEtag('legacy');
+    expect(item?.etag).toBe('"first"');
+    expect(Buffer.from(item!.bytes).toString()).toBe('one');
+    await expect(storage.deleteIfMatch('legacy', item!.etag!)).resolves.toBe(false);
+    for (const tag of ['*', 'W/"first"', '"a", "b"', '']) {
+      await expect(storage.deleteIfMatch('legacy', tag)).rejects.toThrow('ETag');
+      await expect(storage.putIfMatch('legacy', Buffer.from('two'), tag)).rejects.toThrow('ETag');
+    }
+    expect(server.log.map(req => [req.method, req.headers['if-match']])).toEqual([
+      ['GET', undefined], ['DELETE', '"first"'],
+    ]);
+  } finally { await server.close(); }
+});
+
+it.each([7, MIN_MULTIPART_SIZE])('protects the final shard write with If-None-Match (%i bytes)', async size => {
+  const local = join(await tempDir(), 'shard');
+  await writeFile(local, Buffer.alloc(size));
+  const server = await spawnFakeS3(({ method, query }) => {
+    if (method === 'GET') return { status: 200, body: '<ListMultipartUploadsResult/>' };
+    if (query.has('uploads')) return { status: 200, body: '<InitiateMultipartUploadResult><UploadId>ours</UploadId></InitiateMultipartUploadResult>' };
+    if (query.has('partNumber')) return { status: 200, headers: { ETag: '"part"' } };
+    if (method === 'DELETE') return { status: 204 };
+    return { status: 412, body: s3ErrorXml('PreconditionFailed') };
+  });
+  try {
+    const error = await failure(storageFor(server).putFileIfAbsent('shard', local));
+    expect(isTerminalTransferError(error)).toBe(true);
+    const writes = server.log.filter(req => req.method === 'PUT' || req.method === 'POST');
+    expect(writes.filter(req => req.headers['if-none-match'] === '*').map(req => req.method))
+      .toEqual([size === 7 ? 'PUT' : 'POST']);
+    expect(writes.at(-1)?.headers['if-none-match']).toBe('*');
+    expect(server.log.filter(req => req.method === 'DELETE').map(req => req.query.get('uploadId')))
+      .toEqual(size === 7 ? [] : ['ours']);
+  } finally { await server.close(); }
 });

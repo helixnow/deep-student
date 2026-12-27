@@ -6,13 +6,17 @@
  * 这些用例用假的 `SyncTargetLeaseGuard` 让 `heartbeatFailure()` 返回错误，
  * 验证 runSync / runSyncWithProgress 在远端写入前就中止本轮同步。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import type { Socket } from 'node:net';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from './host-fixture.ts';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
+import syncProviders from '../../sync-providers/index.ts';
+import { spawnFakeFtp } from '../../../testing/__fixtures__/fake-ftp.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
 import { FORMAT_KEY } from '../src/remote-format.ts';
 import { MANIFESTS_PREFIX, deviceManifestKey } from '../src/remote-manifest.ts';
@@ -43,7 +47,7 @@ afterEach(async () => {
 
 const FORMAT_JSON = JSON.stringify({ format_version: 4, min_reader_version: 4 });
 
-async function fixture() {
+async function fixture(useFtp = false) {
   const put = vi.fn(async (_key: string, _data: Uint8Array) => {});
   const deleteObject = vi.fn(async () => undefined);
   const afterList = vi.fn<(prefix: string) => void>();
@@ -72,16 +76,17 @@ async function fixture() {
     writeFileSync(file, '');
   }
   const permit = { release: vi.fn() };
-  const settings = { get: () => null, set: vi.fn(), listByPrefix: () => [] };
+  const save = vi.fn();
+  const settings = { get: () => null, set: save, save, listByPrefix: () => [] };
   const ports = { limiter: { tryAcquire: () => permit }, tombstones: {}, application: {},
     loadHydratedCloudConfig: vi.fn(async () => null), saveSyncAudit: vi.fn(), workspaceCoordinator: null,
   } as unknown as SyncCommandPorts;
-  const host = await createTestHost({ plugins: [sync], provide: {
+  const host = await createTestHost({ plugins: useFtp ? [syncProviders, sync] : [sync], provide: {
     backup: { hydrateCloudConfig: vi.fn(async () => undefined), syncCommandPorts: () => ports },
     agentWorkspace: { enterMaintenanceMode: async () => undefined, exitMaintenanceMode: () => undefined },
     settings,
     paths: { deviceId: async () => 'device' },
-    syncProvider: {
+    syncProvider: useFtp ? undefined : {
       createStorage: vi.fn(async () => cloud), setStatusHook: vi.fn(), clearStatusHook: vi.fn(),
       setCancelToken: (signal: AbortSignal) => { token = signal; },
       clearCancelToken: () => { token = null; }, isSyncCancelled: () => token?.aborted ?? false,
@@ -91,7 +96,7 @@ async function fixture() {
   } }); hosts.push(host);
   const release = vi.fn(async () => undefined);
   const lease = (failure: unknown) => ({ heartbeatFailure: () => failure, lossSignal: new AbortController().signal, release });
-  return { host, put, get, deleteObject, afterList, permit, release, lease, storage, settings, ports, token: () => token };
+  return { host, cloud, put, get, deleteObject, afterList, permit, release, lease, storage, settings, ports, token: () => token };
 }
 
 it('plain sync aborts before remote writes when the lease heartbeat already failed', async () => {
@@ -186,3 +191,160 @@ it.each(['data_governance_run_sync', 'data_governance_run_sync_with_progress'])(
     expect(f.token()).toBeNull();
   },
 );
+
+it.each(['cancel', 'lease loss', 'plain lease loss'])(
+  'keeps the unconfirmed FTP rename in the upload result and audit after %s', async mode => {
+    const f = await fixture();
+    const loss = new AbortController();
+    leaseState.lease = { ...f.lease(null), lossSignal: loss.signal, heartbeatFailure: () => loss.signal.reason ?? null };
+    const rename = vi.fn(async () => {
+      if (mode === 'cancel') await f.host.invoke('data_governance_cancel_sync');
+      else loss.abort(new Error('lease lost during rename'));
+      throw new Error('[E_VERIFIED_PUBLISH_UNCONFIRMED] FTP RNTO 结果未确认，文件可能已发布，请核对远端内容');
+    });
+    f.cloud.putWithFinalCheck = rename;
+    const args = { direction: 'upload', cloudConfig: {} };
+    let detail: string;
+    if (mode === 'plain lease loss') {
+      detail = await f.host.invoke('data_governance_run_sync', args).then(() => 'unexpected success', String);
+    } else {
+      const result = await f.host.invoke<{ success: boolean; error_message: string }>('data_governance_run_sync_with_progress', args);
+      expect(result.success).toBe(false);
+      detail = result.error_message;
+      expect(f.host.eventsNamed('data-governance-sync-progress')).toContainEqual(expect.objectContaining({ phase: 'failed', error: detail }));
+    }
+    expect(rename).toHaveBeenCalledTimes(1);
+    expect(detail).toContain('E_VERIFIED_PUBLISH_UNCONFIRMED');
+    expect(detail).toContain('核对远端');
+    expect(detail).toContain(mode === 'cancel' ? '同步已取消' : 'lease lost during rename');
+    expect(f.ports.saveSyncAudit).toHaveBeenCalledWith(expect.objectContaining({
+      outcome: expect.objectContaining({ kind: mode === 'cancel' ? 'cancelled' : 'failed', error: detail }),
+    }));
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(f.token()).toBeNull();
+  },
+);
+
+const renameFaults = ['cancel', 'lease loss', 'disconnect', 'refusal'] as const;
+
+async function runFtpRename(
+  f: Awaited<ReturnType<typeof fixture>>, mode: typeof renameFaults[number], matches: (line: string) => boolean,
+) {
+  const loss = new AbortController();
+  leaseState.lease = { ...f.lease(null), lossSignal: loss.signal, heartbeatFailure: () => loss.signal.reason ?? null };
+  let held!: (channel: Socket) => void;
+  const pending = new Promise<Socket>(resolve => { held = resolve; });
+  const isTarget = (line: string) => line.startsWith('RNTO ') && matches(line);
+  const ftp = await spawnFakeFtp({
+    files: { ['/sync/' + FORMAT_KEY]: FORMAT_JSON, ['/sync/' + INSTANCE_KEY]: '{"instance_id":"fixture"}' },
+    stallControl: line => isTarget(line) ? held : undefined,
+  });
+  try {
+    const provider = f.host.ctx.syncProvider;
+    const remote = await provider.createStorage({
+      provider: 'ftp', root: 'sync', ftp: { host: ftp.host, port: ftp.port, username: 'user', password: 'pass', useTls: false },
+    });
+    vi.spyOn(provider, 'createStorage').mockResolvedValue(remote);
+    const clear = vi.spyOn(provider, 'clearCancelToken');
+    const stream = vi.spyOn(remote, 'putFile');
+    const put = vi.spyOn(remote, 'put');
+    const guarded = vi.fn(remote.putWithFinalCheck!.bind(remote));
+    remote.putWithFinalCheck = guarded;
+    const run = f.host.invoke<{ success: boolean; error_message: string }>(
+      'data_governance_run_sync_with_progress', { direction: 'upload', cloudConfig: { provider: 'ftp' } },
+    );
+    const channel = await Promise.race([pending, run.then(result => { throw new Error(result.error_message ?? 'missing RNTO'); })]);
+    if (mode === 'cancel') await f.host.invoke('data_governance_cancel_sync');
+    else if (mode === 'lease loss') loss.abort(new Error('lease lost during rename'));
+    else if (mode === 'disconnect') channel.destroy();
+    else channel.write('550 Rename refused\r\n');
+    const result = await run;
+    const renames = ftp.server.commands.filter(isTarget);
+    expect(renames).toHaveLength(1);
+    const name = renames[0]!.slice('RNTO '.length);
+    expect(ftp.server.commands.filter(line => line.startsWith(`STOR ${name}.tmp-`))).toHaveLength(1);
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(f.permit.release).toHaveBeenCalledTimes(1);
+    expect(clear).toHaveBeenCalledOnce();
+    expect(provider.isSyncCancelled()).toBe(false);
+    if (mode !== 'refusal') {
+      expect(result).toMatchObject({ success: false, changes_uploaded: 0 });
+      expect(f.settings.set).not.toHaveBeenCalledWith(LAST_SYNC_AT_SETTING_KEY, expect.anything());
+      const detail = result.error_message;
+      expect(detail).toContain('E_VERIFIED_PUBLISH_UNCONFIRMED');
+      expect(detail).toContain('核对远端');
+      if (mode === 'cancel') expect(detail).toContain('同步已取消');
+      if (mode === 'lease loss') expect(detail).toContain('lease lost during rename');
+      const events = f.host.eventsNamed('data-governance-sync-progress') as { phase: string }[];
+      const terminal = events.filter(event => ['failed', 'completed'].includes(event.phase));
+      expect(terminal).toEqual([expect.objectContaining({ phase: 'failed', outcome: 'failed', error: detail })]);
+      expect(vi.mocked(f.ports.saveSyncAudit).mock.calls.map(([entry]) => entry.outcome)).toEqual([
+        { kind: 'started' },
+        expect.objectContaining({ kind: mode === 'cancel' ? 'cancelled' : 'failed', error: detail }),
+      ]);
+    }
+    return { result, stream, put, guarded, renames };
+  } finally { await ftp.server.close(); }
+}
+
+it.each(['cancel', 'lease loss'] as const)('retains an unconfirmed FTP shard rename on %s', async mode => {
+  const f = await fixture(true);
+  const db = f.storage.database('vfs');
+  db.exec(`CREATE TABLE todo_lists(id TEXT PRIMARY KEY, title TEXT, updated_at TEXT);
+    CREATE TABLE __change_log(id INTEGER PRIMARY KEY, table_name TEXT, record_id TEXT, operation TEXT,
+      changed_at TEXT DEFAULT '2026-01-01T00:00:00Z', sync_version INTEGER DEFAULT 0);
+    CREATE TRIGGER lists_insert AFTER INSERT ON todo_lists BEGIN
+      INSERT INTO __change_log(table_name,record_id,operation) VALUES ('todo_lists',NEW.id,'INSERT'); END;
+    CREATE TRIGGER lists_update AFTER UPDATE ON todo_lists BEGIN
+      INSERT INTO __change_log(table_name,record_id,operation) VALUES ('todo_lists',NEW.id,'UPDATE'); END;
+    CREATE TRIGGER lists_delete AFTER DELETE ON todo_lists BEGIN
+      INSERT INTO __change_log(table_name,record_id,operation) VALUES ('todo_lists',OLD.id,'DELETE'); END;
+    INSERT INTO todo_lists VALUES ('list', 'Study', '2026-01-01T00:00:00Z');`);
+  const { stream, put, renames } = await runFtpRename(f, mode, line => line.endsWith('.json.zst'));
+  expect(stream).toHaveBeenCalledTimes(1);
+  const [key] = stream.mock.calls[0]!;
+  expect(key).toMatch(/^data_governance\/v4\/shards\//);
+  expect(renames).toEqual(['RNTO ' + key.split('/').at(-1)]);
+  expect(put.mock.calls.map(([path]) => path)).not.toContain(key);
+  expect(f.host.ctx.syncSupport.state.publishedMaxSeq('fixture', 'device')).toBe(0n);
+  expect(db.pluck("SELECT sync_version FROM __change_log WHERE record_id='list'")).toBe(0);
+});
+
+it.each(renameFaults)('handles an FTP attachment rename on %s', async mode => {
+  const f = await fixture(true);
+  const bytes = Buffer.from('attachment');
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  const rel = `${hash.slice(0, 2)}/${hash}.bin`;
+  const path = join(f.storage.locations.activeDir, 'vfs_blobs', rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  const key = 'data_governance/blobs/' + rel;
+  const rename = 'RNTO ' + hash + '.bin';
+  const { result, stream, put, guarded } = await runFtpRename(f, mode, line => line === rename);
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(stream.mock.calls[0]![0]).toBe(key);
+  expect(existsSync(stream.mock.calls[0]![1])).toBe(false);
+  expect(existsSync(path)).toBe(true);
+  expect(put.mock.calls.map(([path]) => path)).not.toContain(key);
+  expect(guarded).not.toHaveBeenCalled();
+  if (mode === 'refusal') {
+    expect(result).toMatchObject({ success: false, error_message: expect.stringContaining('附件同步部分失败：1 个上传失败') });
+  }
+});
+
+it.each(renameFaults)('handles an FTP device rotation rename on %s', async mode => {
+  const f = await fixture(true);
+  f.host.ctx.syncSupport.state.recordDeviceRotation('old', 'device', 'restore');
+  const key = deviceManifestKey('old');
+  const rename = 'RNTO ' + key.split('/').at(-1);
+  const { result, stream, put, guarded } = await runFtpRename(f, mode, line => line === rename);
+  expect(put.mock.calls.map(([path]) => path)).not.toContain(key);
+  expect(stream).not.toHaveBeenCalled();
+  expect(JSON.parse(new TextDecoder().decode(guarded.mock.calls[0]![1]))).toMatchObject({ device_id: 'old', superseded_by: 'device' });
+  const keys = guarded.mock.calls.map(([path]) => path);
+  expect(keys).toEqual(mode === 'refusal' ? [key, deviceManifestKey('device')] : [key]);
+  if (mode === 'refusal') {
+    expect(result.success).toBe(true);
+    expect(f.settings.save).toHaveBeenCalledWith(LAST_SYNC_AT_SETTING_KEY, expect.any(String));
+  }
+});

@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import type { HttpRequest } from '@smithy/types';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { HttpRequestInit, HttpService } from '../../../platform/http/api.ts';
 import { createDesktopHttp } from '../../../platform/http/index.ts';
 import { setHttpLookup } from '../src/http.ts';
@@ -257,36 +257,150 @@ describe('S3Storage goes through ctx.http', () => {
     }
   });
 
-  it('cancels multipart retry backoff but still aborts the incomplete upload', async () => {
+  it.each(['new!', 'new value'])('protects a successor writing the same key (%s)', async value => {
+    const original = new AbortController();
+    setCancelToken(original.signal);
+    let nextWrite: Promise<void> | undefined;
+    let stored: string | null = null;
+    const server = await listen((req, res) => {
+      if (req.method === 'PUT') stored = server.seen.at(-1)!.body;
+      if (req.method === 'DELETE') stored = null;
+      if (req.method === 'HEAD') {
+        void nextWrite?.then(() => res.writeHead(200, { 'Content-Length': stored!.length }).end());
+      } else res.writeHead(200).end();
+    });
+    const storage = new S3Storage({
+      endpoint: `http://127.0.0.1:${server.port}`, bucket: 'bucket', accessKeyId: 'a', secretAccessKey: 's',
+      region: 'us-east-1', pathStyle: true,
+    }, '');
+    const dir = await mkdtemp(join(tmpdir(), 's3-overlap-'));
+    try {
+      const path = join(dir, 'payload');
+      await writeFile(path, 'old!');
+      const first = storage.putFile('object', path, (done, total) => {
+        if (done !== total) return;
+        original.abort();
+        setCancelToken(new AbortController().signal);
+        nextWrite = storage.put('object', Buffer.from(value));
+      });
+      const outcome = await first.catch(error => error);
+      await nextWrite;
+      expect(stored).toBe(value);
+      expect(outcome).toMatchObject({ message: expect.stringContaining('已取消') });
+      expect(server.seen.map(r => r.method)).toEqual(['PUT', 'PUT']);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['part', false], ['part', true], ['put', true], ['complete', true], ['head', true], ['get', true],
+  ] as const)('cancels SDK backoff for %s and cleans up only an incomplete upload (replaced: %s)', async (stage, replaced) => {
     const controller = new AbortController();
     setCancelToken(controller.signal);
     const calls: string[] = [];
+    const multipart = stage === 'part' || stage === 'complete';
+    let sent!: () => void;
+    const failedRequest = new Promise<void>(resolve => { sent = resolve; });
+    const cleanup: Array<{ id: string | null; aborted: boolean | undefined }> = [];
     setHttpLookup(() => ({
       async fetch(input: string | URL, init: HttpRequestInit = {}) {
         calls.push(init.method ?? 'GET');
         const url = new URL(input);
-        if (init.method === 'GET') return new Response('<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>');
-        if (init.method === 'POST') return new Response('<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>');
+        if (multipart && init.method === 'GET') return new Response('<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>');
+        if (url.searchParams.has('uploads')) return new Response('<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>');
         if (init.method === 'DELETE') {
-          expect(url.searchParams.get('uploadId')).toBe('upload-1');
-          expect(init.signal?.aborted).toBe(false);
+          cleanup.push({ id: url.searchParams.get('uploadId'), aborted: init.signal?.aborted });
           return new Response(null, { status: 204 });
         }
-        return new Response('<Error><Code>InternalError</Code></Error>', { status: 500 });
+        if (init.method === 'PUT' && stage !== 'part' && stage !== 'put') {
+          return new Response(null, { headers: { etag: 'accepted' } });
+        }
+        sent();
+        return new Response('<Error><Code>InternalError</Code></Error>', { status: 500, headers: { 'retry-after': '60' } });
       },
     }) as unknown as HttpService);
     const storage = new S3Storage({
       endpoint: 'https://s3.example.com', bucket: 'bkt', accessKeyId: 'a', secretAccessKey: 's', region: 'us-east-1', pathStyle: true,
-    }, 'root', {
-      clientConfig: { maxAttempts: 1 },
-      logger: { info() {}, debug() {}, error() {}, warn(message) { if (message.includes('将重试同一分块')) controller.abort(); } },
-    });
-    const dir = await mkdtemp('/tmp/opencode/s3-cancel-');
+    }, 'root');
+    const dir = await mkdtemp(join(tmpdir(), 's3-cancel-'));
+    try {
+      const path = join(dir, 'payload');
+      await writeFile(path, new Uint8Array(multipart ? MIN_MULTIPART_SIZE : 4));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let settled = false;
+      const failed = failure(stage === 'get' ? storage.get('payload') : storage.putFile('payload', path))
+        .finally(() => { settled = true; });
+      await Promise.race([failedRequest, failed]);
+      await vi.advanceTimersByTimeAsync(0);
+      const expected = {
+        part: ['GET', 'POST', 'PUT'], complete: ['GET', 'POST', 'PUT', 'PUT', 'POST'],
+        put: ['PUT'], head: ['PUT', 'HEAD'], get: ['GET'],
+      }[stage];
+      expect(calls).toEqual(expected);
+      expect(vi.getTimerCount()).toBe(1);
+      const next = new AbortController();
+      controller.abort();
+      if (replaced) setCancelToken(next.signal);
+      try {
+        await vi.waitFor(() => expect(settled).toBe(true));
+        expect((await failed).message).toContain('云同步已取消');
+      } finally {
+        await vi.runAllTimersAsync();
+        await failed;
+      }
+      expect(calls).toEqual(multipart ? [...expected, 'DELETE'] : expected);
+      expect(cleanup).toEqual(multipart ? [{ id: 'upload-1', aborted: false }] : []);
+      expect(next.signal.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['part response', 'part progress', 'last progress', 'complete response', 'head response'])('stops a replaced multipart upload at %s', async when => {
+    const original = new AbortController();
+    const next = new AbortController();
+    const replace = () => { original.abort(); setCancelToken(next.signal); };
+    setCancelToken(original.signal);
+    const calls: string[] = [];
+    setHttpLookup(() => ({
+      async fetch(input: string | URL, init: HttpRequestInit = {}) {
+        calls.push(init.method ?? 'GET');
+        if (init.method === 'GET') return new Response('<ListMultipartUploadsResult/>');
+        if (new URL(input).searchParams.has('uploads')) {
+          return new Response('<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>');
+        }
+        if (init.method === 'PUT') {
+          if (when === 'part response') replace();
+          return new Response(null, { headers: { etag: 'accepted' } });
+        }
+        if (init.method === 'POST') {
+          if (when === 'complete response') replace();
+          return new Response('<CompleteMultipartUploadResult/>');
+        }
+        if (init.method === 'HEAD') {
+          replace();
+          return new Response(null, { headers: { 'content-length': String(MIN_MULTIPART_SIZE) } });
+        }
+        return new Response(null, { status: 204 });
+      },
+    }) as unknown as HttpService);
+    const storage = new S3Storage({
+      endpoint: 'https://s3.example.com', bucket: 'bkt', accessKeyId: 'a', secretAccessKey: 's', region: 'us-east-1', pathStyle: true,
+    }, 'root');
+    const dir = await mkdtemp(join(tmpdir(), 's3-replaced-'));
     try {
       const path = join(dir, 'payload');
       await writeFile(path, new Uint8Array(MIN_MULTIPART_SIZE));
-      await expect(storage.putFile('payload', path)).rejects.toThrow('云同步已取消');
-      expect(calls).toEqual(['GET', 'POST', 'PUT', 'DELETE']);
+      await expect(storage.putFile('payload', path, (done, total) => {
+        if (when === 'part progress' && done > 0 && done < total) replace();
+        if (when === 'last progress' && done === total) replace();
+      })).rejects.toThrow('云同步已取消');
+      const tail = when === 'head response' ? ['PUT', 'POST', 'HEAD']
+        : when === 'complete response' ? ['PUT', 'POST']
+        : when === 'last progress' ? ['PUT', 'DELETE'] : ['DELETE'];
+      expect(calls).toEqual(['GET', 'POST', 'PUT', ...tail]);
+      expect(next.signal.aborted).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

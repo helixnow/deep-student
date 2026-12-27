@@ -26,9 +26,15 @@ export interface PayloadCodec {
   dispose(): void;
 }
 
+// Atomic mobile writes replace the reserved file. A writer can report its
+// digest before the new version is read back into the Worker.
+interface SyncFileCipher extends FileCipherSession {
+  decryptFile(input: string, output: string, written?: (sha256: string) => void): Promise<void>;
+}
+
 /** File and record transfers share the same lazily derived key (mod.rs:893). */
 export interface FilePayloadCodec extends PayloadCodec {
-  fileCipher(): Promise<FileCipherSession | null>;
+  fileCipher(): Promise<SyncFileCipher | null>;
 }
 
 export async function createPayloadCodec(

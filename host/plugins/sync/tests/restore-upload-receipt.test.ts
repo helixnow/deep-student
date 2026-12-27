@@ -68,7 +68,15 @@ async function interrupted(signal: AbortSignal) {
   const original = await boot(spec);
   const old = await backup(original, signal).finally(() => original.host.dispose());
   const put = cloud.put.bind(cloud);
+  const get = cloud.get.bind(cloud);
   const shardKeys: string[] = [];
+  const readbacks: string[] = [];
+  // A missing reply alone is recoverable when the stored bytes can be read.
+  cloud.get = async key => {
+    if (!shardKeys.includes(key)) return get(key);
+    readbacks.push(key);
+    throw new Error('lost receipt and readback unavailable');
+  };
   cloud.put = async (key, bytes) => {
     await put(key, bytes);
     if (parseChangeKey(key)) {
@@ -82,15 +90,15 @@ async function interrupted(signal: AbortSignal) {
       db.run("INSERT INTO todo_lists(id,title,created_at,updated_at) VALUES('local','original','2025-01-01','2025-01-01')");
       const result = await host.invoke<SyncResponse>('data_governance_run_sync_with_progress', { direction: 'upload' });
       expect(result).toMatchObject({ success: false, changes_uploaded: 0, error_message: expect.stringContaining('lost receipt') });
-      expect(shardKeys).toHaveLength(3);
-      expect(new Set(shardKeys).size).toBe(1);
+      expect(shardKeys).toHaveLength(1);
+      expect(readbacks).toEqual([shardKeys[0], shardKeys[0]]);
       ensureConflictTable(db);
       db.exec(`INSERT INTO __sync_conflicts(table_name,record_id,side,data_json)
         VALUES ('todo_lists','other','local','{"title":"here"}'),('todo_lists','other','cloud','{"title":"there"}')`);
       mkdirSync(join(storage.locations.activeDir, 'documents'), { recursive: true });
       writeFileSync(join(storage.locations.activeDir, 'documents', 'current.txt'), 'offline file');
     });
-  } finally { cloud.put = put; }
+  } finally { cloud.put = put; cloud.get = get; }
   return { spec, old, shardKeys };
 }
 

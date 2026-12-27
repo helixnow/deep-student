@@ -1,3 +1,4 @@
+import { downloadPartOwner } from '../../sync-providers/api.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
@@ -141,7 +142,7 @@ export const SYNCED_ASSET_DIRS: ReadonlyMap<string, readonly string[]> = new Map
 // RUST-FIX(RF-W32-asset-top-allowlist): Rust only scans these directories but maps any cloud key's top directory to a local path (mod.rs:12315), so a remote entry can overwrite or delete databases/ in the active slot.
 /** Private staging names used by file-transfer and the resumable transports. */
 export function isSyncTemporaryFile(name: string): boolean {
-  return /^\..+\.(?:[a-f0-9]{8,16}|unknown)\.ds-dl\.part$/iu.test(name)
+  return downloadPartOwner(name) !== null
     || /^\.dsbk-pt-[0-9a-f-]{36}\.tmp$/iu.test(name)
     || /^(?:\.download-|ftp-download-)[a-f0-9]{16}$/iu.test(name);
 }
