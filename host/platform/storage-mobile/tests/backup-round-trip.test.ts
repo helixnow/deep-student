@@ -81,11 +81,44 @@ it('distinguishes missing or truncated local ZIP entries and staged attachments 
   expect(await backup.describeBackup(altered)).toMatchObject(damaged);
 });
 
+type BackupFixture = Awaited<ReturnType<typeof mobileBackupFixture>>;
+
+async function withDesktopBackup({ root, store }: BackupFixture, run: (ctx: MobileBackupContext['ctx']) => Promise<void>) {
+  const desktopStorage = createStorageService({ baseDir: root, dataLocalDir: root });
+  const desktopContext = {
+    app: { dataDir: root },
+    get: () => store,
+    logger: () => ({ info() {}, warn() {} }),
+    storage: desktopStorage,
+    secrets: { backup: createBackupCrypto() },
+  } as unknown as MobileBackupContext['ctx'];
+  try { await run(desktopContext); }
+  finally { desktopStorage.dispose(); }
+}
+
+async function exportDesktopArchive(fixture: BackupFixture, localZip: string, outputPath: string, password: string) {
+  const { root, store } = fixture;
+  const desktopFiles = await JSZip.loadAsync(await store.readBytes(localZip));
+  const desktopSource = join(root, 'desktop-source');
+  await Promise.all(Object.values(desktopFiles.files).filter(file => !file.dir).map(async file => {
+    const output = join(desktopSource, file.name);
+    await mkdir(join(output, '..'), { recursive: true });
+    await writeFile(output, await file.async('nodebuffer'));
+  }));
+  await withDesktopBackup(fixture, async desktopContext => {
+    await exportBackupToZip(desktopContext, desktopSource, { compressionLevel: 6, includeChecksums: true,
+      outputPath, encryptionPassword: password, sealFullArchive: true }, () => undefined, () => false);
+  });
+}
+
 it('reports a failed mobile publication while preserving the damaged record and the source ZIP for another import', async () => {
-  const { root, store, backup } = await mobileBackupFixture();
+  const fixture = await mobileBackupFixture();
+  const { root, store, backup } = fixture;
   const full = await backup.exportBackup('valid');
   const source = join(root, 'exported.zip');
-  await backup.exportPortable(full.zipPath, source, 'test-passphrase');
+  // Both attempts must decrypt the very same source. Mobile export has its own round trip below.
+  await exportDesktopArchive(fixture, full.zipPath, source, 'test-passphrase');
+  const before = hash(await store.readBytes(source));
   const write = store.writeAtomic.bind(store);
   const fault = vi.spyOn(store, 'writeAtomic').mockImplementation(async (path, body, options) => {
     await write(path, body, options);
@@ -98,6 +131,7 @@ it('reports a failed mobile publication while preserving the damaged record and 
   expect(await backup.listImports(new Set())).toMatchObject([{ path: 'bad-copy', backup_type: 'full', recovery_kind: 'damaged', restorable: false }]);
   expect(await backup.importArchive(source, 'retry', 'test-passphrase')).toMatchObject({ backupId: 'retry', restorable: true });
   expect(await store.exists(source)).toBe(true);
+  expect(hash(await store.readBytes(source))).toBe(before);
 });
 
 it('rejects missing chat images and orphaned incremental markers before mobile activation', async () => {
@@ -204,8 +238,9 @@ it('filters status-only chat trash before VFS and asset output, including on leg
   expect((await backup.importArchive(output, 'portable')).restorable).toBe(false);
 });
 
-it('exchanges encrypted full ZIPs with desktop while keeping the password-free archive partial', async () => {
-  const { root, store, key, backup } = await mobileBackupFixture();
+it('exports encrypted full ZIPs for desktop while keeping the password-free archive partial', async () => {
+  const fixture = await mobileBackupFixture();
+  const { root, store, key, backup } = fixture;
   const full = await backup.exportBackup('before');
   const portable = join(root, 'portable.zip');
   await backup.exportPortable(full.zipPath, portable);
@@ -219,37 +254,28 @@ it('exchanges encrypted full ZIPs with desktop while keeping the password-free a
   // The password must cover study content, filenames and attachment metadata as well as API keys.
   expect(Object.keys(portableFiles.files).sort()).toEqual(['manifest.json', 'portable_secrets.dsbk']);
   expect(await portableFiles.file('manifest.json')!.async('string')).not.toContain('file.pdf');
-  const desktopFiles = await JSZip.loadAsync(await store.readBytes(full.zipPath));
-  const desktopSource = join(root, 'desktop-source');
-  await Promise.all(Object.values(desktopFiles.files).filter(file => !file.dir).map(async file => {
-    const output = join(desktopSource, file.name);
-    await mkdir(join(output, '..'), { recursive: true });
-    await writeFile(output, await file.async('nodebuffer'));
-  }));
-  const desktopStorage = createStorageService({ baseDir: root, dataLocalDir: root });
-  const desktopContext = {
-    app: { dataDir: root },
-    get: () => store,
-    logger: () => ({ info() {}, warn() {} }),
-    storage: desktopStorage,
-    secrets: { backup: createBackupCrypto() },
-  } as unknown as MobileBackupContext['ctx'];
-  const desktopZip = join(root, 'desktop-output.zip');
   const output = join(root, 'desktop-import');
-  try {
-    await exportBackupToZip(desktopContext, desktopSource, { compressionLevel: 6, includeChecksums: true,
-      outputPath: desktopZip, encryptionPassword: 'password-for-test', sealFullArchive: true }, () => undefined, () => false);
+  await withDesktopBackup(fixture, async desktopContext => {
     await importBackupFromZip(desktopContext, protectedZip, output, {
       password: 'password-for-test', skipExisting: false, onProgress: () => undefined, isCancelled: () => false,
     });
-  } finally { desktopStorage.dispose(); }
+  });
   expect(await readFile(join(output, 'crypto', '.master_key'), 'utf8')).toBe(key);
   expect(await readFile(join(output, 'assets', 'vfs_blobs', 'file.pdf'), 'utf8')).toBe('original PDF');
   const encrypted = await store.readBytes(protectedZip);
   expect(new TextDecoder().decode(encrypted)).not.toContain(key);
   await expect(backup.importArchive(protectedZip, 'missing')).rejects.toThrow(/SEALED_PASSWORD_REQUIRED/);
   await expect(backup.importArchive(protectedZip, 'wrong', 'wrong-password')).rejects.toThrow(/SEALED_DECRYPT_FAILED/);
-  const staging = await backup.importArchive(desktopZip, 'good', 'password-for-test');
+});
+
+it.each(['desktop', 'mobile'])('restores an encrypted full ZIP exported by %s on mobile', async origin => {
+  const fixture = await mobileBackupFixture();
+  const { root, store, key, backup } = fixture;
+  const full = await backup.exportBackup('before');
+  const source = join(root, 'encrypted.zip');
+  if (origin === 'desktop') await exportDesktopArchive(fixture, full.zipPath, source, 'password-for-test');
+  else await backup.exportPortable(full.zipPath, source, 'password-for-test');
+  const staging = await backup.importArchive(source, 'good', 'password-for-test');
   expect(staging).toMatchObject({ restorable: true, blobCount: 1, databaseCount: 4 });
   expect(staging.legacyPartialEncryption).toBeUndefined();
   await backup.restoreArchive(staging.backupId);
