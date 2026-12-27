@@ -29,7 +29,8 @@ export { useSlot, useSlotEntry, useOptionalSlot } from '../ui-kernel/react';
 export { invalidateShellViewComponent, isLazyShellView, resolveShellViewComponent } from '../ui-kernel/shell-view';
 
 // 服务 hook（在插件组件内使用；<SlotOutlet> 或 withPluginScope 提供所属插件）
-export { useT, usePlatform, useNavigate, usePluginStorage, usePluginStore, usePluginScope } from '../ui-kernel/react';
+export { useT, usePlatform, useNavigate, useResource, usePluginStorage, usePluginStore, usePluginScope } from '../ui-kernel/react';
+export type { UiResourceProvider, UiResourceSnapshot, UiResourcesHandle } from '../ui-kernel/services/resources';
 export type { UiPluginScopeValue } from '../ui-kernel/react';
 
 // 官方槽位的值类型
