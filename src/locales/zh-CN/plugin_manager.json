@@ -867,6 +867,7 @@
     "opening": "正在打开…",
     "settings": {
       "label": "需要你填的",
+      "addressTooLong": "地址不能超过 {{max}} 个字符。",
       "icsHintTitle": "怎么找到 .ics 地址？",
       "secretSaved": "已保存（不显示）；要换就重新输入",
       "icsHint": "在学校教务系统或课表 App 里找「订阅日历」「导出到日历」或「iCal」，复制以 https:// 开头的链接（常以 .ics 结尾）。开始做时工坊会真的读一次，确认它是日历。"
