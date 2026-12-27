@@ -3,6 +3,7 @@ import { logDebug, logError, logInfo, logWarn } from './logger.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { nanoid } from 'nanoid';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
+import { checkImageHeader } from '../../../platform/native/image/header.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
@@ -83,6 +84,10 @@ export class AttachmentUploadPipeline {
     this.host.validateUploadType(params.name, params.mimeType);
     this.host.validateAttachmentType(params.type, params.mimeType);
     this.host.validateUploadSize(params.mimeType, data.length);
+    if (params.mimeType.trim().toLowerCase().startsWith('image/')) {
+      try { checkImageHeader(data, params.mimeType); }
+      catch (error) { throw invalidArgument('content', errorMessage(error)); }
+    }
     validateArchiveContent(params.name, params.mimeType, data);
 
     const isPdf = params.mimeType === 'application/pdf' || params.name.toLowerCase().endsWith('.pdf');
@@ -289,7 +294,8 @@ export class AttachmentUploadPipeline {
 
   private stageMedia(blobsDir: string, params: VfsUploadAttachmentParams, chunks: Iterable<Uint8Array>) {
     this.host.validateUploadType(params.name, params.mimeType);
-    if (mediaKind(params.mimeType, params.name) === null) {
+    if (params.type === 'image' || params.mimeType.trim().toLowerCase().startsWith('image/')
+      || mediaKind(params.mimeType, params.name) === null) {
       throw invalidArgument('mime_type', `Not an audio/video file: ${params.name}`);
     }
     return this.host.blobs.stageStream(blobsDir, chunks, MAX_MEDIA_IMPORT_BYTES);

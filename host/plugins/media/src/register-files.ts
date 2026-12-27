@@ -1,6 +1,6 @@
 /** File, image and document-parsing commands (`src/commands.rs`, `crates/dstu-media/src/cmd/media.rs`). */
 import type { Context } from '@deepseek-ai/cordis';
-import { readFile, writeFile } from 'node:fs/promises';
+import { open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { CommandError } from '../../../kernel/api.ts';
 import { AppError, isAppErrorValue } from '../../../platform/errors/api.ts';
@@ -9,7 +9,7 @@ import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { DocsService } from '../api.ts';
-import { CompressImageError, compressImage } from './compress-image.ts';
+import { CompressImageError, CompressionLimiter } from './compress-image.ts';
 import { parseDocumentFromBase64, parseDocumentFromPath } from './document-commands.ts';
 import { recentDocumentTasks } from './document-tasks.ts';
 import { ImageBase64Error, getImageAsBase64, resolveActiveAppDataDir } from './image-base64.ts';
@@ -74,14 +74,33 @@ export function registerFileCommands(ctx: Context, { docs, plugin }: FileCommand
     () => testPdfiumStatus(
       (ctx.get('nativePdfium') as NativePdfium | undefined) ?? null,
       process.execPath));
-  // crates/dstu-media/src/cmd/media.rs:54-149: Result<_, String> → plain string errors.
-  ctx.commands.register<Commands['compress_image']['args'],
-    Commands['compress_image']['result']>('compress_image', async args => {
+  const compression = new CompressionLimiter(plugin.nativeImage, {
+    async read(path, limit, signal) {
+      const handle = await open(path, 'r');
       try {
-        return await compressImage(plugin.nativeImage, args, {
-          read: readFile, async write(path, bytes) { await writeFile(path, bytes); }, tempDir: tmpdir,
-        });
-      }
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > limit) throw new Error(`Expected an image of at most ${limit} bytes`);
+        // Read from the checked descriptor and bound growth after stat.
+        const bytes = new Uint8Array(stat.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          signal.throwIfAborted();
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset !== stat.size) throw new Error('Image changed during read');
+        return bytes.subarray(0, offset);
+      } finally { await handle.close(); }
+    },
+    write: (path, bytes) => writeFile(path, bytes, { flag: 'wx', mode: 0o600 }),
+    remove: path => rm(path, { force: true }),
+    tempDir: tmpdir,
+  });
+  ctx.effect(() => () => compression.dispose());
+  ctx.commands.register<Commands['compress_image']['args'],
+    Commands['compress_image']['result']>('compress_image', async (args, call) => {
+      try { return await compression.compressImage(args, call.signal); }
       catch (error) {
         if (error instanceof CompressImageError) throw new CommandError(error.message);
         if (error instanceof CommandError && isAppErrorValue(error.value)) throw new CommandError(error.value.message);

@@ -1,6 +1,7 @@
 /** Dependencies, OCR/indexing seams and the image-compression helper shared by the PDF, image and media stage runtimes. */
 import type { ImageQualityService, SqlExecutor } from '../../../platform/storage/api.ts';
-import type { FilesService } from '../../../platform/files/api.ts';
+import { checkImageHeader, maxImageBytes, sniffImageMime } from '../../../platform/native/image/header.ts';
+import type { FilesService, ReadOptions } from '../../../platform/files/api.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
 import type { NativeImage } from '../../../platform/native/image/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
@@ -61,16 +62,42 @@ export async function readOriginalMediaBytes(
   blobsDir: string,
   repos: VfsReposService | undefined,
   file: Pick<PdfRuntimeFile, 'id' | 'blobHash'>,
-  readBytes: (path: string) => Promise<Uint8Array>,
+  readBytes: FilesService['readBytes'],
+  options?: ReadOptions,
 ): Promise<Uint8Array | null> {
   if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
   if (file.blobHash === null) {
     // The repository distinguishes original Base64 from extracted text and legacy paths.
     const source = repos.attachments.getContentSource(db, blobsDir, file.id);
-    return source?.kind === 'base64' ? repos.attachments.decodeBase64(source.data) : null;
+    if (source?.kind !== 'base64') return null;
+    return options?.maxBytes === undefined
+      ? repos.attachments.decodeBase64(source.data)
+      : repos.attachments.decodeBase64Bounded(source.data, options.maxBytes);
   }
   const filePath = repos.blobs.getBlobPath(db, blobsDir, file.blobHash);
-  return filePath === null ? null : readBytes(filePath);
+  return filePath === null ? null : readBytes(filePath, options);
+}
+
+/** An unreadable or rejected original cannot be used as a compression fallback. */
+export class ImageInputError extends Error {}
+
+export async function readCheckedImage(
+  mimeType: string | null,
+  read: (options: ReadOptions) => Promise<Uint8Array | null>,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; mime: string } | null> {
+  try {
+    const bytes = await read(signal ? { maxBytes: maxImageBytes, signal } : { maxBytes: maxImageBytes });
+    if (bytes === null) return null;
+    const declared = mimeType?.trim().toLowerCase();
+    const mime = !declared || declared === 'application/octet-stream' || declared === 'binary/octet-stream'
+      ? sniffImageMime(bytes) ?? ''
+      : declared;
+    checkImageHeader(bytes, mime);
+    return { bytes, mime };
+  } catch (error) {
+    throw new ImageInputError(messageOf(error), { cause: error });
+  }
 }
 
 export interface PdfNativeRuntimeDeps {

@@ -55,7 +55,9 @@ async function install(provide: Record<string, unknown>) {
 function file(mime: string) {
   const db = storage.database('vfs');
   const repos = host!.ctx.vfsRepo;
-  const bytes = Buffer.from('lifecycle input');
+  const bytes = mime === 'image/png'
+    ? Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64')
+    : Buffer.from('lifecycle input');
   const blob = repos.blobs.storeBlob(db, path.join(storage.locations.activeDir, 'vfs_blobs'), bytes, mime);
   return repos.files.createFileWithDocDataInFolder(db, `lifecycle-${crypto.randomUUID()}`,
     mime === 'image/png' ? 'scan.png' : mime === 'application/pdf' ? 'book.pdf' : 'clip.mp3', bytes.length, 'file', mime,

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
+import { image } from '../../../platform/native/image/index.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { testFiles } from './support/files.ts';
 // boundary-allow cross-plugin-impl: use the real blob/file/resource owners
@@ -42,10 +43,24 @@ afterAll(async () => {
   if (root !== undefined) fs.rmSync(root, { recursive: true, force: true });
 });
 
+async function imageBytes(mime: string): Promise<Buffer> {
+  switch (mime.toLowerCase()) {
+    case 'image/jpeg':
+      return Buffer.from(await image.encode(
+        { width: 1, height: 1, rgba: Uint8Array.of(0, 0, failOcr ? 255 : 0, 255) },
+        { format: 'jpeg', quality: 85 },
+      ));
+    case 'image/gif': return Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
+    case 'image/bmp': return Buffer.from('Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==', 'base64');
+    case 'image/webp': return Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
+    default: return Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+  }
+}
+
 async function processImage(mime: string) {
   observedPath = undefined;
   observedBytes = undefined;
-  const bytes = Buffer.from(`image payload ${mime} ${failOcr}`);
+  const bytes = await imageBytes(mime);
   const db = storage.database('vfs');
   const repos = host.ctx.vfsRepo;
   const blob = repos.blobs.storeBlob(db, path.join(storage.locations.activeDir, 'vfs_blobs'), bytes, mime);

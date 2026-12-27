@@ -1,4 +1,5 @@
 /** Standalone helpers for attachment_repo.rs (archive inspection, paths, row mapping). */
+import { MEDIA_MIME } from '../../../platform/files/media-types.ts';
 import { logWarn } from './logger.ts';
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
 import { hostPath as nodePath, type PathModule as PlatformPath } from '../../../platform/util/path.ts';
@@ -29,9 +30,7 @@ export const SUPPORTED_EXTENSIONS: readonly string[] = [
   'sql', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'py', 'rs', 'go', 'java',
   'c', 'cpp', 'h', 'hpp', 'ts', 'tsx', 'js', 'jsx', 'css', 'scss', 'less',
   'epub', 'rtf', 'xmind', 'srt', 'vtt',
-  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'aac', 'wma', 'opus',
-  'aiff', 'aif', 'caf', 'weba', 'mka',
-  'mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg', '3gp',
+  ...Object.keys(MEDIA_MIME),
   'zip', 'rar', '7z',
 ];
 

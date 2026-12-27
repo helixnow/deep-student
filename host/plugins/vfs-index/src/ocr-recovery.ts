@@ -8,6 +8,7 @@
  * `resources.ocr_text`. All table writes go through L11 owner repositories,
  * using the exact conditional, timestamp-less or SQLite timestamp cache method.
  */
+import type { FilesService } from '../../../platform/files/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
@@ -31,7 +32,7 @@ import { processingProgressSnapshot, serializeProcessingProgress, tryParseProces
 import {
   decodePreviewJson, knownPdfPageCount, pdfPagesWithinLimit, readPdfPreviewMaxPages, type PreviewJson,
 } from './pdf-preview.ts';
-import { readOriginalMediaBytes, type PdfOcrConfig, type PdfOcrProvider } from './pdf-runtime-deps.ts';
+import { readCheckedImage, readOriginalMediaBytes, type PdfOcrConfig, type PdfOcrProvider } from './pdf-runtime-deps.ts';
 import type { LaneLogger } from './logger.ts';
 import { JsonSyntaxError, rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 
@@ -46,7 +47,7 @@ export interface OcrRecoveryDeps {
   /** L11 owner repositories; lazily resolved so plugin load order is irrelevant. */
   readonly repositories: () => VfsReposService | undefined;
   /** `ctx.files.readBytes`：OCR 页图片字节（移动端同一套异步接口）。 */
-  readonly readBytes: (path: string) => Promise<Uint8Array>;
+  readonly readBytes: FilesService['readBytes'];
   readonly logger?: LaneLogger;
   /** `app_handle.emit`; absent like Rust's `app_handle: None`, which skips the readyModes progress events. */
   readonly events?: { emit(event: string, payload: unknown): void };
@@ -75,7 +76,7 @@ export class VfsOcrRecovery implements OcrRecovery {
   private readonly blobsDir: string;
   private readonly provider: PdfOcrProvider;
   private readonly repositories: () => VfsReposService | undefined;
-  private readonly readBytes: (path: string) => Promise<Uint8Array>;
+  private readonly readBytes: OcrRecoveryDeps['readBytes'];
   private readonly logger: LaneLogger | undefined;
   private readonly events: OcrRecoveryDeps['events'];
 
@@ -136,17 +137,17 @@ export class VfsOcrRecovery implements OcrRecovery {
     const available = await this.provider.available();
     if (!matchesOcrSource(this.db, file, resource.id)) return null;
     if (!available || superseded()) return cached();
-    const bytes = await readOriginalMediaBytes(
-      this.db, this.blobsDir, this.repositories(), file, this.readBytes,
-    );
+    const image = await readCheckedImage(file.mimeType, options => readOriginalMediaBytes(
+      this.db, this.blobsDir, this.repositories(), file, this.readBytes, options,
+    ));
     if (!matchesOcrSource(this.db, file, resource.id)) return null;
     const current = cached();
-    if (current !== null || !bytes?.length || superseded()) return current;
+    if (current !== null || image === null || superseded()) return current;
 
     this.logger?.info(
       `[try_auto_ocr_single_image] Calling OCR for file ${resource.id} (${file.mimeType})`,
     );
-    const ocrText = rustTrim(await this.recognize(file.mimeType ?? 'image/png', bytes));
+    const ocrText = rustTrim(await this.recognize(image.mime, image.bytes));
     if (!matchesOcrSource(this.db, file, resource.id)) return null;
     const latest = cached();
     if (latest !== null || superseded()) return latest;

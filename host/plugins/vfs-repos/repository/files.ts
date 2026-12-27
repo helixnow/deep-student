@@ -3,6 +3,7 @@ import { logError, logWarn } from './logger.ts';
 import { detachPurgedFileLinks } from './id-alias.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
+import { posix } from '../../../platform/util/path.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 import { VfsRepositoryError } from '../types/common.ts';
@@ -355,9 +356,16 @@ export class FileRepo implements FileRepository {
       const nowMs = Date.now();
       const resourceId = `res_${nanoid(10)}`;
 
-      conn.run(`INSERT INTO resources (id, hash, type, source_id, source_table, storage_mode, data, ref_count, created_at, updated_at)
-        VALUES (?1, ?2, 'file', ?3, 'files', 'inline', '', 0, ?4, ?5)`,
-      [resourceId, sha256, fileId, nowMs, nowMs]);
+      // A ZIP type can describe a document container. A PDF may only have
+      // its extension. Keep the import format separate from the search title.
+      const importExtension = posix.extname(fileName).slice(1).toLowerCase();
+      const zipMime = ['application/zip', 'application/x-zip-compressed'].includes(mimeType?.trim().toLowerCase() ?? '');
+      const keepExtension = zipMime || importExtension === 'zip' || (importExtension === 'pdf' && mimeType !== 'application/pdf');
+      const metadata = keepExtension && /^[a-z0-9]{1,9}$/.test(importExtension)
+        ? JSON.stringify({ extra: { importExtension } }) : null;
+      conn.run(`INSERT INTO resources (id, hash, type, source_id, source_table, storage_mode, data, metadata_json, ref_count, created_at, updated_at)
+        VALUES (?1, ?2, 'file', ?3, 'files', 'inline', '', ?4, 0, ?5, ?6)`,
+      [resourceId, sha256, fileId, metadata, nowMs, nowMs]);
 
       const isPdf = mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
       let processingStatus: string | null = null;

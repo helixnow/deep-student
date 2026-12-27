@@ -234,7 +234,7 @@ describe('Stage 5 Data Governance UI & Locale contracts', () => {
     const fakeFile = new File([new Uint8Array([1, 2, 3])], 'backup.zip', { type: 'application/zip' });
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ path: '/tmp/staged/backup.zip', name: 'backup.zip', size: fakeFile.size }),
+      json: async () => ({ stagedUploadId: 'c'.repeat(32) }),
     });
     vi.stubGlobal('fetch', fetchMock);
     const onImportZip = vi.fn();
@@ -288,7 +288,7 @@ describe('Stage 5 Data Governance UI & Locale contracts', () => {
       fireEvent.keyDown(pathInput, { key: 'Enter' });
       expect(onImportZip).not.toHaveBeenCalled();
 
-      // Upload via <input type="file"> stages bytes to /api/files/stage and auto-fills path
+      // Upload via <input type="file"> stages bytes to /api/files/stage and shows only the selected name
       const fileInput = screen.getByLabelText('data:governance.import_file_label') as HTMLInputElement;
       fireEvent.change(fileInput, { target: { files: [fakeFile] } });
 
@@ -297,11 +297,11 @@ describe('Stage 5 Data Governance UI & Locale contracts', () => {
           '/api/files/stage?name=backup.zip',
           expect.objectContaining({ method: 'POST', body: fakeFile }),
         );
-        expect((pathInput as HTMLInputElement).value).toBe('/tmp/staged/backup.zip');
+        expect((pathInput as HTMLInputElement).value).toBe('backup.zip');
       });
 
       fireEvent.click(screen.getAllByRole('button', { name: 'data:governance.import_button' }).pop()!);
-      expect(onImportZip).toHaveBeenCalledWith(undefined, '/tmp/staged/backup.zip');
+      expect(onImportZip).toHaveBeenCalledWith(undefined, `dstu-staged:${'c'.repeat(32)}/backup.zip`);
     } finally {
       vi.unstubAllGlobals();
     }

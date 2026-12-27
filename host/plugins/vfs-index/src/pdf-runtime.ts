@@ -42,7 +42,7 @@ import {
   serializePreviewJson, type PreviewJson, type PreviewPage,
 } from './pdf-preview.ts';
 import {
-  compressImage, JPEG_MIME, messageOf, PNG_MIME, readOriginalMediaBytes,
+  compressImage, ImageInputError, JPEG_MIME, messageOf, PNG_MIME, readCheckedImage, readOriginalMediaBytes,
   type PdfNativeRuntimeDeps, type PdfOcrProvider,
 } from './pdf-runtime-deps.ts';
 import { PreviewBlobWrites } from './pdf-preview-blobs.ts';
@@ -802,6 +802,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         await compressImageFile(this.deps, this.slots, file, signal);
       } catch (error) {
         if (signal.aborted) return { readyModes };
+        if (error instanceof ImageInputError) throw error;
         // Compression is an optimization: Rust keeps the original image.
         this.deps.logger?.warn(
           `[MediaProcessingService] Image compression failed for file ${file.id}: ${messageOf(error)}; using original`,
@@ -828,6 +829,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         }
       } catch (error) {
         if (signal.aborted) return { readyModes };
+        if (error instanceof ImageInputError) throw error;
         this.deps.logger?.warn(`[MediaProcessingService] Image OCR failed for file ${file.id}: ${messageOf(error)}`);
         issues.push({
           stage: 'ocr_processing',
@@ -1021,7 +1023,11 @@ async function compressImageFile(
   if (blobPath === null) throw new Error(`Blob not found: ${file.blobHash}`);
   const result = await compressImagePath({
     slots,
-    readFile: async (filePath) => deps.files().readBytes(filePath),
+    readFile: async filePath => {
+      const image = await readCheckedImage(file.mimeType, options => deps.files().readBytes(filePath, options), signal);
+      if (image === null) throw new ImageInputError(`Image content not found: ${file.id}`);
+      return image.bytes;
+    },
     compress: (bytes, quality) => compressImage(deps, bytes, quality),
   }, blobPath, signal, 'low');
   if (result === null) return;
@@ -1052,9 +1058,11 @@ async function ocrImageFile(deps: PdfNativeRuntimeDeps, file: PdfRuntimeFile, si
   if (provider === undefined || !(await provider.available())) {
     throw new Error('OCR 模型未配置或不可用');
   }
-  const bytes = await readMediaBytes(deps, file);
-  if (bytes === null) throw new Error(`Image content not found: ${file.id}`);
-  const mime = file.mimeType ?? PNG_MIME;
+  const image = await readCheckedImage(file.mimeType, options => readOriginalMediaBytes(
+    deps.db, deps.blobsDir, repos, file, (path, limits) => deps.files().readBytes(path, limits), options,
+  ), signal);
+  if (image === null) throw new Error(`Image content not found: ${file.id}`);
+  const { bytes, mime } = image;
   if (signal.aborted) return '';
   deps.logger?.info(`[OCR_DIAG] stage_image_ocr_with_base64 START: file_id=${file.id}, mime_type=${mime}, base64_len=${4 * Math.ceil(bytes.length / 3)}`);
   deps.logger?.info(`[OCR_DIAG] file->resource mapping: file_id=${file.id} -> resource_id=${file.resourceId === null ? 'None' : `Some(${JSON.stringify(file.resourceId)})`}`);

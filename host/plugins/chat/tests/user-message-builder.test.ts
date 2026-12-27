@@ -26,11 +26,11 @@ describe('user_message_builder.rs via chatSession', () => {
   it('test_convert_attachment_image', () => {
     const meta = convertAttachmentInputToMeta({ name: 'test.png', mimeType: 'image/png', base64Content: 'iVBORw0KGgo=' });
     expect(meta.type).toBe('image'); expect(meta.name).toBe('test.png');
-    expect(meta.previewUrl).toBeDefined(); expect(meta.previewUrl!.startsWith('data:image/png;base64,')).toBe(true);
+    expect(meta).not.toHaveProperty('previewUrl');
   });
   it('test_convert_attachment_document', () => {
     const meta = convertAttachmentInputToMeta({ name: 'doc.pdf', mimeType: 'application/pdf', textContent: 'PDF content' });
-    expect(meta.type).toBe('document'); expect(meta.previewUrl).toBeDefined();
+    expect(meta.type).toBe('document'); expect(meta).not.toHaveProperty('previewUrl');
   });
   it('test_convert_attachment_audio', () => {
     expect(convertAttachmentInputToMeta({ name: 'audio.mp3', mimeType: 'audio/mpeg', base64Content: 'base64audio' }).type).toBe('audio');
@@ -75,11 +75,18 @@ describe('user_message_builder.rs via chatSession', () => {
     host.ctx.chatSession.buildUserMessage(newUserMessageParams('s', 'text'));
     expect(warnings).toEqual(['[UserMessageBuilder] No timestamp provided, falling back to current time']);
   });
-  it('preserves the Rust size estimate and text precedence without decoding base64', () => {
+  it('preserves size estimates without copying image or text content into new messages', () => {
     const meta = convertAttachmentInputToMeta({ name: 'a', mimeType: 'text/plain', base64Content: 'YQ==', textContent: '' });
-    expect(meta.size).toBe(3); expect(meta.previewUrl).toBe('data:text/plain;base64,');
+    expect(meta.size).toBe(3); expect(meta).not.toHaveProperty('previewUrl');
     expect(meta.status).toBe('ready'); expect(meta.id).toMatch(/^att_[0-9a-f-]{36}$/);
-    expect(convertAttachmentInputToMeta({ name: 'a', mimeType: 'text/plain', textContent: '中文' })).toMatchObject({ size: 0, previewUrl: 'data:text/plain;base64,5Lit5paH' });
+    const { message } = host.ctx.chatSession.buildUserMessage({
+      ...newUserMessageParams('session', 'Read this'),
+      attachments: [{ name: 'a', mimeType: 'text/plain', textContent: '中文' },
+        { name: 'photo.png', mimeType: 'image/png', base64Content: 'iVBORw0KGgo='.repeat(8192) }],
+    });
+    expect(message.attachments?.[0]).toMatchObject({ size: 0, type: 'document' });
+    expect(message.attachments?.[1]).toMatchObject({ size: 73728, type: 'image' });
+    expect(JSON.stringify(message)).not.toMatch(/previewUrl|中文|iVBORw0KGgo|base64,/);
     expect(convertAttachmentInputToMeta({ name: 'a', mimeType: 'IMAGE/png' })).toMatchObject({ type: 'other', size: 0 });
   });
   it('test_context_ref_serialization', () => {

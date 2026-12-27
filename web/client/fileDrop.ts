@@ -30,11 +30,14 @@ export async function stageBrowserFile(file: File, signal?: AbortSignal): Promis
     const text = await response.text();
     throw new StageError(response.status, `Failed to stage file "${file.name}" (${response.status}): ${text}`);
   }
-  const data = (await response.json()) as { path?: unknown; size?: unknown };
-  if (typeof data?.path !== 'string' || !data.path.trim() || (data.size !== undefined && data.size !== file.size)) {
+  const data = (await response.json()) as { stagedUploadId?: unknown };
+  if (typeof data?.stagedUploadId !== 'string' || !/^[a-f0-9]{32}$/.test(data.stagedUploadId)) {
     throw new Error('Invalid file staging receipt');
   }
-  return data.path;
+  // Existing pickers and drag targets classify the final component by extension.
+  const leaf = file.name.split(/[\\/]/).pop()?.replace(/[\p{Cc}?]/gu, '_').trim();
+  const name = leaf && leaf !== '.' && leaf !== '..' ? leaf : 'file.bin';
+  return `dstu-staged:${data.stagedUploadId}/${name}`;
 }
 
 export function transferFiles(
@@ -257,7 +260,7 @@ export function installBrowserFileDrop(emit: Emit, listenerIds: () => number[]) 
     if (busy()) return; // The zone explains that an import is already running.
     const { files, folders, relative, snapshot } = readDrop(e.dataTransfer);
     if (folders.length || relative) {
-      // The HTTP endpoint returns unrelated paths. Only the DOM receiver can
+      // Each HTTP receipt represents a single file. Only the DOM receiver can
       // preserve the tree and bind mixed files to the same import destination.
       const composers = target?.closest('.chat-v2')?.querySelectorAll('.unified-input-docked');
       const destination = zone?.matches('[data-zone-id="learning-hub-finder"], .unified-input-docked')

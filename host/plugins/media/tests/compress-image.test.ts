@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
+import { maxImageBytes } from '../../../platform/native/image/header.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
 import type { ImageEncodeOptions, NativeImage, RgbaImage } from '../../../platform/native/image/api.ts';
 import media from '../index.ts';
@@ -18,10 +19,11 @@ type Result = {
 let root: string;
 let host: TestHost;
 let encodes: ImageEncodeOptions[];
+let decodes: number;
 
 function png(width: number, height: number): Uint8Array {
   const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0; i < width * height; i += 1) rgba.set([i % 251, 80, 160, i % 2 === 0 ? 255 : 0], i * 4);
+  for (let i = 0; i < width * height; i += 1) rgba.set([i % 251, 80, 160, 255], i * 4);
   return encodePngRgba(width, height, rgba);
 }
 
@@ -32,8 +34,10 @@ async function rejection(args: Record<string, unknown>): Promise<unknown> {
 beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'media-compress-'));
   encodes = [];
+  decodes = 0;
   const image: NativeImage = {
     ...nativeImage,
+    decodeRgba: bytes => { decodes++; return nativeImage.decodeRgba(bytes); },
     encode: (input: RgbaImage, options: ImageEncodeOptions) => {
       encodes.push(options);
       return nativeImage.encode(input, options);
@@ -122,4 +126,56 @@ it('compress_image keeps its string error contract and argument checks without t
   } finally {
     await bare.dispose();
   }
+});
+
+it('rejects oversized raster headers and unknown formats before native decode', async () => {
+  const header = Buffer.from(png(1, 1)).subarray(0, 24);
+  header.writeUInt32BE(20_000, 16);
+  header.writeUInt32BE(20_000, 20);
+  const jpeg = Buffer.from('ffd8ffe000040000ffc0000b084e204e2001011100', 'hex');
+  for (const bytes of [header, jpeg]) {
+    expect(await rejection({ bytesBase64: bytes.toString('base64') })).toMatch(/20000x20000.*pixel budget/);
+  }
+  expect(await rejection({ bytesBase64: header.subarray(0, 12).toString('base64') })).toMatch(/header/);
+  expect(await rejection({ bytesBase64: Buffer.from('not an image').toString('base64') })).toMatch(/signature/);
+  const sourcePath = path.join(root, 'oversized.png');
+  fs.writeFileSync(sourcePath, jpeg);
+  expect(await rejection({ sourcePath })).toMatch(/signature/);
+  fs.truncateSync(sourcePath, maxImageBytes + 1);
+  expect(await rejection({ sourcePath })).toContain(String(maxImageBytes));
+  expect(decodes).toBe(0);
+});
+
+it('coalesces matching IPC calls, giving each file recipient an independently disposable JPEG', async () => {
+  const args = { bytesBase64: Buffer.from(png(6, 4)).toString('base64') };
+  const [inline, a, b] = await Promise.all([
+    host.invoke<Result>('compress_image', args),
+    host.invoke<Result>('compress_image', { ...args, outputMode: 'file' }),
+    host.invoke<Result>('compress_image', { ...args, outputMode: 'file' }),
+  ]);
+  expect(decodes).toBe(1);
+  expect(encodes).toHaveLength(1);
+  expect(a.filePath).not.toBe(b.filePath);
+  fs.unlinkSync(a.filePath!);
+  expect(fs.readFileSync(b.filePath!).toString('base64')).toBe(inline.bytesBase64);
+  await host.unload('dstu.media');
+  expect(fs.existsSync(b.filePath!)).toBe(false);
+});
+
+it('preserves alpha in PNG bytes and the file extension for a transparent page', async () => {
+  const rgba = Uint8Array.of(240, 80, 200, 0, 3, 8, 9, 127, 0, 0, 0, 255);
+  const bytesBase64 = Buffer.from(encodePngRgba(3, 1, rgba)).toString('base64');
+  const [inline, file] = await Promise.all([
+    host.invoke<Result>('compress_image', { bytesBase64 }),
+    host.invoke<Result>('compress_image', { bytesBase64, outputMode: 'file' }),
+  ]);
+  expect(inline.format).toBe('png');
+  expect(file.format).toBe('png');
+  expect(file.filePath).toMatch(/\.png$/);
+  const bytes = fs.readFileSync(file.filePath!);
+  expect(bytes.toString('base64')).toBe(inline.bytesBase64);
+  expect((await nativeImage.decodeRgba(bytes)).rgba).toEqual(rgba);
+  expect(encodes).toEqual([{ format: 'png' }]);
+  await host.unload('dstu.media');
+  expect(fs.existsSync(file.filePath!)).toBe(false);
 });

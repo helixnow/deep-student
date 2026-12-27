@@ -9,7 +9,8 @@ import { handleBrowserShellRequest, type BrowserSurfaceLike } from './shell/brow
 import { ShellCommandError } from './shell/errors.ts';
 import { setWindowAppearance, syncTitlebarSidebarMaterial } from './shell/native-window.ts';
 import type { ShellOsDirMap } from './shell/os-dirs.ts';
-import { BaseDirectory, UnknownPathError, type PathResolver } from './shell/paths.ts';
+import type { PathResolver } from './shell/paths.ts';
+import { streamDirectories } from './shell/stream-directories.ts';
 import { resolveShellOp } from './shell/shell-ops.ts';
 import type { ShellPlatform } from './shell/tauri-config.ts';
 import type { WindowManager } from './shell/windows.ts';
@@ -94,16 +95,7 @@ export async function handleShellRequest(deps: ShellRequestDeps, request: Pick<S
     return win.browserWindow.isFocused() && win.browserWindow.isVisible() && !win.browserWindow.isMinimized();
   }
   if (request.op === 'app.pdfStreamAllowedDirs') {
-    const dirs = new Set<string>();
-    const add = (dir: string | null) => { if (dir !== null && dir !== '') dirs.add(dir); };
-    add(deps.appDataDir);
-    add(withId(deps.osDirs.dataLocal));
-    add(withId(deps.osDirs.cache));
-    for (const directory of [BaseDirectory.Document, BaseDirectory.Download, BaseDirectory.Temp, BaseDirectory.Resource, BaseDirectory.Desktop, BaseDirectory.Picture]) {
-      try { add(deps.paths.resolveDirectory(directory)); }
-      catch (error) { if (!(error instanceof UnknownPathError)) throw error; }
-    }
-    return [...dirs];
+    return streamDirectories(deps.paths, [deps.appDataDir, withId(deps.osDirs.dataLocal), withId(deps.osDirs.cache)]);
   }
   const builtin = deps.runBuiltin(resolveShellOp(request.op), args, windowLabel);
   if (builtin === undefined) throw new Error(`unknown shell op: ${request.op}`);

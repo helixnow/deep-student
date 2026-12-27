@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import secrets from '../../secrets/index.ts';
 import storage from '../index.ts';
@@ -12,6 +12,7 @@ import {
   append,
   beginIn,
   maxBytesForName,
+  openStagedUpload,
   parseAppendRequest,
   stageFromReader,
   sweep,
@@ -31,6 +32,7 @@ function bytes(value: Uint8Array): string {
   return Buffer.from(value).toString('utf8');
 }
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -66,9 +68,14 @@ it('begin_enforces_size_limit', () => {
   expect(() => beginIn(dir, 'big', 11, 10)).toThrow(/File too large/);
   expect(() => beginIn(dir, 'big', STAGED_UPLOAD_MEDIA_MAX_BYTES + 1, Number.MAX_SAFE_INTEGER)).toThrow(/File too large/);
   expect(maxBytesForName('doc.pdf')).toBe(STAGED_UPLOAD_MAX_BYTES);
-  expect(maxBytesForName('lecture.MP4')).toBe(STAGED_UPLOAD_MEDIA_MAX_BYTES);
+  for (const ext of ['MP4', 'ogv', 'MPG', 'mpeg', 'mKa']) {
+    expect(maxBytesForName('lecture.' + ext)).toBe(STAGED_UPLOAD_MEDIA_MAX_BYTES);
+  }
+  expect(maxBytesForName('lecture.mp4.png')).toBe(STAGED_UPLOAD_MAX_BYTES);
   expect(() => beginIn(dir, 'big.pdf', STAGED_UPLOAD_MAX_BYTES + 1, maxBytesForName('big.pdf'))).toThrow(/File too large/);
-  expect(beginIn(dir, 'ok', 10, 10)).toBeTruthy();
+  const id = beginIn(dir, 'ok', 10, 10);
+  expect(id).toBeTruthy();
+  abort(id);
 });
 
 it('incomplete_upload_cannot_be_taken_and_is_removed', () => {
@@ -112,6 +119,53 @@ it('stage_from_reader_enforces_limit_and_cleans_up', async () => {
 
   const bigReader = (async function* () { yield Buffer.from('0123456789A'); })();
   await expect(stageFromReader(dir, 'r.bin', bigReader, 10)).rejects.toThrow(/File too large/);
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+
+it('rejects an idle receipt at lookup even before the next sweep', async () => {
+  const dir = tmp();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const { uploadId } = await stageFromReader(dir, 'small.txt', (async function* () {
+    yield Buffer.from('abc');
+  })(), 3, { preserveName: true });
+  clock.mockReturnValue(30 * 60_000 + 1);
+  expect(() => takeStagedUpload(uploadId)).toThrow(/expired/);
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+
+it('protects an in-flight stream and a concurrent preview until the last reader releases it', async () => {
+  const dir = tmp();
+  const reader = (async function* () {
+    yield Buffer.from('abc');
+    sweep(dir, true);
+    yield Buffer.from('def');
+  })();
+  const { uploadId } = await stageFromReader(dir, 'notes.md', reader, 6, { preserveName: true });
+  expect(() => openStagedUpload(tmp(), uploadId)).toThrow(/expired/);
+  expect(() => takeStagedUpload(uploadId + '/../notes.md')).toThrow(/Invalid/);
+  const preview = openStagedUpload(dir, uploadId);
+  const imported = takeStagedUpload(uploadId + '/notes.md');
+  try {
+    expect(() => openStagedUpload(dir, uploadId)).toThrow(/expired/);
+    expect(() => takeStagedUpload(uploadId)).toThrow(/expired/);
+    expect(imported.name()).toBe('notes.md');
+    imported.dispose();
+    abort(uploadId);
+    sweep(dir, true);
+    expect(bytes(preview.readBounded(6))).toBe('abcdef');
+  } finally {
+    imported.dispose();
+    preview.dispose();
+  }
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+
+it('does not accept path components as preserved upload names', async () => {
+  const dir = tmp();
+  for (const name of ['..', '../outside', 'nested/file', 'nested\\file', 'COM1.zip']) {
+    await expect(stageFromReader(dir, name, (async function* () {})(), 0, { preserveName: true }))
+      .rejects.toThrow(/Invalid staged file name/);
+  }
   expect(fs.readdirSync(dir)).toEqual([]);
 });
 

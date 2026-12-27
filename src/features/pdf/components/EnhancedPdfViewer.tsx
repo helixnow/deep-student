@@ -1410,7 +1410,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           setIsScannedNoTextPdf(sampleCount > 0 && charCount === 0);
         }
       } catch {
-        // 探测失败不误报扫描件
+        if (!isStaleDoc()) setIsScannedNoTextPdf(false);
       }
     })();
 
@@ -1426,7 +1426,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         setBasePageSize({ width: viewport.width, height: viewport.height });
       }
     }).catch(() => {
-      // 忽略：fit 模式回退到 A4 估算
+      if (!isStaleDoc()) setBasePageSize(null);
     });
 
     // 加载目录，但把海量条目的 destination/pageIndex 解析延后并按空闲分块让出，
@@ -1482,7 +1482,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                 }
               }
             } catch {
-              // 单个条目解析失败不影响其余条目
+              continue;
             }
           }
           if (isStaleDoc()) return;
@@ -1496,7 +1496,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       outlineIdleHandleRef.current = scheduleIdle(resolveNextChunk);
     }).catch(() => {
-      // 忽略目录加载错误
+      if (isStaleDoc()) return;
+      cancelOutlineResolution();
+      setOutline(null);
+      setOutlinePages(new Map());
     });
   }, [cancelOutlineResolution, scheduleIdle, pageJump]);
 
@@ -1553,7 +1556,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       try {
         localStorage.setItem('pdf:darkReading', next ? '1' : '0');
       } catch {
-        // localStorage 不可用时仅会话内生效
+        console.warn('PDF reading preference is available for this session only');
       }
       return next;
     });
@@ -4683,12 +4686,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setVfsAlias(null);
     if (!resourcePath) return;
     let cancelled = false;
-    void dstu.get(resourcePath).then((result) => {
-      if (cancelled || !result.ok) return;
+    void dstu.get(resourcePath).catch(() => null).then((result) => {
+      if (cancelled || !result?.ok) return;
       const id = result.value?.resourceId;
       if (typeof id === 'string' && id.trim()) setVfsAlias({ path: resourcePath, id: id.trim() });
-    }).catch(() => {
-      // 解析失败只影响 VFS 别名匹配，不影响 DSTU id 匹配
     });
     return () => {
       cancelled = true;
@@ -4809,11 +4810,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       const seq = ++querySeq;
       void kernel.anchors
         .queryAnchorEdgesByTarget({ targetResourceIds: ids, targetKind: 'pdf' })
+        .catch(() => null)
         .then((edges) => {
-          if (!disposed && seq === querySeq) setAnchorEdges(edges);
-        })
-        .catch(() => {
-          // 反向链接是增强信息：查询失败保持现状
+          if (edges && !disposed && seq === querySeq) setAnchorEdges(edges);
         });
     };
     load();
@@ -6906,11 +6905,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                       callback?.(password);
                     }}
                     onCancel={() => {
-                      // 取消 → pdf.js 抛 PasswordException → 走既有错误界面（可重试）
-                      const callback = passwordCallbackRef.current;
+                      // Unmount Document so it destroys the loading task. Passing null requests another prompt.
                       passwordCallbackRef.current = null;
                       setPasswordState('none');
-                      callback?.(null);
+                      setLoadError(t('pdf:errors.password_protected'));
+                      setLoadErrorHint(null);
                     }}
                   />
                 ) : (

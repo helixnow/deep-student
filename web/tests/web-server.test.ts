@@ -1,14 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { readdir, stat as statFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
+import { request } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { constants as zlibConstants, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { installTauriBridge, type BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { MainToRenderer, RendererToMain } from '../../electron/shell/bridge-messages.ts';
+import { takeStagedUpload } from '../../host/platform/storage/staged-upload.ts';
 import { buildReconnectListenMessage, webConvertFileSrc } from '../client/bootstrap.ts';
 import {
   AuthRateLimiter,
@@ -316,7 +318,14 @@ function rendererInvoke(cmd: string, args: unknown, callback: number, error: num
 describe('Deep Student WebUI + PWA Server Gateway', () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dstu-webui-test-'));
   const appDataDir = join(tempRoot, 'appdata');
-  const stagingRoot = join(appDataDir, 'web-staging');
+  async function stageReceipt(response: Response): Promise<string> {
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const result = await response.json() as { stagedUploadId: string };
+    expect(result).toEqual({ stagedUploadId: expect.stringMatching(/^[a-f0-9]{32}$/) });
+    return result.stagedUploadId;
+  }
+
   // 暂存上限调小，才能在不写 200 MiB 的前提下覆盖 413 与半截文件清理（本文件的上传都 < 4 KiB）。
   const STAGE_LIMIT_BYTES = 16 * 1024;
   let running: RunningWebServer;
@@ -332,7 +341,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       distDir: join(process.cwd(), 'public'),
       appDataDir,
       token: 'test-secret-webui-token-2026',
-      trustedHosts: 'study.example.com',
+      trustedHosts: 'study.example.com,192.0.2.20:4821',
       maxStageUploadBytes: STAGE_LIMIT_BYTES,
       safeMode: true,
       log: () => undefined,
@@ -481,15 +490,41 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
         },
         body: sampleBytes,
       });
-      expect(stageRes.status).toBe(200);
-      const staged = (await stageRes.json()) as { path: string; size: number };
-      expect(staged.size).toBe(2048);
-
-      const sizeFromHost = await tab.invoke<number>('get_file_size', { path: staged.path });
-      expect(sizeFromHost).toBe(2048);
-
-      const rawBuffer = await tab.invoke<ArrayBuffer>('read_file_bytes', { path: staged.path });
+      const stagedUploadId = await stageReceipt(stageRes);
+      const path = `dstu-staged:${stagedUploadId}/paper.pdf`;
+      expect(await tab.invoke('get_file_size', { path })).toBe(2048);
+      const rawBuffer = await tab.invoke<ArrayBuffer>('read_file_bytes', { path });
       expect(new Uint8Array(rawBuffer)).toEqual(sampleBytes);
+      const read = await tab.invoke<ArrayBuffer>('plugin:fs|read_file', { path });
+      expect(new Uint8Array(read)).toEqual(sampleBytes);
+      const copyPath = join(appDataDir, 'web-exports', 'copy.pdf');
+      await tab.invoke('plugin:fs|copy_file', { fromPath: path, toPath: copyPath });
+      expect(new Uint8Array(readFileSync(copyPath))).toEqual(sampleBytes);
+      await expect(tab.invoke('plugin:fs|copy_file', {
+        fromPath: path, toPath: join(appDataDir, '.web-userdata', 'forbidden.pdf'),
+      })).rejects.toBeTruthy();
+      expect(await tab.invoke('staged_upload_from_path', { path })).toEqual({ uploadId: stagedUploadId, size: 2048 });
+      await tab.invoke('staged_upload_abort', { uploadId: stagedUploadId });
+      await expect(tab.invoke('get_file_size', { path })).rejects.toMatch(/expired/);
+    } finally {
+      await tab.close();
+    }
+  });
+
+  it('consumes a browser receipt exactly once through the real VFS attachment command', async () => {
+    const tab = await openSimulatedTab(`ws://127.0.0.1:${running.port}/api/ws`, sessionCookie, baseOrigin);
+    try {
+      const bytes = Buffer.from('Web attachment 收据');
+      const stagedUploadId = await stageReceipt(await fetch(`${baseOrigin}/api/files/stage?name=notes.txt`, {
+        method: 'POST', headers: { Cookie: sessionCookie, Origin: baseOrigin }, body: bytes,
+      }));
+      const params = { name: 'notes.txt', mimeType: 'text/plain', base64Content: '', stagedUploadId };
+      await expect(tab.invoke('vfs_upload_attachment', { params })).resolves.toMatchObject({
+        attachment: { size: bytes.length, name: 'notes.txt' },
+      });
+      await expect(tab.invoke('vfs_upload_attachment', { params })).rejects.toBeTruthy();
+      const preview = webConvertFileSrc(`dstu-staged:${stagedUploadId}/notes.txt`, 'asset', baseOrigin);
+      expect((await fetch(preview, { headers: { Cookie: sessionCookie } })).status).toBe(403);
     } finally {
       await tab.close();
     }
@@ -538,7 +573,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       },
       body: payload,
     });
-    const { path: stagedPath } = (await stageRes.json()) as { path: string };
+    const stagedPath = `dstu-staged:${await stageReceipt(stageRes)}/range-test.pdf`;
 
     const assetUrl = webConvertFileSrc(stagedPath, 'asset', baseOrigin);
     const rangeRes = await fetch(assetUrl, {
@@ -723,14 +758,10 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       },
       body: pdfBytes,
     });
-    expect(stageRes.status).toBe(200);
-    const staged = (await stageRes.json()) as { path: string; name: string; size: number };
-    expect(staged.name).toBe(displayName);
-    expect(staged.size).toBe(pdfBytes.byteLength);
-    expect(staged.path.endsWith(displayName)).toBe(true);
+    const stagedPath = `dstu-staged:${await stageReceipt(stageRes)}/${displayName}`;
 
     for (const scheme of ['pdfstream', 'filestream'] as const) {
-      const url = webConvertFileSrc(staged.path, scheme, baseOrigin);
+      const url = webConvertFileSrc(stagedPath, scheme, baseOrigin);
       const rangeRes = await fetch(url, {
         headers: { Cookie: sessionCookie, Range: 'bytes=0-15' },
       });
@@ -748,7 +779,7 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       expect(Buffer.from(await openEnded.arrayBuffer())).toEqual(pdfBytes.subarray(100));
     }
 
-    const headRes = await fetch(webConvertFileSrc(staged.path, 'pdfstream', baseOrigin), {
+    const headRes = await fetch(webConvertFileSrc(stagedPath, 'pdfstream', baseOrigin), {
       method: 'HEAD',
       headers: { Cookie: sessionCookie },
     });
@@ -757,13 +788,24 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(headRes.headers.get('content-type')).toBe('application/pdf');
 
     // 未登录读取同一路径必须 401，不能绕过鉴权
-    const anonymous = await fetch(webConvertFileSrc(staged.path, 'pdfstream', baseOrigin), {
+    const anonymous = await fetch(webConvertFileSrc(stagedPath, 'pdfstream', baseOrigin), {
       headers: { Range: 'bytes=0-15' },
     });
     expect(anonymous.status).toBe(401);
   });
 
   it('deletes the partial staging file when an upload exceeds the limit (413) or the client aborts', async () => {
+    const control = takeStagedUpload(await stageReceipt(await fetch(`${baseOrigin}/api/files/stage?name=control.txt`, {
+      method: 'POST', headers: { Cookie: sessionCookie, Origin: baseOrigin }, body: 'ok',
+    })));
+    const stagingRoot = dirname(dirname(control.path()));
+    try {
+      for (const scheme of ['asset', 'pdfstream', 'filestream']) {
+        const pathUrl = webConvertFileSrc(control.path(), scheme, baseOrigin);
+        expect((await fetch(pathUrl, { headers: { Cookie: sessionCookie } })).status).toBe(403);
+      }
+    } finally { control.dispose(); }
+    const stagingSlotNames = () => listDir(stagingRoot);
     const slotsBefore = await stagingSlotNames();
 
     // 1) 超限：声明并发送 64 KiB（上限 16 KiB）
@@ -786,23 +828,38 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     const afterOversize = await stagingSlotNames();
     expect(afterOversize.filter((name) => !slotsBefore.includes(name))).toEqual([]);
 
-    // 2) 客户端中途断流：声明 255 KiB，只发 8 KiB（不触发 413）就 destroy
+    // 2) 声明 12 KiB，确认前 8 KiB 已落盘后主动断开，不能让 413 提前结束请求。
     const abortName = 'aborted-upload.pdf';
-    const aborted = await rawHttpExchange(
-      running.port,
-      'POST',
-      `/api/files/stage?name=${encodeURIComponent(abortName)}`,
-      {
+    const partial = Buffer.alloc(8 * 1024, 0x42);
+    const upload = request(`${baseOrigin}/api/files/stage?name=${abortName}`, {
+      method: 'POST',
+      headers: {
         Cookie: sessionCookie,
         Origin: baseOrigin,
         'Content-Type': 'application/pdf',
-        'Content-Length': String(255 * 1024),
+        'Content-Length': String(12 * 1024),
       },
-      [Buffer.alloc(8 * 1024, 0x42)],
-      { destroyAfterWriteMs: 120 },
-    );
+    });
+    const aborted = new Promise<number>((resolveStatus) => {
+      upload.once('response', (response) => {
+        response.resume();
+        resolveStatus(response.statusCode ?? 0);
+      });
+      upload.once('error', () => resolveStatus(0));
+    });
+    try {
+      upload.write(partial);
+      await vi.waitFor(async () => {
+        const slot = (await stagingSlotNames()).find((name) => !slotsBefore.includes(name));
+        expect(slot).toBeDefined();
+        expect(readFileSync(join(stagingRoot, slot!, abortName)).equals(partial)).toBe(true);
+      }, { timeout: 3000 });
+    } finally {
+      upload.destroy();
+    }
     // 连接被主动断开：要么没有完整响应（0），要么服务端落 5xx
-    expect(aborted.status === 0 || aborted.status >= 500).toBe(true);
+    const status = await aborted;
+    expect(status === 0 || status >= 500).toBe(true);
 
     await waitFor(async () => (await stagingSlotNames()).length === slotsBefore.length, 3000);
     const afterAbort = await stagingSlotNames();
@@ -825,8 +882,8 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       body: Buffer.alloc(1024, 0x43),
     });
     expect(okRes.status).toBe(200);
-    const okBody = (await okRes.json()) as { size: number };
-    expect(okBody.size).toBe(1024);
+    const ok = takeStagedUpload(await stageReceipt(okRes));
+    try { expect(ok.size()).toBe(1024); } finally { ok.dispose(); }
   });
 
   async function listDir(dir: string): Promise<string[]> {
@@ -835,11 +892,6 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     } catch {
       return [];
     }
-  }
-
-  /** 暂存根目录下所有槽目录名（每个成功/失败的上传各对应一个 UUID 槽）。 */
-  async function stagingSlotNames(): Promise<string[]> {
-    return listDir(stagingRoot);
   }
 
   async function waitFor(predicate: () => Promise<boolean>, timeoutMs: number): Promise<void> {
@@ -998,6 +1050,33 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(assetsAnon.status).toBe(401);
   });
 
+  it('serves byte ranges with the verified public origin for video and PDF requests', async () => {
+    const headers = { Authorization: `Bearer ${running.token}`, Range: 'bytes=1-3' };
+    for (const [scheme, name, bytes] of [['filestream', 'lesson.mp4', 'video'], ['pdfstream', 'lesson.pdf', '%PDF-1.4']] as const) {
+      const file = join(appDataDir, name);
+      writeFileSync(file, bytes);
+      const url = webConvertFileSrc(file, scheme, baseOrigin);
+      for (const origin of ['http://192.0.2.20:4821', 'https://study.example.com', 'http://[::1]:4821']) {
+        const source = new URL(origin);
+        const response = await fetch(url, {
+          headers: { ...headers, Origin: origin, 'X-Forwarded-Host': source.host, 'X-Forwarded-Proto': source.protocol.slice(0, -1) },
+        });
+        expect(response.status).toBe(206);
+        expect(response.headers.get('access-control-allow-origin')).toBe(origin);
+        expect(response.headers.get('vary')).toContain('Origin');
+        expect(await response.text()).toBe(bytes.slice(1, 4));
+      }
+      for (const origin of ['null', 'https://study.example.com:4821', 'https://unknown.example.com']) {
+        const response = await fetch(url, {
+          headers: { ...headers, Origin: origin, 'X-Forwarded-Host': 'study.example.com', 'X-Forwarded-Proto': 'https' },
+        });
+        expect(response.status).toBe(403);
+        expect(response.headers.has('access-control-allow-origin')).toBe(false);
+        await response.body?.cancel();
+      }
+    }
+  });
+
   it('accepts Origin matching X-Forwarded-Host from a loopback proxy but still rejects a foreign Origin', async () => {
     const proxied = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
@@ -1049,15 +1128,13 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       headers: { Cookie: cookie, Origin: baseOrigin, 'Content-Type': 'video/mp4' },
       body: mediaBytes,
     });
-    expect(stageRes.status).toBe(200);
-    const staged = (await stageRes.json()) as { path: string; size: number };
-    expect(staged.size).toBe(mediaBytes.byteLength);
+    const stagedPath = `dstu-staged:${await stageReceipt(stageRes)}/clip.mp4`;
 
     // 老式拼接：`?path=<enc>?mime=video%2Fmp4` —— `?` 之后的参数属于查询串，不是文件名
     const url = protocolUrlWithTrailingQuery(
       baseOrigin,
       'filestream',
-      staged.path,
+      stagedPath,
       `mime=${encodeURIComponent('video/mp4')}`,
     );
 
@@ -1073,13 +1150,13 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect((await fullRes.arrayBuffer()).byteLength).toBe(mediaBytes.byteLength);
 
     // 标准写法（`&mime=`）与 `?path=` 同样必须生效
-    const standardUrl = `${baseOrigin}/api/protocol/filestream?path=${encodeURIComponent(staged.path)}&mime=${encodeURIComponent('video/mp4')}`;
+    const standardUrl = `${baseOrigin}/api/protocol/filestream?path=${encodeURIComponent(stagedPath)}&mime=${encodeURIComponent('video/mp4')}`;
     const standardRes = await fetch(standardUrl, { headers: { Cookie: cookie, Range: 'bytes=0-9' } });
     expect(standardRes.status).toBe(206);
     expect(standardRes.headers.get('content-type')).toBe('video/mp4');
 
     for (const scheme of ['filestream', 'asset']) {
-      const endpoint = webConvertFileSrc(staged.path, scheme, baseOrigin);
+      const endpoint = webConvertFileSrc(stagedPath, scheme, baseOrigin);
       const invalid = await fetch(endpoint, { headers: { Cookie: cookie, Range: 'bytes=100-50' } });
       expect(invalid.status, scheme).toBe(416);
       await invalid.arrayBuffer();
@@ -1095,12 +1172,13 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     const staged = await fetch(`${baseOrigin}/api/files/stage?name=${encodeURIComponent(name)}`, {
       method: 'POST', headers: { Cookie: cookie, Origin: baseOrigin }, body: '',
     });
-    expect(staged.status).toBe(200);
-    const result = await staged.json() as { name: string; size: number };
-    expect(Buffer.byteLength(result.name)).toBeLessThanOrEqual(200);
-    expect(result.size).toBe(0);
-    expect(result.name).not.toMatch(/[<>:"|?*]/);
-    expect(result.name.endsWith('.txt')).toBe(true);
+    const result = takeStagedUpload(await stageReceipt(staged));
+    try {
+      expect(Buffer.byteLength(result.name())).toBeLessThanOrEqual(200);
+      expect(result.size()).toBe(0);
+      expect(result.name()).not.toMatch(/[<>:"|?*]/);
+      expect(result.name().endsWith('.txt')).toBe(true);
+    } finally { result.dispose(); }
 
     const prepared = await fetch(`${baseOrigin}/api/files/prepare-save`, {
       method: 'POST', headers: { Cookie: cookie, Origin: baseOrigin, 'Content-Type': 'application/json' },

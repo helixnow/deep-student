@@ -7,6 +7,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim, utf8ByteLength, charCount, takeChars } from '../../../platform/util/portable.ts';
+import { posix } from '../../../platform/util/path.ts';
 import { cleanOcrText } from '../../vfs-repos/api.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { defineQuery } from '../../../platform/storage/query.ts';
@@ -16,6 +17,7 @@ import type {
   FileRepository,
   FolderRepository,
   IdAliasRepository,
+  VfsFile,
 } from '../../vfs-repos/api.ts';
 import type {
   MultimodalContentBlock,
@@ -555,6 +557,45 @@ export function getRawResourceContent(
   }
   log.info('[PDF_DEBUG] %s branch: returning None (content should be in resources.data)', type === 'mindmap' ? 'MindMap' : type);
   return null;
+}
+
+// The old writer always inserted one count separator after the complete name.
+// Neither names nor entries were escaped, so any second separator anywhere
+// makes a prefix match unreliable. Never split on a newline in a file name.
+function legacyZipExtension(file: VfsFile, ownedUpload: boolean): string | null {
+  const text = file.extractedText;
+  const prefix = '[#archive-manifest]\n压缩包 ';
+  if (!text?.startsWith(prefix)) return null;
+  const separator = '：共 ';
+  const end = text.indexOf(separator);
+  if (end <= prefix.length || text.lastIndexOf(separator) !== end
+    || !/^\d+ 个条目(?:（仅显示前 \d+ 条）)?\n- /.test(text.slice(end + separator.length))) return null;
+  const name = text.slice(prefix.length, end);
+  const extension = posix.extname(name).slice(1).toLowerCase();
+  if (extension === 'zip') return extension;
+  // Only an unchanged ordinary upload can opt in to reading the payload.
+  const mime = file.mimeType?.trim().toLowerCase();
+  return ownedUpload && file.blobHash && name === file.fileName
+    && (mime === 'application/zip' || mime === 'application/x-zip-compressed') ? extension : null;
+}
+
+// Use only the owning import's metadata. A shared blob path belongs to the
+// first writer and a display name can change independently of the contents.
+export function getFileImportExtension(conn: SqlExecutor, file: VfsFile): string | null {
+  if (file.originalPath) return posix.extname(file.originalPath).slice(1).toLowerCase();
+  if (!file.resourceId) return null;
+  let row: { extension: unknown; name: unknown; legacy: number | null } | undefined;
+  try {
+    row = conn.get(
+      `SELECT json_extract(metadata_json, '$.extra.importExtension') AS extension,
+              json_extract(metadata_json, '$.name') AS name,
+              metadata_json IS NULL AND source_table = 'files' AND hash = ?3 AS legacy
+         FROM resources WHERE id = ?1 AND source_id = ?2 AND (metadata_json IS NULL OR json_valid(metadata_json))`,
+      [file.resourceId, file.id, file.sha256]);
+  } catch { row = undefined; } // Older tables may lack import metadata.
+  if (typeof row?.extension === 'string') return row.extension;
+  if (typeof row?.name === 'string') return posix.extname(row.name).slice(1).toLowerCase();
+  return legacyZipExtension(file, row?.legacy === 1);
 }
 
 /** ref_handlers.rs:1427-1439 `get_extracted_text_with_conn`. */

@@ -478,8 +478,8 @@ describe('Web backup staging', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  const staged = (name: string) => ({
-    ok: true, json: async () => ({ path: '/stage/' + name, name, size: 1 }),
+  const staged = () => ({
+    ok: true, json: async () => ({ stagedUploadId: 'a'.repeat(32) }),
   });
 
   function setup() {
@@ -495,7 +495,7 @@ describe('Web backup staging', () => {
 
   it('does not submit the previous ZIP via Enter while its replacement uploads or after it fails', async () => {
     let fail!: (error: Error) => void;
-    upload.mockResolvedValueOnce(staged('first.zip'))
+    upload.mockResolvedValueOnce(staged())
       .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
     const { choose, password, onImportZip, path } = setup();
     choose('first.zip');
@@ -511,7 +511,7 @@ describe('Web backup staging', () => {
   });
 
   it('leaves Enter to the file chooser, clears stale names on edits and freezes the submitted source', async () => {
-    upload.mockResolvedValueOnce(staged('first.zip'));
+    upload.mockResolvedValueOnce(staged());
     const { choose, file, password, path, onImportZip } = setup();
     choose('first.zip');
     await screen.findByText(/first\.zip/);
@@ -525,9 +525,9 @@ describe('Web backup staging', () => {
     expect(path).toBeDisabled();
   });
 
-  it('rejects a truncated staging receipt and allows the same file to be selected again', async () => {
+  it('rejects a path-only staging receipt and allows the same file to be selected again', async () => {
     upload.mockResolvedValueOnce({ ok: true, json: async () => ({ path: '/stage/truncated.zip', size: 0 }) })
-      .mockResolvedValueOnce(staged('retry.zip'));
+      .mockResolvedValueOnce(staged());
     const { choose, path, password, onImportZip } = setup();
     choose('retry.zip');
     await screen.findByRole('alert');
@@ -537,7 +537,7 @@ describe('Web backup staging', () => {
     choose('retry.zip');
     await screen.findByText(/retry\.zip/);
     fireEvent.keyDown(password, { key: 'Enter' });
-    expect(onImportZip).toHaveBeenCalledWith(undefined, '/stage/retry.zip');
+    expect(onImportZip).toHaveBeenCalledWith(undefined, `dstu-staged:${'a'.repeat(32)}/retry.zip`);
   });
 
   it('aborts staging on cancel and ignores its late reply after reopening', async () => {
@@ -550,7 +550,7 @@ describe('Web backup staging', () => {
     expect(upload.mock.calls[0][1].signal.aborted).toBe(true);
     rerender(<BackupImportDialog open={false} onImportZip={onImportZip} onOpenChange={onOpenChange} />);
     rerender(<BackupImportDialog open onImportZip={onImportZip} onOpenChange={onOpenChange} />);
-    await act(async () => finish(staged('obsolete.zip')));
+    await act(async () => finish(staged()));
     expect(screen.queryByText(/obsolete\.zip/)).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText(enData.governance.import_file_path_placeholder)).toHaveValue('');
   });

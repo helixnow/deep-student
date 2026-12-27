@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import JSZip from 'jszip';
+import { PDFDocument } from 'pdf-lib';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { ResolvedResource, VfsContextRefData, VfsResourceRef } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
+import { office } from '../../../platform/native/office/extract.ts';
+import { createOfficeWriter } from '../../../platform/native/office/writer.ts';
 import { pdfium } from '../../../platform/native/pdfium/index.ts';
 import * as repo from '../repository/refs.ts';
 import { extractFileText, resolveResourceRefs, type RefDeps } from '../src/refs.ts';
@@ -12,7 +18,7 @@ import { createVfsHost, type VfsHost } from './harness.ts';
 let vfs: VfsHost;
 let db: DatabaseHandle;
 beforeEach(async () => {
-  vfs = await createVfsHost({ provide: { nativePdfium: pdfium } });
+  vfs = await createVfsHost({ provide: { nativePdfium: pdfium, memoryConfig: new Map<string, string>() } });
   db = vfs.storage.openFile(join(vfs.root, 'refs-fixture.db'));
   // Match Rust create_test_db exactly; coalesce fixtures deliberately permit NULL titles.
   db.exec(`CREATE TABLE files (id TEXT PRIMARY KEY, file_name TEXT NOT NULL,
@@ -184,6 +190,427 @@ describe('ref_handlers.rs::tests', { timeout: 120_000 }, () => {
 });
 
 describe('reference command integration', { timeout: 120_000 }, () => {
+  it.each([
+    ['blob', 'notes.zip', 'application/zip'],
+    ['original', 'notes.ZIP', 'application/octet-stream'],
+    ['original', 'notes', 'application/zip'],
+    ['blob', 'notes.bin', 'Application/X-Zip-Compressed'],
+  ] as const)('resolves ZIP manifests without reading the %s for %s, even on a miss', async (storage, name, mime) => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const dir = vfsDatabase.blobsDir();
+    const bytes = await new JSZip().file('hello.txt', 'contents').generateAsync({ type: 'nodebuffer' });
+    const manifest = repos.attachmentProcessing.buildZipManifest(name, bytes);
+    expect(manifest).toMatch(/^\[#archive-manifest\]\n[\s\S]*hello\.txt/);
+    const blob = storage === 'blob' ? repos.blobs.storeBlob(conn, dir, bytes, 'application/zip', 'zip') : null;
+    const path = blob ? repos.blobs.getBlobPath(conn, dir, blob.hash)! : join(vfs.root, name);
+    if (!blob) fs.writeFileSync(path, bytes);
+    const file = repos.files.createFileWithDocDataInFolder(conn, repos.attachments.computeHash(bytes), name,
+      bytes.length, 'document', mime, blob?.hash ?? null,
+      blob ? null : path, null, null, manifest, null);
+    if (blob) conn.run("UPDATE resources SET storage_mode='external', external_hash=?1, data=NULL WHERE id=?2",
+      [blob.hash, file.resourceId!]);
+
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    onTestFinished(() => { reads.mockRestore(); syncBuiltinESMExports(); });
+    const count = () => reads.mock.calls.filter(([target]) => target === path).length;
+    // Verify that the repository can read the bytes and that the counter sees the read.
+    expect(repos.files.getContent(conn, dir, file.id)).toBe(bytes.toString('base64'));
+    expect(count()).toBe(1);
+
+    const ref: VfsResourceRef = { sourceId: blob ? file.resourceId! : file.id, resourceHash: '',
+      type: 'file', name: blob ? name : 'old.txt' };
+    const resolve = async () => {
+      reads.mockClear();
+      const [result] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs: [ref] });
+      expect(count()).toBe(0);
+      return result;
+    };
+    expect(await resolve()).toMatchObject({ found: true, sourceId: ref.sourceId, name, content: manifest });
+    const legacy = '[压缩包清单] hello.txt';
+    conn.run('UPDATE files SET extracted_text=?1 WHERE id=?2', [legacy, file.id]);
+    expect(await resolve()).toMatchObject({ found: true, content: legacy });
+    conn.run('UPDATE files SET extracted_text=NULL WHERE id=?1', [file.id]);
+    expect(await resolve()).toMatchObject({ found: true, content: `[文档: ${name}]`, warning: expect.any(String) });
+    conn.run('UPDATE files SET extracted_text=?1 WHERE id=?2', [manifest, file.id]);
+    conn.run('UPDATE resources SET deleted_at=1 WHERE id=?1', [file.resourceId!]);
+    expect(await resolve()).toEqual({ ...ref, found: false, path: '' });
+  });
+
+  it.each([false, true])('skips a ZIP without a manifest even when labelled as PDF (legacy %s)', async legacy => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await new JSZip().file('chapter.txt', 'contents').generateAsync({ type: 'nodebuffer' });
+    const blob = repos.blobs.storeBlob(conn, vfsDatabase.blobsDir(), bytes, 'application/pdf', 'pdf');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'chapter.zip', bytes.length,
+      'document', 'application/pdf', blob.hash, null, null, null, null, null);
+    if (legacy) conn.run('UPDATE resources SET metadata_json=NULL WHERE id=?1', [file.resourceId!]);
+    const load = vi.spyOn(repos.files, 'getContent');
+    onTestFinished(() => { load.mockRestore(); });
+    const names = legacy ? ['chapter.zip'] : ['chapter.zip', 'chapter.txt', 'chapter.pdf'];
+    for (const name of names) {
+      if (name !== file.fileName) repos.files.updateFileName(conn, file.id, name);
+      for (const sourceId of [file.id, file.resourceId!]) {
+        const [result] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+          refs: [{ sourceId, resourceHash: '', type: 'file', name: 'old.pdf' }],
+        });
+        expect(result).toMatchObject({ found: true, name, content: `[文档: ${name}]`, warning: expect.any(String) });
+        expect(result?.multimodalBlocks).toBeUndefined();
+        expect(load).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('keeps the ZIP manifest and OCR after a rename without fetching original or inline bytes', async () => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await new JSZip().file('hello.txt', 'contents').generateAsync({ type: 'nodebuffer' });
+    const manifest = repos.attachmentProcessing.buildZipManifest('notes.zip', bytes);
+    expect(manifest).toContain('hello.txt');
+    const path = join(vfs.root, 'notes.zip');
+    fs.writeFileSync(path, bytes);
+    const file = repos.files.createFileWithDocDataInFolder(conn, repos.attachments.computeHash(bytes), 'notes.zip',
+      bytes.length, 'document', 'application/octet-stream', null, path, null, null, manifest, null);
+    const load = vi.spyOn(repos.files, 'getContent');
+    onTestFinished(() => { load.mockRestore(); });
+
+    const resolve = async (name: string) => {
+      repos.files.updateFileName(conn, file.id, name);
+      const [result] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+        refs: [{ sourceId: file.resourceId!, resourceHash: '', type: 'file', name: 'old.txt' }],
+      });
+      expect(result).toMatchObject({ found: true, name });
+      expect(result?.warning).toBeUndefined();
+      return result?.content;
+    };
+    expect(await resolve('notes.bin')).toBe(manifest);
+    expect(await resolve('notes.txt')).toBe(manifest);
+    expect(await resolve('notes.docx')).toBe(manifest);
+    expect(await resolve('notes.epub')).toBe(manifest);
+    expect(await resolve('notes.pdf')).toBe(manifest);
+    expect(await resolve('notes.png')).toBe(manifest);
+    expect(load).not.toHaveBeenCalled();
+
+    const inline = bytes.toString('base64');
+    conn.run('UPDATE resources SET data=?1 WHERE id=?2', [inline, file.resourceId!]);
+    const lookup = vi.spyOn(conn, 'get');
+    onTestFinished(() => { lookup.mockRestore(); });
+    const rows = () => lookup.mock.results.map(call => call.value);
+    expect(repos.files.getContent(conn, vfsDatabase.blobsDir(), file.id)).toBe(inline);
+    expect(rows()).toContainEqual({ data: inline });
+    lookup.mockClear();
+    expect(await resolve('notes.txt')).toBe(manifest);
+    const legacy = '[压缩包清单] hello.txt';
+    conn.run('UPDATE files SET extracted_text=?1 WHERE id=?2', [legacy, file.id]);
+    expect(await resolve('notes.md')).toBe(legacy);
+    conn.run('UPDATE files SET ocr_pages_json=?1 WHERE id=?2', ['["甲",null,"乙"]', file.id]);
+    expect(await resolve('notes.py')).toBe('--- 第 1 页 ---\n甲\n\n--- 第 3 页 ---\n乙');
+    expect(rows()).not.toContainEqual(expect.objectContaining({ data: inline }));
+  });
+
+  it.each([
+    ['notes.txt', 'text/plain', 'short'],
+    ['lesson.txt', 'application/zip', null],
+    ['chapter.md', 'application/x-zip-compressed', 'short'],
+    ['notes.py', 'Application/ZIP; charset=utf-8', 'short'],
+    ['Makefile', 'application/zip', '[#archive-manifest] note'],
+  ] as const)('still parses a document named %s despite misleading archive metadata', async (name, mime, stored) => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const body = Buffer.from('full text from the document');
+    const blob = repos.blobs.storeBlob(conn, vfsDatabase.blobsDir(), body, mime, 'txt');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, name, body.length,
+      'document', mime, blob.hash, null, null, null, stored, null);
+    const [result] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [{ sourceId: file.id, resourceHash: '', type: 'file', name: 'old.zip' }],
+    });
+    expect(result).toMatchObject({ found: true, name: file.fileName, content: body.toString() });
+    expect(result?.warning).toBeUndefined();
+  });
+
+  it('does not fetch document bytes once stored text reaches the UTF-8 threshold', async () => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const text = '课'.repeat(333);
+    const body = Buffer.from(text + ' complete document');
+    const blob = repos.blobs.storeBlob(conn, vfsDatabase.blobsDir(), body, 'text/plain', 'txt');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'notes.txt', body.length,
+      'document', 'text/plain', blob.hash, null, null, null, text + '!', null);
+    const load = vi.spyOn(repos.files, 'getContent');
+    onTestFinished(() => { load.mockRestore(); });
+    const resolve = async () => (await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [{ sourceId: file.id, resourceHash: '', type: 'file', name: file.fileName }],
+    }))[0];
+    expect((await resolve())?.content).toBe(text + '!');
+    expect(load).not.toHaveBeenCalled();
+    conn.run('UPDATE files SET extracted_text=?1 WHERE id=?2', [text, file.id]);
+    expect((await resolve())?.content).toBe(body.toString());
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  async function makeDocument(ext: string, text: string) {
+    if (ext === 'docx') {
+      return createOfficeWriter(() => undefined).generateDocx({ blocks: [{ type: 'paragraph', text }] });
+    }
+    const zip = new JSZip();
+    zip.file('mimetype', 'application/epub+zip');
+    zip.file('META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>');
+    zip.file('book.opf', '<package><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest>'
+      + '<spine><itemref idref="p"/></spine></package>');
+    zip.file('p.xhtml', `<html><body><p>${text}</p></body></html>`);
+    return zip.generateAsync({ type: 'nodebuffer' });
+  }
+
+  it.each(['docx', 'epub'])('recovers %s text after uploads with a misleading ZIP media type', async ext => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    if (ext === 'docx') vfs.host.ctx.provide('nativeOffice', office);
+    const correct = ext === 'epub' ? 'application/epub+zip'
+      : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    for (const mimeType of ['application/zip', 'application/x-zip-compressed', correct]) {
+      const inline = mimeType === 'application/x-zip-compressed';
+      const name = (inline ? 'Lecture\rNotes.' : 'Lecture\nNotes.') + ext;
+      const text = inline ? 'Chapter one' : 'The complete lesson. '.repeat(60) + mimeType;
+      const bytes = await makeDocument(ext, text);
+      const params = { name, mimeType, base64Content: Buffer.from(bytes).toString('base64') };
+      const { sourceId } = inline
+        ? await repos.attachments.uploadBytesWithConn(conn, vfsDatabase.blobsDir(), params, bytes)
+        : await invoke<{ sourceId: string }>('vfs_upload_file', { params });
+      const file = repos.files.getFile(conn, sourceId)!;
+      if (mimeType === correct) expect(file.extractedText).toContain(text);
+      else expect(file.extractedText).toMatch(/^\[#archive-manifest\]\n/);
+      const read = async () => {
+        const [row] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+          refs: [{ sourceId: file.resourceId!, resourceHash: '', type: 'file', name: 'old.zip' }],
+        });
+        expect(row).toMatchObject({ found: true, content: expect.stringContaining(text) });
+        expect(row?.warning).toBeUndefined();
+      };
+      await read();
+      if (mimeType !== correct) {
+        repos.files.updateFileName(conn, sourceId, 'New title.' + ext);
+        await read();
+        conn.run('UPDATE files SET extracted_text=NULL WHERE id=?1', [sourceId]);
+        await read();
+      }
+    }
+  });
+
+  it.each(['docx', 'epub'])('keeps independent ZIP and %s imports distinct on the same blob', async ext => {
+    const { vfsRepo: repos, vfsDatabase, docs } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    if (ext === 'docx') vfs.host.ctx.provide('nativeOffice', office);
+    const text = 'Independent lesson';
+    const bytes = await makeDocument(ext, text);
+    const add = async (name: string, body: Uint8Array, duplicateMode: 'shared' | 'independent') => {
+      const params = { name, mimeType: 'application/zip', base64Content: Buffer.from(body).toString('base64'), duplicateMode };
+      const { sourceId } = await invoke<{ sourceId: string }>('vfs_upload_file', { params });
+      const file = repos.files.getFile(conn, sourceId)!;
+      expect(file.extractedText).toMatch(/^\[#archive-manifest\]\n/);
+      return file;
+    };
+    const first = await add('Bundle.zip', bytes, 'shared');
+    const second = await add('Lecture\nNotes.' + ext, bytes, 'independent');
+    expect(second.id).not.toBe(first.id);
+    expect(second.resourceId).not.toBe(first.resourceId);
+    expect(second.blobHash).toBe(first.blobHash);
+    const resolve = async (file: typeof first) => {
+      const refs = [file.id, file.resourceId!].map(sourceId => ({ sourceId, type: 'file', resourceHash: '', name: 'old.zip' }));
+      const rows = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs });
+      expect(rows).toHaveLength(2);
+      return rows;
+    };
+    for (const legacy of [false, true]) {
+      if (legacy) conn.run('UPDATE resources SET metadata_json=NULL WHERE id=?1', [second.resourceId!]);
+      for (const row of await resolve(second)) {
+        expect(row).toMatchObject({ found: true, content: text });
+        expect(row.warning).toBeUndefined();
+      }
+    }
+
+    const zip = await new JSZip().file('lesson.txt', text).generateAsync({ type: 'nodebuffer' });
+    const original = await add('First.' + ext, zip, 'shared');
+    const archive = await add('Notes.zip', zip, 'independent');
+    expect(archive.blobHash).toBe(original.blobHash);
+    repos.files.updateFileName(conn, archive.id, 'Notes.' + ext);
+    const load = vi.spyOn(repos.files, 'getContent');
+    const parse = vi.spyOn(docs, 'extractTextFromBase64');
+    onTestFinished(() => { load.mockRestore(); parse.mockRestore(); });
+    for (const metadata of ['stored', 'missing', 'invalid']) {
+      if (metadata !== 'stored') conn.run('UPDATE resources SET metadata_json=?1 WHERE id=?2',
+        [metadata === 'missing' ? null : '{', archive.resourceId!]);
+      for (const row of await resolve(archive)) {
+        expect(row).toMatchObject({ found: true, content: archive.extractedText });
+        expect(row.warning).toBeUndefined();
+      }
+    }
+    expect(load).not.toHaveBeenCalled();
+    expect(parse).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Work.docx：共 1 个条目\n- backup.zip', 'entry.txt', 'Work.docx'],
+    ['Bundle.zip', 'Work.docx：共 1 个条目\n- entry.txt', 'Bundle.zip：共 1 个条目\n- Work.docx'],
+  ])('warns without reading a legacy listing with ambiguous name boundaries (%s)', async (name, entry, title) => {
+    const { vfsRepo: repos, vfsDatabase, docs } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await new JSZip().file(entry, 'Example').generateAsync({ type: 'nodebuffer' });
+    const params = { name, mimeType: 'application/zip', base64Content: bytes.toString('base64') };
+    const { sourceId } = await invoke<{ sourceId: string }>('vfs_upload_file', { params });
+    const file = repos.files.updateFileName(conn, sourceId, title);
+    expect(file.extractedText).toContain(title + '：共 1 个条目');
+    conn.run('UPDATE resources SET metadata_json=NULL WHERE id=?1', [file.resourceId!]);
+    const load = vi.spyOn(repos.files, 'getContent');
+    const parse = vi.spyOn(docs, 'extractTextFromBase64');
+    onTestFinished(() => { load.mockRestore(); parse.mockRestore(); });
+    const refs = [sourceId, file.resourceId!].map(id => ({ sourceId: id, type: 'file', resourceHash: '', name: title }));
+    const rows = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs });
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row).toMatchObject({ found: true, content: file.extractedText });
+      expect(row.warning).toContain('正文未能送入对话');
+    }
+    expect(load).not.toHaveBeenCalled();
+    expect(parse).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Lesson.mdx', '# Study notes'],
+    ['Lesson.srt', '1\n00:00:01,000 --> 00:00:02,000\nStudy notes'],
+    ['Lesson.vtt', 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nStudy notes'],
+  ] as const)('parses uncached %s despite a PDF media type', async (name, body) => {
+    const { vfsRepo: repos, vfsDatabase, docs, vfsIndex } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const pipeline = vi.spyOn(vfsIndex.pdf, 'startPipeline').mockResolvedValue(undefined);
+    onTestFinished(() => { pipeline.mockRestore(); });
+    for (const mimeType of ['application/pdf; version=1.7', 'application/pdf']) {
+      const bytes = Buffer.from(body + ' ' + mimeType);
+      const params = { name, mimeType, base64Content: bytes.toString('base64') };
+      const { sourceId } = mimeType === 'application/pdf'
+        ? await invoke<{ sourceId: string }>('vfs_upload_file', { params })
+        : await repos.attachments.uploadBytesWithConn(conn, vfsDatabase.blobsDir(), params, bytes);
+      const file = repos.files.getFile(conn, sourceId)!;
+      expect(file.mimeType).toBe(mimeType);
+      expect(file.extractedText).toBeUndefined();
+      expect(file.previewJson).toBeUndefined();
+      const expected = await docs.extractTextFromBase64(name, params.base64Content);
+      expect(expected).toContain('Study notes');
+      const refs = [sourceId, file.resourceId!].flatMap(id => {
+        const ref = { sourceId: id, type: 'file', resourceHash: '', name: 'old.pdf' };
+        return [ref, { ...ref, injectModes: { pdf: ['text'] } }];
+      });
+      const rows = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs });
+      expect(rows).toHaveLength(4);
+      for (const row of rows) {
+        expect(row).toMatchObject({ found: true, name, content: expected });
+        expect(row.warning).toBeUndefined();
+      }
+    }
+  });
+
+  it('keeps a renamed PDF attachment in PDF mode before the preview is ready', async () => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const pdf = await PDFDocument.create();
+    pdf.addPage([220, 130]).drawText('Native text', { x: 10, y: 78, size: 11 });
+    const bytes = await pdf.save();
+    const params = { name: 'Lesson.pdf', mimeType: 'application/pdf; version=1.7',
+      base64Content: Buffer.from(bytes).toString('base64') };
+    const { sourceId } = await repos.attachments.uploadBytesWithConn(conn, vfsDatabase.blobsDir(), params, bytes);
+    const file = repos.files.updateFileName(conn, sourceId, 'Lesson.mdx');
+    expect(file.previewJson).toBeUndefined();
+    const ref = repo.getResourceRef(conn, sourceId)!;
+    const read = async () => {
+      const [auto, text, ocr] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+        refs: [ref, ...[['text'], ['ocr']].map(pdf => ({ ...ref, injectModes: { pdf } }))],
+      });
+      expect(auto?.content).toBe('Native text');
+      expect(text?.content).toBe('Native text');
+      expect(ocr?.content).toBe('[文档: Lesson.mdx]');
+      expect(ocr?.warning).toBeDefined();
+    };
+    await read();
+    conn.run('UPDATE resources SET metadata_json=NULL WHERE id=?1', [file.resourceId!]);
+    await read();
+    conn.run("UPDATE files SET mime_type='application/pdf' WHERE id=?1", [file.id]);
+    await read();
+  });
+
+  it.each([
+    ['blob', 'application/zip', 'Work.docx：共 1 个条目\nbackup.zip'],
+    ['inline', 'application/zip', 'Work.docx：共 1 个条目\nbackup.zip'],
+    ['blob', 'application/pdf; version=1.7', 'Reading.zip'],
+    ['inline', 'application/pdf; version=1.7', 'Reading.zip'],
+  ] as const)('keeps a ZIP listing despite conflicting names and MIME parameters (%s, %s)', async (storage, mimeType, name) => {
+    const { vfsRepo: repos, vfsDatabase } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await new JSZip().file('Entry.epub：共 1 个条目\nnotes.txt', 'Example '.repeat(100))
+      .generateAsync({ type: 'nodebuffer' });
+    const params = { name, mimeType, base64Content: bytes.toString('base64') };
+    const { sourceId } = storage === 'inline'
+      ? await repos.attachments.uploadBytesWithConn(conn, vfsDatabase.blobsDir(), params, bytes)
+      : await invoke<{ sourceId: string }>('vfs_upload_file', { params });
+    const file = repos.files.getFile(conn, sourceId)!;
+    expect(file.extractedText).toContain(name);
+    expect(file.extractedText).toContain('Entry.epub');
+    const lookup = vi.spyOn(conn, 'get');
+    const load = vi.spyOn(repos.files, 'getContent');
+    const path = vi.spyOn(repos.blobs, 'getBlobPath');
+    onTestFinished(() => { path.mockRestore(); load.mockRestore(); lookup.mockRestore(); });
+    for (const title of [name, 'Work.docx', 'Entry.epub', 'Reading.txt', 'Reading.pdf']) {
+      if (title !== name) repos.files.updateFileName(conn, sourceId, title);
+      const [row] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+        refs: [{ sourceId: file.resourceId!, resourceHash: '', type: 'file', name: 'old.pdf' }],
+      });
+      expect(row).toMatchObject({ found: true, name: title, content: file.extractedText });
+      expect(row?.warning).toBeUndefined();
+    }
+    expect(load).not.toHaveBeenCalled();
+    expect(path).not.toHaveBeenCalled();
+    expect(lookup.mock.results.map(call => call.value)).not.toContainEqual(expect.objectContaining({ data: params.base64Content }));
+  });
+
+  it.each([
+    ['notes.pdf', 'application/pdf', 'notes.pdf'],
+    ['Lecture\rNotes.pdf', 'application/pdf; version=1.7', 'Lecture\nNotes.txt'],
+  ] as const)('respects explicit PDF modes even when the first line looks like an archive manifest (%s)', async (name, mimeType, title) => {
+    vfs.host.ctx.provide('nativeImage', nativeImage);
+    const { vfsRepo: repos, vfsDatabase, vfsIndex } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const pipeline = vi.spyOn(vfsIndex.pdf, 'startPipeline').mockResolvedValue(undefined);
+    onTestFinished(() => { pipeline.mockRestore(); });
+    for (const heading of ['Lesson', '[#archive-manifest]']) {
+      const pdf = await PDFDocument.create();
+      const page = pdf.addPage([220, 130]);
+      page.drawText(heading, { x: 10, y: 98, size: 11 });
+      page.drawText('Lesson notes.', { x: 10, y: 78, size: 11 });
+      const params = { name, mimeType, base64Content: await pdf.saveAsBase64() };
+      const { sourceId } = await invoke<{ sourceId: string }>('vfs_upload_file', { params });
+      const file = repos.files.getFile(conn, sourceId)!;
+      const native = file.extractedText!;
+      expect(native.split(/\r?\n/)).toEqual([heading, 'Lesson notes.']);
+      expect(file.ocrPagesJson).toBeUndefined();
+      if (title !== name) repos.files.updateFileName(conn, sourceId, title);
+      const ref = repo.getResourceRef(conn, sourceId)!;
+      const scan = 'Longer OCR text that belongs only to the selected OCR mode.';
+      const wrapped = `<pdf_ocr name="${title}">--- 第 1 页 ---\n${scan}</pdf_ocr>`;
+      for (const hasOcr of [false, true]) {
+        if (hasOcr) conn.run('UPDATE files SET ocr_pages_json=?1 WHERE id=?2', [JSON.stringify([scan]), sourceId]);
+        const [text, ocr, image, both] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+          refs: [['text'], ['ocr'], ['image'], ['text', 'ocr']].map(pdf => ({ ...ref, injectModes: { pdf } })),
+        });
+        expect(text?.content).toBe(native);
+        if (hasOcr) expect(ocr?.content).toBe(wrapped);
+        else expect(ocr).toMatchObject({ content: `[文档: ${title}，共 1 页]`, warning: expect.any(String) });
+        expect(image?.content).toBe(`[文档: ${title}]`);
+        expect(image?.multimodalBlocks).toContainEqual(expect.objectContaining({ type: 'image' }));
+        expect(both?.content).toBe(hasOcr ? `${wrapped}\n\n${native}` : native);
+        for (const row of [text, ocr, both]) expect(row?.multimodalBlocks).toBeUndefined();
+      }
+    }
+  });
+
   it('resolves OCR without image bytes and hides the text until its resource is restored', async () => {
     const conn = vfs.storage.database('vfs');
     const { blobs, files } = vfs.host.ctx.vfsRepo;

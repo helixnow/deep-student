@@ -45,16 +45,22 @@ export function decodeBase64Standard(input: string): Uint8Array {
 
   const chunks = Math.ceil(length / 8);
   const suffixStart = (chunks - 1) * 8;
-  const out: number[] = [];
-  for (let start = 0; start < suffixStart; start += 8) {
-    const morsels: number[] = [];
-    for (let i = 0; i < 8; i++) {
+  // The final group may be padded. Keep the bulk output in one byte buffer
+  // instead of building a growing array of boxed numbers for large uploads.
+  const trailingPadding = input.endsWith('==') ? 2 : input.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array(Math.max(0, Math.floor(length * 3 / 4) - trailingPadding));
+  let offset = 0;
+  for (let start = 0; start < suffixStart; start += 4) {
+    let bits = 0;
+    for (let i = 0; i < 4; i++) {
       const byte = data[start + i]!;
       const value = VALUES.get(byte);
       if (value === undefined) invalidByte(start + i, byte);
-      morsels.push(value);
+      bits = (bits << 6) | value;
     }
-    out.push(...decodeMorsels(morsels));
+    out[offset++] = bits >> 16;
+    out[offset++] = bits >> 8;
+    out[offset++] = bits;
   }
 
   const suffix = data.subarray(suffixStart);
@@ -87,6 +93,6 @@ export function decodeBase64Standard(input: string): Uint8Array {
       `Invalid last symbol ${lastSymbol}, offset ${suffixStart + morsels.length - 1}.`);
   }
 
-  out.push(...decodeMorsels(morsels));
-  return Uint8Array.from(out);
+  out.set(decodeMorsels(morsels), offset);
+  return out;
 }

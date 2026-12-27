@@ -433,12 +433,12 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
         controller.reportPackageRejection('STAGE_UPLOAD_FAILED', detail);
         return;
       }
-      const data = (await response.json()) as { path?: string };
-      if (!data.path) {
-        controller.reportPackageRejection('STAGE_UPLOAD_FAILED', 'Missing staged path');
+      const data = (await response.json()) as { stagedUploadId?: unknown };
+      if (typeof data?.stagedUploadId !== 'string' || !/^[a-f0-9]{32}$/.test(data.stagedUploadId)) {
+        controller.reportPackageRejection('STAGE_UPLOAD_FAILED', 'Invalid file staging receipt');
         return;
       }
-      await controller.installPackagePath(data.path);
+      await controller.installPackagePath(`dstu-staged:${data.stagedUploadId}`);
     } catch (error) {
       controller.reportPackageRejection('STAGE_UPLOAD_FAILED', errorMessage(error));
     } finally {

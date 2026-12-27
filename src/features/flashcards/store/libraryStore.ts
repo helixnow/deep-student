@@ -791,8 +791,11 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
             if (contentType && !contentType.toLowerCase().includes('json')) {
               throw new Error(`Stage APKG upload returned unexpected content type (${contentType})`);
             }
-            const staged = (await stageRes.json()) as { path?: string };
-            path = staged.path ?? null;
+            const staged = (await stageRes.json()) as { stagedUploadId?: unknown };
+            if (typeof staged?.stagedUploadId !== 'string' || !/^[a-f0-9]{32}$/.test(staged.stagedUploadId)) {
+              throw new Error('Invalid file staging receipt');
+            }
+            path = `dstu-staged:${staged.stagedUploadId}`;
           } else {
             // 原生桌面（Electron）与原生移动壳（Android Capacitor）没有 WebUI 的 `/api/files/stage` 接口：
             // 当经由拖放或 DOM `<input type="file">` 拿到 File 对象时，直接经 plugin-fs 写入应用私有临时目录。

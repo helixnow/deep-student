@@ -13,20 +13,22 @@ describe('file_stream_protocol.rs access policy', () => {
     for (const extension of ['exe', 'html', 'sh', 'db', 'json', '', 'txt', 'docx']) expect(isAllowedMediaExtension(extension)).toBe(false);
   });
   it('test_extension_permitted_relaxed_inside_blob_dirs', () => {
-    expect(extensionPermitted('/app/blobs/hash', ['/app/blobs'])).toBe(true);
-    expect(extensionPermitted('/app/blobs/hash.any', ['/app/blobs'])).toBe(true);
-    expect(extensionPermitted('/app/blobs-sibling/hash', ['/app/blobs'])).toBe(false);
-    expect(extensionPermitted('/docs/test.MP4', ['/app/blobs'])).toBe(true);
-    expect(extensionPermitted('/docs/test.db', ['/app/blobs'])).toBe(false);
+    expect(extensionPermitted('/app/blobs/hash', ['/app/blobs'], false)).toBe(true);
+    expect(extensionPermitted('/app/blobs/hash.any', ['/app/blobs'], false)).toBe(true);
+    expect(extensionPermitted('/app/blobs-sibling/hash', ['/app/blobs'], false)).toBe(false);
+    expect(extensionPermitted('/docs/test.MP4', ['/app/blobs'], false)).toBe(true);
+    expect(extensionPermitted('/docs/test.db', ['/app/blobs'], false)).toBe(false);
   });
   it('test_has_hidden_segment_within', () => {
-    expect(hasHiddenSegmentWithin('/home/.local/share/app/image.png', ['/home/.local/share/app'])).toBe(false);
-    expect(hasHiddenSegmentWithin('/home/.local/share/app/.secret/image.png', ['/home/.local/share/app'])).toBe(true);
-    expect(hasHiddenSegmentWithin('/home/.local/share/app/media/.hidden.mp4', ['/home/.local/share/app'])).toBe(true);
-    expect(hasHiddenSegmentWithin('/outside/image.png', ['/home/app'])).toBe(true);
-    expect(hasHiddenSegmentWithin('/home/.app/blob/image.png', ['/home', '/home/.app/blob'])).toBe(false);
+    expect(hasHiddenSegmentWithin('/home/.local/share/app/image.png', ['/home/.local/share/app'], false)).toBe(false);
+    expect(hasHiddenSegmentWithin('/home/.local/share/app/.secret/image.png', ['/home/.local/share/app'], false)).toBe(true);
+    expect(hasHiddenSegmentWithin('/home/.local/share/app/media/.hidden.mp4', ['/home/.local/share/app'], false)).toBe(true);
+    expect(hasHiddenSegmentWithin('/outside/image.png', ['/home/app'], false)).toBe(true);
+    expect(hasHiddenSegmentWithin('/home/.app/blob/image.png', ['/home', '/home/.app/blob'], false)).toBe(false);
   });
   it('test_hidden_segment_check_with_mixed_verbatim_forms_on_windows', () => {
+    expect(extensionPermitted('\\\\?\\C:\\App\\Blobs\\hash', ['C:\\App\\Blobs'], true)).toBe(true);
+    expect(extensionPermitted('C:\\App\\Blobs-extra\\hash', ['C:\\App\\Blobs'], true)).toBe(false);
     expect(hasHiddenSegmentWithin('\\\\?\\C:\\App\\Blobs\\hash', ['C:\\App\\Blobs'], true)).toBe(false);
     expect(hasHiddenSegmentWithin('C:\\App\\Blobs\\.hidden\\hash', ['\\\\?\\C:\\App\\Blobs'], true)).toBe(true);
   });

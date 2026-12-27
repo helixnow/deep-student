@@ -4,6 +4,8 @@ import {
 } from 'docx';
 import { rustTrim } from '../../util/portable.ts';
 import { fromBase64, toBase64 } from '../../crypto/encoding.ts';
+import { sniffImageDimensions } from '../image/header.ts';
+export { sniffImageDimensions };
 import type { NativeImage, RgbaImage } from '../image/api.ts';
 import { buildRichParagraphChildren, latexToDocxMath, type ParagraphTextMode } from './docx-math.ts';
 import { tableCellText } from './table-cell.ts';
@@ -52,112 +54,6 @@ function sanitizeDocxXmlText(raw: string, preserveLineBreaks = false): string {
     out += raw[i]!;
   }
   return out;
-}
-
-/**
- * Inspect raster image headers BEFORE `decodeRgba` so crafted multi-gigapixel
- * headers (e.g. 25000x25000 -> 2.5 GB RGBA) are rejected in O(1) without allocating RGBA buffers.
- */
-export function sniffImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
-  const len = bytes.byteLength;
-  if (len < 10) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
-
-  // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR at 12..16 + width(16..20) + height(20..24)
-  if (
-    len >= 24
-    && view.getUint32(0, false) === 0x8950_4e47
-    && view.getUint32(4, false) === 0x0d0a_1a0a
-    && view.getUint32(12, false) === 0x4948_4452
-  ) {
-    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
-  }
-
-  // GIF87a / GIF89a
-  if (
-    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
-    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
-  ) {
-    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
-  }
-
-  // BMP: 'BM'
-  if (len >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    const dibSize = view.getUint32(14, true);
-    if (dibSize === 12) {
-      return { width: view.getUint16(18, true), height: view.getUint16(20, true) };
-    }
-    if (dibSize >= 40) {
-      const width = view.getInt32(18, true);
-      const rawHeight = view.getInt32(22, true);
-      return { width, height: Math.abs(rawHeight) };
-    }
-  }
-
-  // WebP: 'RIFF' .... 'WEBP'
-  if (
-    len >= 30
-    && view.getUint32(0, false) === 0x5249_4646
-    && view.getUint32(8, false) === 0x5745_4250
-  ) {
-    const chunk = view.getUint32(12, false);
-    // 'VP8 '
-    if (chunk === 0x5650_3820 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
-      return {
-        width: view.getUint16(26, true) & 0x3fff,
-        height: view.getUint16(28, true) & 0x3fff,
-      };
-    }
-    // 'VP8L'
-    if (chunk === 0x5650_384c && bytes[20] === 0x2f) {
-      const bits = view.getUint32(21, true);
-      return {
-        width: (bits & 0x3fff) + 1,
-        height: ((bits >>> 14) & 0x3fff) + 1,
-      };
-    }
-    // 'VP8X'
-    if (chunk === 0x5650_3858) {
-      const widthMinusOne = bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16);
-      const heightMinusOne = bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16);
-      return { width: widthMinusOne + 1, height: heightMinusOne + 1 };
-    }
-  }
-
-  // JPEG: FF D8 ... SOF markers
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let offset = 2;
-    while (offset + 4 <= len) {
-      if (bytes[offset] !== 0xff) {
-        offset += 1;
-        continue;
-      }
-      while (offset < len && bytes[offset] === 0xff) offset += 1;
-      if (offset >= len) break;
-      const marker = bytes[offset]!;
-      offset += 1;
-      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-      if (marker === 0xd9 || marker === 0xda) break;
-      if (offset + 2 > len) break;
-      const segLen = view.getUint16(offset, false);
-      if (segLen < 2 || offset + segLen > len) break;
-      const isSof = (
-        (marker >= 0xc0 && marker <= 0xc3)
-        || (marker >= 0xc5 && marker <= 0xc7)
-        || (marker >= 0xc9 && marker <= 0xcb)
-        || (marker >= 0xcd && marker <= 0xcf)
-      );
-      if (isSof && segLen >= 7) {
-        return {
-          height: view.getUint16(offset + 3, false),
-          width: view.getUint16(offset + 5, false),
-        };
-      }
-      offset += segLen;
-    }
-  }
-
-  return null;
 }
 
 function assertWithinPixelBudget(width: number, height: number): void {

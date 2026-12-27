@@ -15,6 +15,8 @@ import notesPlugin from '../../notes/index.ts';
 // boundary-allow cross-plugin-impl: 安装真实 L11 vfs-repos 插件，验证 resources 只经其写入
 import reposPlugin from '../../vfs-repos/index.ts';
 
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
 describe('dstu_create', { timeout: 30_000 }, () => {
   let root: string;
   let storage: ReturnType<typeof createStorageService>;
@@ -257,12 +259,11 @@ describe('dstu_create', { timeout: 30_000 }, () => {
     expect(conn.pluck<string>('SELECT id FROM folder_items WHERE item_id=?1', [file.id])).toBe(membership);
 
     const image = await create({
-      type: 'image', name: '照片', fileBase64: Buffer.from('img').toString('base64'),
-      metadata: { mimeType: 'text/plain' },
+      type: 'image', name: '照片', fileBase64: png,
     });
     expect(image).toMatchObject({ name: '照片', type: 'image' });
     expect(conn.pluck<string>('SELECT mime_type FROM files WHERE id = ?1', [image.id]))
-      .toBe('image/jpeg');
+      .toBe('image/png');
 
     const uploadId = beginIn(stagingDir(root), 'staged.txt', 6, STAGED_UPLOAD_MAX_BYTES);
     append(uploadId, 0, Buffer.from('staged'));
@@ -275,6 +276,39 @@ describe('dstu_create', { timeout: 30_000 }, () => {
       .rejects.toBe('file_base64 is required for images/files creation');
     await expect(create({ type: 'file', name: 'x.txt', fileBase64: '!!!!' }))
       .rejects.toBe('Invalid base64 data: Invalid symbol 33, offset 0.');
+    await expect(create({ type: 'image', name: 'scan.png', fileBase64: 'A'.repeat(65_532) + '😀!!' }))
+      .rejects.toBe('Invalid base64 data: Invalid symbol 55357, offset 65532.');
+    await expect(create({ type: 'image', name: 'scan.png', fileBase64: 'AA界!' }))
+      .rejects.toBe('Invalid base64 data: Invalid symbol 30028, offset 2.');
+  });
+
+  it('checks image uploads before storing blobs, including files promoted by their extension', async () => {
+    const write = vi.spyOn(host.ctx.vfsRepo.blobs, 'persistBlob');
+    try {
+      for (const options of [
+        { type: 'image', name: 'photo', metadata: { mimeType: 'text/plain' } },
+        { type: 'file', name: 'photo', metadata: { mimeType: 'image/jpeg' } },
+        { type: 'file', name: 'photo.jpg' },
+      ]) {
+        await expect(create({ ...options, fileBase64: png })).rejects.toMatch(/signature/);
+      }
+      const oversized = Buffer.from(png, 'base64');
+      oversized.writeUInt32BE(8_000, 16);
+      oversized.writeUInt32BE(8_001, 20);
+      const dir = stagingDir(root);
+      const stagedUploadId = beginIn(dir, 'scan.png', oversized.length, STAGED_UPLOAD_MAX_BYTES);
+      append(stagedUploadId, 0, oversized);
+      await expect(create({ type: 'file', name: 'scan.PNG', stagedUploadId, metadata: { mimeType: 'application/octet-stream' } }))
+        .rejects.toMatch(/pixel budget/);
+      expect(fs.readdirSync(dir)).toEqual([]);
+      expect(write).not.toHaveBeenCalled();
+      expect(conn.pluck('SELECT COUNT(*) FROM files')).toBe(0);
+      const valid = await create({ type: 'file', name: 'scan.PNG', fileBase64: png });
+      expect(valid.metadata).toMatchObject({ mimeType: 'image/png' });
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('stores Office/subtitle files with real blob extensions and exposes them in dstu_list typeFilter=file', async () => {
