@@ -1,11 +1,12 @@
 /**
- * Read-only queries used by the DSTU trash commands.
+ * Trash lookups and post-purge search index maintenance.
  * Rust: dstu/trash_handlers.rs helpers (`lookup_resource_id`,
  * `collect_column_strings`, asset/folder-tree preflights).
  *
- * These are SELECTs only; every mutation is delegated to the owning lane.
+ * Resource and revision writes stay with their owning repositories.
  */
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import { vfsRepositoryLog } from './services.ts';
 
 /** `lookup_resource_id` (trash_handlers.rs:30-50). */
 export function lookupResourceIdWithConn(
@@ -234,4 +235,45 @@ export function collectPurgeAllResourceIdsWithConn(
   } catch { // boundary-allow empty-catch: Rust 忽略预收集查询失败
     return [];
   }
+}
+
+function hasTable(conn: SqlExecutor, name: string): boolean {
+  return conn.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name]) !== undefined;
+}
+
+/** Contentless indexes cannot rebuild themselves. Replace the rows atomically. */
+function refillNotesIndex(tx: SqlExecutor): void {
+  tx.exec("INSERT INTO notes_fts(notes_fts) VALUES('delete-all')");
+  if (!hasTable(tx, 'notes')) return;
+  const columns = new Set(tx.all<{ name: string }>('PRAGMA table_info(notes)').map(row => row.name));
+  const bodies = columns.has('resource_id') && hasTable(tx, 'resources');
+  tx.exec(`INSERT INTO notes_fts(rowid, title, body)
+    SELECT n.rowid, COALESCE(n.title, ''), ${bodies ? "COALESCE(r.data, '')" : "''"}
+    FROM notes n ${bodies ? 'LEFT JOIN resources r ON r.id = n.resource_id' : ''}
+    ${columns.has('deleted_at') ? 'WHERE n.deleted_at IS NULL' : ''}`);
+}
+
+/** A failed auxiliary index or checkpoint must not prevent compaction. */
+function optionalMaintenance(step: string, run: () => void): void {
+  try { run(); }
+  catch (error) {
+    vfsRepositoryLog()?.warn('Post-purge %s failed: %s', step, error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Called after the resource purge commits, outside the write transaction. */
+export function compactTrashWithConn(conn: DatabaseHandle): void {
+  if (hasTable(conn, 'notes_fts')) {
+    try { conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')"); }
+    catch { conn.transaction(refillNotesIndex, { behavior: 'immediate' }); }
+    conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('optimize')");
+  }
+  if (hasTable(conn, 'questions_fts')) {
+    optionalMaintenance('question index rebuild', () => conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('rebuild')"));
+    optionalMaintenance('question index optimization', () => conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('optimize')"));
+  }
+  const checkpoint = () => conn.checkpoint('TRUNCATE');
+  optionalMaintenance('checkpoint before vacuum', checkpoint);
+  conn.exec('VACUUM');
+  optionalMaintenance('checkpoint after vacuum', checkpoint);
 }
