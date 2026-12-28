@@ -412,7 +412,8 @@ export interface LlmRawPrompt {
   callWithConfigIdRawPrompt(configId: string, prompt: string, signal?: AbortSignal): Promise<StandardModel2Output>;
   /** call_agent_compaction_raw_prompt (model2_pipeline.rs:8692): config by id, then model name, else model2 (warn);
    * force_json=false, caller chat_v2, task 'compaction', failover; the agent session allows OpenCode Go. */
-  callAgentCompactionRawPrompt(configId: string, prompt: string, agentSessionId: string, effort?: AuxiliaryEffort): Promise<StandardModel2Output>;
+  callAgentCompactionRawPrompt(configId: string, prompt: string, agentSessionId: string,
+    effort?: AuxiliaryEffort, signal?: AbortSignal): Promise<StandardModel2Output>;
   /** call_agent_chat_title_raw_prompt (:8867): chat_title model (→ model2), force_json=true, thinking disabled,
    * caller chat_v2, task 'chat_title', failover, agent session scoped. */
   callAgentChatTitleRawPrompt(prompt: string, agentSessionId: string): Promise<StandardModel2Output>;

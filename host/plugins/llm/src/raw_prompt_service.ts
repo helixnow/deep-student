@@ -295,8 +295,16 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
       }
     },
     /** model2_pipeline.rs:8692, retaining the real agent session. */
-    callAgentCompactionRawPrompt: (configId, prompt, agentSessionId, effort) =>
-      withConfigIdScoped(configId, prompt, agentSessionId, null, effort === undefined, effort),
+    async callAgentCompactionRawPrompt(configId, prompt, agentSessionId, effort, signal) {
+      try {
+        const result = await withConfigIdScoped(configId, prompt, agentSessionId, signal ?? null, effort === undefined, effort);
+        signal?.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        throw error;
+      }
+    },
     /** model2_pipeline.rs:8867 → :8876 call_chat_title_raw_prompt_scoped. */
     async callAgentChatTitleRawPrompt(prompt, agentSessionId) {
       const route = await runtime.manager.getAuxiliaryModel?.('title');

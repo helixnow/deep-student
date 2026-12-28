@@ -747,14 +747,13 @@ export function composeCompaction(ctx: Context, missing: MissingCapabilityLog,
   return {
     llm, owner, log: ctx.logger,
     connection: () => ctx.chatSession.database.getConnSafe(),
-    summarize: (modelConfigId, prompt, sessionId, effort): Promise<StandardModel2Output> => {
+    summarize: (modelConfigId, prompt, sessionId, effort, signal): Promise<StandardModel2Output> => {
       const raw = ctx.get('llmRawPrompt');
       if (!raw) {
         missing.note('llmRawPrompt.callAgentCompactionRawPrompt', 'compaction summaries use the deterministic static fallback (manual compaction fails)');
         return Promise.reject(new Error('L02 llmRawPrompt service is not available'));
       }
-      return effort === undefined ? raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId)
-        : raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId, effort);
+      return raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId, effort, signal);
     },
     flushPendingMemorySegments: sessionId => memoryFlushRecovery.flushPendingSegments(sessionId),
     resolveFlushScope: (sessionId): CompactionFlushScopeSnapshot => {
