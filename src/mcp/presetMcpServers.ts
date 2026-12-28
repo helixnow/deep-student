@@ -249,6 +249,28 @@ export const PRESET_MCP_SERVERS: PresetMcpServer[] = [
     verifiedSource: 'https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md',
     editable: true,
   },
+  {
+    id: 'floo',
+    name: 'Floo',
+    descriptionKey: 'settings:mcp_presets.floo_desc',
+    transportType: 'streamable_http',
+    url: 'https://api.getfloo.com/mcp',
+    requiresApiKey: true,
+    authKind: 'api_key_or_oauth',
+    apiKeyHint: 'settings:mcp_presets.hints.floo_key',
+    permissions: {
+      dataScopeKey: 'settings:mcp_presets.permissions.floo_scope',
+      networkEgress: true,
+      apiKeyUrl: 'https://getfloo.com/docs/guides/mcp',
+      notesKey: 'settings:mcp_presets.permissions.floo_notes',
+    },
+    risk: 'high',
+    category: 'devops',
+    source: 'official',
+    homepage: 'https://getfloo.com',
+    verifiedSource: 'https://getfloo.com/docs/guides/mcp',
+    editable: true,
+  },
 ];
 
 /**
