@@ -10,6 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.34](https://github.com/helixnow/deep-student/compare/v0.20.33...v0.20.34) (2026-12-28)
+
+
+### Features
+
+* **agent-workspace,review,qbank:** bound shell output retention, harden daily sprint retry recovery, and snapshot active practice images ([#717](https://github.com/helixnow/deep-student/issues/717)) ([c653f37](https://github.com/helixnow/deep-student/commit/c653f377185fec299242061e90947b85192c4fa9))
+* **vfs,media,office,qbank,chat:** harden media alias resolution, Word OMML equations, ZIP Unicode names, QBank grading, and paired goal-search migrations ([#715](https://github.com/helixnow/deep-student/issues/715)) ([3346a39](https://github.com/helixnow/deep-student/commit/3346a39226e0d6e5b6c06ce7936f405227f5fd76))
+* **web,vfs,mindmap,media,settings:** unify web search providers, speed up file listing, preserve display equations, and show chunked import progress ([#713](https://github.com/helixnow/deep-student/issues/713)) ([4806b39](https://github.com/helixnow/deep-student/commit/4806b39518d7d0d91ceae26da3c1212b502ec7dc))
+
+
+### Bug Fixes
+
+* **chat-pipeline,llm:** stop summary scheduling, repair, and retries after cancellation ([#722](https://github.com/helixnow/deep-student/issues/722)) ([0073658](https://github.com/helixnow/deep-student/commit/0073658d47ac0d7fe3227b12f4401ed405729a75))
+* **chat,pdf,media,mindmap,office,review,todo,arch:** harden composer queue, PDF search/thumbnails, video controls, outline paste, slide frames, review availability, CSS perf, and Cordis isolation ([#721](https://github.com/helixnow/deep-student/issues/721)) ([2307291](https://github.com/helixnow/deep-student/commit/2307291454be6a8307b41ec202e2468156aecb5d))
+* **media,today,chat,browser,import:** fix subtitle cuechange loop, 04:00 weekly report boundary, inline audio cleanup, and session-scoped downloads ([#716](https://github.com/helixnow/deep-student/issues/716)) ([789438c](https://github.com/helixnow/deep-student/commit/789438c3abd068bf5e853c69bbaa25ab8ca9e23c))
+* **sync,sync-providers:** harden upload/download checkpoint ownership, resumable transfer recovery, and macOS APFS timestamp safety ([#720](https://github.com/helixnow/deep-student/issues/720)) ([0fcb8bf](https://github.com/helixnow/deep-student/commit/0fcb8bf4e2234c3df8268417ebcb9dc17e384a51))
+* **today,todo,qbank,flashcards,chat:** harden cross-day practice & review summary, todo navigation, card draft identity, and touch targets ([#718](https://github.com/helixnow/deep-student/issues/718)) ([a347cda](https://github.com/helixnow/deep-student/commit/a347cda2624682f999033f44a8544857a796185e))
+* **vfs,media,web,pdf:** harden media stream scoping, web staging, attachment admission, image import, PDF password lifecycle, and ZIP refs ([#719](https://github.com/helixnow/deep-student/issues/719)) ([f712894](https://github.com/helixnow/deep-student/commit/f712894679a4cc5242606049b06aca3191477fcf))
+
 ## [0.20.33](https://github.com/helixnow/deep-student/compare/v0.20.32...v0.20.33) (2026-12-27)
 
 
