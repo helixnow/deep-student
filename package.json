@@ -103,7 +103,7 @@
     "pdfjs-dist": "5.4.296",
     "pngjs": "7.0.0",
     "pptxgenjs": "^4.0.1",
-    "tar": "^8.1.0",
+    "tar": "^8.2.2",
     "tiktoken": "1.0.22",
     "tough-cookie": "^4.1.4",
     "ts-fsrs": "6.0.0",
