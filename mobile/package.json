@@ -22,7 +22,7 @@
     "@sqlite.org/sqlite-wasm": "3.53.4-build2"
   },
   "devDependencies": {
-    "@capacitor/cli": "8.6.0",
+    "@capacitor/cli": "8.7.2",
     "@playwright/test": "1.60.0",
     "typescript": "5.6.3",
     "vite": "6.4.6"
